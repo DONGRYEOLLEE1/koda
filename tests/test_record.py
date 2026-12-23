@@ -117,3 +117,42 @@ def test_words_sent_during_the_work_belong_to_the_running_request():
     step(t, "read_file", {"path": "b.py"}, "x\n")
     turns = lines(t.entries, detail=2, current=now)
     assert len(turns) == 3 and "아, 테스트도 돌려줘" in turns[-1][2] and "read_file(a.py)" in turns[-1][1]
+
+
+def memo(t, text, kind="jot"):
+    t.note(kind, "적어 둬라")
+    return t.ai(AIMessage(text)).n
+
+
+def test_a_memo_that_puts_all_together_takes_the_place_of_the_others():
+    t = Transcript()
+    t.user("전부 옮겨줘")
+    olds = [memo(t, f"메모 {i}: port=80{i} " + "자세한 설명 " * 60) for i in range(3)]
+    new = memo(t, "합친 메모: " + "port=800, 801, 802 " * 30, "merge")
+    later = memo(t, "그 뒤의 메모 " * 60)
+    text = compose(t, len(t.entries), 0)
+    assert all(f"recall(step={n})" in text for n in olds) and f"recall(step={new})" not in text and f"recall(step={later})" not in text
+    assert text.count("자세한 설명") < 90 and text.count("port=800, 801, 802") == 30
+
+
+def test_a_request_that_was_broken_off_goes_on_with_what_was_found_out():
+    t = long_session(3)
+    t.user("큰 일을 해줘")
+    memo(t, "알아낸 것: " + "limit=30 " * 200)
+    step(t, "read_file", {"path": "big.py"}, "x\n")
+    t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
+    t.user("계속해줘")
+    now = len(t.entries) - 1
+    text = compose(t, len(t.entries), now, fits=lambda x: "고친다." not in x and len(x) < 9000)
+    assert text.count("limit=30") == 200 and "read_file(big.py)" in text and "read_file(m1.py)" not in text
+
+
+def test_what_the_user_wrote_outlives_the_list_of_calls():
+    t = Transcript()
+    t.user("규칙 " * 1500)
+    t.ai(AIMessage("알겠습니다"))
+    t.user("전부 옮겨줘")
+    for i in range(300):
+        step(t, "edit_file", {"path": f"pkg/mod{i}.py", "old": "a", "new": "b"}, f"수정함: pkg/mod{i}.py", text="고친다. " * 5)
+    text = compose(t, len(t.entries), 2, fits=lambda x: text_tokens(x) <= 7000)
+    assert text.count("규칙 ") >= 1500 and "호출 240번은 뺐다" in text and text.count("고친다.") == 300 and text_tokens(text) <= 7000

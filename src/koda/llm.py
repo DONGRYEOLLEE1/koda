@@ -104,7 +104,14 @@ _OVERFLOW = re.compile(r"context[ _](length|window|size)|maximum context|too man
 
 def is_overflow(exc: BaseException) -> bool:
     """The prompt did not fit. The same request can succeed after it is shortened."""
-    return isinstance(exc, ContextOverflowError) or (getattr(exc, "status_code", None) in (400, 413) and bool(_OVERFLOW.search(str(exc))))
+    return isinstance(exc, ContextOverflowError) or (_status(exc) in (400, 413) or type(exc).__name__ == "APIError") and bool(_OVERFLOW.search(str(exc)))
+
+
+def _status(exc: BaseException) -> int | None:
+    """The HTTP status, also of an error that a server with a stream under way can only tell inside it."""
+    body = getattr(exc, "body", None)
+    code = getattr(exc, "status_code", None) or (body.get("code") if isinstance(body, dict) else None)
+    return int(code) if str(code).isdecimal() and 400 <= int(code) < 600 else None
 
 
 # "This model's maximum context length is 32768 tokens", "the available context size (32768 tokens)", "176022 tokens > 131071 maximum input tokens"
@@ -158,8 +165,8 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
 
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
-    status = getattr(exc, "status_code", None)
-    if status == 402 or re.search(r"insufficient_quota|insufficient balance", str(exc), re.I):
+    status = _status(exc)
+    if is_overflow(exc) or status == 402 or re.search(r"insufficient_quota|insufficient balance", str(exc), re.I):
         return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page or speak of a quota too
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
@@ -390,7 +397,7 @@ async def astructured(model, schema, messages, config=None, methods=None, rememb
     name = getattr(model, "model_name", "") or ""
     methods = methods or _METHOD_OVERRIDE or STRUCTURED_METHODS
     for method in methods:
-        if (name, method) in _UNSUPPORTED_METHODS:
+        if (name, method) in _UNSUPPORTED_METHODS and len(methods) > 1:     # one text can be refused where the next is not, so the only method is tried again
             continue
         try:
             return await model.with_structured_output(schema, method=method).ainvoke(messages, config=config)

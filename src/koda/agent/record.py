@@ -7,12 +7,13 @@ from __future__ import annotations
 import json
 import re
 
+from ..notes import MEMOS
 from ..prompts import load_prompt
 from ..transcript import Entry, Transcript, text_of
 from .toollog import EDIT_TOOLS, SHELL_TOOLS
 
 _ARG, _OUTCOME, _WHY = 160, 120, 140
-_REPEATED = 6000            # characters up to which the running request stands at the end once more
+_REPEATED = 6000            # characters up to which the running request stands at the end once more, while there is room
 _EXIT = re.compile(r"^exit_code=-?\d+")
 _KEPT_NOTES = ("verify", "no_work", "job", "doubt", "stopped", "undone")     # what koda told the agent and still matters
 
@@ -49,9 +50,10 @@ def _why(thinking: str) -> str:
     return _flat(parts[-1] if len(parts[-1]) > 20 or len(parts) < 2 else " ".join(parts[-2:]), _WHY)
 
 
-# What a record gives up, one after the other, until it is short enough. Everything stays within reach of recall().
-FULL, NO_THOUGHTS, OLD_WORK_COUNTED, OLD_ANSWERS_ONLY, LONG_TEXTS_CUT, OLDEST_TURNS_GONE = range(6)
-_ANSWER, _TEXT, _LINES = 600, 1500, 150     # characters of an old answer, characters of an old request, newest calls of the running request that keep a line of their own
+# What a record gives up, one after the other, until it is short enough: the words of the user last. Everything stays within reach of recall().
+FULL, NO_THOUGHTS, OLD_WORK_COUNTED, OLD_ANSWERS_ONLY, NEWEST_WORK, NEWER_WORK, OLD_MEMOS_CUT, LONG_TEXTS_CUT, LAST_STEPS = range(9)
+_ANSWER, _TEXT, _MEMO = 600, 1500, 200      # characters of an old answer, an old request and an old memo
+_LINES = {NEWEST_WORK: 150, NEWER_WORK: 60, OLD_MEMOS_CUT: 60, LONG_TEXTS_CUT: 60, LAST_STEPS: 20}      # calls of the running request that keep a line, and the words beside them
 
 
 def _results(entries: list[Entry]) -> dict[tuple[int, str], Entry]:
@@ -89,24 +91,40 @@ def _request(e: Entry, detail: int) -> str:
     return f"[{e.n}] 사용자: {text}"
 
 
+def _memos(turn: list[Entry]) -> dict[int, bool]:
+    """{entry of a memo the agent wrote before a cut: whether it still counts as a whole}. One that was written to replace the others takes their place."""
+    out = {}
+    for before, e in zip(turn, turn[1:]):
+        if e.kind == "ai" and before.kind == "note" and before.data["note"] in MEMOS:
+            if before.data["note"] == "merge":
+                out = dict.fromkeys(out, False)
+            out[e.n] = True
+    return out
+
+
+def _begin(e: Entry, text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[:limit]}…(전문은 recall(step={e.n}))"
+
+
 def _finished(turn: list[Entry], results: dict, detail: int) -> list[str]:
     """A request that is done, with its work counted instead of listed."""
     out = [_request(e, detail) if e.kind == "user" else f"[{e.n}] {_flat(e.data['text'], 600)}" for e in turn if e.kind == "user" or e.kind == "note" and e.data["note"] in _KEPT_NOTES]
     replies = [e for e in turn if e.kind == "ai"]
     if work := _counted(replies, results):
         out.append(work)
-    said = [(e, text) for e in replies if (text := text_of(e.data.get("content") or "").strip())]
-    if detail >= OLD_ANSWERS_ONLY:
-        out += [f"[{e.n}] koda: {text[:_ANSWER]}" + (f"…(전문은 recall(step={e.n}))" if len(text) > _ANSWER else "") for e, text in said[-1:]]
-    else:
-        out += [f"[{e.n}] koda: {text}" for e, text in said]
-    return out
+    said, memos = [(e, text) for e in replies if (text := text_of(e.data.get("content") or "").strip())], _memos(turn)
+    if detail < OLD_ANSWERS_ONLY:
+        return out + [f"[{e.n}] koda: {text}" for e, text in said]
+    if detail < NEWEST_WORK:
+        out += [f"[{e.n}] koda(메모): {_begin(e, text, _MEMO)}" for e, text in said[:-1] if e.n in memos]
+    return out + [f"[{e.n}] koda: {_begin(e, text, _ANSWER)}" for e, text in said[-1:]]
 
 
 def _listed(turn: list[Entry], results: dict, detail: int, running: bool) -> list[str]:
     """One item per thing that happened. With thoughts: also the reason of a step that came without a word."""
-    calls = sum(len(e.data.get("calls") or []) for e in turn if e.kind == "ai")
-    skip = calls - _LINES if detail >= LONG_TEXTS_CUT else 0
+    calls, memos = sum(len(e.data.get("calls") or []) for e in turn if e.kind == "ai"), _memos(turn)
+    skip = calls - _LINES.get(detail, calls)
+    newest = max((e.n for e in turn if e.kind == "ai" and not e.data.get("calls")), default=-1)
     out = [f"(이 요청의 앞선 도구 호출 {skip}번은 뺐다. recall(query=...) 로 찾을 수 있다)"] if skip > 0 else []
     for e in turn:
         d = e.data
@@ -116,6 +134,10 @@ def _listed(turn: list[Entry], results: dict, detail: int, running: bool) -> lis
             out.append(f"[{e.n}] {_flat(d['text'], 600)}")
         elif e.kind == "ai":
             said = text_of(d.get("content") or "").strip()
+            if not memos.get(e.n, True) or detail >= OLD_MEMOS_CUT and not d.get("calls") and e.n != newest:
+                said = _begin(e, said, _MEMO)
+            elif skip > 0 and skip >= len(d.get("calls") or [1] * calls):       # goes with its calls
+                said = ""
             if said:
                 out.append(f"[{e.n}] koda: {said}")
             elif detail < NO_THOUGHTS and d.get("calls") and (why := _why(d.get("thinking") or "")):
@@ -135,33 +157,32 @@ def lines(entries: list[Entry], detail: int = FULL, current: int = -1) -> list[l
         if e.kind == "user" and any(x.kind != "note" for x in turns[-1]) and not (0 <= current < e.n):       # words sent while the agent was at work belong to the running request
             turns.append([])
         turns[-1].append(e)
-    out = []
-    for turn in turns:
-        running = any(e.n == current for e in turn)
-        out.append(_listed(turn, results, detail, running) if running or detail < OLD_WORK_COUNTED else _finished(turn, results, detail))
-    return out
+    first = next((i for i, turn in enumerate(turns) if any(e.n == current for e in turn)), len(turns))
+    while first and any(e.kind == "note" and e.data["note"] == "stopped" for e in turns[first - 1]):       # a request that was broken off is not done, and "go on" belongs to it
+        first -= 1
+    return [_listed(turn, results, detail, i >= first) if i >= first or detail < OLD_WORK_COUNTED else _finished(turn, results, detail) for i, turn in enumerate(turns)]
 
 
 def compose(transcript: Transcript, first: int, current: int, extra: str = "", fits=lambda text: True) -> str:
     """The text that stands for everything before entry `first`. current: entry of the running request, or a position after the end when none runs. fits: whether a text is short enough. The record gives up what matters least until it is."""
     gone = transcript.entries[:first]
     text = ""
-    for detail in range(FULL, OLDEST_TURNS_GONE):
+    for detail in range(FULL, LAST_STEPS + 1):
         turns = lines(gone, detail, current)
-        text = _finish(gone, turns, current, extra)
+        text = _finish(gone, turns, current, extra, _REPEATED if detail < NEWEST_WORK else _TEXT)
         if fits(text):
             return text
     while len(turns) > 3 and not fits(text):        # what was agreed at the very beginning stays, and so does what is newest
         left = max(3, len(turns) * 3 // 4)
         turns = [turns[0], *turns[len(turns) - left + 1:]]
-        text = _finish(gone, [turns[0], ["(그 뒤의 오래된 요청들은 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다)"], *turns[1:]], current, extra)
+        text = _finish(gone, [turns[0], ["(그 뒤의 오래된 요청들은 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다)"], *turns[1:]], current, extra, _TEXT)
     return text
 
 
-def _finish(gone: list[Entry], turns: list[list[str]], current: int, extra: str) -> str:
+def _finish(gone: list[Entry], turns: list[list[str]], current: int, extra: str, repeated: int) -> str:
     text = load_prompt("record_head") + "\n\n" + "\n".join(line for turn in turns for line in turn)
     if request := next((e for e in gone if e.n == current), None):
         words = request.data["text"]
         text += f"\n\n(koda: 기록은 여기까지다. 지금 하고 있는 요청은 [{current}] 이고 아직 끝나지 않았다. 처음부터 다시 하지 말고 이어서 하라."
-        text += f" 요청 원문:)\n\n{words}" if len(words) <= _REPEATED else f" 요청이 길어 다시 싣지 않았다. 위 [{current}] 을 보라.)"
+        text += f" 요청 원문:)\n\n{words}" if len(words) <= repeated else f" 요청이 길어 다시 싣지 않았다. 위 [{current}] 을 보라.)"
     return f"{text}\n\n{extra}".strip()

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ def hide(folder: Path) -> None:
 
 
 MESSAGES = ("user", "note", "ai", "tool")
+_HALF = re.compile("[\ud800-\udfff]")
 KEEP_THOUGHT = 300          # characters left of old thinking: its end, where the decision is
 INTERRUPTED = "오류: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라."
 KILLED = "(koda: 앞 요청을 하는 도중에 koda 가 꺼졌다. 마지막 호출이 실제로 끝났는지는 알 수 없다. 이어서 할 때는 같은 일을 되풀이하기 전에 지금 상태부터 확인하라.)"
@@ -61,6 +63,12 @@ def text_of(content) -> str:
         return content
     return "".join(b if isinstance(b, str) else b.get("text") or "" for b in content or []
                    if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text"))
+
+
+def _sendable(value):
+    """Half a surrogate pair, as in a \\ud800 the model did not escape, cannot be encoded, and every later request would fail."""
+    text = json.dumps(value, ensure_ascii=False)
+    return json.loads(_HALF.sub("\ufffd", text)) if _HALF.search(text) else value
 
 
 def own_content(message: AIMessage):
@@ -138,8 +146,8 @@ class Transcript:
 
     def ai(self, m: AIMessage) -> Entry:
         meta = {k: v for k, v in (m.response_metadata or {}).items() if k in ("finish_reason", "status", "model_name", "id")}
-        return self.add("ai", content=m.content, thinking=(m.additional_kwargs or {}).get("reasoning_content") or "",
-                        calls=[{"name": c["name"], "args": c["args"], "id": c["id"]} for c in m.tool_calls],
+        return self.add("ai", content=_sendable(m.content), thinking=_sendable((m.additional_kwargs or {}).get("reasoning_content") or ""),
+                        calls=[{"name": c["name"], "args": _sendable(c["args"]), "id": c["id"]} for c in m.tool_calls],
                         usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta)
 
     def tool(self, m: ToolMessage) -> Entry:

@@ -45,6 +45,15 @@ async def receive(stream, on_token, on_phase) -> AIMessage:
     return message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
 
 
+def broken_off(message, ends_well: bool = False) -> bool:
+    """Whether the server gave up in the middle of a reply without an error. ends_well: this server says of every reply how it ended, so one without a word on it has none. Some servers never say."""
+    meta = getattr(message, "response_metadata", None) or {}
+    if str(meta.get("id") or "").startswith("resp_"):       # the Responses API: its event for a failure gets lost on the way
+        return not meta.get("status") or meta["status"] == "failed"
+    finish = meta.get("finish_reason")
+    return finish in ("insufficient_system_resource", "error") or ends_well and not finish
+
+
 def was_cut(message) -> bool:
     meta = getattr(message, "response_metadata", None) or {}
     return meta.get("finish_reason") == "length" or meta.get("status") == "incomplete"
