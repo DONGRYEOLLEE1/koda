@@ -1,10 +1,11 @@
 """The context window: its size, what makes room in it, and what a reply may take."""
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 
-from koda.agent.context import Context, count_tokens, schema_tokens
+from koda.agent.context import Context, count_tokens, schema_tokens, text_tokens
 from koda.transcript import Transcript
 
 
@@ -32,11 +33,19 @@ def pairs_hold(messages) -> bool:
     return not open_calls
 
 
-def test_estimate_knows_korean_and_thinking():
-    english, korean = HumanMessage("a" * 400), HumanMessage("가" * 400)
-    assert count_tokens([korean]) > count_tokens([english]) * 1.8
+@pytest.mark.parametrize("text, real", [
+    # counted with the tokenizer of Qwen4
+    ("def foo(x: int) -> int:\n    return x + 1\n" * 20, 340), ("안녕하세요, 저는 코딩 에이전트입니다. " * 20, 203),
+    ("17,53.4070,34623,2026-12-18\n" * 20, 560), ("=" * 400 + "\n", 7),
+])
+def test_estimate_is_near_the_truth(text, real):
+    assert 0.7 * real < text_tokens(text) < 1.4 * real + 10
+
+
+def test_estimate_counts_thinking_and_arguments():
     silent, thinking = AIMessage("ok"), AIMessage("ok", additional_kwargs={"reasoning_content": "t" * 4000})
-    assert count_tokens([thinking]) - count_tokens([silent]) >= 1000
+    assert count_tokens([thinking]) - count_tokens([silent]) >= 700
+    assert count_tokens([AIMessage("", tool_calls=[{"name": "write_file", "args": {"content": "word " * 1000}, "id": "1"}])]) > 800
 
 
 def test_schemas_are_measured():
@@ -67,7 +76,7 @@ def test_nothing_is_touched_while_there_is_room():
 
 def test_old_results_are_shortened_by_age():
     t = filled(40)
-    c = Context(t, "system", [], 60_000)
+    c = Context(t, "system", [], 48_000)
     assert c.full
     before = c.size()[0]
     assert c.shorten() and not c.full and c.size()[0] < before * 0.6 and not c.shorten()
@@ -83,10 +92,10 @@ def test_old_results_are_shortened_by_age():
 
 def test_result_that_has_been_shortened_never_grows_again():
     t = filled(40)
-    c = Context(t, "system", [], 60_000)
+    c = Context(t, "system", [], 48_000)
     c.shorten()
     first = dict(t.limits)
-    for i in range(40, 70):
+    for i in range(40, 64):
         t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"f{i}.py"}, "id": f"c{i}"}]))
         t.tool(ToolMessage(f"{i} " + "x" * 4000, tool_call_id=f"c{i}", name="read_file"))
     assert c.full and c.shorten()
@@ -132,7 +141,7 @@ def test_first_request_alone_can_not_be_cut():
 
 
 def test_reply_gets_what_the_prompt_leaves():
-    t = filled(20)
+    t = filled(36)
     c = Context(t, "system", [], 32_000)
     assert 1024 <= c.reply_limit() <= 8192                          # nearly full: at least the room that is kept free
     small = Context(filled(1), "system", [], 32_000)

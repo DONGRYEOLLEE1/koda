@@ -493,11 +493,11 @@ def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
 
 # --- a conversation that outgrows the window ---
 
-def long_work(ws, steps, window=24_000, believed=0, **kw):
+def long_work(ws, steps, window=24_000, believed=0, text="abcdefgh " * 300, **kw):
     """A run of many steps against a model with a small window, whose server refuses every prompt that does not fit. believed: the window koda thinks the model has."""
     from koda.agent.context import count_tokens
     for i in range(steps):
-        (ws / f"f{i}.txt").write_text(f"파일 {i}\n" + "abcdefgh " * 300 + f"\n끝 {i}")
+        (ws / f"f{i}.txt").write_text(f"파일 {i}\n" + text + f"\n끝 {i}")
 
     def server(messages):
         if count_tokens(messages) + 2500 > window:
@@ -512,15 +512,15 @@ def long_work(ws, steps, window=24_000, believed=0, **kw):
 
 
 def test_long_run_is_cut_as_often_as_needed(ws):
-    run = long_work(ws, 120, window=40_000)
+    run = long_work(ws, 160, window=60_000, text="0123456789\n" * 150)
     assert run()["answer"] == "다 읽었다"
     reads = [c for c in run.log.calls if c[0] == "read_file"]
     cuts = [e.kind for e in run.transcript.entries if e.kind in ("short", "record")]
-    assert len(reads) == 120 and cuts[0] == "short" and "record" in cuts and len(cuts) < 12        # nothing was done twice, and one cut lasts for many steps
+    assert len(reads) == 160 and cuts[0] == "short" and "record" in cuts and len(cuts) <= 16        # nothing was done twice, and one cut lasts for many steps
     first = run.model.requests[-1][1].text
     assert first.startswith("(koda: 이 대화의 앞부분은") and first.count("(koda: 이 대화의 앞부분은") == 1
     assert "사용자: 파일을 모두 읽어줘. 이름은 snake_case 로" in first and "koda: snake_case 로 맞추기로 했다." in first
-    assert "read_file(f0.txt) → 3줄 읽음" in first and first.rstrip().endswith("이름은 snake_case 로")       # the running request stands at the end once more
+    assert "read_file(f0.txt) → 153줄 읽음" in first and first.rstrip().endswith("이름은 snake_case 로")       # the running request stands at the end once more
 
 
 def test_record_only_grows_at_its_end(ws):

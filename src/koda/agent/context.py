@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.messages.utils import count_tokens_approximately
 
 from ..config import MAX_OUTPUT_TOKENS, OUTPUT_ROOM
 from ..transcript import Transcript, shortened, text_of
@@ -20,15 +20,29 @@ _BY_AGE = ((4, 4096), (12, 2048), (28, 1024), (60, 512), (10**9, 256))         #
 _SHORTEST = 256
 _MARGIN = 512
 _FALLBACK_SCHEMA = 4000     # only when the size of the tool schemas cannot be measured
-# A character loop in Python takes 0.2 s for a history of a million characters, the pattern 0.05 s.
-_CJK_RE = re.compile("[぀-鿿가-힣豈-﫿]")
+_CJK = re.compile("[぀-鿿가-힣豈-﫿]")
+_DIGIT = re.compile("[0-9]")
+_MARK = re.compile(r"([^\w\s])\1*", re.A)       # a run of one mark, such as a line of dashes, is about one token
+
+
+@lru_cache(maxsize=2048)
+def text_tokens(text: str) -> int:
+    """An estimate, within a quarter of the real number for code, prose, logs and tables with the tokenizer of Qwen4. Four characters per token, the usual rule, is a third too low for Korean and a quarter of the truth for numbers."""
+    if not text:
+        return 0
+    cjk, digits = len(_CJK.findall(text)), len(_DIGIT.findall(text))
+    runs = [m.end() - m.start() for m in _MARK.finditer(text)]       # every CJK character is one of them too
+    rest = len(text) - digits - sum(runs)
+    return int(0.7 * cjk + 1.05 * digits + 0.9 * max(0, len(runs) - cjk) + 0.18 * rest + 0.015 * (sum(runs) - len(runs))) + 1
 
 
 def count_tokens(messages) -> int:
-    """An estimate. count_tokens_approximately is about half of the truth for Korean, Chinese and Japanese, and does not count thinking."""
-    thinking = [(getattr(m, "additional_kwargs", None) or {}).get("reasoning_content") or "" for m in messages]
-    cjk = sum(len(_CJK_RE.findall(text_of(m.content) + t)) for m, t in zip(messages, thinking))
-    return count_tokens_approximately(messages) + sum(map(len, thinking)) // 4 + cjk // 3
+    total = 0
+    for m in messages:
+        total += 4 + text_tokens(text_of(m.content)) + text_tokens((getattr(m, "additional_kwargs", None) or {}).get("reasoning_content") or "")
+        for c in getattr(m, "tool_calls", None) or []:
+            total += 10 + text_tokens(c["name"] + json.dumps(c["args"], ensure_ascii=False))
+    return total
 
 
 def schema_tokens(tools) -> int:
@@ -48,7 +62,7 @@ class Context:
         self.transcript = transcript
         self.window, self.room, self.max_output = window, min(room, window // 4), max_output
         self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
-        self._ratio = 1.0           # how much more the server counts than the estimate
+        self._ratio, self._known = 1.0, False       # how much the server counts for what is estimated, once it has counted
         self._capped = False        # the model refused a longer reply once
 
     # --- size ---
@@ -64,9 +78,10 @@ class Context:
             if usage and usage.get("input_tokens"):
                 counted = usage["input_tokens"] + (usage.get("output_tokens") or 0)
                 later = count_tokens([s.message for s in steps[i + 1:]])
-                self._ratio = max(1.0, counted / max(1, self._estimate() - later))
-                return counted + int(later * min(self._ratio, 1.3)), True
-        return int(self._estimate() * self._ratio), self._ratio > 1.0
+                self._ratio = min(2.0, max(0.6, counted / max(1, self._estimate() - later)))
+                self._known = True
+                return counted + int(later * max(1.0, self._ratio)), True
+        return int(self._estimate() * self._ratio), self._known
 
     def _estimate(self) -> int:
         return self.fixed + count_tokens(self.transcript.view())
