@@ -17,17 +17,18 @@ def _result(final="답", **kw):
 
 @pytest.fixture
 def cli(monkeypatch, tmp_path):
-    """Runs a koda command with a stand-in for the agent. cli(argv, stdin, steps) -> exit code"""
+    """Runs a koda command with a stand-in for the agent. cli(argv, steps, stdin) -> exit code. A step is a result or a function of what run_task was given."""
     given = []
 
     class Terminal(io.StringIO):
         def isatty(self):
             return True
 
-    def go(argv, steps, stdin="", terminal=False):
+    def go(argv, steps, stdin="", terminal=False, screen=False):
         steps = iter(steps)
 
         async def run_task(task, ws, approver, on_token, on_phase, **kw):
+            kw.update(approver=approver, on_token=on_token)
             given.append((task, kw))
             step = next(steps)
             return step(kw) if callable(step) else step
@@ -39,7 +40,10 @@ def cli(monkeypatch, tmp_path):
         monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
         monkeypatch.setattr(C, "load_model_settings", lambda: SimpleNamespace(context_budget_tokens=28000, primary="local", local_base_url="http://x"))
         monkeypatch.setattr(C, "review_session", nothing)
-        monkeypatch.setattr(sys, "stdin", (Terminal if terminal else io.StringIO)(stdin))
+        monkeypatch.setattr(sys, "stdin", (Terminal if terminal else io.StringIO)(stdin) if isinstance(stdin, str) else stdin)
+        if screen:      # stdout and stderr in the order in which a terminal gets them, with the answer drawn by Rich
+            monkeypatch.setattr(C, "_use_rich_renderer", lambda: True)
+            monkeypatch.setattr(sys, "stderr", sys.stdout)
         return C.main([*argv, "--workspace", str(tmp_path), "--no-mcp"])
 
     go.given = given
@@ -207,6 +211,136 @@ def test_batch_ends_when_it_is_stopped(cli):
 
     assert cli(["chat"], [_result("답"), stopped, _result("답")], stdin="하나\n둘\n셋\n") == 130
     assert [t for t, _ in cli.given] == ["하나", "둘"]
+
+
+def test_batch_ends_too_when_the_stop_comes_after_the_answer(cli, tmp_path):
+    assert cli(["chat"], [_result("답", stopped=True), _result("답")], stdin="하나\n둘\n") == 130      # stopped while the session got its title
+    assert [t for t, _ in cli.given] == ["하나"]
+    assert [t["answer"] for t in Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns] == ["답"]
+
+
+class Typed:
+    """A terminal: lines, and what happens instead of one."""
+
+    def __init__(self, *lines):
+        self._lines = iter(lines)
+
+    def isatty(self):
+        return True
+
+    def readline(self):
+        line = next(self._lines, "")
+        if callable(line):
+            line = line()
+        if isinstance(line, BaseException):
+            raise line
+        return line
+
+
+def test_ctrl_c_at_the_prompt_does_not_end_the_chat(cli, capsys):
+    assert cli(["chat"], [_result("답")], stdin=Typed(KeyboardInterrupt(), "하나\n", KeyboardInterrupt(), "/exit\n")) == 0
+    assert [t for t, _ in cli.given] == ["하나"] and "/exit" in capsys.readouterr().err
+    piped = Typed("하나\n", KeyboardInterrupt(), "둘\n")
+    piped.isatty = lambda: False
+    assert cli(["chat"], [_result("답")], stdin=piped) == 130
+
+
+def test_ctrl_c_while_servers_connect_ends_koda_without_a_traceback(monkeypatch, tmp_path):
+    async def slow(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(C, "load_mcp_tools", slow)
+    monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
+    assert C.main(["chat", "--workspace", str(tmp_path)]) == 130
+
+
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])        # a Korean locale, and the C locale
+def test_a_broken_character_in_the_input_ends_nothing(cli, tmp_path, errors):
+    raw = "하나\n".encode() + "둘".encode()[:2] + b" x\n" + "셋\n".encode()
+    assert cli(["chat"], [_result("답")] * 3, stdin=io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors=errors)) == 0
+    assert [t for t, _ in cli.given] == ["하나", "\ufffd x", "셋"]
+    assert len(Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns) == 3
+
+
+def test_run_takes_a_task_with_a_broken_character(cli, tmp_path):
+    assert cli(["run", "\udceb 고쳐줘"], [_result("답")]) == 0          # how Python hands over a byte that is no UTF-8
+    assert Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns[0]["task"] == "\ufffd 고쳐줘"
+
+
+def test_session_that_was_only_opened_is_not_written_back(cli, monkeypatch, tmp_path):
+    async def compact(*a, **k):
+        return 0, 0             # small numbers, should they ever be taken for the number of turns
+
+    monkeypatch.setattr(C, "compact", compact)
+    session = Session(tmp_path)
+    session.add_turn("월요일", "답")
+    session.save()
+
+    def meanwhile():        # another window goes on with it
+        other = Session.load(tmp_path, session.id)
+        other.add_turn("화요일", "답")
+        other.save()
+        return "/exit\n"
+
+    assert cli(["chat", "--resume", session.id], [], stdin=Typed("/compact\n", meanwhile)) == 0
+    assert [t["task"] for t in Session.load(tmp_path, session.id).turns] == ["월요일", "화요일"]
+
+
+def test_question_stands_below_what_was_written_before_it(cli, capsys):
+    def step(kw):
+        kw["on_token"]("그래서 설치가 필요합니다.")
+        assert kw["approver"]("run_command", {"command": "npm install x"}) is True
+        kw["on_token"]("설치했습니다.")
+        return _result("설치했습니다.")
+
+    assert cli(["run", "해줘"], [step], stdin="y\n", screen=True) == 0
+    out = capsys.readouterr().out
+    assert out.index("그래서") < out.index("[승인 필요]") < out.index("설치했습니다.")
+    assert out.count("그래서") == out.count("설치했습니다.") == 1
+
+
+@pytest.mark.parametrize("end, code, said", [(RuntimeError("server gone"), 2, "실행 실패"), (KeyboardInterrupt(), 130, "중단됨")])
+def test_what_was_written_before_a_turn_broke_off_stays(cli, capsys, end, code, said):
+    def step(kw):
+        kw["on_token"]("이미 읽고 있던 설명")
+        raise end
+
+    assert cli(["run", "해줘"], [step], screen=True) == code
+    out = capsys.readouterr().out
+    assert out.count("이미 읽고 있던 설명") == 1 and out.index("이미 읽고") < out.index(said)
+
+
+def test_questions_are_asked_one_at_a_time():
+    import threading
+    import time
+    open_now, seen, release = [], [], threading.Event()
+
+    class Ask(C.Questions):
+        def ask(self, name, args, offers, stop):
+            open_now.append(name)
+            seen.append(list(open_now))
+            while not (release.is_set() or stop.is_set()):
+                time.sleep(0.01)
+            open_now.remove(name)
+            return not stop.is_set()
+
+    def together(ask, during):
+        got = []
+        threads = [threading.Thread(target=lambda n=n: got.append(ask(n, {}))) for n in ("a", "b")]
+        for t in threads:
+            t.start()
+        time.sleep(0.1)
+        during()
+        for t in threads:
+            t.join(5)
+        return got
+
+    ask = Ask()
+    assert together(ask, release.set) == [True, True] and [len(s) for s in seen] == [1, 1]
+    release.clear()
+    assert together(ask, ask.cancel) == [False, False] and len(seen) == 3        # the one that waited never comes up
+    release.set()
+    assert ask("c", {}) is True                                                  # the next turn can ask again
 
 
 def test_text_that_does_not_count_is_marked_in_plain_output(capsys):

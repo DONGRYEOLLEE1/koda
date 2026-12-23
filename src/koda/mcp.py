@@ -292,6 +292,7 @@ class _Host:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.Lock()
         self.servers: list[McpServer] = []
+        self.sessions: set[asyncio.Task] = set()    # also those that are still being opened or closed
         self._locks: dict[str, asyncio.Lock] = {}   # 서버별 연결·해제 직렬화 (host 루프에서만 만든다)
 
     def lock(self, server: McpServer) -> asyncio.Lock:
@@ -311,13 +312,21 @@ class _Host:
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self.loop))
 
     def close_all(self) -> None:
+        """Ends all sessions, so that no server process outlives koda. Nobody waits any more for one that is still being opened, and a server that does not answer gets no more than the time to end."""
         if self._loop is None:
             return
-        for s in list(self.servers):
-            try:
-                asyncio.run_coroutine_threadsafe(_close(s, force=True), self._loop).result(timeout=5)
-            except Exception:
-                pass
+
+        async def close() -> None:
+            opening = self.sessions - {s._task for s in self.servers}
+            for task in opening:
+                if not task.cancelling():       # a second cancel would interrupt the orderly end of the server process
+                    task.cancel()
+            await asyncio.gather(*opening, *(_close(s, force=True) for s in self.servers), return_exceptions=True)
+
+        try:
+            asyncio.run_coroutine_threadsafe(close(), self._loop).result(timeout=5)
+        except Exception:
+            pass
 
 
 _host = _Host()
@@ -346,6 +355,7 @@ async def _serve(server: McpServer, ready: asyncio.Future, stop: asyncio.Event, 
     except BaseException as e:
         if not ready.done():
             ready.set_exception(e if isinstance(e, Exception) else RuntimeError(type(e).__name__))
+            ready.exception()       # after a timeout nobody asks for it any more, and asyncio would say so on the terminal
 
 
 async def _open(server: McpServer, timeout: float) -> None:
@@ -357,6 +367,8 @@ async def _open(server: McpServer, timeout: float) -> None:
         loop = asyncio.get_running_loop()
         ready, stop = loop.create_future(), asyncio.Event()
         task = loop.create_task(_serve(server, ready, stop, timeout))
+        _host.sessions.add(task)
+        task.add_done_callback(_host.sessions.discard)
         try:
             server.tools = await asyncio.wait_for(asyncio.shield(ready), timeout)
         except BaseException:
@@ -426,12 +438,15 @@ def close_mcp() -> None:
 
 
 async def connect_mcp(dirs, timeout: float = 20.0, cwd: str | Path | None = None) -> list[McpServer]:
-    """설정된 모든 서버에 붙는다(서버별 격리·타임아웃). TUI 의 /mcp 화면과 상태줄이 이 목록을 쓴다."""
-    servers = mcp_servers(dirs, cwd)
-    for s in servers:
-        if s.enabled:            # 설정에서 꺼 둔 서버는 붙지 않는다(프롬프트에서도 빠진다)
-            await connect_server(s, timeout)
-    return servers
+    """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list."""
+    async def connect() -> list[McpServer]:
+        servers = mcp_servers(dirs, cwd)
+        for s in servers:
+            if s.enabled:       # one that is switched off stays out of the prompt too
+                await connect_server(s, timeout)
+        return servers
+
+    return await _host.run(connect())       # reading the settings imports the adapter, and that second must not stop the loop of a screen
 
 
 async def load_mcp_tools(dirs, timeout: float = 20.0, on_log=None, cwd: str | Path | None = None) -> list:

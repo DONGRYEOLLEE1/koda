@@ -10,6 +10,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
+from textual.events import Key
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, Input, OptionList, Static, TextArea
@@ -248,69 +249,69 @@ class ProcessGroup(Collapsible):
         self.collapsed = True
 
 
-class ApprovalModal(ModalScreen[object]):
-    """위험 도구 승인. True(이번 한 번), approvals.Scope(이번 세션 동안), False(거부, ESC 도 같다)로 닫힌다.
+class Question(ModalScreen[object]):
+    """A dialog that needs an answer. It can come up while the user types for the prompt, so its buttons never take the focus (the Enter at the end of a request would press one), and a letter answers only after a pause of QUIET_S. The mouse and Esc count at once."""
 
-    입력창에 글을 치는 도중에 뜰 수 있으므로, 이어서 친 글자는 답으로 받지 않는다. 손을 QUIET_S 만큼 멈춘 뒤에 누른 키만 답이다. 마우스 클릭은 바로 받는다.
-    """
-
-    AUTO_FOCUS = ""         # 치던 글 끝의 Enter 가 승인 버튼을 누르지 않게, 버튼에 포커스를 주지 않는다
+    AUTO_FOCUS = "VerticalScroll"       # for the arrow keys
     QUIET_S = 0.7
-    BINDINGS = [("escape", "deny", "거부"), ("n", "letter_deny", "거부"), ("y", "once", "이번 한 번"),
-                ("a", "session(0)", "세션 동안"), ("s", "session(1)", "세션 동안(넓게)")]
+    BINDINGS = [("escape", "dismiss(False)", "거부")]
 
-    def __init__(self, tool: str, args: object, offers=(), request=None) -> None:
+    def __init__(self, title: str, body: str, answers: list[tuple], note: str = "") -> None:
+        """answers: (letter, label, variant, id, value) per button. The last one is the no, which Esc gives as well."""
         super().__init__()
-        self.request = request
-        self.tool = tool
-        self._args = args
-        self._offers = list(offers)
+        self._title, self._body, self._note = title, body, note
+        self._answers = answers
         self._opened_at = time.monotonic()
+
+    def _quiet_since(self, last_key_at: float) -> bool:
+        return time.monotonic() - max(self._opened_at, last_key_at) >= self.QUIET_S
 
     @property
     def armed(self) -> bool:
-        """Whether a key pressed now would be an answer and not the next letter of something else."""
-        return time.monotonic() - max(self._opened_at, getattr(self.app, "last_key_at", 0.0)) >= self.QUIET_S
-
-    @property
-    def _meant(self) -> bool:
-        """The same for the key that is being handled: it counts when the one before it is long enough ago."""
-        return time.monotonic() - max(self._opened_at, getattr(self.app, "key_before_at", 0.0)) >= self.QUIET_S
+        """Whether a letter pressed now would be an answer and not the next one of something else."""
+        return self._quiet_since(self.app.last_key_at)
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="approval_dialog"):
-            yield Static(f"[승인 필요] 도구: {self.tool}", id="approval_title", markup=False)
-            with VerticalScroll(id="approval_scroll"):       # the buttons stay on a small screen
-                yield Static(_args_preview(self.tool, self._args), id="approval_args", markup=False)
-            notes = [f"{key}: 이번 세션 동안 {scope.label} 허용" for key, scope in zip("as", self._offers)]
-            yield Static("\n".join(notes) or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.", id="approval_note", markup=False)
-            with Horizontal(id="approval_buttons"):
-                yield Button("승인 (y)", variant="success", id="approve")
-                for i, key in enumerate("as"[:len(self._offers)]):
-                    yield Button(f"세션 허용 ({key})", variant="warning" if i else "primary", id=f"approve_session_{i}")
-                yield Button("거부 (n)", variant="error", id="deny")
+        with Vertical(id="question"):
+            yield Static(f"{self._title}  (ESC {self._answers[-1][1]})", id="question_title", markup=False)
+            with VerticalScroll():
+                yield Static(self._body, id="question_body", markup=False)
+            with Vertical(id="question_answers"):
+                if self._note:
+                    yield Static(self._note, id="question_note", markup=False)
+                with Horizontal():
+                    for letter, label, variant, id, _ in self._answers:
+                        button = Button(f"{label} ({letter})", variant=variant, id=id)
+                        button.can_focus = False
+                        yield button
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        pressed = event.button.id or ""
-        if pressed.startswith("approve_session_"):
-            self.dismiss(self._offers[int(pressed[-1])])
-        else:
-            self.dismiss(pressed == "approve")
+        self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
 
-    def action_once(self) -> None:
-        if self._meant:
-            self.dismiss(True)
+    def on_key(self, event: Key) -> None:
+        for letter, *_, value in self._answers:
+            if event.key == letter and self._quiet_since(self.app.key_before_at):       # the pause before this very key
+                self.dismiss(value)
 
-    def action_session(self, i: int) -> None:
-        if self._meant and i < len(self._offers):
-            self.dismiss(self._offers[i])
 
-    def action_deny(self) -> None:
-        self.dismiss(False)
+class ApprovalModal(Question):
+    """Whether a tool may run: True for this once, an approvals.Scope for the session, False for no."""
 
-    def action_letter_deny(self) -> None:
-        if self._meant:
-            self.dismiss(False)
+    def __init__(self, tool: str, args: object, offers=(), request=None) -> None:
+        self.tool, self.request = tool, request
+        scopes = list(zip("as", offers))
+        super().__init__(f"[승인 필요] 도구: {tool}", _args_preview(tool, args), [
+            ("y", "승인", "success", "approve", True),
+            *((letter, "세션 허용", "warning" if i else "primary", f"approve_session_{i}", scope) for i, (letter, scope) in enumerate(scopes)),
+            ("n", "거부", "error", "deny", False),
+        ], note="\n".join(f"{letter}: 이번 세션 동안 {scope.label} 허용" for letter, scope in scopes) or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.")
+
+
+class ConfirmScreen(Question):
+    """A yes or no before something that cannot be taken back, such as deleting a session."""
+
+    def __init__(self, title: str, body: str, yes: str = "확인") -> None:
+        super().__init__(title, body, [("y", yes, "error", "confirm_yes", True), ("n", "취소", "default", "confirm_no", False)])
 
 
 _STATUS = {"connecting": ("⋯", "dim", "연결 중"), "ok": ("✔", "green", "연결됨"),
@@ -684,32 +685,6 @@ class SessionPanel(Vertical):
         lst = self.query_one("#sp_list", OptionList)
         if lst.highlighted is not None:
             self.post_message(self.Delete(str(lst.get_option_at_index(lst.highlighted).id)))
-
-
-class ConfirmScreen(ModalScreen[bool]):
-    """되돌릴 수 없는 조작(세션 삭제 등)의 확인 모달. ESC·취소=False."""
-
-    BINDINGS = [("escape", "cancel", "취소")]
-
-    def __init__(self, title: str, body: str, yes: str = "확인") -> None:
-        super().__init__()
-        self._title = title
-        self._body = body
-        self._yes = yes
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="confirm_dialog"):
-            yield Static(self._title, id="confirm_title", markup=False)
-            yield Static(self._body, id="confirm_body", markup=False)
-            with Horizontal(id="confirm_buttons"):
-                yield Button(self._yes, variant="error", id="confirm_yes")
-                yield Button("취소", id="confirm_no")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "confirm_yes")
-
-    def action_cancel(self) -> None:
-        self.dismiss(False)
 
 
 class SessionPicker(ModalScreen[str | None]):

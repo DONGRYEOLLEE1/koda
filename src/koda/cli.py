@@ -21,6 +21,7 @@ from .memory import Memory, parse_remember
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
 from .session import Session
 from .session_turn import SessionTurn, Undo
+from .textfile import printable
 from .workspace import Workspace
 
 _PHASE = {"verify": "🔍 검증 중", "review": "🧐 독립 리뷰"}
@@ -64,46 +65,36 @@ def _format_phase(phase: str) -> str:
 
 
 class MarkdownStreamRenderer:
-    """Rich Live + Markdown 스트리밍 렌더러. 본문은 TTY 는 finalize() 가 1회, non-TTY 는 on_token 실시간 출력으로 — 정확히 1회만 나온다."""
+    """The answer while it is written: on a terminal a Markdown region that is drawn over again, elsewhere plain text as it comes. Either way the text stays on the screen exactly once; a region leaves it there in finalize()."""
 
     def __init__(self, use_rich: bool):
+        self._rich = use_rich
         self._buffer = ""
         self._buffer_shown = False
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
         self._last_flush = 0.0     # 시간 기반 쓰로틀
         self._char_since_flush = 0  # 문자 수 기반 쓰로틀
+        self._live = None           # the region, from the first thing to show until finalize()
         if use_rich:
             from rich.console import Console, Group
             from rich.live import Live
             from rich.markdown import Markdown
             from rich.text import Text
-            self._Group, self._Markdown, self._Text = Group, Markdown, Text
+            self._Live, self._Group, self._Markdown, self._Text = Live, Group, Markdown, Text
             self._console = Console()
-            # transient=True: Live 중간 프레임은 종료 시 화면에서 제거된다.
-            self._live = Live(Markdown(""), console=self._console, transient=True,
-                              auto_refresh=False)
-        else:
-            self._live = None
 
     def __enter__(self):
-        if self._live:
-            self._live.start()
         return self
 
     def __exit__(self, *args):
-        # 출력하지 않는다 — 최종 출력 지점은 finalize() 하나뿐이라, 이미 stop 했어도 예외를 무시한다.
-        if self._live:
-            try:
-                self._live.stop()
-            except Exception:
-                pass
+        self.finalize()         # a turn that breaks off keeps what it has written so far
         return False
 
     def on_token(self, text: str):
         self._buffer += text
         self._buffer_shown = True
-        if not self._live:
+        if not self._rich:
             sys.stdout.write(text)
             sys.stdout.flush()
             return
@@ -123,16 +114,16 @@ class MarkdownStreamRenderer:
             # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
             self._buffer = ""
         if phase.startswith("think:"):
-            # reasoning 진행은 status line 만 갱신한다 — 영구 라벨은 스크롤백 스팸이고, plain 은 침묵(하트비트가 생존 신호 담당).
-            if self._live:
+            # Only the status line: a label for each would fill the scrollback. Plain output stays silent, the heartbeat is its sign of life.
+            if self._rich:
                 self._status = _format_phase(phase)
                 self._render()
             return
         label = _format_phase(phase)
         self._status = label
         self._phase_status = label
-        if self._live:
-            # Live 가 소유한 같은 console 에 print — 별도 stderr Console 을 쓰면 커서 추적이 깨져 화면이 깨진다.
+        if self._rich:
+            # Through the console that owns the region. A second one would lose track of the cursor.
             self._console.print(label, style="dim italic")
             self._render()
         else:
@@ -145,49 +136,67 @@ class MarkdownStreamRenderer:
             sys.stderr.flush()
 
     def finalize(self, answer: str | None = None):
-        """스트리밍 종료 후 최종 정본을 단 1회 출력한다 — 유일한 최종 출력 지점. TTY 는 렌더링본을, plain 은 이미 출력했으므로 재출력하지 않는다."""
-        if answer and answer.strip():
-            self._buffer = answer
+        """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one."""
+        text, self._buffer = answer if answer and answer.strip() else self._buffer, ""
         if self._live:
-            self._live.stop()  # transient=True → 중간 프레임은 화면에서 제거됨
-            if self._buffer.strip():
-                self._console.print(self._Markdown(self._buffer))
+            self._live.update("")       # stop() draws the last frame once more in full length, and what scrolls off the window with it cannot be taken back
+            self._live.stop()
+            self._live = None
+        if self._rich and text.strip():
+            self._console.print(self._Markdown(text))
 
     def _render(self):
-        """누적 버퍼를 Rich Markdown 으로 파싱해 Live 업데이트한다. rich 마크업은 Markdown 안에서 해석 안 되므로 status 는 Text 로 합성한다."""
+        """Draws the text so far. The status below it is a Text of its own, because Markdown does not read Rich's markup."""
         md = self._Markdown(self._buffer)
         view = self._Group(md, self._Text(self._status, style="dim italic")) if self._status else md
+        if self._live is None:      # transient: closing it takes the last frame off the screen
+            self._live = self._Live(console=self._console, transient=True, auto_refresh=False)
+            self._live.start()
         self._live.update(view)
         self._live.refresh()
         self._char_since_flush = 0
         self._last_flush = time.monotonic()
 
 
-class TerminalAsk:
-    """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
+class Questions:
+    """Asks a person one thing at a time. Explorers that work side by side can ask at the same moment, and then an answer could reach the wrong question."""
 
     def __init__(self):
-        self._stopped = threading.Event()
-        self.asking = False
-
-    def cancel(self) -> None:
-        self._stopped.set()
+        self._one, self._stop = threading.Lock(), threading.Event()
 
     def __call__(self, name, args, offers=()):
+        stop = self._stop
+        with self._one:
+            return False if stop.is_set() else self.ask(name, args, offers, stop)
+
+    def cancel(self) -> None:
+        """The turn was stopped: takes back the open question and those that wait behind it."""
+        stop, self._stop = self._stop, threading.Event()
+        stop.set()
+
+
+class TerminalAsk(Questions):
+    """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
+
+    asking = False
+    renderer: MarkdownStreamRenderer | None = None      # writes on the same terminal
+
+    def ask(self, name, args, offers, stop):
         self.asking = True
         try:
-            return self._question(name, args, offers)
+            if self.renderer:
+                self.renderer.finalize()
+            return self._question(name, args, offers, stop)
         finally:
             self.asking = False
 
-    def _question(self, name, args, offers):
-        self._stopped.clear()
+    def _question(self, name, args, offers, stop):
         scopes = dict(zip("as", offers))
         choices = ["y 이번 한 번", *(f"{key} 이번 세션 동안 {scope.label} 허용" for key, scope in scopes.items()), "Enter 거부"]
         self._forget_typed()
         sys.stderr.write(f"\n[승인 필요] {name}\n{preview(name, args)}\n  {' · '.join(choices)}: ")
         sys.stderr.flush()
-        answer = self._read().strip().lower()
+        answer = self._read(stop).strip().lower()
         return True if answer in ("y", "yes") else scopes.get(answer, False)
 
     @staticmethod
@@ -202,11 +211,12 @@ class TerminalAsk:
         except (termios.error, OSError, ValueError, TypeError):
             pass        # not a terminal: a script answers its questions in advance
 
-    def _read(self) -> str:
+    @staticmethod
+    def _read(stop: threading.Event) -> str:
         """One line. Waits in short steps, so that a cancelled question does not swallow the next line the user types."""
         if sys.stdin.isatty():      # from a pipe Python reads ahead, and the next answer would wait in its buffer unseen
             while not select.select([sys.stdin], [], [], 0.2)[0]:
-                if self._stopped.is_set():
+                if stop.is_set():
                     return ""
         return sys.stdin.readline()
 
@@ -260,33 +270,43 @@ def _open_session(ws: Workspace, session_id: str | None) -> Session | None:
     return session
 
 
+def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool]:
+    """A turn from its request to the session, with the answer on the screen: (result, whether the user stopped it). None when it broke off; what it had written and done until then is kept all the same."""
+    try:
+        with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
+            ask.renderer = renderer
+            result = asyncio.run(_run_with_heartbeat(
+                run_task(turn.task, ws, approver, renderer.on_token, renderer.on_phase, **mcp, **turn.inputs()),
+                renderer.on_phase, approver,
+            ))
+            with _undisturbed():
+                renderer.finalize(result["final"])
+    except (Exception, KeyboardInterrupt) as e:
+        stopped = isinstance(e, KeyboardInterrupt)
+        with _undisturbed():
+            _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, load_model_settings())}")
+            if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
+                _err(f"그때까지 한 일: {did}")
+        return None, stopped
+    with _undisturbed():
+        turn.finish(result)
+    return result, bool(result.get("stopped"))
+
+
 def _cmd_run(args) -> int:
     if (rc := _preflight_config(need_server=True)) is not None:
         return rc
     ws = Workspace(args.workspace)
     if (session := _open_session(ws, args.resume)) is None:
         return 2
-    approver = _auto_approver if args.yolo else SessionApprover(TerminalAsk(), ws.root)
+    ask = TerminalAsk()
+    approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
-    turn = SessionTurn(session, args.task)
-    go_on = f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}"
-    with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
-        try:
-            result = asyncio.run(_run_with_heartbeat(
-                run_task(args.task, ws, approver, renderer.on_token, renderer.on_phase,
-                         mcps_dir=mcps_dir, **turn.inputs()),
-                renderer.on_phase, approver,
-            ))
-        except (Exception, KeyboardInterrupt) as e:
-            stopped = isinstance(e, KeyboardInterrupt)
-            with _undisturbed():
-                print("\n중단됨" if stopped else f"\n실행 실패: {explain(e, load_model_settings())}", file=sys.stderr)
-                if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
-                    print(f"그때까지 한 일: {did}\n{go_on}", file=sys.stderr)
-            return 130 if stopped else 2
-        renderer.finalize(result.get("final"))
-    with _undisturbed():
-        turn.finish(result)
+    result, stopped = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir)
+    if result is None:
+        if session.turns:
+            _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
+        return 130 if stopped else 2
     verdict = result.get("verdict")
     print(f"\n\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
     if result.get("verify_detail"):
@@ -362,10 +382,11 @@ def _cmd_chat(args) -> int:
     if (rc := _preflight_config()) is not None:
         return rc
     ws = Workspace(args.workspace)
+    ask = TerminalAsk()
     if args.yolo:
         approver = _auto_approver
     elif sys.stdin.isatty():
-        approver = SessionApprover(TerminalAsk(), ws.root)
+        approver = SessionApprover(ask, ws.root)
     else:
         approver = _deny_approver
     memory = Memory(ws.root)
@@ -373,6 +394,7 @@ def _cmd_chat(args) -> int:
         return 2
     if not args.resume:
         _err(f"새 세션: {session.id}")
+    opened_with = len(session.turns)
 
     # MCP 는 세션당 1회 로드 (툴 목록 안정 = 프롬프트 캐시 prefix 안정, 턴당 로드 지연 제거)
     mcp_tools: list = []
@@ -391,7 +413,14 @@ def _cmd_chat(args) -> int:
         if interactive:
             sys.stderr.write("\n» ")
             sys.stderr.flush()
-        line = sys.stdin.readline()
+        try:
+            line = sys.stdin.readline()
+        except KeyboardInterrupt:       # often a second press for an answer that the first one has stopped already
+            if interactive:
+                _err("\n(끝내려면 Ctrl-D 또는 /exit)")
+                continue
+            code = 130
+            break
         if not line:  # EOF
             break
         line = line.strip()
@@ -411,7 +440,8 @@ def _cmd_chat(args) -> int:
             continue
 
         if line == "/undo" or line.startswith("/undo "):
-            _undo(session, line[len("/undo"):].strip())
+            with _undisturbed():
+                _undo(session, line[len("/undo"):].strip())
             continue
         if line == "/compact":
             try:
@@ -421,44 +451,26 @@ def _cmd_chat(args) -> int:
                 _err(f"문맥 압축을 끝내지 못했습니다({type(e).__name__}). 대화는 그대로입니다.")
             continue
 
-        turn = SessionTurn(session, line)
-        # 턴마다 새 renderer — Live 는 턴 종료 시 완전히 정리되고 프롬프트는 context 밖에서 표시되므로 충돌하지 않는다.
-        with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
-            try:
-                result = asyncio.run(_run_with_heartbeat(run_task(
-                    line, ws, approver, renderer.on_token, renderer.on_phase,
-                    mcp_tools=mcp_tools, **turn.inputs(),
-                ), renderer.on_phase, approver))
-            except (Exception, KeyboardInterrupt) as e:
-                stopped = isinstance(e, KeyboardInterrupt)
-                with _undisturbed():
-                    _err("\n중단됨" if stopped else f"턴 실패: {explain(e, load_model_settings())}")
-                    if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
-                        _err(f"그때까지 한 일: {did}")
-                if stopped and not interactive:     # the rest of a batch was written for a run that went well
-                    _err("남은 요청은 실행하지 않습니다.")
-                    code = 130
-                    break
-                continue
-            renderer.finalize(result["final"])
-        verdict = result.get("verdict")
-        if verdict:
-            _err(f"\n--- verdict: {verdict} ---")
-        with _undisturbed():
-            turn.finish(result)
-        if result.get("empty_final"):
-            _err(f"(빈 응답 — 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
-            continue
+        result, stopped = _run_turn(SessionTurn(session, line), ws, approver, ask, "턴 실패", mcp_tools=mcp_tools)
+        if result:
+            if verdict := result.get("verdict"):
+                _err(f"\n--- verdict: {verdict} ---")
+            if result.get("empty_final"):
+                _err(f"(빈 응답, 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
+        if stopped and not interactive:     # the rest of a batch was written for a run that went well
+            _err("남은 요청은 실행하지 않습니다.")
+            code = 130
+            break
 
-    if session.turns and interactive and len(session.turns) > session.reviewed:
+    if interactive and len(session.turns) > max(opened_with, session.reviewed):
         _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
         try:
             for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory), 30)):
                 _err(f"  + 기억({scope}): {note}")
+            session.save()
         except (Exception, KeyboardInterrupt):
             _err("  건너뜀")
-    if session.turns:
-        session.save()
+    if session.turns:       # saved after every turn. Once more could take back what another window has added since
         _err(f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
     return code
 
@@ -522,7 +534,12 @@ def main(argv=None) -> int:
     args = p.parse_args(raw)
     if after:
         args.command = after
+    if hasattr(sys.stdin, "reconfigure"):       # half a character, as Backspace leaves it on some terminals, is no reason to end
+        sys.stdin.reconfigure(errors="replace")
     try:
         return args.func(args)
+    except KeyboardInterrupt:
+        _err("\n중단됨")
+        return 130
     finally:
         close_mcp()   # 실행기 스레드가 살아 있을 때 세션(stdio 서버 프로세스)을 닫는다
