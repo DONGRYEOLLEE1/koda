@@ -5,6 +5,7 @@ from langchain_core.messages import HumanMessage
 
 _KEY = "koda_note"
 DECLINED = "사용자가 거부"   # why a call did not run: a person said no
+ASIDE = "koda:aside"        # tag of the model calls beside the conversation, such as those of a judge: what they write is no answer
 REPORT = "report"          # kind of the note that asks for the answer alone, without further tool calls
 
 

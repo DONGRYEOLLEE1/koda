@@ -26,6 +26,7 @@ from ..llm import (
     window_of,
 )
 from ..mcp import load_mcp_tools
+from ..notes import ASIDE
 from ..memory import SCOPES, Memory
 from ..project import Project, load_project
 from ..prompts import load_prompt
@@ -138,7 +139,7 @@ class Agent:
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
         self.callbacks = [*callbacks, *([] if self.log in callbacks else [self.log])]
-        self.config = {"callbacks": self.callbacks}
+        self.aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
         transcript = transcript if transcript is not None else Transcript()
@@ -228,7 +229,7 @@ class Agent:
         """An answer without a single tool call: fine for a question of general knowledge, not for work or for facts of the workspace."""
         if self.loop.tool_calls or stop.empty:
             return ""
-        grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.config)
+        grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.aside)
         self._work_wanted = bool(grounds and grounds.work)
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
 
@@ -243,7 +244,7 @@ class Agent:
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
             return ""
         earlier = [e.data["text"] for e in self.loop.transcript.entries[:turn.start] if e.kind == "user"][-1:]
-        turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.config,
+        turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
                                                              context="\n".join(f"user: {t[-600:]}" for t in earlier), rules=self.project.rules if self.project else "")
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
@@ -340,6 +341,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         span.done(stop.answer, name=title or first_words)
     tracer.flush()
     return {
+        "task": turn.task,          # with what the user has added meanwhile
         "final": stop.answer,
         "stopped": stopped,
         "title": title,

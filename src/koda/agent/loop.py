@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from ..llm import is_overflow, is_transient, named_window, output_limit, remember_output_limit, remember_window
-from ..notes import note
+from ..notes import ASIDE, note
 from ..prompts import load_prompt
 from ..transcript import INTERRUPTED, Transcript, text_of
 from .calls import Calls
@@ -75,6 +75,7 @@ class Loop:
         self.transcript, self.context, self.calls = transcript, context, calls
         self.on_token, self.on_phase = on_token, on_phase
         self.config = {"callbacks": list(callbacks)}
+        self._aside = {**self.config, "tags": [ASIDE]}
         self.inbox, self.facts, self._new_head = inbox, facts, new_head
         self.local = False          # the model runs on the user's own server, which is worth waiting for
         self.turn = Turn("")
@@ -226,13 +227,13 @@ class Loop:
                 else:
                     raise
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None):
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model = model or (self._no_calls if answer_only else self._with_tools)
         options = {"max_completion_tokens": tokens} if tokens else {}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                return await receive(model.astream([self.system, *messages], self.config, **options), on_token or self.on_token, self.on_phase)
+                return await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase)
             except Exception as e:
                 if wait is None or not is_transient(e):
                     raise
@@ -251,7 +252,7 @@ class Loop:
         self.on_phase("context:앞부분을 줄이기 전에 알아낸 것을 적는 중")
         question = load_prompt("jot")
         try:
-            reply = await self._ask(self.transcript.view(note("jot", question)), True, room, self._brief, lambda text: None)
+            reply = await self._ask(self.transcript.view(note("jot", question)), True, room, self._brief, lambda text: None, self._aside)
         except Exception:       # a help, not a condition: the cut has to come either way
             return
         if text := text_of(reply.content).strip():
