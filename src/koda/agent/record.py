@@ -158,7 +158,7 @@ def lines(entries: list[Entry], detail: int = FULL, current: int = -1) -> list[l
             turns.append([])
         turns[-1].append(e)
     first = next((i for i, turn in enumerate(turns) if any(e.n == current for e in turn)), len(turns))
-    while first and any(e.kind == "note" and e.data["note"] == "stopped" for e in turns[first - 1]):       # a request that was broken off is not done, and "go on" belongs to it
+    while first and any(e.kind == "note" and e.data["note"] in ("stopped", "limit") for e in turns[first - 1]):       # a request that was broken off is not done, and "go on" belongs to it
         first -= 1
     return [_listed(turn, results, detail, i >= first) if i >= first or detail < OLD_WORK_COUNTED else _finished(turn, results, detail) for i, turn in enumerate(turns)]
 

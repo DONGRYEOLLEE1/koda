@@ -68,6 +68,7 @@ class Context:
         self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
         self._ratio, self._known = 1.0, False       # how much the server counts for what is estimated, once it has counted
         self._capped = False        # the model refused a longer reply once
+        self.request = 0            # entry of the running request
 
     # --- size ---
 
@@ -113,10 +114,8 @@ class Context:
         """Position of the first step that stays word for word: a share of the space or the given number of tokens, never less than the newest step of the running request, and never a result without its call."""
         steps = self.transcript.steps()
         budget = budget or min(_RECENT_MAX, int(self.space * _RECENT))
-        newest = next((e.n for e in reversed(steps) if e.kind == "ai" and e.data["calls"]), steps[-1].n if steps else 0)
-        asked = next((e.n for e in reversed(steps) if e.kind == "user"), -1)
-        if any(newest < e.n < asked and e.kind == "ai" for e in steps):      # an answer and a new request came after it. Held on to, it would hold everything since
-            newest = asked
+        last = steps[-1].n if steps else 0
+        newest = next((e.n for e in reversed(steps) if e.kind == "ai" and e.data["calls"] and e.n >= self.request), min(self.request, last))        # the last step of an older request would hold everything since
         first, used = newest, 0
         for e in reversed(steps):
             used += int(count_tokens([e.message]) * self._ratio)

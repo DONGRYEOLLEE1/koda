@@ -402,17 +402,20 @@ async def astructured(model, schema, messages, config=None, methods=None, rememb
     given a list, receives every exception caught so the caller can tell why nothing came back.
     """
     name = getattr(model, "model_name", "") or ""
-    methods = methods or _METHOD_OVERRIDE or STRUCTURED_METHODS
+    methods, refused = methods or _METHOD_OVERRIDE or STRUCTURED_METHODS, []
     for method in methods:
-        if (name, method) in _UNSUPPORTED_METHODS and len(methods) > 1:     # one text can be refused where the next is not, so the only method is tried again
+        if (name, method) in _UNSUPPORTED_METHODS and len(methods) > 1:
             continue
         try:
-            return await model.with_structured_output(schema, method=method).ainvoke(messages, config=config)
+            answer = await model.with_structured_output(schema, method=method).ainvoke(messages, config=config)
         except Exception as e:
             if errors is not None:
                 errors.append(e)
-            if remember:
-                _remember_if_unsupported(name, method, e)
+            refused.append((method, e))
+            continue
+        for m, e in refused if remember else ():       # the same text went through another way, so it was the method the server refused and not the text
+            _remember_if_unsupported(name, m, e)
+        return answer
     return None
 
 

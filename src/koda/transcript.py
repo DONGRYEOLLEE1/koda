@@ -62,8 +62,8 @@ def text_of(content) -> str:
     """The words of a message. The Responses API and MCP tools give a list of blocks; reasoning and call blocks are not words."""
     if isinstance(content, str):
         return content
-    return "".join(b if isinstance(b, str) else b.get("text") or "" for b in content or []
-                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text"))
+    return "".join(b if isinstance(b, str) else b.get("text") or b.get("refusal") or "" for b in content or []
+                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") in ("text", "refusal")))
 
 
 def _sendable(value):
@@ -191,6 +191,22 @@ class Transcript:
         """The last request that has not come to an end, with what the user added during the work. "" when there is none."""
         start = self.unfinished
         return ADDED.join(e.data["text"] for e in self.entries[start:] if e.kind == "user") if start >= 0 else ""
+
+    def requests(self, before: int) -> list[tuple[str, str]]:
+        """What the user has asked for in front of entry `before`, one item per request: (its words with what was added during the work, koda's note when it was broken off or "")."""
+        out, over = [], True
+        for e in self.entries[:before]:
+            if e.kind == "user":
+                if over:
+                    out.append((e.data["text"], ""))
+                else:
+                    out[-1] = out[-1][0] + ADDED + e.data["text"], out[-1][1]
+                over = False
+            elif e.kind == "end":
+                over = True
+            elif e.kind == "note" and e.data["note"] in ("stopped", "limit") and out:
+                out[-1], over = (out[-1][0], e.data["text"]), over or e.data["note"] == "stopped"
+        return out
 
     @property
     def answer(self) -> str:

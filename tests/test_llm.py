@@ -269,10 +269,11 @@ def test_structured_remember_false_leaves_no_cache_and_reports_errors():
     assert m2.attempts == ["function_calling"]
 
 
-def test_one_refused_text_does_not_switch_off_the_only_method():
-    refused, fine = _FakeModel(works=None), _FakeModel(works="json_schema")
-    assert structured(refused, _Schema, [], methods=("json_schema",)) is None
-    assert structured(fine, _Schema, [], methods=("json_schema",)) is not None
+def test_one_refused_text_does_not_switch_off_a_method():
+    refused = _FakeModel(works=None)
+    assert structured(refused, _Schema, []) is None and structured(refused, _Schema, [], methods=("json_schema",)) is None
+    assert not _UNSUPPORTED_METHODS          # nothing went through, so it may have been the text
+    assert structured(_FakeModel(works="json_schema"), _Schema, []) is not None
 
 
 def test_astructured_remember_false_leaves_no_cache():

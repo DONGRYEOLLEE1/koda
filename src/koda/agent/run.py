@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -58,6 +59,8 @@ EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 JOB_NOTES = 3               # how often in a request
+_EARLIER, _WHOLE, _OTHERS = 12_000, 6000, 500       # characters of the earlier requests the verifier reads: together, of the first one, of any other
+_CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
 
@@ -207,7 +210,7 @@ class Agent:
         """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result. It also hears of a server that died right after its start."""
         failed = [j for j in self.jobs.all() if j.asked and j.command.started >= self.log.began and j.command.failed]
         waiting = [j for j in self.jobs.all() if not j.asked] + failed
-        if not waiting or self.loop.turn.objections.count("job") >= JOB_NOTES:
+        if not waiting or self.loop.turn.objections.count("job") >= JOB_NOTES or self.loop.calls.limits.spent:      # a result nobody can be given stays with the job
             return ""
         self.on_phase("context:뒤에서 도는 명령을 기다리는 중")
         spoken = []
@@ -247,12 +250,32 @@ class Agent:
         return "\n".join(dict.fromkeys(lines[-60:]))
 
     async def _grounded(self, stop: Stop) -> str:
-        """An answer without a single tool call: fine for a question of general knowledge, not for work or for facts of the workspace."""
-        if self.loop.tool_calls or stop.empty:
+        """An answer with no work behind it: fine for a question of general knowledge, not for a request to do something or for facts of the workspace. One that came after reading alone is only looked at when it speaks of work."""
+        read = bool(self.loop.tool_calls)
+        if stop.empty or self.log.declined or read and (self.log.checkpoint is not None or not _CLAIMS.search(stop.answer)):
             return ""
         grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.aside)
         self._work_wanted = bool(grounds and grounds.work)
+        if read:
+            return load_prompt("claims_retry") if self._work_wanted else ""
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
+
+    def _earlier(self) -> str:
+        """The requests before this one, for the verifier: a rule of the first one holds to the last, and "go on" means the one that was broken off. The first and those broken off as a whole, the others as long as there is room, the newest first."""
+        asked = self.loop.transcript.requests(self.loop.turn.start)
+        if not asked:
+            return ""
+        broken = len(asked)
+        while broken and asked[broken - 1][1]:
+            broken -= 1
+        out, room = {}, _EARLIER
+        for i in dict.fromkeys([0, *range(len(asked) - 1, 0, -1)]):
+            text, note = asked[i]
+            text = _both_ends(text, _WHOLE if not i or i >= broken else _OTHERS)
+            if room < len(text):
+                break
+            out[i], room = f"{i + 1}번째{' (중단됨)' if note else ''}: {text}" + (f"\n{note}" if note and i >= broken else ""), room - len(text)
+        return "\n".join(out[i] for i in sorted(out)) + f"\n(지금 요청은 {len(asked) + 1}번째다)"
 
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
@@ -275,9 +298,8 @@ class Agent:
         except OSError as e:
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
             return ""
-        earlier = [e.data["text"] for e in self.loop.transcript.entries[:turn.start] if e.kind == "user"][-1:]
         turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
-                                                             context="\n".join(f"user: {t[-600:]}" for t in earlier), rules=self.project.rules if self.project else "")
+                                                             context=self._earlier(), rules=self.project.rules if self.project else "")
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
 
@@ -289,6 +311,10 @@ class Agent:
         except asyncio.CancelledError:
             await self.jobs.stop_unasked()
             raise
+
+
+def _both_ends(text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[:limit * 3 // 4]}\n…({len(text) - limit}자 생략)…\n{text[-limit // 4:]}"
 
 
 async def _answered(stop: Stop) -> str:
@@ -398,6 +424,7 @@ async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), 
     with session.working():
         agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
         context = agent.loop.context
+        context.request = 1 << 60       # none is running
         before = context.size()[0]
         if context.old(context.recent(4000)):
             await agent.loop.jot(at_work=False)

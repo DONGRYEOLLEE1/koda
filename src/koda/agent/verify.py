@@ -60,20 +60,20 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
     vtask = load_prompt("verifier_task").format(
         task=task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
     if context:
-        vtask = f"[이전 대화 (현재 요청이 가리키는 맥락)]\n{context}\n\n{vtask}"
+        vtask = f"[앞선 요청]\n{context}\n\n{vtask}"
     if rules:
         vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
     return await _judge(model, vtask, config)
 
 
 class Grounds(BaseModel):
-    """Whether an answer that came without a single tool call may stand."""
+    """Whether an answer with no work behind it may stand."""
 
     work: bool = Field(description="요청이 파일을 바꾸거나 명령을 실행하라는 것이면 true")
     unseen: bool = Field(description="답이 이 세션에서 본 적 없는 워크스페이스의 사실을 말하면 true")
 
 
 async def lacks_grounds(model, task: str, answer: str, seen: str, config=None) -> Grounds | None:
-    """Small models sometimes answer from the shape of earlier answers: they name line numbers of a file nobody has opened. None when the model cannot judge."""
+    """Small models sometimes answer from the shape of earlier answers: they name line numbers of a file nobody has opened, or report work they have not done. None when the model cannot judge."""
     return await astructured(model, Grounds, [SystemMessage(load_prompt("grounds")), HumanMessage(
         f"[이 세션에서 본 것]\n{seen or '(없음)'}\n\n[요청]\n{task[-4000:]}\n\n[답]\n{answer[:4000]}")], config)

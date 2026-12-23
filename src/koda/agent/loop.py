@@ -25,6 +25,7 @@ _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _MERGE_FROM, _MERGED = 0.2, 0.15        # shares of the space: what its memos may take together, and the one that replaces them
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
+_REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
 
 
@@ -91,7 +92,7 @@ class Loop:
 
     async def run(self, turn: Turn, checks: list[Check]) -> Stop:
         self.context.tidy()
-        turn.start = self.transcript.user(turn.task).n
+        turn.start = self.context.request = self.transcript.user(turn.task).n
         self.turn = turn
         try:
             return await self.settle(checks)
@@ -113,7 +114,8 @@ class Loop:
                 if turn.verdict != "fail":      # the answer was sent back for a reason, so it is not shown as if all were well
                     turn.verdict, turn.verify_detail = "unverified", f"답을 고치던 중 모델 호출이 실패해({type(e).__name__}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다."
                 return best
-            if stop.empty and best is not None and "empty" in turn.objections:      # not before it was asked: the older answer can be the one that was refused
+            silent = stop.empty and best is not None and "empty" in turn.objections
+            if silent:      # not before it was asked: the older answer can be the one that was refused
                 stop.answer = best.answer
             elif stop.empty and "empty" in turn.objections and REPORT not in turn.objections:
                 # The work may be done and only the report missing. The same agent writes it, without further tool calls.
@@ -132,6 +134,8 @@ class Loop:
                     self._send_back(check.name, text)
                     break
             else:
+                if silent and turn.verdict is None:
+                    turn.verdict, turn.verify_detail = "unverified", "뒤에 나온 결과를 보고 모델이 답하지 않아 그 전의 답을 보인다."
                 return stop
 
     def _send_back(self, kind: str, text: str) -> None:
@@ -156,7 +160,7 @@ class Loop:
                 told = True
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
-            got = sort_out(reply)
+            got = sort_out(reply, self.calls.tools)
             if got.keep is not None:
                 self.transcript.ai(got.keep)
             for answer in got.answers:
@@ -218,7 +222,7 @@ class Loop:
             try:
                 return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0))
             except Exception as e:
-                if is_overflow(e) and refused < 3:
+                if is_overflow(e) and refused < _REFUSED:
                     refused += 1
                     if 0 < (named := named_window(e)) < self.context.window:
                         self.context.smaller(named)
@@ -227,7 +231,6 @@ class Loop:
                             self.make_room()
                     # Many servers add the reply they were asked for to the prompt, so a shorter reply may be all it takes.
                     elif refused > 1 or self.context.reply_limit(overflowed=True) == self.context.reply_limit():
-                        refused = 3
                         self.context.smaller()
                         self.make_room()
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:

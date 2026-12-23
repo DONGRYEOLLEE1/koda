@@ -875,3 +875,52 @@ def test_answer_in_chinese_is_written_again(ws):
     assert r["answer"] == "a.py 를 고쳤다" and run.notes() == ["language"] and len(run.model.judged) == 1
     asked_for = Run(ws, [calls(EDIT), says("已经修改了 a.py，所有测试都通过。")], task="把 a.py 改成 2")
     assert asked_for()["answer"].startswith("已经")
+
+
+# --- claims, and what was asked before ---
+
+READ = ("read_file", {"path": "a.py"})
+
+
+def test_work_that_is_only_claimed_after_reading_is_sent_back(ws):
+    run = Run(ws, [calls(READ), says("x 를 2 로 바꿨고 테스트도 통과했다"), calls(EDIT), says("바꿨다")], task="x 를 2 로 바꿔줘")
+    r = run()
+    assert r["answer"] == "바꿨다" and (ws / "a.py").read_text() == "x = 2\n" and "읽기만 했다" in run.texts(2)[-1]
+    liar = Run(ws, [calls(READ), says("x 를 2 로 바꿨고 테스트도 통과했다")], task="x 를 2 로 바꿔줘", verdicts=["fail"])
+    assert liar()["verdict"] == "fail"
+
+
+def test_question_about_what_was_done_is_answered_from_reading(ws):
+    run = Run(ws, [calls(READ), says("지난주에 x 를 1 로 바꿨다")], task="언제 바꿨어?", work=False)
+    assert run()["verdict"] is None and len(run.model.requests) == 2
+
+
+def test_verifier_knows_what_was_asked_before(ws):
+    t = Transcript()
+    for i in range(1, 4):
+        run = Run(ws, [calls(("write_file", {"path": f"f{i}.py", "content": "1"})), says("했다")], transcript=t, task=f"규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 {i}" + " 설명" * 2000 * (i == 2))
+        run()
+        t.end()
+    seen = run.model.judged[0].split("원 사용자 요청")[0]
+    assert "1번째: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and "2번째: 규칙" in seen and "자 생략" in seen and "지금 요청은 3번째다" in seen and len(seen) < 2000
+
+
+def test_verifier_knows_the_request_that_was_broken_off(ws):
+    t = Transcript()
+    spec = "요구 사항\n" + "\n".join(f"REQ-{i:02d}: 모듈 {i} 를 옮긴다" for i in range(80))
+    for text in (spec, "계속해줘"):
+        t.user(text)
+        t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다. 그때까지 한 일: 수정한 파일: m1.py)")
+        t.end()
+    run = Run(ws, [calls(EDIT), says("끝냈다")], transcript=t, task="계속해줘")
+    run()
+    judged = run.model.judged[0]
+    assert "REQ-00" in judged and "REQ-79" in judged and "1번째 (중단됨)" in judged and "수정한 파일: m1.py" in judged
+
+
+def test_names_no_server_takes_back(ws):
+    run = Run(ws, [calls(("functions.read_file", {"path": "a.py"}), ("multi_tool_use.parallel", {}), ("", {})), says("읽었다")], work=False)
+    run()
+    sent = [c["name"] for m in run.model.requests[1] for c in getattr(m, "tool_calls", [])]
+    results = [m.text for m in run.model.requests[1] if m.type == "tool"]
+    assert sent == ["read_file", "multi_tool_use_parallel", "unknown"] and "x = 1" in results[0] and "도구는 없다" in results[1]
