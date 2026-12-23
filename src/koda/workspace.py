@@ -112,7 +112,10 @@ class Workspace:
         """없는 경로에 대해 이름이 비슷한 실제 파일을 제안한다 (파일명 오질의 복구용)."""
         import difflib
         base = os.path.basename(rel)
-        files = self.list_files(".")
+        try:
+            files = self.list_files(".")
+        except TimeoutError:
+            return []
         close = difflib.get_close_matches(base, {os.path.basename(f) for f in files}, n=n, cutoff=0.5)
         return [f for f in files if os.path.basename(f) in close][:n]
 
