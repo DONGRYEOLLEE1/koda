@@ -18,7 +18,7 @@ from textual.theme import Theme
 from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from ..cli import _err, retry_text
+from ..cli import _err, open_session, retry_text
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
 from ..llm import match_local_server, select_provider
@@ -26,7 +26,7 @@ from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, dis
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
 from ..session import Session
-from ..session_turn import Undo
+from ..session_turn import UNDO_MARKS, Undo
 from ..workspace import Workspace
 from .paths import index_paths, match_paths
 from .model import (
@@ -362,6 +362,8 @@ class KodaTui(App):
             self.query_one(SessionPanel).add_class("-hidden")   # 좁은 화면은 접힌 채 시작 (Ctrl+B 로 펼침)
         self.refresh_panel()
         self.query_one("#prompt", PromptArea).focus()
+        if self._active.session.history:        # koda --resume or --continue
+            self.call_later(self._replay_history, self._active, self._active.session.history)
         if self._notice:
             self.notify(self._notice, severity="warning", timeout=10)
         if self._mcp_dirs:
@@ -1133,8 +1135,7 @@ class KodaTui(App):
         if not todo:
             self.notify(f"되돌릴 수 없는 턴입니다: {', '.join(skipped[:10])}\n이 턴을 건너뛰려면 /undo skip", severity="warning", timeout=10)
             return
-        said = {"A": "삭제", "M": "이전 내용으로", "D": "복구"}
-        lines = [f"요청: {' '.join(undo.turn['task'].split())[:80]}", "", *(f"{path} ({said[mark]})" for mark, path in todo[:20])]
+        lines = [f"요청: {' '.join(undo.turn['task'].split())[:80]}", "", *(f"{path} ({UNDO_MARKS[mark]})" for mark, path in todo[:20])]
         if len(todo) > 20:
             lines.append(f"외 {len(todo) - 20}개")
         if skipped:
@@ -1576,15 +1577,9 @@ def run_tui(args) -> int:
     ws = Workspace(args.workspace)
     memory = Memory(ws.root)
 
-    if args.resume:
-        try:
-            session = Session.load(ws.root, args.resume)
-            _err(f"세션 재개: {session.id} (턴 {len(session.turns)}개 로드)")
-        except FileNotFoundError:
-            _err(f"세션 없음: {args.resume} (목록: {', '.join(Session.list_ids(ws.root)) or '없음'})")
-            return 2
-    else:
-        session = Session(ws.root)
+    left = "" if args.resume or args.go_on else Session.unfinished(ws.root)
+    if (session := open_session(ws, args.resume, args.go_on)) is None:
+        return 2
 
     # MCP 는 화면이 뜬 뒤 백그라운드로 세션당 1회 붙는다(로그는 stderr 가 아니라 /mcp 화면·상태줄).
     dirs = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
@@ -1603,6 +1598,8 @@ def run_tui(args) -> int:
     except Exception:
         pass
 
+    if left:
+        notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록에서 열면 이어서 할 수 있습니다.".strip()
     app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice)
     # Textual 은 stderr 에 화면을 그린다. fd 2 는 건드리지 않고, stdio MCP 서버의 로그만 파일로 간다(mcp._patch_stdio_errlog).
     log = child_log_path(ws.root)

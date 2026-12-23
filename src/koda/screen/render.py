@@ -148,7 +148,7 @@ def source_digest(ws: Workspace) -> str:
     snap = snapshot(ws.root)
     h = hashlib.sha256()
     for rel in sorted(snap):
-        h.update(f"{rel}\0{snap[rel]['sha']}\n".encode("utf-8"))
+        h.update(f"{rel}\0{snap[rel]['sha']}\n".encode("utf-8", "surrogateescape"))
     return h.hexdigest()
 
 

@@ -11,7 +11,7 @@ from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
 from ..approvals import command_text, is_read_only
-from ..artifacts import redact
+from ..artifacts import MASK, redact
 from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
 from ..denygate import check_command
 from ..notes import DECLINED
@@ -74,7 +74,7 @@ def normalize_args(call: dict) -> dict:
 
 # --- permission ---
 
-async def _in_thread(fn, *args):
+async def in_thread(fn, *args):
     """Runs fn in a daemon thread. A question to a person can stay open for ever, and a worker of asyncio's pool would keep koda from exiting."""
     loop = asyncio.get_running_loop()
     future = loop.create_future()
@@ -114,6 +114,8 @@ class Gate:
 
     def _blocked(self, call: dict) -> ToolMessage | None:
         """The static gate. No approval, --yolo included, gets past a deny."""
+        if call["name"] == "run_command" and MASK in command_text(call["args"]):
+            return self._refuse(call, f"실패: 명령에 든 {MASK} 는 koda 가 비밀값을 가린 표시이지 실제 값이 아니다. 값을 옮겨 적지 말고 파일을 옮기거나 변수로 읽는 명령을 써라.", "비밀값 표시가 든 명령")
         if call["name"] != "run_command" or (hit := check_command(command_text(call["args"]), self._root)) is None:
             return None
         tier, reason = hit
@@ -139,7 +141,7 @@ class Gate:
             ok = self._approver(call["name"], call["args"])
         else:       # a person may take minutes, and on the event loop the question would also hold up cancelling the turn
             try:
-                ok = await _in_thread(self._approver, call["name"], call["args"])
+                ok = await in_thread(self._approver, call["name"], call["args"])
             except asyncio.CancelledError:
                 if stop := getattr(self._approver, "cancel", None):
                     stop()

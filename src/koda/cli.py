@@ -20,7 +20,7 @@ from .llm import explain
 from .memory import Memory, parse_remember
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
 from .session import Session
-from .session_turn import SessionTurn, Undo
+from .session_turn import UNDO_MARKS, SessionTurn, Undo
 from .textfile import printable
 from .workspace import Workspace
 
@@ -231,18 +231,24 @@ async def _run_with_heartbeat(coro, on_phase, approver=None, interval: float = 3
     start = time.monotonic()
     while True:
         try:
-            return await asyncio.wait_for(asyncio.shield(task), timeout=interval)
-        except asyncio.TimeoutError:
-            if not getattr(approver, "asking", False):
-                on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
+            done, _ = await asyncio.wait({task}, timeout=interval)       # not wait_for: a turn can end with a TimeoutError of its own
         except asyncio.CancelledError:
             task.cancel()
             return await task       # a turn that only had its title left still has an answer to return
+        if done:
+            return task.result()
+        if not getattr(approver, "asking", False):
+            on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
 
 
-def _open_session(ws: Workspace, session_id: str | None) -> Session | None:
-    """The session to go on with, or a new one. None when there is no session of that name."""
+def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> Session | None:
+    """The session to go on with, or a new one. None when there is none of that name. go_on: the newest one."""
+    if go_on and not session_id and not (session_id := Session.newest(ws.root)):
+        _err("이 폴더에는 이어서 할 세션이 없습니다")
+        return None
     if not session_id:
+        if left := Session.unfinished(ws.root):
+            _err(f"지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\"  (이어서 하려면 --continue)")
         return Session(ws.root)
     try:
         session = Session.load(ws.root, session_id)
@@ -280,7 +286,7 @@ def _cmd_run(args) -> int:
     if (rc := _preflight_config(need_server=True)) is not None:
         return rc
     ws = Workspace(args.workspace)
-    if (session := _open_session(ws, args.resume)) is None:
+    if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
     ask = TerminalAsk()
     approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
@@ -348,12 +354,20 @@ def _undo(session, arg: str = "") -> None:
         _err(f"이 턴은 그대로 둡니다 ({task}). 다시 /undo 하면 그 앞 턴을 되돌립니다.")
         return
     try:
+        todo, skipped = undo.plan()
+        if todo and sys.stdin.isatty():
+            _err(f"되돌릴 요청: {task}\n" + "\n".join(f"  {path} ({UNDO_MARKS[mark]})" for mark, path in todo[:20]) + (f"\n  외 {len(todo) - 20}개" if len(todo) > 20 else ""))
+            sys.stderr.write("되돌릴까요? (y/N): ")
+            sys.stderr.flush()
+            if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+                _err("그대로 둡니다.")
+                return
         restored, skipped = undo.run()
     except OSError as e:
         restored, skipped = [], []
         _err(f"되돌릴 수 없는 턴입니다 ({task}): {e}")
     if restored:
-        _err(f"되돌림 ({task}): {', '.join(restored)}")
+        _err(f"되돌림 ({task}): {', '.join(restored)}" + (f"\n되돌리기 직전의 파일은 {undo.aside} 에 있습니다." if undo.aside else ""))
     if skipped:
         _err(f"그대로 둔 파일 (이 턴이 바꾼 것이 아니거나, 그 뒤에 또 바뀌었거나, 기록이 없음): {', '.join(skipped[:20])}")
     if not restored:
@@ -373,7 +387,7 @@ def _cmd_chat(args) -> int:
     else:
         approver = _deny_approver
     memory = Memory(ws.root)
-    if (session := _open_session(ws, args.resume)) is None:
+    if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
     if not args.resume:
         _err(f"새 세션: {session.id}")
@@ -478,6 +492,7 @@ def main(argv=None) -> int:
     common.add_argument("--workspace", default=".")
     common.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인")
     common.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션 재개")
+    common.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션 재개")
     common.add_argument("--mcps-dir", default=None,
                         help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다")
     common.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)")
@@ -493,6 +508,7 @@ def main(argv=None) -> int:
     pr.add_argument("--workspace", default=".")
     pr.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인")
     pr.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션에서 이어서 실행")
+    pr.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션에서 이어서 실행")
     pr.add_argument("--mcps-dir", default=None,
                     help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다")
     pr.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)")

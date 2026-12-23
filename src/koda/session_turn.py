@@ -57,6 +57,7 @@ class SessionTurn:
         return {"record": record} if record else None
 
 
+UNDO_MARKS = {"A": "없앰", "M": "이전 내용으로", "D": "복구"}
 _NAMED = 30        # files listed by name in a record: it becomes part of the next request
 
 

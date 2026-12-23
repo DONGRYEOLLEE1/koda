@@ -329,3 +329,28 @@ def test_chat_undo_names_the_way_on(tmp_path, capsys):
     C._undo(session, "skip")
     C._undo(session)
     assert "되돌릴 수정이 없습니다" in capsys.readouterr().err
+
+
+def test_turn_that_ends_with_a_time_out_of_its_own_ends():
+    import asyncio
+
+    async def turn():
+        await asyncio.sleep(0.01)
+        raise TimeoutError("the server stopped in the middle of its reply")
+
+    phases = []
+    with pytest.raises(TimeoutError, match="stopped in the middle"):
+        asyncio.run(C._run_with_heartbeat(turn(), phases.append, interval=0.05))
+    assert len(phases) <= 1
+
+
+def test_newest_session_goes_on(cli, tmp_path, capsys):
+    assert cli(["chat"], [_result("하나를 했다")], stdin="하나\n") == 0
+    first = Session.list_ids(tmp_path)[0]
+    assert cli(["run", "둘", "--continue"], [_result("둘을 했다")]) == 0
+    assert Session.list_ids(tmp_path) == [first] and cli.given[-1][1]["session"].id == first
+    cut = Session(tmp_path, "cut")
+    cut.transcript.user("긴 일을 해줘")
+    assert cli(["run", "새 일"], [_result("했다")]) == 0
+    assert '꺼진 세션이 있습니다: "긴 일을 해줘"' in capsys.readouterr().err
+    assert cli(["run", "계속", "-c"], [_result("했다")]) == 0 and cli.given[-1][1]["session"].id not in ("cut", first)      # the newest is the one in between

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 import time
 import uuid
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ from .tools import SAFE_TOOLS
 from .transcript import Transcript
 
 KODA_DIR = ".koda"
+_SURROGATE = re.compile("[\ud800-\udfff]")
 _DOUBT = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}
 
 
@@ -117,7 +119,7 @@ class Session:
             ensure_ascii=False, indent=1,
         )
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(data, encoding="utf-8")
+        tmp.write_text(_SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04x}", data), encoding="utf-8")      # half a character, as from a file name of another system, is valid in JSON only when it is written out
         tmp.replace(self.path)  # 원자적 교체
         self._stamp = self.path.stat().st_mtime_ns
         return self.path
@@ -154,17 +156,20 @@ class Session:
     def _lock(self) -> Path:
         return self.path.with_suffix(".lock")
 
+    def _busy(self) -> bool:
+        """Whether some koda is at work in this session."""
+        if not self._lock.is_file():
+            return False
+        with open(self._lock, "r+") as f:
+            return not _taken(f)
+
     def _show_cut_off(self, held: bool) -> None:
         """A turn is stored when it ends, so one that was cut off is only in the transcript."""
         last = self.transcript.last("user")
         if not self.transcript.cut_off or last is None or any(t.get("cut_off") == last.n for t in self.turns):
             return
         steps = [e for e in self.transcript.entries[last.n:] if e.kind == "tool"]
-        busy = False
-        if not held and self._lock.is_file():
-            with open(self._lock, "r+") as f:
-                busy = not _taken(f)
-        answer = "(다른 koda 창에서 작업 중이다.)" if busy else f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
+        answer = "(다른 koda 창에서 작업 중이다.)" if not held and self._busy() else f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
         self.turns.append({"task": last.data["text"], "answer": answer, "verdict": None, "record": "", "worked": [], "cut_off": last.n,
                            "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if any(e.data["name"] not in SAFE_TOOLS for e in steps) else None})
         self.updated_at = self.transcript.entries[-1].at or self.updated_at
@@ -195,8 +200,21 @@ class Session:
     def newest(cls, ws_root: str | Path) -> str:
         """The id of the session that was worked in last, or ""."""
         d = Path(ws_root).resolve() / KODA_DIR / "sessions"
-        logs = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime) if d.is_dir() else []
-        return logs[-1].stem if logs else ""
+        files = [p for p in d.glob("*.json*") if p.suffix in (".json", ".jsonl")] if d.is_dir() else []
+        return max(files, key=lambda p: p.stat().st_mtime_ns).stem if files else ""
+
+    @classmethod
+    def unfinished(cls, ws_root: str | Path) -> str:
+        """How the newest session is called when koda was killed in the middle of its last turn, else ""."""
+        if not (session_id := cls.newest(ws_root)):
+            return ""
+        try:
+            s = cls.load(ws_root, session_id)
+        except (OSError, ValueError):
+            return ""
+        if s._busy():
+            return ""
+        return (s.title or " ".join(s.transcript.last("user").data["text"].split())[:40]) if s.transcript.cut_off else ""
 
     @classmethod
     def list_ids(cls, ws_root: str | Path) -> list[str]:

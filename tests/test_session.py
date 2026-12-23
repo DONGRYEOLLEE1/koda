@@ -201,3 +201,21 @@ def test_windows_do_not_overwrite_each_other(tmp_path):
     two.add_turn("셋", "답 3")
     two.save()
     assert [(t["task"], t.get("undone")) for t in Session.load(tmp_path, "s").turns] == [("하나", True), ("둘", None), ("셋", None)]
+
+
+def test_unfinished_session_is_named(tmp_path):
+    assert Session.unfinished(tmp_path) == ""
+    s = Session(tmp_path, "a")
+    s.transcript.user("전부 옮겨줘")
+    assert Session.unfinished(tmp_path) == "전부 옮겨줘"
+    with s.working():
+        assert Session.unfinished(tmp_path) == ""           # working() mends it, and another window would find it locked
+    s.transcript.ai(AIMessage("다 했다"))
+    assert Session.unfinished(tmp_path) == ""
+
+
+def test_half_a_character_can_be_saved(tmp_path):
+    s = Session(tmp_path, "a")
+    s.add_turn("caf\udce9.txt 를 고쳐줘", "고쳤다")
+    s.save()
+    assert Session.load(tmp_path, "a").turns[0]["task"] == "caf\udce9.txt 를 고쳐줘" and Session.summaries(tmp_path)[0]["turns"] == 1

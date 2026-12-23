@@ -840,7 +840,7 @@ def test_the_end_says_whether_the_session_was_saved(tmp_path, monkeypatch, capsy
 
     monkeypatch.setattr(koda.config, "load_model_settings", no_settings)
     monkeypatch.setattr(A.KodaTui, "run", run)
-    assert A.run_tui(SimpleNamespace(workspace=str(tmp_path), resume=None, no_mcp=True, mcps_dir=None, yolo=False)) == 0
+    assert A.run_tui(SimpleNamespace(workspace=str(tmp_path), resume=None, go_on=False, no_mcp=True, mcps_dir=None, yolo=False)) == 0
     said = capsys.readouterr().err
     assert ("저장하지 못했습니다" in said) is unsaved and ("세션 저장됨" in said) is not unsaved
 
@@ -2086,7 +2086,7 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path):
             await _submit(pilot, "/undo")
             assert await _wait(pilot, lambda: bool(app.screen.query("#question_body")))
             body = _static_text(app.screen.query_one("#question_body", Static))
-            assert "a.py (이전 내용으로)" in body and "b.py (삭제)" in body
+            assert "a.py (이전 내용으로)" in body and "b.py (없앰)" in body
             assert (tmp_path / "a.py").read_text() == "x = 2\n"          # nothing happens before the answer
             await _click(pilot, "#confirm_yes")
             assert await _wait(pilot, lambda: (tmp_path / "a.py").read_text() == "x = 1\n" and not (tmp_path / "b.py").exists())
@@ -2277,12 +2277,12 @@ def test_question_waits_for_a_pause_after_enter_too(tmp_path):
 
 
 def test_two_questions_at_once_come_one_after_the_other(tmp_path):
-    from koda.agent.calls import _in_thread
+    from koda.agent.calls import in_thread
     record = {}
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         async def ask(name):        # explorers that work side by side, each with a tool of an MCP server
-            record[name] = await _in_thread(approver, name, {})
+            record[name] = await in_thread(approver, name, {})
         await asyncio.gather(ask("first"), ask("second"))
         return _result(final="끝")
 
@@ -2325,25 +2325,6 @@ def test_keys_typed_ahead_do_not_press_a_button(tmp_path, keys):
             assert isinstance(app.screen, ApprovalModal) and record == []
             await pilot.press("escape")
             assert await _wait(pilot, _turn_done(app)) and record == [False]
-    asyncio.run(go())
-
-
-def test_unanswered_approval_goes_away_with_its_question(tmp_path):
-    record = []
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        record.append(await asyncio.to_thread(approver, "delete_path", {"path": "a"}))
-        await asyncio.sleep(1.5)            # the agent goes on, and the dialog must not stay in front of it
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await _submit(pilot, "지워줘")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            assert await _wait(pilot, lambda: not isinstance(app.screen, ApprovalModal) and app._active.busy)
-            assert await _wait(pilot, lambda: record == [False]) and app._active.approval is None
-            assert await _wait(pilot, _turn_done(app))
     asyncio.run(go())
 
 

@@ -203,7 +203,7 @@ class TuiTurnRunner:
         except Exception as e:
             self.post(UndoDone(f"되돌리지 못했습니다: {e}", ok=False))
             return
-        self.post(UndoDone(f"파일 {len(restored)}개를 되돌렸습니다."))
+        self.post(UndoDone(f"파일 {len(restored)}개를 되돌렸습니다." + (f" 되돌리기 직전의 파일은 {undo.aside} 에 있습니다." if undo.aside else "")))
 
     def save_again(self) -> None:
         """One more try when koda closes. Everything else was saved when it happened, and writing a session that was only open would take back what another window has added to it."""

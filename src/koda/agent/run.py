@@ -8,8 +8,9 @@ from zoneinfo import ZoneInfo
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
+from ..approvals import is_read_only
 from ..artifacts import ArtifactStore
-from ..checkpoint import Checkpoints
+from ..checkpoint import TOO_SLOW, Checkpoints
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_OUTPUT_TOKENS, load_model_settings
 from ..llm import (
     STRUCTURED_METHODS,
@@ -42,7 +43,7 @@ from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
 from ..workspace import Workspace
-from .calls import Calls, Gate, Limits, Output
+from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
 from .recall import make_title
 from .loop import Check, Loop, Stop, Turn
@@ -53,6 +54,7 @@ MAX_CALLS = 400             # stops a run that got lost, it does not plan the wo
 EXPLORE_CALLS = 30
 EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
+LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
 
@@ -118,7 +120,7 @@ class Agent:
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self._brief = brief_model
-        self.log, self.store, self.window = log if log is not None else ToolLog(), store, window
+        self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
         self.callbacks = [*callbacks, *([] if self.log in callbacks else [self.log])]
         self.config = {"callbacks": self.callbacks}
@@ -170,14 +172,16 @@ class Agent:
         if not waiting:
             return ""
         self.on_phase("context:뒤에서 도는 명령을 기다리는 중")
-        await asyncio.gather(*(j.command.wait(JOB_WAIT_S) for j in waiting))
+        await asyncio.gather(*(j.command.wait(LOOK_WAIT_S if is_read_only(j.text, self.ws.root) else JOB_WAIT_S) for j in waiting))
         results = "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(job_report(self.jobs, j), tool_call_id="", name="run_command")).content) for j in waiting)
         return f"(koda: 답이 나왔지만 뒤에서 도는 명령이 있어 기다렸다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라.)\n\n{results}"
 
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
         if self.log.checkpoint is None:
-            self.log.checkpoint = await asyncio.to_thread(self.checkpoints.take)
+            self.log.checkpoint = await in_thread(self.checkpoints.take)
+            if self.log.checkpoint == TOO_SLOW:
+                self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
 
     def _seen(self) -> str:
         """What the agent has looked at in this session, for the judge of an answer without tools."""
@@ -283,7 +287,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
     on_phase = on_phase or (lambda p: None)
     settings = settings or load_model_settings()
     session = session or Session(ws.root)
-    log = tool_log if tool_log is not None else ToolLog()
+    log = tool_log if tool_log is not None else ToolLog(ws.root)
     tracer = get_tracer()
     first_words, stopped = " ".join(task.split())[:15] or "koda", False
     with session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
@@ -319,7 +323,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
 
 async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), on_phase=None) -> tuple[int, int]:
     """/compact: everything but the newest steps becomes a record now. (tokens before, tokens after)"""
-    log = ToolLog()
+    log = ToolLog(ws.root)
     with session.working():
         agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
         context = agent.loop.context
