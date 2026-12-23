@@ -39,12 +39,18 @@ _ALIASES = {
     "pattern": "query", "cmd": "command",
     "run_in_background": "background", "is_background": "background", "workdir": "cwd", "directory": "cwd", "working_directory": "cwd",
 }
+# The same for one tool, where the name means something else in the others.
+_OWN_ALIASES = {
+    "patch_file": {"new": "replacement", "content": "replacement"},
+    "write_file": {"new": "content", "text": "content", "file_text": "content"},
+    "list_files": {"depth": "max_depth"},
+}
 _MS_FROM = 10_000       # a time limit from here on was meant in milliseconds
 
 
-def _rename(item: dict) -> dict:
+def _rename(item: dict, tool: str = "") -> dict:
     out = dict(item)
-    for alias, name in _ALIASES.items():
+    for alias, name in [*_ALIASES.items(), *_OWN_ALIASES.get(tool, {}).items()]:
         if alias in out and name not in out:
             out[name] = out.pop(alias)
     return out
@@ -79,7 +85,7 @@ def normalize_args(call: dict, root=None) -> dict:
     args = call.get("args")
     if call.get("name") not in OWN_TOOLS or not isinstance(args, dict):
         return call
-    args = {k: v for k, v in _rename(args).items() if v is not None}       # some models send null for everything they leave open
+    args = {k: v for k, v in _rename(args, call["name"]).items() if v is not None}       # some models send null for everything they leave open
     if call["name"] in SHELL_TOOLS and "argv" in args:      # one command only, so that what the gates read is what runs
         argv = args.pop("argv")
         args.setdefault("command", shlex.join(map(str, argv)) if isinstance(argv, list) else str(argv))
@@ -337,6 +343,13 @@ def _alone(name: str) -> bool:
     return name not in SAFE_TOOLS or name in ("render_page", "job", "remember")
 
 
+_HARMLESS = {"description", "explanation", "reason", "justification"}      # other harnesses ask for these; leaving them out changes nothing
+
+
+def _unknown(tool, args: dict) -> list[str]:
+    return [a for a in args if a not in tool.args and a not in _HARMLESS]
+
+
 def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
     problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or '인자'}: {e['msg']}" for e in error.errors()[:5])
     if isinstance(edits := args.get("edits"), str):     # a list written as a string, with a slip in it
@@ -344,6 +357,8 @@ def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
             json.loads(edits)
         except ValueError as e:
             problems += f"; edits 가 문자열로 왔고 JSON 으로 읽히지 않는다: {e}"
+    if unknown := _unknown(tool, args):
+        problems += f"; 없는 인자: {', '.join(unknown)}"
     return f"오류: 인자가 맞지 않아 실행하지 않았다({problems}). {tool.name} 의 인자: {', '.join(tool.args)}"
 
 
@@ -357,12 +372,9 @@ def _wrong(tool, args: dict) -> str:
     return ""
 
 
-_HARMLESS = {"description", "explanation", "reason", "justification"}      # other harnesses ask for these; leaving them out changes nothing
-
-
 def _left_out(tool, args: dict) -> str:
     """An argument the tool does not have is dropped on the way, and the model has to know."""
-    unknown = [a for a in args if a not in tool.args and a not in _HARMLESS]
+    unknown = _unknown(tool, args)
     return f"\n(koda: {tool.name} 에 없는 인자라 무시했다: {', '.join(unknown)}. 있는 인자: {', '.join(tool.args)})" if unknown else ""
 
 

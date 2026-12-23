@@ -12,6 +12,7 @@ from koda.agent.toollog import ToolLog
 from koda.artifacts import ArtifactStore
 from koda.config import DEFAULT_CONTEXT_BUDGET
 from koda.tools import OWN_TOOLS, with_own_names
+from koda.workspace import Workspace
 
 
 def call(name, /, id="c1", **args):
@@ -117,6 +118,19 @@ def test_only_koda_s_own_tools_get_their_arguments_renamed():
     assert normalize_args(call("read_file", path="a", offset=None, limit=None))["args"] == {"path": "a"}        # null for what they leave open
     foreign = call("server_tool", file_path="a", limit=None)
     assert normalize_args(foreign) is foreign
+
+
+def test_the_new_text_has_another_name_in_two_tools():
+    assert normalize_args(call("patch_file", path="a", start_line=1, new="b"))["args"] == {"path": "a", "start_line": 1, "replacement": "b"}
+    assert normalize_args(call("patch_file", path="a", replacement="b", new="c"))["args"] == {"path": "a", "replacement": "b", "new": "c"}
+    assert normalize_args(call("write_file", path="a", text="b"))["args"] == {"path": "a", "content": "b"}
+
+
+def test_error_names_the_argument_that_is_not_there(tmp_path):
+    from koda.tools.edit import make_editor_tools
+    calls = Calls(make_editor_tools(Workspace(tmp_path)), Gate(None), Limits(9), Output())
+    said = asyncio.run(calls.one(call("edit_file", path="a", find="b", new="c"))).content
+    assert "old: Field required" in said and "없는 인자: find)" in said
 
 
 @pytest.mark.parametrize("given, runs", [
