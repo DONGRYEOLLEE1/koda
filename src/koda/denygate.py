@@ -14,14 +14,17 @@ from .shellwords import SHELLS, Command, Walk, program, read_line
 Hit = tuple[str, str]      # ("deny" | "confirm", reason). deny = 무조건 차단, confirm = 대화형 사용자 승인 필수(--yolo 자동승인 무효)
 
 _FORK_BOMB = re.compile(r"(^|\s)(:\(\)\s*\{.*\};\s*:)")
+_KEYS = re.compile(r"\bid_(rsa|ed25519)\b|\bcredentials\b|\.pem\b")
 _SECRETS = [
     (re.compile(r"(^|[\s;&|/'\"=(])\.(ssh|aws|gnupg|kube)(/|\b)"), "자격증명 디렉터리 접근"),
-    (re.compile(r"\bid_(rsa|ed25519)\b|\bcredentials\b|\.pem\b"), "개인키/자격증명 파일 접근"),
+    (_KEYS, "개인키/자격증명 파일 접근"),
     (re.compile(r"(^|[\s;&|/'\"=(])\.env(?!\.(example|sample|template|dist)\b)(\.\w+)?\b"), "환경 비밀 파일 접근"),
 ]
 
 # Files that hold nothing but credentials. Not looked for in commands, where .key is often a field name.
 _SECRET_FILES = re.compile(r"(^|/)(\.envrc|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|[^/]+\.(key|p12|pfx|jks|keystore))$")
+# Code and documents that only deal with credentials: src/credentials.py, app/credentials/page.tsx.
+_ABOUT_KEYS = re.compile(r"\.(py|pyi|[cm]?[jt]sx?|vue|svelte|astro|go|rs|rb|php|java|kts?|scala|swift|cs|dart|exs?|[ch]|cc|[ch]pp|html?|s?css|less|mdx?|rst)$", re.I)
 _PRINTERS = {"echo", "printf"}                          # their arguments are text
 _KEEPERS = {"cat", "tee", "git", "gh"}                  # and so is the input of these
 _MESSAGE = re.compile(r"-[a-z]*m|--(message|body|title|notes)")
@@ -369,7 +372,7 @@ class _Gate:
 
 def names_secret(path: str) -> bool:
     """Whether a file name says that it holds credentials (.env, keys, ~/.ssh)."""
-    return bool(_SECRET_FILES.search(path)) or any(pattern.search(f"/{path}") for pattern, _ in _SECRETS)
+    return bool(_SECRET_FILES.search(path)) or any(pattern.search(f"/{path}") for pattern, _ in _SECRETS if pattern is not _KEYS or not _ABOUT_KEYS.search(path))
 
 
 def check_command(command: str, root: str | os.PathLike | None = None) -> Hit | None:

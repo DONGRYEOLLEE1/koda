@@ -232,6 +232,13 @@ def test_everyday_variables_stay_free(command):
 def test_credential_files_are_known_by_name():
     assert all(names_secret(p) for p in (".env", "a/.env.local", ".envrc", "conf/server.key", ".netrc", "id_rsa", "x/client.p12", ".aws/config"))
     assert not any(names_secret(p) for p in (".env.example", "src/keys.py", "keyboard.md", "public.crt", "docs/token.md"))
+
+
+def test_code_that_deals_with_credentials_is_no_secret():
+    code = ("src/credentials.py", "app/credentials/page.tsx", "nodes/credentials/Github.credentials.ts", "docs/credentials.md", "credentials/index.html")
+    assert not any(map(names_secret, code))
+    assert all(map(names_secret, ("credentials", "credentials.json", "config/credentials.yml.enc", "credentials.sh", "app/credentials/ca.pem", ".aws/tool.py", ".env.php")))
+    assert tier("cat app/credentials/page.tsx") == "confirm"        # a command is judged by its words as before
     assert check_command("jq .key data.json", "/w") is None
 
 
