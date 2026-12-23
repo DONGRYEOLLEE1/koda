@@ -576,6 +576,42 @@ def test_long_run_is_cut_as_often_as_needed(ws):
     assert "read_file(f0.txt) → 153줄 읽음" in first and first.rstrip().endswith("이름은 snake_case 로")       # the running request stands at the end once more
 
 
+def test_agent_writes_down_what_it_needs_before_a_cut(ws):
+    # What a file says is often only thought about. After a cut the thought is gone, and the same files were read again and again.
+    for i in range(30):
+        (ws / f"n{i}.txt").write_text("회의 이야기 " * 500 + f"담당은 사람{i} 이다")
+
+    def model(messages):
+        if "적어 둬라" in messages[-1].text:
+            assert run.model.options[-1]["tool_choice"] == "none"
+            return says("n0: 사람0 ... 여기까지 읽었다")
+        done = len(run.log.calls)
+        return calls(("read_file", {"path": f"n{done}.txt"})) if done < 30 else says("다 읽었다")
+
+    run = Run(ws, [model], task="담당을 모아줘", work=False, window=40_000)
+    assert run()["answer"] == "다 읽었다"
+    kinds = [e.data.get("note") or e.kind for e in run.transcript.entries]
+    cut = kinds.index("record") if "record" in kinds else kinds.index("short")
+    assert kinds.index("jot") < cut and kinds[kinds.index("jot"):kinds.index("jot") + 3] == ["jot", "ai", "jotted"]
+    assert any("koda: n0: 사람0 ... 여기까지 읽었다" in m.text or m.text.startswith("n0: 사람0") for m in run.model.requests[-1])
+    assert "n0: 사람0" not in "".join(run.tokens)             # a memo for itself is no part of the answer
+    assert any("알아낸 것을 적는 중" in p for p in run.phases)
+
+
+def test_cut_comes_also_when_nothing_could_be_written_down(ws):
+    def model(messages):
+        if "적어 둬라" in messages[-1].text:
+            return ValueError("no such tool_choice")
+        done = len(run.log.calls)
+        return calls(("read_file", {"path": f"f{done}.txt"})) if done < 40 else says("다 읽었다")
+
+    for i in range(40):
+        (ws / f"f{i}.txt").write_text(("abcdefgh " * 60 + "\n") * 10)
+    run = Run(ws, [model], work=False, window=40_000)
+    assert run()["answer"] == "다 읽었다" and [e for e in run.transcript.entries if e.kind in ("short", "record")]
+    assert not [e for e in run.transcript.entries if e.kind == "note" and e.data["note"] == "jot"]
+
+
 def test_record_only_grows_at_its_end(ws):
     run = long_work(ws, 140)
     run()

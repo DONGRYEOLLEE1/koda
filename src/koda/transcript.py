@@ -210,12 +210,12 @@ class Transcript:
         """The messages the model still sees."""
         return [e for e in self.entries[self.start:] if e.kind in MESSAGES]
 
-    def view(self) -> list[BaseMessage]:
-        """The messages of the next request, without the system message."""
+    def view(self, *more: HumanMessage) -> list[BaseMessage]:
+        """The messages of the next request, without the system message. more: stands at the end of this one request and is not kept."""
         limits, out = self.limits, []
         if record := self.last("record"):
             out.append(note("record", record.data["text"]))
-        for m in (shortened(e.message, limits[e.n], e.n) if e.n in limits else e.message for e in self.steps()):
+        for m in [*(shortened(e.message, limits[e.n], e.n) if e.n in limits else e.message for e in self.steps()), *more]:
             if isinstance(m, HumanMessage) and out and isinstance(out[-1], HumanMessage):       # some chat templates insist on turns
                 m = _joined(out.pop(), m)
             out.append(m)

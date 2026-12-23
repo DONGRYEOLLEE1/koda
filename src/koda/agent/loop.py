@@ -8,7 +8,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from ..llm import is_overflow, is_transient, named_window, output_limit, remember_output_limit, remember_window
 from ..notes import note
@@ -23,6 +23,7 @@ _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _RECORD = 0.4                   # share of the window a record may take
+_JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
 
@@ -68,8 +69,8 @@ class Turn:
 
 class Loop:
     def __init__(self, model, system: str, transcript: Transcript, context: Context, calls: Calls, on_token, on_phase, callbacks=(), inbox: Callable[[], list[str]] = list, facts: Callable[[], str] = str,
-                 new_head: Callable[[], str] | None = None):
-        """inbox: what the user has sent since the last look, while the agent is at work. facts: what a record has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is cut."""
+                 new_head: Callable[[], str] | None = None, brief=None):
+        """brief: the same model with little room to think. inbox: what the user has sent since the last look, while the agent is at work. facts: what a record has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is cut."""
         self.model, self.system = model, SystemMessage(system)
         self.transcript, self.context, self.calls = transcript, context, calls
         self.on_token, self.on_phase = on_token, on_phase
@@ -81,6 +82,7 @@ class Loop:
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
         self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
+        self._brief = (brief or model).bind_tools(tools, tool_choice="none") if tools else brief or model
 
     # --- a request ---
 
@@ -200,6 +202,7 @@ class Loop:
     async def reply(self, answer_only: bool = False):
         """The next reply of the model. A prompt that does not fit is made smaller."""
         if self.context.full:
+            await self.jot()
             self.make_room()
         refused = 0
         while True:
@@ -224,13 +227,13 @@ class Loop:
                 else:
                     raise
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None):
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
-        model = self._no_calls if answer_only else self._with_tools
+        model = model or (self._no_calls if answer_only else self._with_tools)
         options = {"max_completion_tokens": tokens} if tokens else {}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                return await receive(model.astream([self.system, *messages], self.config, **options), self.on_token, self.on_phase)
+                return await receive(model.astream([self.system, *messages], self.config, **options), on_token or self.on_token, self.on_phase)
             except Exception as e:
                 if wait is None or not is_transient(e):
                     raise
@@ -238,6 +241,25 @@ class Loop:
                 await asyncio.sleep(wait)
 
     # --- room in the window ---
+
+    async def jot(self, at_work: bool = True) -> None:
+        """Before old results go out of sight the agent writes down what it still needs of them. A record keeps what was said, and what a file told the agent it has often only thought: without this step it read the same notes three times in tests. The whole conversation is in the server's cache at this moment, so it costs the writing and nothing else."""
+        entries = self.transcript.entries
+        last = next((e.n for e in reversed(entries) if e.kind == "note" and e.data["note"] == "jot"), -1)
+        room = min(_JOT_TOKENS, self.context.reply_limit() or _JOT_TOKENS)
+        if sum(e.kind == "tool" for e in entries[last + 1:]) < _JOT_FROM or room < 1024:
+            return
+        self.on_phase("context:앞부분을 줄이기 전에 알아낸 것을 적는 중")
+        question = load_prompt("jot")
+        try:
+            reply = await self._ask(self.transcript.view(note("jot", question)), True, room, self._brief, lambda text: None)
+        except Exception:       # a help, not a condition: the cut has to come either way
+            return
+        if text := text_of(reply.content).strip():
+            self.transcript.note("jot", question)
+            self.transcript.ai(AIMessage(text, usage_metadata=reply.usage_metadata))
+            if at_work:
+                self.transcript.note("jotted", "(koda: 적어 두었다. 하던 일을 이어서 하라.)")
 
     def make_room(self) -> None:
         """Nothing a model has to be asked for, so it costs one reading of what is left and nothing else."""

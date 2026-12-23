@@ -113,10 +113,11 @@ class Agent:
 
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
-                 mcp_auto_approve=(), log: ToolLog | None = None, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
+                 mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
                  callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=None, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
+        self._brief = brief_model
         self.log, self.store, self.window = log if log is not None else ToolLog(), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
         self.callbacks = [*callbacks, *([] if self.log in callbacks else [self.log])]
@@ -132,7 +133,7 @@ class Agent:
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None) -> Loop:
         calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)
-        return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head)
+        return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, self._brief)
 
     # --- sub-agent ---
 
@@ -230,6 +231,7 @@ def _vision_methods(settings) -> tuple[str, ...] | None:
 
 
 _TITLE_TRIES = 2
+_BRIEF = 512        # tokens of thinking for writing something down
 
 
 async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list) -> tuple[Agent, dict]:
@@ -267,7 +269,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
         head=Head(session, skills, project, memory),
         extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings))],
-        store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore),
+        store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
         own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}")), jobs=session.jobs, sessions=session.path.parent, session_id=session.id)
@@ -322,7 +324,7 @@ async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), 
         agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
         context = agent.loop.context
         before = context.size()[0]
-        first = context.recent(4000)
-        if context.old(first):
-            agent.loop.start_over(first, len(session.transcript.entries))
+        if context.old(context.recent(4000)):
+            await agent.loop.jot(at_work=False)
+            agent.loop.start_over(context.recent(4000), len(session.transcript.entries))
         return before, context.size()[0]

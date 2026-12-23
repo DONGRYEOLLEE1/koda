@@ -238,6 +238,18 @@ def _cut_page(content: str, cap: int) -> str:
     return kept + paging_note(int(numbers[0]), int(last), int(total.group(1) if total else numbers[-1]))
 
 
+_ARTIFACT = re.compile(r"\[(\S+) \d+-\d+/(\d+)줄\]\n")
+
+
+def _cut_artifact(content: str, cap: int) -> str:
+    """A page of a stored output, shortened at a line end. Storing the page as another artifact would send the model from one to the next."""
+    head, kept = _ARTIFACT.match(content), content[: content.rfind("\n", 0, cap)]
+    lines = re.findall(r"^\s*(\d+): ", kept, re.M)
+    if not head or not lines:
+        return ""
+    return f"{kept}\n…(여기까지 보였다. 이어서 보려면 read_artifact('{head[1]}', start_line={int(lines[-1]) + 1}), 총 {head[2]}줄)"
+
+
 class Output:
     """What a tool returns, made fit for the conversation: credentials masked, long output cut with a way back to the whole (store)."""
 
@@ -247,7 +259,7 @@ class Output:
         self._max, self._search_max = int(max_chars * scale), int(search_max_chars * scale)
 
     def _cap(self, name: str) -> int:
-        if name in ("read_file", "recall"):
+        if name in ("read_file", "recall", "read_artifact"):
             return self._max * 2
         if name in SHELL_TOOLS:
             return self._max * 3 // 2
@@ -264,7 +276,7 @@ class Output:
                 f"read_artifact('{ref['id']}', start_line, end_line) 로 조회, 총 {ref['lines']}줄)")
 
     def _cut(self, name: str, content: str, cap: int) -> str:
-        if name == "read_file" and (page := _cut_page(content, cap)):
+        if name == "read_file" and (page := _cut_page(content, cap)) or name == "read_artifact" and (page := _cut_artifact(content, cap)):
             return page
         note = self._note(name, content, cap)
         if name in SHELL_TOOLS:     # the verdict of a test run or a build is at the end
