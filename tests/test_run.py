@@ -98,7 +98,7 @@ def test_what_was_said_on_the_way_is_corrected_too(run, monkeypatch):
 
     monkeypatch.setattr("koda.agent.recall.astructured", judge)
     r = run(calls(("read_file", {"path": "a.py"}), text="좋다.\n现在 파일을 읽는다."), says("다 읽었다"), task="읽어줘")
-    assert r["final"] == "다 읽었다" and r["corrected"] == {}         # the word behind the spot came along and would stand there twice
+    assert r["final"] == "다 읽었다" and r["corrected"] == {"现在 파일을 읽는다.": "이제 파일을 읽는다."}         # the word behind the spot came along and is cut off again
 
     async def judge_right(model, schema, messages, config=None):
         return schema(spots=[{"n": 1, "meaning": "", "fixed": "이제"}]) if "spots" in schema.model_fields else None

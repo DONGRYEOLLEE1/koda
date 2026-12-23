@@ -94,7 +94,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 # --- words of another language in an answer ---
 
 # Chinese and Japanese, which are nearly all of it, Russian, Thai, and words with the letters only Vietnamese has
-_FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u04ff]+|[\u0e00-\u0e7f]+|[A-Za-z\u00c0-\u00ff]*[\u0111\u01a1\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")
+_FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u04ff]+|[\u0e00-\u0e7f]+|(?<![A-Za-z\u00c0-\u00ff])[A-Za-z\u00c0-\u00ff]*[\u0110\u0111\u01a0\u01a1\u01af\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")       # the lookbehind keeps a run of 100,000 letters, as in base64, from being read anew at each of them
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
@@ -152,17 +152,18 @@ def is_korean(text: str) -> bool:
     return len(_HANGUL.findall(text)) > sum(map(len, _FOREIGN.findall(text)))
 
 
-def _trusted(old: str, new: str, before: str, after: str) -> bool:
-    """Whether a correction only puts the foreign words into Korean. One that may do more is dropped: a foreign word is better than a wrong one. before, after: the words that stand beside it."""
+def _trusted(old: str, new: str, before: str, after: str) -> str:
+    """A correction that only puts the foreign words into Korean, or "". One that may do more is dropped: a foreign word is better than a wrong one. before, after: the words that stand beside it."""
+    if (word := re.search("[가-힣]*$", before)[0]) and word not in old and new.split()[:1] == [word]:        # it took a word along, which would stand there twice
+        new = new.partition(word)[2].strip()
+    if (word := re.match("[가-힣]*", after)[0]) and word not in old and new.split()[-1:] == [word]:
+        new = new.rpartition(word)[0].strip()
     if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) != _rest(old) or len(new) > 3 * len(old) + 10:
-        return False
+        return ""
     if _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new):
-        return False
-    beside = re.search("[가-힣]*$", before)[0], re.match("[가-힣]*", after)[0]
-    if any(word and word == mine and word not in old for word, mine in zip(beside, (new.split()[0], new.split()[-1]))):        # it took a word along
-        return False
+        return ""
     front = re.search("[가-힣]{2,}", old[:_FOREIGN.search(old).start()])
-    return not front or front[0][:2] in new
+    return new if not front or front[0][:2] in new else ""
 
 
 async def in_korean(answer: str, known: str, model, config=None) -> str:
@@ -181,7 +182,7 @@ async def in_korean(answer: str, known: str, model, config=None) -> str:
             model = model.model_copy(update={"temperature": 0.7})       # at 0 the same question gets the same answer
         fixed = {n: new for part in await asyncio.gather(*(ask([i]) for i in items)) for n, new in part.items()} if again else await ask(items)
         for n, (a, b) in reversed(list(enumerate(spots, 1))):
-            if _trusted(answer[a:b], new := fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40]):
+            if new := _trusted(answer[a:b], fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40]):
                 answer = answer[:a] + new + answer[b:]
     return answer
 

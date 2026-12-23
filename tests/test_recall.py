@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import unicodedata
 from types import SimpleNamespace
 
@@ -208,11 +209,20 @@ def test_stray_words_are_put_into_korean(corrected):
     ("이전 값을返回한다고 적었다", "값을返回한다고"),                 # nothing done
     ("이전 값을返回한다고 적었다", None),
     ("이번에 만난陷阱은 둘이다", "감속은"),                          # the word in front is gone
-    ("id 를 escape处理后 렌더링합니다(`x`)", "escape 처리 후 렌더링합니다"),        # the word behind would stand there twice
-    ("예상치 못한的差异은 0건이다", "예상치 못한 차이들은"), ("실패의 원인을 找到了.", "원인을 찾았다."),        # the word in front would
+    ("실패의 원인을 找到了 했다", "원인을"), ("원인을 找到了", "\n"),        # nothing but the word in front
 ])
 def test_correction_that_may_be_wrong_is_dropped(corrected, answer, spot):
     assert corrected(answer, spot) == answer
+
+
+@pytest.mark.parametrize("answer, spot, corrected_answer", [
+    ("id 를 escape处理后 렌더링합니다(`x`)", "escape 처리 후 렌더링합니다", "id 를 escape 처리 후 렌더링합니다(`x`)"),
+    ("예상치 못한的差异은 0건이다", "예상치 못한 차이들은", "예상치 못한 차이들은 0건이다"),
+    ("실패의 원인을 找到了.", "원인을 찾았다.", "실패의 원인을 찾았다."),
+    ("다시 확인하고 再确认했다", "확인했다", "다시 확인하고 확인했다"),                # another word that begins the same
+])
+def test_a_word_that_came_along_does_not_stand_there_twice(corrected, answer, spot, corrected_answer):
+    assert corrected(answer, spot) == corrected_answer
 
 
 def test_what_was_not_taken_is_asked_once_more(monkeypatch):
@@ -255,6 +265,11 @@ def test_chinese_that_is_meant_stays(corrected):
 def test_other_languages_slip_in_as_well(corrected):
     assert corrected("형식에 맞게 `x` 로 chỉnh 했고, FAIL был 났던 건 고쳤다", "고쳤고", "고쳤고,", "이었던") != "" and corrected.asked == ["chỉnh", "был"]
     assert corrected("Müller 와 Dvořák 의 café 는 그대로 두었다") and corrected.asked == []        # names, not slips
+
+
+def test_a_long_run_of_letters_is_looked_through_at_once():
+    start = time.monotonic()
+    assert R._FOREIGN.findall("A" * 300_000 + " chỉnh Đà x" + "b" * 300_000) == ["chỉnh", "Đà"] and time.monotonic() - start < 2
 
 
 def test_words_somebody_else_has_used_are_quoted(corrected):

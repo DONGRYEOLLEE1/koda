@@ -276,7 +276,10 @@ async def close_connections() -> None:
 
 def _chat(model: str, base_url: str, api_key: str, **kw) -> ReasoningChatOpenAI:
     """모든 엔드포인트가 OpenAI 호환이라 이 한 클래스로 만든다."""
-    return ReasoningChatOpenAI(model=model, base_url=base_url, api_key=api_key or "nothing", stream_usage=True, http_async_client=_client(), **kw)
+    own = _client()
+    if own is not None:     # LangChain makes a second client, for calls koda never makes, and would warn at every start behind a proxy that this one passes it by
+        kw["http_socket_options"] = ()
+    return ReasoningChatOpenAI(model=model, base_url=base_url, api_key=api_key or "nothing", stream_usage=True, http_async_client=own, **kw)
 
 
 @dataclass(frozen=True)
