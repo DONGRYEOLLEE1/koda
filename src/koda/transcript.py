@@ -75,7 +75,7 @@ def shortened(m: BaseMessage, limit: int, step: int = 0) -> BaseMessage:
         if len(text) <= limit + 100:        # the note would be as long as what it saves
             return m
         head = limit * 2 // 3
-        return m.model_copy(update={"content": f"{text[:head]}\n…(koda: 오래된 결과라 {len(text)}자 중 {limit}자만 남겼다. 전문은 recall(step={step}))…\n{text[head - limit:]}"})
+        return m.model_copy(update={"content": f"{text[:head]}\n…(koda: 자리를 아끼려고 {len(text)}자 중 {limit}자만 남겼다. 전문은 recall(step={step}))…\n{text[head - limit:]}"})
     if isinstance(m, AIMessage):
         thought = m.additional_kwargs.get("reasoning_content") or ""
         if len(thought) > KEEP_THOUGHT:

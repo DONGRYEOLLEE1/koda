@@ -18,6 +18,7 @@ _STEP, _STEP_MAX = 0.15, 18_000            # kept free for the next step: one re
 _ENOUGH = 0.55              # below this share of the limit, shortening old results was enough
 _BY_AGE = ((4, 4096), (12, 2048), (28, 1024), (60, 512), (10**9, 256))         # (results newer than the n-th before the kept steps, characters they keep)
 _SHORTEST = 256
+_AT_ONCE = (12_000, 8000, 6000, 4096, 3000, 2048, 1024, 512, 256)       # characters per result of a step that is too large as a whole
 _MARGIN = 512
 _FALLBACK_SCHEMA = 4000     # only when the size of the tool schemas cannot be measured
 _CJK = re.compile("[぀-鿿가-힣豈-﫿]")
@@ -137,6 +138,24 @@ class Context:
                 return True
         return False
 
+    def squeeze(self) -> bool:
+        """Many files read at once can be more than the window on their own. Their results are shortened alike, as little as it takes."""
+        fits = self.window - self.room - _MARGIN
+        if self.size()[0] <= fits:
+            return False
+        first, old = self.recent(), self.transcript.limits
+        results = [e for e in self.transcript.steps() if e.n >= first and e.kind == "tool"]
+        now, limits = self._estimate(), {}
+        for limit in _AT_ONCE:
+            limits = {e.n: min(limit, old.get(e.n, limit)) for e in results if len(text_of(e.message.content)) > limit}
+            shown = {e.n: count_tokens([shortened(e.message, old[e.n], e.n) if e.n in old else e.message]) for e in results}
+            size = now + sum(count_tokens([shortened(e.message, limits[e.n], e.n)]) - shown[e.n] for e in results if e.n in limits)
+            if size * max(1.0, self._ratio) <= fits:
+                break
+        if limits:
+            self.transcript.add("short", limits=limits)
+        return bool(limits)
+
     def replace(self, text: str, first: int) -> None:
         """Everything before entry `first` is from now on what the text says."""
         self.transcript.add("record", text=text, keep=first)
@@ -157,7 +176,7 @@ class Context:
         """The model writes less per reply than koda asked for."""
         self.max_output, self._capped = tokens, True
 
-    def smaller(self) -> None:
-        """The server refused a prompt that should have fitted, so the window is smaller than believed. Only the size that was refused is a safe measure."""
-        self.window = max(4000, int(min(self.window, self.size()[0] + self.room) * 0.8))
+    def smaller(self, window: int = 0) -> None:
+        """The server refused a prompt that should have fitted, so the window is smaller than believed. When the server did not name it, only the size that was refused is a safe measure."""
+        self.window = window or max(4000, int(min(self.window, self.size()[0] + self.room) * 0.8))
         self.room = min(self.room, self.window // 4)

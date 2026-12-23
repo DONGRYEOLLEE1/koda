@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import SystemMessage, ToolMessage
 
-from ..llm import is_overflow, is_transient, output_limit, remember_output_limit, remember_window
+from ..llm import is_overflow, is_transient, named_window, output_limit, remember_output_limit, remember_window
 from ..notes import note
 from ..prompts import load_prompt
 from ..transcript import INTERRUPTED, Transcript, text_of
@@ -115,9 +115,11 @@ class Loop:
                 best = stop
             for check in checks:
                 text = await check.run(stop)
-                if text and turn.objections.count(check.name) < check.times and (check.name == "empty" or not self.calls.limits.over):
+                if text and turn.objections.count(check.name) < check.times and (check.name == "empty" or not self.calls.limits.spent):
                     if check.name == "no_work":     # a claim without any work is nothing to fall back on
                         best = None
+                    if check.name != "empty":       # new instructions, so what the agent was stuck in before does not count against it
+                        self.calls.limits.forgive()
                     self.on_phase(check.phase or f"retry:{stop.empty_reason or check.name}")
                     self._send_back(check.name, text)
                     break
@@ -204,13 +206,17 @@ class Loop:
             try:
                 return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0))
             except Exception as e:
-                if is_overflow(e) and refused < 2:
+                if is_overflow(e) and refused < 3:
                     refused += 1
+                    if 0 < (named := named_window(e)) < self.context.window:
+                        self.context.smaller(named)
+                        remember_window(self.model, named)
+                        if self.context.full:
+                            self.make_room()
                     # Many servers add the reply they were asked for to the prompt, so a shorter reply may be all it takes.
-                    if refused == 2 or self.context.reply_limit(overflowed=True) == self.context.reply_limit():
-                        refused = 2
+                    elif refused > 1 or self.context.reply_limit(overflowed=True) == self.context.reply_limit():
+                        refused = 3
                         self.context.smaller()
-                        remember_window(self.model, self.context.window)
                         self.make_room()
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
                     remember_output_limit(self.model, limit)
@@ -239,9 +245,11 @@ class Loop:
             self.on_phase("context:오래된 도구 결과를 줄임")
             return
         first = self.context.recent()
-        if self.context.old(first):         # otherwise the newest step alone is this large, and it has to stay
+        if self.context.old(first):
             self.on_phase("context:앞부분을 기록으로 줄임")
             self.start_over(first, self.turn.start)
+        if self.context.squeeze():
+            self.on_phase("context:한 번에 받은 결과가 많아 줄임")
 
     def start_over(self, first: int, current: int) -> None:
         """A record in place of everything before entry `first`. The server has to read much of the conversation again now, so this is the time for a new system prompt too. current: entry of the running request."""

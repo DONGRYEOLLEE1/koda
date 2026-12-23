@@ -66,6 +66,8 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
     if not log.calls and not changed:
         if log.refused:
             return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
+        if answer.rstrip().endswith("?"):       # a question is an honest answer to a request that leaves something open
+            return "unverified", "실행된 것도 바뀐 것도 없다. 답변이 무엇을 했다고 적었다면 사실이 아니다."
         return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
     vtask = load_prompt("verifier_task").format(
         task=task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")

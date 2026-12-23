@@ -10,6 +10,7 @@ from harness import Run, calls, says
 from langchain_core.messages import AIMessage
 
 import koda.agent.loop as loop
+from koda.agent.context import count_tokens
 from koda.transcript import Transcript
 from koda.workspace import Workspace
 
@@ -305,7 +306,7 @@ def test_same_result_again_and_again_is_pointed_out_then_stopped(ws):
     run()
     ran = [c for c in run.log.calls if c[0] == "run_command"]
     assert len(ran) == 5
-    assert any("3번 연속했고 결과가 같다" in t for t in run.texts())
+    assert any("3번 되풀이했고 결과가 같다" in t for t in run.texts())
 
 
 def test_repeated_long_output_counts_as_the_same_result(ws):
@@ -394,6 +395,41 @@ def test_no_further_work_is_asked_for_when_no_tool_may_run(ws):
     run = Run(ws, [calls(EDIT), says("여기까지 했다")], verdicts=["fail"], max_calls=1)
     r = run()
     assert (r["answer"], r["verdict"], r["retries"]) == ("여기까지 했다", "fail", 0)
+
+
+def test_window_that_the_server_names_is_learnt_at_once(ws, monkeypatch):
+    import koda.llm as L
+    monkeypatch.setattr(L, "_windows", {})
+    run = Run(ws, [], window=122_000)
+    refused = []
+    (ws / "big.txt").write_text("alpha beta gamma\n" * 4000)
+
+    def server(messages):
+        if count_tokens(messages) > 9000:
+            refused.append(1)
+            return Refused(f"Error code: 400 - prompt exceeds the context window: {count_tokens(messages)} tokens > 16000 maximum input tokens")
+        n = len(run.log.calls)
+        return calls(("read_file", {"path": "big.txt", "start_line": 1 + n * 400, "end_line": 400 + n * 400})) if n < 9 else says("다 읽었다")
+
+    run.model.steps = [server]
+    assert run()["answer"] == "다 읽었다" and run.agent.loop.context.window == 16000 == L._windows[""]
+    assert len(refused) <= 3
+
+
+def test_many_files_read_at_once_do_not_end_the_turn(ws):
+    for i in range(24):
+        (ws / f"f{i}.txt").write_text("".join(f"{i} {n} alpha beta gamma delta\n" for n in range(500)))
+    run = Run(ws, [calls(*[("read_file", {"path": f"f{i}.txt"}) for i in range(24)]), says("다 봤다")], window=32_000)
+    assert run()["answer"] == "다 봤다"
+    shown = [m for m in run.model.requests[-1] if m.type == "tool"]
+    assert len(shown) == 24 and all("recall(step=" in m.content for m in shown) and count_tokens(run.model.requests[-1]) < 24_000
+
+
+def test_second_chance_after_a_verdict_starts_with_a_clean_count(ws):
+    stuck = [calls(EDIT), *[calls(("run_command", {"command": "cat a.py"}))] * 8, says("끝")]
+    run = Run(ws, [*stuck, calls(("edit_file", {"path": "a.py", "old": "x = 2", "new": "x = 3"})), says("고쳤다")], verdicts=["fail", "pass"])
+    r = run()
+    assert (r["answer"], r["verdict"]) == ("고쳤다", "pass") and (ws / "a.py").read_text() == "x = 3\n"
 
 
 def test_model_that_writes_less_per_reply_gets_what_it_can(ws, monkeypatch):
@@ -513,7 +549,6 @@ def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
 
 def long_work(ws, steps, window=24_000, believed=0, text="abcdefgh " * 300, **kw):
     """A run of many steps against a model with a small window, whose server refuses every prompt that does not fit. believed: the window koda thinks the model has."""
-    from koda.agent.context import count_tokens
     for i in range(steps):
         (ws / f"f{i}.txt").write_text(f"파일 {i}\n" + text + f"\n끝 {i}")
 

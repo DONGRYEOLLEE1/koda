@@ -18,7 +18,6 @@ from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import OWN_TOOLS, SAFE_TOOLS
 from ..tools.filesystem import paging_note
-from ..transcript import text_of
 
 SHELL_TOOLS = ("run_command", "run_readonly_command")
 
@@ -37,7 +36,7 @@ _ALIASES = {
     "pattern": "query", "cmd": "command",
     "run_in_background": "background", "is_background": "background", "timeout_ms": "timeout", "workdir": "cwd", "directory": "cwd", "working_directory": "cwd",
 }
-_LONGEST_S = 7200       # a time limit above this was meant in milliseconds
+_MS_FROM = 10_000       # a time limit from here on was meant in milliseconds
 
 
 def _rename(item: dict) -> dict:
@@ -59,8 +58,8 @@ def normalize_args(call: dict) -> dict:
         args.setdefault("command", shlex.join(map(str, argv)) if isinstance(argv, list) else str(argv))
     if call["name"] in SHELL_TOOLS and isinstance(args.get("command"), str):
         if isinstance(folder := args.pop("cwd", None), str) and folder.strip() not in ("", "."):
-            args["command"] = f"cd {shlex.quote(folder)} && {args['command']}"
-        if isinstance(limit := args.get("timeout"), (int, float)) and limit > _LONGEST_S:
+            args["command"] = f"cd {shlex.quote(folder)} || exit 1\n{args['command']}"        # after a cd that failed nothing may run in the wrong folder
+        if isinstance(limit := args.get("timeout"), (int, float)) and limit >= _MS_FROM:
             args["timeout"] = int(limit / 1000)
     edits = args.get("edits")
     if isinstance(edits, str):
@@ -156,6 +155,7 @@ class Gate:
 _WARN_AT = 0.8
 _SAME_NOTE, _SAME_STOP = 3, 5      # identical calls in a row with an identical result: say so, then stop running them
 _SAME_END = 3                      # refusals of that same call before the run is wound up: the model is stuck
+_ROUND = 6                         # longest round of calls that is recognised when it comes again and again
 
 
 class Limits:
@@ -164,48 +164,65 @@ class Limits:
     def __init__(self, max_calls: int):
         self.max = max_calls
         self.used = 0
-        self._last: tuple | None = None
-        self._same = self._insisted = 0
+        self._done: list[tuple] = []        # (call, result) in order
+        self._insisted = 0
         self._warned = False
+
+    @property
+    def spent(self) -> bool:
+        return self.used >= self.max
 
     @property
     def over(self) -> str:
         """Why no more tools run, or "" while they may."""
         if self._insisted >= _SAME_END:
-            return f"같은 호출을 {self._same + self._insisted}번 되풀이해 여기서 멈춘다"
-        return f"이 요청에 쓸 수 있는 도구 호출 {self.max}회를 모두 썼다" if self.used >= self.max else ""
+            return f"같은 호출을 {self._rounds()[1] + self._insisted}번 되풀이해 여기서 멈춘다"
+        return f"이 요청에 쓸 수 있는 도구 호출 {self.max}회를 모두 썼다" if self.spent else ""
+
+    def forgive(self) -> None:
+        """Repeated calls are forgotten, the number of calls is not."""
+        self._done, self._insisted = [], 0
 
     @staticmethod
     def _key(call: dict) -> tuple:
         return call["name"], json.dumps(call["args"], sort_keys=True, ensure_ascii=False, default=str)
 
+    def _rounds(self) -> tuple[int, int]:
+        """(calls in a round, rounds) that the run ends with: the same calls with the same results, over and over. One call repeated is a round of one."""
+        for size in range(1, _ROUND + 1):
+            last, rounds = self._done[-size:], 1
+            while len(last) == size and self._done[-size * (rounds + 1):-size * rounds] == last:
+                rounds += 1
+            if rounds >= _SAME_NOTE:
+                return size, rounds
+        return 1, 1
+
     def refusal(self, call: dict) -> ToolMessage | None:
         if over := self.over:
             return tool_error(call, f"실행하지 않음(도구 호출 상한): {over}. 더는 도구를 호출하지 말고, 지금까지 수집한 정보만으로 최종 답을 작성하라.")
         self.used += 1
-        if self._last and self._last[0] == self._key(call) and self._same >= _SAME_STOP:
+        size, rounds = self._rounds()
+        if rounds >= _SAME_STOP and self._done[-size][0] == self._key(call):
             self._insisted += 1
-            return tool_error(call, f"실행하지 않음: 같은 호출을 {self._same}번 연속했고 결과가 매번 같았다. 다른 방법을 쓰거나, 확인이 끝났으면 다음 단계로 넘어가라.")
+            return tool_error(call, f"실행하지 않음: 같은 호출을 {rounds}번 되풀이했고 결과가 매번 같았다. 다른 방법을 쓰거나, 확인이 끝났으면 다음 단계로 넘어가라.")
         return None
 
     def noted(self, call: dict, result: ToolMessage) -> ToolMessage:
-        """Adds what the model should know about its own calls: a repeated identical result, or a limit that comes near."""
-        key = self._key(call), text_of(result.content)      # blocks of MCP tools come with a new id every time
-        self._same = self._same + 1 if key == self._last else 1
-        self._insisted, self._last = 0, key
-        if isinstance(result.content, str):
-            if self._same >= _SAME_NOTE:
-                result.content += f"\n(koda: 같은 호출을 {self._same}번 연속했고 결과가 같다. 새로 알 수 있는 것이 없다.)"
-            if self.used >= max(1, int(self.max * _WARN_AT)) and not self._warned:
-                self._warned = True
-                result.content += f"\n(koda: 도구 호출 {self.used}/{self.max}회. 남은 호출 안에서 수정과 확인을 마무리하라.)"
+        """Adds what the model should know about its own calls: repeated identical results, or a limit that comes near."""
+        self._done = [*self._done[-_ROUND * _SAME_STOP:], (self._key(call), result.content)]
+        self._insisted = 0
+        size, rounds = self._rounds()
+        if rounds >= _SAME_NOTE:
+            result.content += f"\n(koda: 같은 호출{'' if size == 1 else f' {size}개'}{'을' if size == 1 else '를'} {rounds}번 되풀이했고 결과가 같다. 새로 알 수 있는 것이 없다.)"
+        if self.used >= max(1, int(self.max * _WARN_AT)) and not self._warned:
+            self._warned = True
+            result.content += f"\n(koda: 도구 호출 {self.used}/{self.max}회. 남은 호출 안에서 수정과 확인을 마무리하라.)"
         return result
 
 
 # --- output ---
 
 _SEARCH_TOOLS = ("web_search", "crawl", "scrape", "deep_research")      # tools of servers that return whole pages
-_MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _NUMBERED = re.compile(r"^\s*(\d+)\| ", re.M)
 _PAGE_TOTAL = re.compile(r"\n…\(총 (\d+)줄 중 [^\n]*$")
 
@@ -255,26 +272,12 @@ class Output:
         return content[:cap] + note
 
     def fit(self, result: ToolMessage) -> ToolMessage:
-        name, content = result.name or "", result.content
-        cap = self._cap(name)
-        if isinstance(content, str):
-            content = redact(printable(content))[0]
-            result.content = self._cut(name, content, cap) if len(content) > cap else content
-            return result
-        # MCP tools return a list of blocks. Most models here take text only and refuse a request with a picture in it, so a picture is only named.
-        blocks = [{**b, "text": redact(printable(b["text"]))[0]} if isinstance(b, dict) and b.get("text") else b for b in content]
-        blocks = [{"type": "text", "text": f"({b['type']}: 도구가 돌려준 그림이나 파일은 여기 싣지 못한다. 글로 된 결과를 주는 도구를 쓰거나, 파일로 저장해 analyze_image 로 보라)"}
-                  if isinstance(b, dict) and b.get("type") in _MEDIA else b for b in blocks]
-        full = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("text"))
-        out, used = [], 0
-        for block in blocks:
-            text = block.get("text") if isinstance(block, dict) else None
-            if text and used + len(text) > cap:
-                out += [{**block, "text": text[: cap - used] + "…(절단)"}, {"type": "text", "text": self._note(name, full, cap).strip()}]
-                break
-            out.append(block)
-            used += len(text or "")
-        result.content = out
+        """The result as one text. MCP tools return a list of blocks, and most models here take text only and refuse a request with a picture in it, so a picture is only named."""
+        name, content, cap = result.name or "", result.content, self._cap(result.name or "")
+        if not isinstance(content, str):
+            content = "\n".join(b if isinstance(b, str) else b.get("text") or f"({b.get('type')}: 도구가 돌려준 그림이나 파일은 여기 싣지 못한다. 글로 된 결과를 주는 도구를 쓰거나, 파일로 저장해 analyze_image 로 보라)" for b in content)
+        content = redact(printable(content))[0] or "(출력 없음)"
+        result.content = self._cut(name, content, cap) if len(content) > cap else content
         return result
 
 
@@ -285,9 +288,23 @@ def _alone(name: str) -> bool:
     return name not in SAFE_TOOLS or name in ("render_page", "job", "remember")
 
 
-def _what_is_wrong(tool, error: ValidationError) -> str:
+def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
     problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or '인자'}: {e['msg']}" for e in error.errors()[:5])
+    if isinstance(edits := args.get("edits"), str):     # a list written as a string, with a slip in it
+        try:
+            json.loads(edits)
+        except ValueError as e:
+            problems += f"; edits 가 문자열로 왔고 JSON 으로 읽히지 않는다: {e}"
     return f"오류: 인자가 맞지 않아 실행하지 않았다({problems}). {tool.name} 의 인자: {', '.join(tool.args)}"
+
+
+_HARMLESS = {"description", "explanation", "reason", "justification"}      # other harnesses ask for these; leaving them out changes nothing
+
+
+def _left_out(tool, args: dict) -> str:
+    """An argument the tool does not have is dropped on the way, and the model has to know."""
+    unknown = [a for a in args if a not in tool.args and a not in _HARMLESS]
+    return f"\n(koda: {tool.name} 에 없는 인자라 무시했다: {', '.join(unknown)}. 있는 인자: {', '.join(tool.args)})" if unknown else ""
 
 
 class Calls:
@@ -338,11 +355,11 @@ class Calls:
         try:
             result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
         except ValidationError as e:
-            return tool_error(call, _what_is_wrong(tool, e))
+            return tool_error(call, _what_is_wrong(tool, call["args"], e))
         except Exception as e:      # the model can react to an error; without this one missing permission ends the whole turn
             return tool_error(call, f"오류: {type(e).__name__}: {e}")
         if not isinstance(result, ToolMessage):
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
-        if not text_of(result.content) and not isinstance(result.content, list):
-            result.content = "(출력 없음)"
-        return self.limits.noted(call, self.output.fit(result))
+        result = self.output.fit(result)
+        result.content += _left_out(tool, call["args"])
+        return self.limits.noted(call, result)

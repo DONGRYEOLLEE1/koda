@@ -107,15 +107,34 @@ def is_overflow(exc: BaseException) -> bool:
     return isinstance(exc, ContextOverflowError) or (getattr(exc, "status_code", None) in (400, 413) and bool(_OVERFLOW.search(str(exc))))
 
 
+# "This model's maximum context length is 32768 tokens", "the available context size (32768 tokens)", "176022 tokens > 131071 maximum input tokens"
+_WINDOW = re.compile(r"(?:> ?|context (?:length|size|window)(?: is| of)? ?\(?|n_ctx\W{0,4}|allowed ?\()(\d[\d,]{3,})", re.I)
+
+
+def _message(exc: BaseException) -> str:
+    """What the server says, without the status and the request ids around it."""
+    body = getattr(exc, "body", None)
+    body = body.get("error", body) if isinstance(body, dict) else body
+    return str(body.get("message") or exc) if isinstance(body, dict) else str(exc)
+
+
+def _numbers(found) -> list[int]:
+    return [int(n.replace(",", "")) for n in found if n.strip(",")]
+
+
+def named_window(exc: BaseException) -> int:
+    """The context window as the server names it when it refuses a prompt, or 0."""
+    return min((n for n in _numbers(_WINDOW.findall(_message(exc))) if n >= 2000), default=0)
+
+
 _output_limits: dict[str, int] = {}     # model name -> what it writes at most per reply, learnt from its refusal
 
 
 def output_limit(exc: BaseException, asked: int) -> int:
     """The largest reply the model allows, when that is why it refused the request. 0 for any other error."""
-    text = re.sub(r"\bcode\W{0,4}\d{3}\b", "", str(exc), flags=re.I)        # "Error code: 400" is no limit
-    if getattr(exc, "status_code", None) not in (400, 422) or not re.search(r"max_(completion_|output_)?tokens", text):
+    if getattr(exc, "status_code", None) not in (400, 422) or not re.search(r"max_(completion_|output_)?tokens", str(exc)):
         return 0
-    return max((n for n in map(int, re.findall(r"\d{3,}", text)) if n < asked), default=0) or 4096
+    return max((n for n in _numbers(re.findall(r"\d[\d,]{2,}", _message(exc))) if 1024 <= n < asked), default=4096)
 
 
 def remember_output_limit(model, limit: int) -> None:
@@ -140,8 +159,8 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = getattr(exc, "status_code", None)
-    if status == 402 or re.search(r"insufficient_quota|insufficient balance|exceeded your current quota", str(exc), re.I):
-        return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page too
+    if status == 402 or re.search(r"insufficient_quota|insufficient balance", str(exc), re.I):
+        return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page or speak of a quota too
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
     return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))

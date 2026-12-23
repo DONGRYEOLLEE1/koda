@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -203,7 +204,7 @@ class ModelSettings(BaseSettings):
             self.structured_method = prof.get("structured_method", "function_calling")
         if self.use_responses_api is None:
             self.use_responses_api = bool(prof.get("use_responses_api", False))
-        own_host = self.openai_base_url.rstrip("/").startswith(PROVIDER_PROFILES["deepseek"]["base_url"])
+        own_host = urlsplit(self.openai_base_url).hostname == urlsplit(PROVIDER_PROFILES["deepseek"]["base_url"]).hostname
         if provider == "deepseek" and self.deepseek_api_key and (own_host or not self.openai_api_key):     # a gateway with a key of its own must not get this one
             self.openai_api_key = self.deepseek_api_key
 

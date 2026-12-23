@@ -96,11 +96,11 @@ def test_only_koda_s_own_tools_get_their_arguments_renamed():
 
 
 @pytest.mark.parametrize("given, runs", [
-    ({"command": "npm install", "cwd": "front end"}, {"command": "cd 'front end' && npm install"}),
+    ({"command": "npm install", "cwd": "front end"}, {"command": "cd 'front end' || exit 1\nnpm install"}),
     ({"command": "ls", "workdir": "."}, {"command": "ls"}),
     ({"cmd": "npm run dev", "run_in_background": True}, {"command": "npm run dev", "background": True}),
     ({"command": "make", "timeout": 120000}, {"command": "make", "timeout": 120}),
-    ({"command": "make", "timeout": 600}, {"command": "make", "timeout": 600}),
+    ({"command": "make", "timeout": 7200}, {"command": "make", "timeout": 7200}),
 ])
 def test_shell_arguments_of_other_harnesses(given, runs):
     assert normalize_args(call("run_command", **given))["args"] == runs
@@ -138,7 +138,7 @@ def test_identical_call_with_identical_result():
     for _ in range(5):
         assert limits.refusal(call("t", x=1)) is None
         texts.append(limits.noted(call("t", x=1), result()).content)
-    assert "연속" not in texts[1] and "3번 연속" in texts[2]
+    assert "되풀이" not in texts[1] and "3번 되풀이" in texts[2]
     assert [bool(limits.refusal(call("t", x=1))) for _ in range(3)] == [True] * 3 and "되풀이해" in limits.over
     other = Limits(100)
     for i in range(20):
@@ -150,8 +150,26 @@ def test_same_blocks_with_new_ids_are_the_same_result():
     limits = Limits(100)
     for i in range(5):
         assert limits.refusal(call("snapshot")) is None
-        limits.noted(call("snapshot"), ToolMessage([{"type": "text", "text": "loading", "id": f"lc_{i}"}], tool_call_id="c1"))
-    assert limits.refusal(call("snapshot"))
+        r = limits.noted(call("snapshot"), Output().fit(ToolMessage([{"type": "text", "text": "loading", "id": f"lc_{i}"}], tool_call_id="c1", name="snapshot")))
+    assert limits.refusal(call("snapshot")) and "5번 되풀이" in r.content
+
+
+def test_round_of_calls_that_comes_again_and_again():
+    limits, texts = Limits(100), []
+    def step(x, out):
+        if limits.refusal(call("t", x=x)):
+            return False
+        texts.append(limits.noted(call("t", x=x), result(out)).content)
+        return True
+
+    assert all(step(x, f"out {x}") for _ in range(5) for x in "abc")
+    assert "3개을" not in texts[-1] and "같은 호출 3개를 5번" in texts[-1] and not step("a", "out a")
+    assert step("d", "new") and step("a", "out a")          # something else in between is a way out
+    edits = Limits(100)
+    for i in range(12):         # the same check after different edits is ordinary work
+        assert edits.refusal(call("edit", i=i)) is None and edits.refusal(call("check")) is None
+        edits.noted(call("edit", i=i), result("ok"))
+        assert "되풀이" not in edits.noted(call("check"), result("All checks passed!")).content
 
 
 # --- output ---
@@ -167,9 +185,9 @@ def test_long_output_is_cut_with_a_way_back(tmp_path):
 def test_list_of_blocks_is_cut_and_masked():
     blocks = [{"type": "text", "text": "a" * 80}, {"type": "text", "text": "ghp_" + "a1" * 12 + " " + "b" * 80}, {"type": "image", "url": "x"}]
     out = Output(max_chars=140).fit(ToolMessage(blocks, tool_call_id="c", name="t")).content
-    assert sum(len(b.get("text", "")) for b in out) < 260 and "절단" in out[-1]["text"] and "ghp_" not in str(out)
+    assert len(out) < 260 and "절단" in out and "ghp_" not in out
     kept = Output().fit(ToolMessage(blocks, tool_call_id="c", name="t")).content
-    assert "[REDACTED]" in kept[1]["text"] and [b["type"] for b in kept] == ["text"] * 3 and "image" in kept[2]["text"]      # a text-only model refuses a request with a picture
+    assert "[REDACTED]" in kept and "image" in kept      # one text, because a text-only model refuses a request with a picture
 
 
 def test_output_that_cannot_be_stored_is_still_cut():
@@ -215,6 +233,23 @@ def test_unknown_tool_and_wrong_arguments_are_explained():
     assert "도구는 없다" in a.content and "touchy" in a.content and a.status == "error"
     assert "times" in b.content and "touchy 의 인자: path, times" in b.content
     assert c.content == "a*2" and [m.tool_call_id for m in (a, b, c)] == ["1", "2", "3"] and [ok for _, _, ok, _ in log.calls] == [False, True]
+
+
+def test_arguments_the_tool_does_not_have_are_named():
+    calls, _ = runner(touchy)
+    a, b = play(calls, call("touchy", "1", path="a", times=2, encoding="cp949"), call("touchy", "2", path="a", times=2, description="look"))
+    assert a.content.startswith("a*2") and "없는 인자라 무시했다: encoding." in a.content and b.content == "a*2"
+
+
+def test_list_that_came_as_broken_json_says_where_it_broke():
+    @tool
+    def multi_edit(path: str, edits: list[dict]) -> str:
+        """edits"""
+        return "ok"
+
+    calls, _ = runner(multi_edit)
+    broken, fine = play(calls, call("multi_edit", "1", path="a", edits='[{"old": "hello", "new": "x"'), call("multi_edit", "2", path="a", edits='[{"old": "hello", "new": "x"}]'))
+    assert "JSON 으로 읽히지 않는다" in broken.content and fine.content == "ok"
 
 
 def test_snapshot_comes_before_the_first_change_only():

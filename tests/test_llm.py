@@ -420,7 +420,23 @@ def test_errors_are_told_apart():
     assert L.is_transient(E(429, "slow down")) and not L.is_transient(E(429, "insufficient_quota")) and L.is_transient(E(429, "Rate limit reached. Try again in 20s. Add a card at https://x/account/billing")) and not L.is_transient(E(404, "x"))
     assert L.output_limit(E(400, "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"), 32768) == 8192
     assert L.output_limit(E(400, "Error code: 400 - {'error': {'message': 'max_tokens is too large', 'code': 400}}"), 32768) == 4096        # the status is no limit
+    assert L.output_limit(E(400, "max_tokens must be at most 8,192 (request 12345)"), 10000) == 8192 and L.output_limit(E(400, "Range of max_tokens should be [1, 64]"), 32768) == 4096
     assert L.output_limit(E(400, "max_tokens is not valid"), 32768) == 4096 and L.output_limit(E(400, "bad tool schema 123"), 32768) == 0
+
+
+@pytest.mark.parametrize("text, window", [
+    ("This model's maximum context length is 32768 tokens. However, you requested 40000 tokens (30000 in the messages, 10000 in the completion).", 32768),
+    ("the request exceeds the available context size (16384 tokens), try increasing it", 16384),
+    ("prompt exceeds the context window: 176022 tokens > 131071 maximum input tokens", 131071),
+    ("prompt is too long: 210,000 tokens > 200,000 maximum", 200000),
+    ("Your input exceeds the context window of this model.", 0),
+])
+def test_window_a_refusal_names(text, window):
+    class E(Exception):
+        status_code = 400
+        body = {"error": {"message": text}, "request_id": "9999"}
+
+    assert L.named_window(E(f"Error code: 400 - {text}")) == window
 
 
 def test_names_an_app_uses_for_itself_do_not_reach_koda(monkeypatch, tmp_path):

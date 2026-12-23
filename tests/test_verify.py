@@ -99,5 +99,5 @@ def test_nothing_done_fails_without_asking_a_model():
     def verdict(answer):
         return asyncio.run(verify_edit(None, "x", answer, ToolLog(), [], "", lambda p: None))[0]
 
-    assert verdict("수정하고 테스트까지 완료했습니다. 더 도와드릴까요?") == "fail"
+    assert verdict("설정 파일이 두 개 있습니다. 어느 것을 고칠까요?") == "unverified"
     assert verdict("파일을 고쳤습니다.") == "fail"

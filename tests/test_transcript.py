@@ -86,7 +86,7 @@ def test_cuts_change_the_view_and_not_the_log(tmp_path):
     for i in range(6):
         step(t, i, "긴 결과 " * 200)
     t.add("short", limits={1: 0, 2: 256, 4: 256, 6: 512})
-    assert ["오래된 결과라" in m.content for m in t.view() if m.type == "tool"] == [True, True, True, False, False, False]
+    assert ["자리를 아끼려고" in m.content for m in t.view() if m.type == "tool"] == [True, True, True, False, False, False]
     assert shape(Transcript.load(t.path).view()) == shape(t.view())
     t.add("record", text="기록", keep=9)
     view = t.view()
