@@ -793,8 +793,9 @@ class KodaTui(App):
         def done(ok) -> None:
             if not ok:
                 return
-            if run is not None:   # 열려 있던 세션이면 대화 영역까지 닫는다
+            if run is not None:     # it is open, so its screen goes as well, and a review, which would write the file anew
                 self._runs.pop(msg.session_id, None)
+                run.runner.cancel_review()
                 run.conv.remove()
             if Session.delete(self._ws.root, msg.session_id):
                 self.notify(f"세션 삭제됨: {msg.session_id}", timeout=3)
@@ -1082,12 +1083,12 @@ class KodaTui(App):
         self.notify(msg.note, title="기억함 (/memory 로 보기)", timeout=5)
 
     def _review_when_quiet(self, run: SessionRun) -> None:
-        """턴이 끝나고 조용해지면 이 세션에서 다음에도 필요한 것을 한 번 훑는다. 그 사이 다시 바빠지면 그만둔다."""
+        """Looks once through the session for what later ones should know, when nothing has happened for a while after a turn."""
         if run.review_timer:
             run.review_timer.stop()
 
         def start() -> None:
-            if self._close_requested or any(r.busy for r in self._runs.values()) or len(run.session.turns) <= run.session.reviewed:
+            if self._close_requested or run.session.id not in self._runs or any(r.busy for r in self._runs.values()) or len(run.session.turns) <= run.session.reviewed:
                 return
             self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{run.session.id}")
 

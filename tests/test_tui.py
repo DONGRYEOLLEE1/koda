@@ -840,6 +840,27 @@ def test_turn_that_could_not_be_saved_is_tried_again_at_the_end(tmp_path, monkey
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("unsaved", [False, True])
+def test_the_end_says_whether_the_session_was_saved(tmp_path, monkeypatch, capsys, unsaved):
+    from types import SimpleNamespace
+
+    import koda.config
+    import koda.tui.app as A
+
+    def no_settings():
+        raise ValueError        # nothing here may look for a server
+
+    def run(self):
+        self.runner.session.add_turn("하나", "답")
+        self.runner.unsaved = unsaved
+
+    monkeypatch.setattr(koda.config, "load_model_settings", no_settings)
+    monkeypatch.setattr(A.KodaTui, "run", run)
+    assert A.run_tui(SimpleNamespace(workspace=str(tmp_path), resume=None, no_mcp=True, mcps_dir=None, yolo=False)) == 0
+    said = capsys.readouterr().err
+    assert ("저장하지 못했습니다" in said) is unsaved and ("세션 저장됨" in said) is not unsaved
+
+
 def test_closing_does_not_wait_for_a_review_or_a_server(tmp_path, monkeypatch):
     import koda.tui.app as A
     monkeypatch.setattr(A, "_REVIEW_AFTER_S", 0.05)
@@ -1420,6 +1441,41 @@ def test_panel_resume_and_delete_with_confirm(tmp_path):
             await _click(pilot, "#confirm_yes")
             assert await _wait(pilot, lambda: not (tmp_path / ".koda" / "sessions" / "old2.json").exists())
             assert "old2" not in _panel_ids(app)
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("review", ["waits", "runs"])
+def test_deleted_session_stays_deleted(tmp_path, monkeypatch, review):
+    import koda.tui.app as A
+    from koda.tui.widgets import SessionPanel
+    monkeypatch.setattr(A, "_REVIEW_AFTER_S", 1.5 if review == "waits" else 0.05)
+    started, deleted = [], []
+
+    async def slow(session, memory, settings=None):
+        started.append(session.id)
+        while not deleted:              # the model answers when the session is gone
+            await asyncio.sleep(0.02)
+        return []
+
+    monkeypatch.setattr(turn_mod, "review_session", slow)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            session = app.runner.session
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: session.path.exists() and not app._active.busy and (review == "waits" or started))
+            await app._cmd_clear("")
+            app.post_message(SessionPanel.Delete(session.id))
+            await _click(pilot, "#confirm_yes")
+            assert await _wait(pilot, lambda: not session.path.exists())
+            deleted.append(session.id)
+            await asyncio.sleep(1.7 if review == "waits" else 0.5)
+            assert not session.path.exists() and session.id not in _panel_ids(app)
+            assert started == ([] if review == "waits" else [session.id])
     asyncio.run(go())
 
 
