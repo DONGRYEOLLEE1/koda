@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import difflib
-import hashlib
+import os
+import stat
 from pathlib import Path
 
 from .denygate import names_secret
+from .files import blob_id
 
 EXCLUDE_DIRS = {".git", ".venv", ".koda", "node_modules", "__pycache__"}
 KEEP_TEXT_BYTES = 256 * 1024  # 이하 텍스트 파일만 원문 보관 (diff 생성용)
@@ -14,25 +16,29 @@ _MIN_SHARE_CHARS = 1500
 
 
 def snapshot(root: Path) -> dict:
-    """{상대경로: {"sha", "size", "text"}} — 메모리 내 스냅샷. text 는 대용량/바이너리이거나 비밀값을 담는 파일이면 None."""
+    """{relative path: {"sha", "size", "text"}} in memory. text is None for a binary or large file and for one that holds credentials. A large file is known by its size and time instead of its content: it is never shown, and reading a disk image would take its size in memory."""
     snap: dict = {}
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.is_symlink():
-            continue
-        rel = p.relative_to(root)
-        if any(part in EXCLUDE_DIRS for part in rel.parts):
-            continue
-        try:
-            data = p.read_bytes()
-        except OSError:
-            continue
-        text = None
-        if len(data) <= KEEP_TEXT_BYTES and not names_secret(str(rel)):
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+        for name in names:
+            path = os.path.join(folder, name)
+            rel, text = os.path.relpath(path, root), None
             try:
-                text = data.decode("utf-8")
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > KEEP_TEXT_BYTES:
+                    sha = f"{st.st_size}-{st.st_mtime_ns}"
+                else:
+                    data = Path(path).read_bytes()
+                    sha = blob_id(data)
+                    if not names_secret(rel):
+                        text = data.decode("utf-8")
             except UnicodeDecodeError:
                 pass
-        snap[str(rel)] = {"sha": hashlib.sha256(data).hexdigest(), "size": len(data), "text": text}
+            except OSError:
+                continue
+            snap[rel] = {"sha": sha, "size": st.st_size, "text": text}
     return snap
 
 
