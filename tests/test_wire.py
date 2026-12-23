@@ -1,0 +1,141 @@
+"""The loop against a small HTTP server that streams what a model server streams, broken streams included.
+
+A scripted model cannot show these: LangChain repairs unfinished JSON while it merges the chunks, so half a call looks whole by the time a message exists.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from langchain.agents.middleware import ModelRetryMiddleware
+
+import koda.agents.specs as S
+from koda.agents.graph import _build_graph
+from koda.agents.toollog import ToolLog
+from koda.config import ModelSettings
+from koda.llm import _no_think, agent_model, build_model
+from koda.workspace import Workspace
+
+
+def chunk(delta=None, finish=None, **extra):
+    return {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}], **extra}
+
+
+def call(name, args: str, i=0, id="call_1"):
+    """A tool call in two pieces, the way servers send it."""
+    half = len(args) // 2
+    return [chunk({"tool_calls": [{"index": i, "id": id, "type": "function", "function": {"name": name, "arguments": args[:half]}}]}),
+            chunk({"tool_calls": [{"index": i, "function": {"arguments": args[half:]}}]})]
+
+
+def text(t, finish="stop"):
+    return [chunk({"content": t}), chunk(finish=finish)]
+
+
+class Server:
+    """replies: lists of chunks. "drop" in a list breaks the connection there, an int as the reply is an HTTP error."""
+
+    def __init__(self, replies):
+        self.replies, self.bodies = list(replies), []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send(200, {"data": [{"id": "m", "context_length": 100000, "owned_by": "splash"}]})
+
+            def send(self, code, body):
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if not body.get("stream"):         # router and verifier
+                    name = json.dumps(body.get("response_format") or {})
+                    answer = {"route": "edit"} if '"route"' in name else {"reasoning": "ok", "missing": "", "verdict": "pass"}
+                    return self.send(200, {"id": "c", "object": "chat.completion", "created": 1, "model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(answer)}, "finish_reason": "stop"}]})
+                server.bodies.append(body)
+                reply = server.replies.pop(0)
+                if isinstance(reply, int):
+                    return self.send(reply, {"error": {"message": "busy"}})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for c in [*reply, None]:
+                    if c == "drop":
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return self.connection.close()
+                    data = (b"data: [DONE]" if c is None else b"data: " + json.dumps(c).encode()) + b"\n\n"
+                    self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.http.server_port}/v1"
+
+
+@pytest.fixture
+def play(tmp_path, monkeypatch):
+    servers = []
+    real = S._retry_model
+    monkeypatch.setattr(S, "_retry_model", lambda on: ModelRetryMiddleware(max_retries=3, retry_on=real(on).retry_on, on_failure="error", initial_delay=0.0, jitter=False))
+
+    def go(*replies):
+        servers.append(server := Server(replies))
+        settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+        model, provider, _ = build_model(settings)
+        fast, log = _no_think(model, settings), ToolLog()
+        graph = _build_graph(fast, fast, Workspace(tmp_path), lambda n, a: True, lambda t: None, lambda p: None, [], tool_log=log,
+                             coder_model=agent_model(model, settings, provider, True, 2048, "splash"))
+        return server, asyncio.run(asyncio.wait_for(graph.ainvoke({"task": "고쳐줘", "history": []}, config={"callbacks": [log]}), 20)), log
+
+    yield go
+    for s in servers:
+        s.http.shutdown()
+        s.http.server_close()
+
+
+WRITE = json.dumps({"path": "a.py", "content": "LIMIT = 1000\n"})
+
+
+def test_thinking_goes_back_with_the_call_it_led_to(play):
+    server, out, _ = play([chunk({"reasoning_content": "먼저 "}), chunk({"reasoning_content": "쓴다"}), *call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
+    sent = [m for m in server.bodies[1]["messages"] if m["role"] == "assistant"][-1]
+    assert out["answer"] == "썼다" and sent["reasoning_content"] == "먼저 쓴다" and json.loads(sent["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"
+    assert "temperature" not in server.bodies[0] and server.bodies[0]["thinking_token_budget"] == 2048
+
+
+@pytest.mark.parametrize("finish", ["tool_calls", "stop", None])
+def test_half_a_call_is_never_run_whatever_the_server_says(play, tmp_path, finish):
+    # {"path": "a.py", "content": "LIMIT = 10   would write a wrong number if it ran
+    half = [chunk({"tool_calls": [{"index": 0, "id": "x", "type": "function", "function": {"name": "write_file", "arguments": WRITE[:WRITE.index("1000") + 2]}}]}), *([chunk(finish=finish)] if finish else [])]
+    server, out, log = play(half, [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
+    assert (tmp_path / "a.py").read_text() == "LIMIT = 1000\n" and len(log.calls) == 1 and out["answer"] == "썼다"
+    told = server.bodies[1]["messages"]
+    assert "잘려" in told[-1]["content"] and json.loads(told[-2]["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"      # what goes back is valid JSON
+
+
+def test_broken_connection_repeats_the_reply_and_runs_nothing_twice(play, tmp_path):
+    server, out, log = play([*call("write_file", WRITE), chunk(finish="tool_calls")], [chunk({"content": "거의 "}), "drop"], 503, text("썼다"))
+    assert out["answer"] == "썼다" and len(log.calls) == 1 and (tmp_path / "a.py").exists()
+    assert server.bodies[1]["messages"] == server.bodies[-1]["messages"]
+
+
+def test_usage_decides_how_much_room_a_reply_gets(play):
+    used = {"usage": {"prompt_tokens": 100000, "completion_tokens": 100, "total_tokens": 100100}, "choices": []}
+    server, _, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls"), {**chunk(), **used}], text("썼다"))
+    first, second = (b.get("max_tokens") or b.get("max_completion_tokens") for b in server.bodies[:2])
+    assert first == 32768 and 17000 < second < 19000         # 122,000 minus what the server counted, not minus an estimate of a short conversation
