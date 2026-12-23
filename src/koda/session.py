@@ -16,7 +16,6 @@ from .tools import SAFE_TOOLS
 from .transcript import Transcript
 
 
-
 def _older(root: Path) -> Path:
     """Where a koda before this one kept its sessions. They can still be opened and go on in the new place."""
     return root / ".koda" / "sessions"

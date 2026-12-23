@@ -114,6 +114,7 @@ class Loop:
                 if turn.verdict != "fail":      # the answer was sent back for a reason, so it is not shown as if all were well
                     turn.verdict, turn.verify_detail = "unverified", f"답을 고치던 중 모델 호출이 실패해({type(e).__name__}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다."
                 return best
+            best = best or (Stop(turn.said) if turn.said else None)
             silent = stop.empty and best is not None and "empty" in turn.objections
             if silent:      # not before it was asked: the older answer can be the one that was refused
                 stop.answer = best.answer
@@ -190,8 +191,8 @@ class Loop:
         return bool(texts)
 
     def _stop(self, reply) -> Stop:
-        meta = reply.response_metadata or {}
-        return Stop("\n\n".join(filter(None, [self.turn.said, self._answer().strip("\n")])), meta.get("finish_reason") or "unknown")
+        meta, answer = reply.response_metadata or {}, self._answer().strip("\n")
+        return Stop("\n\n".join(filter(None, [self.turn.said, answer])) if answer.strip() else "", meta.get("finish_reason") or "unknown")
 
     def _answer(self) -> str:
         """The text of the last reply. One that was cut by the output limit and continued is a single answer; words in front of a call are none."""
@@ -241,14 +242,15 @@ class Loop:
 
     async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
-        model = model or (self._no_calls if answer_only else self._with_tools)
+        model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {"max_completion_tokens": tokens} if tokens else {}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
                 reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase)
-                if broken_off(reply, self._ends_well):
+                if broken_off(reply, self._ends_well and not no_end):
+                    no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")
-                self._ends_well = self._ends_well or bool((reply.response_metadata or {}).get("finish_reason"))
+                self._ends_well = bool((reply.response_metadata or {}).get("finish_reason"))
                 return reply
             except Exception as e:
                 if wait is None or not is_transient(e):

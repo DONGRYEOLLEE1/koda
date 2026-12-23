@@ -140,6 +140,8 @@ def test_reply_that_the_server_gave_up_on_is_no_answer(play, end):
 def test_server_that_never_says_how_a_reply_ended(play):
     server, out, _ = play([*call("write_file", WRITE)], [chunk({"content": "썼다"})])
     assert out["answer"] == "썼다" and len(server.bodies) == 2
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], [chunk({"content": "썼다"})], [chunk({"content": "썼다"})])      # another server since: asked twice, not for ever
+    assert out["answer"] == "썼다" and len(server.bodies) == 3
 
 
 def test_prompt_that_is_refused_inside_the_stream_is_made_smaller(play):

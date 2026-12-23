@@ -558,6 +558,9 @@ def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
         waiting.append("이름은 c.py 로")
         return says("끝")
 
+    silent = Run(ws, [calls(EDIT), last, says(""), says("")], inbox=lambda: [waiting.pop()] if waiting else [])
+    assert silent()["answer"] == "끝" and "retry:no_content" in silent.phases        # asked for the rest, and what there is stays
+    (ws / "a.py").write_text("x = 1\n")
     run = Run(ws, [calls(EDIT), last, says("알겠다")], inbox=lambda: [waiting.pop()] if waiting else [])
     assert run()["answer"] == "끝\n\n알겠다" and run.texts(2)[-1] == "이름은 c.py 로"      # the first answer stays an answer
 

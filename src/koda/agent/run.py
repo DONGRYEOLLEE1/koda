@@ -29,8 +29,8 @@ from ..llm import (
 )
 from ..diffscan import MAX_TOTAL_CHARS
 from ..mcp import load_mcp_tools
-from ..notes import ASIDE
 from ..memory import SCOPES, Memory
+from ..notes import ASIDE
 from ..project import Project, load_project
 from ..prompts import load_prompt
 from ..session import Session
