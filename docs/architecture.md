@@ -25,12 +25,12 @@ The sections follow the picture from top to bottom. Its second row, what every t
 | Check | Objects when | At most |
 |---|---|---|
 | empty | the answer has no text. If it stays empty, koda asks for the report alone, without tools | once |
-| language | you wrote in Korean and the answer is in Chinese, which happens with Qwen models | once |
+| language | you wrote in Korean and the answer is in Chinese, which happens with Qwen models. Not when you ask about Chinese or Japanese | once |
 | job | a command of the turn still runs, or a program started in the background has failed. koda waits and hands over the result (**Slow commands** [below](#components)) | 3 times |
 | no work | no tool was used, although the request wanted work or the answer states facts of the workspace nobody has looked at. Or the agent has only read, and the answer says that work was done | once |
 | verifier | the turn has changed or run something, or should have, and the evidence shows a gap ([next section](#how-a-change-is-judged)) | once |
 
-The last two ask the model in a call of its own, the others are plain code. When you wrote in Korean, stray Chinese words in the answer are put into Korean at the very end by one more short call; a correction that would change anything else is dropped.
+The last two ask the model in a call of its own, the others are plain code. When you wrote in Korean, stray Chinese words in the answer are put into Korean at the very end by one more short call; a correction that would change anything else is dropped. Words in brackets or quotes, and words that you or a file have used, are meant and stay.
 
 Neighbouring calls of read-only tools run side by side, every other call alone and in the order written. In the TUI, what you send while the agent works reaches it before its next reply and belongs to the same request.
 
@@ -53,7 +53,7 @@ koda takes a snapshot of the workspace before the first call of a turn that can 
 - the difference between the two snapshots,
 - the tool calls as koda has recorded them, with their output,
 - the last test, lint or build, with its exit code and whether a file was edited after it,
-- the earlier requests of the session, because a rule from the first one still holds and "go on" means the one that was broken off,
+- the earlier requests of the session in short, and as a whole the one that was broken off, so that it knows what "that function" or "go on" means,
 - the project rules,
 - the agent's answer, as a claim and not as evidence.
 
@@ -77,7 +77,7 @@ While the agent works, nothing is cut until the window is nearly full. At the de
 
 1. **Memo.** The agent gets one reply without tools to write down what it still needs: values, decisions, what is left to do. Everything is still in the server's cache at that moment, so this costs the writing and nothing else. When a long request has collected many memos, the agent puts them together in one.
 2. **Shortening.** Old tool results keep between 4,096 and 256 characters, the older the fewer, and old thoughts keep their end. The newest steps stay whole, up to 16,000 tokens.
-3. **Record.** When that is not enough, a record takes the place of everything but the newest steps. It lists in order what you and the agent said, word for word, and each tool call as one line with its outcome. Code writes it, not a model, so there is nothing to wait for and nothing is reworded. When it grows too long it gives up detail step by step: first thoughts and the single calls of finished requests, your own words last. The system prompt is written anew at the same time.
+3. **Record.** When that is not enough, a record takes the place of everything but the newest steps. It lists in order what you and the agent said, word for word, and each tool call as one line with its outcome. Code writes it, not a model, so there is nothing to wait for and nothing is reworded. It may take a quarter of the room for the conversation, in small windows more. When it grows longer it gives up detail step by step: first thoughts and the single calls of finished requests, your own words last. The system prompt is written anew at the same time.
 
 Between two requests koda tidies up earlier. Once about 38,000 tokens are in use, the thoughts on finished requests go, and old results are shortened if that is not enough. It does so only when it frees enough to be worth it, because the server then has to read the rest again.
 
@@ -102,7 +102,7 @@ Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that 
 
 **A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. One koda at a time works in a session, and a second window is told so.
 
-**The memory** is what the agent knows in the next session: short lines about you, in `~/.koda/memory/user.md` for all projects, and about this project. The agent adds one with the `remember` tool, which takes a line about you only with your own words as proof. When it has been quiet for a while, a review of the new turns adds at most three. Both files join the system prompt when a conversation begins. Limits and commands: [features.md](features.md#memory).
+**The memory** is what the agent knows in the next session: short lines about you, in `~/.koda/memory/user.md` for all projects, and about this project. The agent adds one with the `remember` tool, and when it has been quiet for a while, a review of the new turns adds at most three. A line about you always needs your own words as proof. Both files join the system prompt when a conversation begins. Limits and commands: [features.md](features.md#memory).
 
 ## Components
 
