@@ -1,0 +1,267 @@
+"""The agent: one model, one set of tools and one conversation, from a request to an answer that may stand.
+
+A round asks the model for a reply and runs the tools it calls. A reply without a call is a stop, and whether that was a good place to stop is decided in settle() and nowhere else: the checks look at the result in order, and the first that objects adds a note to the same conversation, where the agent goes on with everything it has read, changed and run.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+
+from ..llm import is_overflow, is_transient, output_limit, remember_output_limit
+from ..notes import note
+from ..prompts import load_prompt
+from ..transcript import INTERRUPTED, Transcript, text_of
+from .calls import Calls
+from .context import Context
+from .replies import receive, sort_out, was_cut
+from .summary import compose, usable
+
+_WAITS_S = (2, 4, 8, 16)        # half a minute in all, enough for a server that restarts
+_BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
+_IGNORED = 2                    # replies that still call tools after the last call for an answer
+REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
+
+
+def _ignore(_) -> None:
+    pass
+
+
+@dataclass
+class Stop:
+    """Where the agent stopped. answer is what the user gets; empty_reason says why there is none."""
+
+    answer: str = ""
+    finish: str = "unknown"
+
+    @property
+    def empty(self) -> bool:
+        return not self.answer.strip()
+
+    @property
+    def empty_reason(self) -> str:
+        if not self.empty:
+            return ""
+        if self.finish == "length":
+            return "length_truncation"
+        return "unknown" if self.finish == "unknown" else "no_content"
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    run: Callable[[Stop], Awaitable[str]]       # the note for the model, or "" when the answer may stand
+    phase: str = ""                             # shown to the user when the agent is sent back
+    times: int = 1                              # how often it may object
+
+
+@dataclass
+class Turn:
+    """One request of the user, with everything that belongs to it alone."""
+
+    task: str
+    start: int = 0                                          # entry of the request in the transcript
+    objections: list[str] = field(default_factory=list)     # checks that sent the agent back
+    verdict: str | None = None
+    verify_detail: str = ""
+
+
+class Loop:
+    def __init__(self, model, system: str, transcript: Transcript, context: Context, calls: Calls, on_token, on_phase, callbacks=(), inbox: Callable[[], list[str]] = list, facts: Callable[[], str] = str,
+                 new_head: Callable[[], str] | None = None):
+        """inbox: what the user has sent since the last look, while the agent is at work. facts: what a summary has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is summarised."""
+        self.model, self.system = model, SystemMessage(system)
+        self.transcript, self.context, self.calls = transcript, context, calls
+        self.on_token, self.on_phase = on_token, on_phase
+        self.config = {"callbacks": list(callbacks)}
+        self.inbox, self.facts, self._new_head = inbox, facts, new_head
+        self.turn = Turn("")
+        self._bad = 0               # replies in a row nobody could use
+        tools = list(calls.tools.values())
+        self._with_tools = model.bind_tools(tools) if tools else model
+        self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
+
+    # --- a request ---
+
+    async def run(self, turn: Turn, checks: list[Check]) -> Stop:
+        turn.start = self.transcript.user(turn.task).n
+        self.turn = turn
+        try:
+            return await self.settle(checks)
+        except BaseException:       # stopped by the user, or the server is gone: the conversation has to stay one that can go on
+            for call in self.transcript.open_calls():
+                self.transcript.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))
+            raise
+
+    async def settle(self, checks: list[Check]) -> Stop:
+        best: Stop | None = None        # the last answer with text: a continuation that breaks or says nothing must not lose it
+        turn = self.turn
+        while True:
+            try:
+                stop = await self.work()
+            except Exception as e:
+                if best is None:
+                    raise
+                self.on_phase(f"이어서 진행하지 못함({type(e).__name__}). 앞의 답을 쓴다")
+                return best
+            if stop.empty and best is not None:
+                stop.answer = best.answer
+            elif stop.empty and "empty" in turn.objections and REPORT not in turn.objections:
+                # The work may be done and only the report missing. The same agent writes it, without further tool calls.
+                self._send_back(REPORT, load_prompt("empty_recover"))
+                continue
+            if not stop.empty:
+                best = stop
+            for check in checks:
+                text = await check.run(stop)
+                if text and turn.objections.count(check.name) < check.times:
+                    if check.name == "no_work":     # a claim without any work is nothing to fall back on
+                        best = None
+                    self.on_phase(check.phase or f"retry:{stop.empty_reason or check.name}")
+                    self._send_back(check.name, text)
+                    break
+            else:
+                return stop
+
+    def _send_back(self, kind: str, text: str) -> None:
+        self.turn.objections.append(kind)
+        self.transcript.note(kind, text)
+
+    @property
+    def tool_calls(self) -> int:
+        """Tool calls the model asked for since the request, run or not. A call the user declined is not the same as no attempt."""
+        return sum(len(e.data["calls"]) for e in self.transcript.entries[self.turn.start:] if e.kind == "ai")
+
+    # --- until the next stop ---
+
+    async def work(self) -> Stop:
+        ignored = 0
+        report = bool(self.turn.objections) and self.turn.objections[-1] == REPORT
+        limits = self.calls.limits
+        told = False
+        while True:
+            for text in self.inbox():
+                self.turn.task += f"\n\n(작업 중에 덧붙인 요청) {text}"
+                self.transcript.user(text)
+            if limits.over and not told:
+                told = True
+                self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
+            reply = await self.reply(answer_only=report or bool(limits.over))
+            got = sort_out(reply)
+            if got.keep is not None:
+                self.transcript.ai(got.keep)
+            for answer in got.answers:
+                self.transcript.tool(answer)
+            self._bad = self._bad + 1 if got.bad else 0
+            stuck = self._bad > _BAD_IN_A_ROW
+            if got.note and not stuck:
+                self.transcript.note("cut", got.note)
+            if got.calls:
+                if report or limits.over:
+                    ignored += 1
+                await self.calls.run(got.calls, self.transcript.tool)
+            if stuck or ignored > _IGNORED:
+                return self._stop(reply)
+            if not got.calls and not got.bad and not (more := self._more()):
+                return self._stop(reply)
+
+    def _more(self) -> bool:
+        """Whether the user has said something the agent has not seen."""
+        texts = self.inbox()
+        for text in texts:
+            self.turn.task += f"\n\n(작업 중에 덧붙인 요청) {text}"
+            self.transcript.user(text)
+        return bool(texts)
+
+    def _stop(self, reply) -> Stop:
+        meta = reply.response_metadata or {}
+        return Stop(self._answer().lstrip("\n"), meta.get("finish_reason") or "unknown")
+
+    def _answer(self) -> str:
+        """The text of the last reply. One that was cut by the output limit and continued is a single answer; words in front of a call are none."""
+        entries = [e for e in self.transcript.entries[self.turn.start + 1:] if e.kind in ("ai", "note", "tool", "user")]
+        text, i = "", len(entries) - 1
+        while i >= 0 and entries[i].kind == "note" and entries[i].data["note"] == "cut":        # the run ended on a reply that was dropped
+            i -= 1
+        while i >= 0 and entries[i].kind == "ai" and not entries[i].data["calls"]:
+            text = text_of(entries[i].data["content"]) + text
+            if not (i and entries[i - 1].kind == "note" and entries[i - 1].data["note"] == "cut"):
+                break
+            while i and entries[i - 1].kind == "note" and entries[i - 1].data["note"] == "cut":
+                i -= 1
+            i -= 1
+        return text
+
+    # --- one reply ---
+
+    async def reply(self, answer_only: bool = False):
+        """The next reply of the model. A prompt that does not fit is made smaller."""
+        if self.context.full:
+            await self.make_room()
+        refused = False
+        while True:
+            try:
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused))
+            except Exception as e:
+                if is_overflow(e) and not refused:
+                    refused = True
+                    self.context.smaller()
+                    await self.make_room()
+                elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
+                    remember_output_limit(self.model, limit)
+                    self.context.cap_reply(limit)
+                else:
+                    raise
+
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, quiet: bool = False):
+        """One reply to these messages. A dropped or overloaded connection repeats only this call."""
+        model = self._no_calls if answer_only else self._with_tools
+        options = {"max_completion_tokens": tokens} if tokens else {}
+        on_token, on_phase = (_ignore, _ignore) if quiet else (self.on_token, self.on_phase)
+        for wait in (*_WAITS_S, None):
+            try:
+                return await receive(model.astream([self.system, *messages], self.config, **options), on_token, on_phase)
+            except Exception as e:
+                if wait is None or not is_transient(e):
+                    raise
+                on_phase(f"retry:{type(e).__name__}")       # the text streamed so far belongs to the failed attempt
+                await asyncio.sleep(wait)
+
+    # --- room in the window ---
+
+    async def make_room(self) -> None:
+        if self.context.shorten():
+            self.on_phase("context:오래된 도구 결과를 줄임")
+            return
+        first = self.context.recent()
+        if not self.context.old(first):
+            return              # the newest step alone is this large, and it has to stay
+        self.on_phase("context:앞부분을 요약하는 중")
+        await self.start_over(first, self.turn.start)
+
+    async def start_over(self, first: int, current: int) -> None:
+        """A summary in place of everything before entry `first`. The server has to read the conversation again now, so this is the time for a new system prompt too."""
+        self.context.replace(await self.summary(first, current), first)
+        if self._new_head:
+            self.system = SystemMessage(self._new_head())
+
+    async def summary(self, first: int, current: int) -> str:
+        """What stands for everything before entry `first`. The model is asked at the end of the same conversation, so the server has all of it in its cache. current: entry of the running request."""
+        written, until, question = "", None, [note("compact", load_prompt("compact"))]
+        for _ in range(3):
+            try:
+                reply = await self._ask(self.transcript.view(*question, until=until), True, max(1024, self.context.room - 512), quiet=True)
+            except Exception as e:
+                if is_overflow(e) and until is None:
+                    until = first           # once more with shortened results
+                    continue
+                if is_overflow(e) or is_transient(e):
+                    break
+                raise
+            if usable(reply.text) and not reply.tool_calls and not was_cut(reply):
+                written = reply.text.strip()
+                break
+            question = [question[0], *([AIMessage(reply.text)] if reply.text.strip() else []), note("compact", load_prompt("compact_again"))]
+        return compose(written, self.transcript, first, current, self.facts())

@@ -75,8 +75,6 @@ def test_report_puts_the_outcome_first(make_workspace):
     run = make_shell_tools(make_workspace())[0]
     assert run.invoke({"command": "echo out; echo err >&2; exit 3"}) == "exit_code=3\nout\nerr"
     assert run.invoke({"command": "true"}) == "exit_code=0\n(출력 없음)"
-    out = run.invoke({"command": "echo partial; sleep 9", "timeout": 1})
-    assert out.startswith("오류: 시간 초과(1s)") and out.endswith("partial")
 
 
 def test_editor_and_credential_prompts_do_not_hang(make_workspace):
@@ -113,3 +111,64 @@ def test_output_that_is_dropped_is_mentioned(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "MAX_OUTPUT_BYTES", 1024 * 1024)
     result = asyncio.run(proc.run(["bash", "-c", "head -c 3000000 /dev/zero | tr '\\0' x"], tmp_path, dict(os.environ), 20))
     assert "버렸다" in result.output or result.reason == "output"
+
+
+# --- jobs ---
+
+@pytest.fixture
+def shell(make_workspace):
+    ws, jobs = make_workspace({"a.txt": "x"}), proc.Jobs()
+    tools = {t.name: t for t in make_shell_tools(ws, jobs)}
+
+    def use(*steps):
+        """The calls of one turn: (tool, arguments) or a number of seconds to wait."""
+        async def main():
+            out = []
+            for s in steps:
+                out.append(await asyncio.sleep(s) if isinstance(s, (int, float)) else await tools[s[0]].ainvoke(s[1]))
+            return out
+        return asyncio.run(main())
+
+    yield use, jobs, ws
+    for j in jobs.running():
+        os.killpg(j.command.pid, 9)
+
+
+def test_slow_command_goes_on_and_gives_its_result_later(shell):
+    use, jobs, ws = shell
+    first, waited = use(("run_command", {"command": "echo start; sleep 1.6; echo end; exit 3", "timeout": 1}), ("job", {"action": "wait", "seconds": 10}))
+    assert first.startswith("아직 실행 중이다(작업 1") and "start" in first and "다시 실행하지 마라" in first
+    assert waited.startswith("exit_code=3\n[작업 1: echo start; sleep 1.6; echo end; exit 3]") and waited.endswith("start\nend")
+    assert not jobs.all() and not list((ws.root / ".koda" / "run").glob("*.log"))
+
+
+def test_job_outlives_the_turn_that_started_it(shell):
+    use, jobs, _ = shell
+    use(("run_command", {"command": "sleep 1.5; echo later", "timeout": 1}))
+    assert use(("job", {"action": "wait"}))[0].endswith("later")
+
+
+def test_server_in_the_background(shell):
+    use, jobs, _ = shell
+    started, listed, _, read, stopped = use(("run_command", {"command": "echo ready; sleep 37.31", "background": True}), ("job", {"action": "list"}), 0.3, ("job", {"action": "read"}), ("job", {"action": "stop", "id": 1}))
+    assert "작업 1" in started and "실행 중" in listed and "ready" in read and "멈췄다" in stopped
+    assert not _alive("37.31") and not jobs.all()
+
+
+def test_wrong_number_names_the_jobs_there_are(shell):
+    use, jobs, _ = shell
+    assert "없음" in use(("job", {"action": "read", "id": 7}))[0] and use(("job", {"action": "list"}))[0] == "(뒤에서 도는 작업이 없다)"
+
+
+def test_stopping_the_turn_ends_slow_commands_but_no_servers(shell):
+    use, jobs, _ = shell
+    use(("run_command", {"command": "sleep 38.32", "timeout": 1}), ("run_command", {"command": "sleep 39.33", "background": True}))
+    asyncio.run(jobs.stop_unasked())
+    assert not _alive("38.32") and _alive("39.33") and len(jobs.running()) == 1
+
+
+def test_there_is_a_limit_of_jobs(shell, monkeypatch):
+    use, jobs, _ = shell
+    monkeypatch.setattr(proc, "MAX_JOBS", 1)
+    assert "이미 1개다" in use(("run_command", {"command": "sleep 40.34", "background": True}), ("run_command", {"command": "sleep 40.34", "background": True}))[1]
+    assert use(("run_command", {"command": "sleep 41.35", "timeout": 1}))[0].startswith("오류: 시간 초과") and not _alive("41.35")

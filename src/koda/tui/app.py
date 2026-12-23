@@ -19,13 +19,13 @@ from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from ..cli import _err, retry_text
-from ..config import DEFAULT_CONTEXT_BUDGET, switch_model
+from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
 from ..llm import match_local_server, select_provider
 from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
-from ..memory import Memory, parse_remember
-from ..session import Session, compact_threshold
+from ..memory import SCOPES, Memory, parse_remember
+from ..session import Session
 from ..session_turn import Undo
 from ..workspace import Workspace
 from .paths import index_paths, match_paths
@@ -35,6 +35,7 @@ from .model import (
     ApprovalRequest,
     UsageUpdate,
     CompactDone,
+    Delivered,
     McpLoaded,
     MemorySaved,
     PhaseEvent,
@@ -68,9 +69,10 @@ from .widgets import (
 )
 
 _HINT = "요청 입력…  (Alt+Enter·Ctrl+J 줄바꿈 · /help 명령 · Ctrl+Q 종료)"
-_BUSY_HINT = "답변 중에도 입력할 수 있습니다. 지금 보낸 요청은 이 답변이 끝나면 이어서 처리합니다"
+_BUSY_HINT = "작업 중에도 입력할 수 있습니다. 보낸 말은 다음 단계에서 바로 전달됩니다"
 _IDLE_ONLY = ("/compact", "/undo")      # 진행 중인 턴과 같은 이력·파일을 건드리는 명령
 _TYPING_PAUSE_S = 1.0   # 이만큼 손을 멈춘 뒤에 승인 창을 띄운다. 치던 글자가 승인 키로 들어가면 안 된다
+_REVIEW_AFTER_S = 20.0  # 이만큼 조용하면 세션에서 기억할 것을 훑는다. 모델 서버를 다음 요청과 다투지 않게 쉬는 동안에만 한다
 _CTRL_C_WINDOW_S = 2.0  # 이 안에 Ctrl+C 를 한 번 더 누르면 종료
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  # rich 'dots' 프레임 — toad/Claude Code 계열 표준 스피너
 _GAUGE_CELLS = 10  # 상태줄 컨텍스트 게이지 칸 수
@@ -87,11 +89,6 @@ _CTX_COLORS = ("text-primary", "text-secondary", "text-accent", "text-success", 
 # TUI 전용 단계 라벨 (CLI 의 대괄호 라벨보다 자연스러운 동사형).
 # 색상은 theme_variables 키 (self._theme_color 로 라이트/다크 적응 조회).
 _PHASE_TUI = {
-    "route": ("요청 분류", "accent"),
-    "answer": ("답변 작성", "accent"),
-    "read": ("코드 읽는 중", "accent"),
-    "inspect": ("조사 중", "accent"),
-    "edit": ("코드 작성", "warning"),
     "verify": ("결과 검증", "success"),
     "review": ("독립 리뷰", "success"),
 }
@@ -141,7 +138,6 @@ class SessionRun:
         self.failed = False       # 마지막 턴이 실패했는지 (패널의 ✕ 표시)
         self.approval: ApprovalRequest | None = None   # 대기 중인 승인 요청 — 이 세션으로 전환할 때 모달을 띄운다
         self.task = ""                   # 진행 중인 요청
-        self.queue: list[str] = []       # 답변 중에 들어온 요청. 턴이 끝나면 차례로 시작한다
         self.unsent = ""                 # 보고 있지 않은 세션의 입력창 글. 처리하지 못해 돌려줄 요청도 여기 쌓였다가 그 세션을 열 때 나온다
         self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
         self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
@@ -155,16 +151,21 @@ class SessionRun:
         self.cur_explore: ExploreStep | None = None
         self.tool_steps: dict = {}       # run_id → StepLine (ToolStart↔ToolEnd 매칭)
         self.turn_t0 = 0.0
+        self.review_timer = None         # 조용해지면 기억할 것을 훑는 타이머
         self.think_tok = 0               # reasoning 진행 (think:N) — 토큰 도착 시 해제
         self.label = ""                  # 활동바 단계 라벨
         self.detail = ""                 # 현재 실행 중인 도구명
         self.tools: Counter = Counter()  # 턴 전체 툴 tally(활동바 롤업)
-        self.ctx_used = 0                # 이 세션에서 가장 컸던 LLM 호출의 프롬프트+출력 토큰 = 컨텍스트 점유 근사값
         self.tokens = [0, 0]             # 세션 누적 입력/출력 토큰 (/status)
 
     @property
     def session(self):
         return self.runner.session
+
+    @property
+    def queue(self) -> list[str]:
+        """작업 중에 보낸 말. 에이전트가 다음 단계에서 가져가고, 답이 이미 나왔으면 다음 턴이 된다."""
+        return self.runner.queue
 
     @property
     def state(self) -> str:
@@ -396,57 +397,43 @@ class KodaTui(App):
     def _k(n: int) -> str:
         return f"{n / 1000:.1f}k" if n < 10_000 else f"{n // 1000}k"
 
-    @staticmethod
-    def _history_chars(session) -> int:
-        return sum(len(m.get("content") or "") for m in session.history)
-
     def _static_rows(self) -> list[tuple[str, int, str, str]]:
-        """턴마다 고정으로 실리는 몫의 범주별 내역 (이름, 토큰, 부가, 연결 커맨드).
-        도구를 가장 많이 쥔 coder 기준이며, 토큰 환산은 koda 가 다른 곳에서도 쓰는 문자수/3 추정이다.
+        """요청마다 앞에 실리는 몫의 범주별 내역 (이름, 토큰, 부가, 연결 커맨드). 토큰은 추정이다.
         시스템 프롬프트를 세 번 조립해 차분으로 스킬·메모리 몫을 가른다(조립 로직을 복제하지 않으려는 것)."""
         if self._baseline is not None:
             return self._baseline
         try:
-            from langchain_core.utils.function_calling import convert_to_openai_tool
+            from langchain_core.messages import SystemMessage
 
-            from ..agents.specs import AGENTS
+            from ..agent.context import count_tokens, schema_tokens
+            from ..agent.run import system_prompt
             from ..skills import load_skills
             from ..tools import make_all_tools
 
-            spec, budget = AGENTS["coder"], self._ctx_budget
-            skills = load_skills(self._ws.root)
-            base = len(spec.system_prompt("", (), budget))
-            with_skills = len(spec.system_prompt("", skills, budget))
-            with_memory = len(spec.system_prompt(self._memory.read(), skills, budget))
-            builtin = make_all_tools(self._ws)
+            def size(*parts) -> int:
+                return count_tokens([SystemMessage(system_prompt("koda", *parts))])
 
-            def schema_chars(tools) -> int:
-                return len(json.dumps([convert_to_openai_tool(x) for x in tools], ensure_ascii=False)) if tools else 0
-
-            items = sum(len(self._memory.items(k)) for k in ("semantic", "episodic", "procedural"))
+            skills, builtin = load_skills(self._ws.root), make_all_tools(self._ws)
+            base, with_skills = size(), size(skills)
+            with_memory = size(skills, None, self._memory.read())
+            items = sum(len(self._memory.items(k)) for k in SCOPES)
             self._baseline = [
-                ("시스템 프롬프트", base // 3, "", ""),
-                ("내장 도구", schema_chars(builtin) // 3, f"{len(builtin)}개", ""),
-                ("MCP 도구", schema_chars(self._mcp_tools) // 3, f"{len(self._mcp_tools)}개", "/mcp"),
-                ("스킬", (with_skills - base) // 3, f"{len(skills)}개" if skills else "없음", ""),
-                ("메모리", (with_memory - with_skills) // 3, f"{items}개 항목", "/memory"),
+                ("시스템 프롬프트", base, "", ""),
+                ("내장 도구", schema_tokens(builtin), f"{len(builtin)}개", ""),
+                ("MCP 도구", schema_tokens(self._mcp_tools), f"{len(self._mcp_tools)}개", "/mcp"),
+                ("스킬", with_skills - base, f"{len(skills)}개" if skills else "없음", ""),
+                ("메모리", with_memory - with_skills, f"{items}개 항목", "/memory"),
             ]
         except Exception:
             self._baseline = []   # 추정 실패는 게이지를 막지 않는다. 관측된 토큰만으로 보인다
         return self._baseline
 
-    def _baseline_tokens(self) -> int:
-        return sum(tok for _, tok, _, _ in self._static_rows())
-
     def _context_rows(self, run: SessionRun) -> list[tuple[str, int, str, str]]:
-        """/context 의 범주 목록. 고정 몫에 대화 이력을 더하고, 관측값이 추정을 넘으면 그 차이를 턴 내부 도구 출력으로 세운다.
-        합계가 _ctx_tokens 와 같아져 상태줄 게이지와 어긋나지 않는다(분자를 세션 누적으로 잡아 100%를 넘긴 opencode 사례를 피한다)."""
-        chars = self._history_chars(run.session)
-        left = max(0, compact_threshold(self._ctx_budget) - chars)
-        rows = [*self._static_rows(), ("대화 이력", chars // 3, f"압축까지 {self._k(left)}자", "/compact")]
-        if (extra := run.ctx_used - sum(tok for _, tok, _, _ in rows)) > 0:
-            rows.append(("턴 내부 도구 출력", extra, "관측 기준", ""))
-        return rows
+        """/context 의 범주 목록. 합계가 _ctx_tokens 와 같아 상태줄 게이지와 어긋나지 않는다."""
+        rows = self._static_rows()
+        talk = max(0, self._ctx_tokens(run) - sum(tok for _, tok, _, _ in rows))
+        left = max(0, self._ctx_budget - OUTPUT_ROOM - self._ctx_tokens(run))
+        return [*rows, ("대화", talk, f"압축까지 {self._k(left)}", "/compact")]
 
     def _grid_cells(self, rows: list) -> list[int]:
         """범주별 격자 칸 수. 토큰이 있으면 최소 한 칸을 주고, 반올림 누적 초과분은 큰 범주부터 깎는다."""
@@ -457,9 +444,10 @@ class KodaTui(App):
         return cells
 
     def _ctx_tokens(self, run: SessionRun) -> int:
-        """현재 컨텍스트 점유(토큰). 실제 호출에서 관측한 최대값과 정적 추정 중 큰 쪽을 쓴다.
-        관측값은 그 턴의 도구 출력까지 포함하고, 추정값은 첫 턴 전에도 고정 몫을 보여 준다."""
-        return max(run.ctx_used, self._baseline_tokens() + self._history_chars(run.session) // 3)
+        """다음 요청에 실릴 토큰. 서버가 마지막 답에서 센 값이고, 아직 없으면 추정이다."""
+        from ..agent.context import count_tokens
+        transcript = run.session.transcript
+        return transcript.counted or sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())
 
     def _statusline_text(self) -> Text:
         """모델 · 승인 모드 · 브랜치 · MCP · 컨텍스트 게이지. 진행 상태는 바로 위 활동바가 말하므로 문구로 중복하지 않는다."""
@@ -493,8 +481,6 @@ class KodaTui(App):
     @on(UsageUpdate)
     def _on_usage(self, msg: UsageUpdate) -> None:
         run = self._run_of(msg)
-        # 한 턴 안에도 라우터·검증처럼 작은 호출이 섞이므로 마지막 호출은 대화 크기가 아니다. 최대값이 실제 점유에 가깝다.
-        run.ctx_used = max(run.ctx_used, msg.input_tokens + msg.output_tokens)
         run.tokens[0] += msg.input_tokens
         run.tokens[1] += msg.output_tokens
 
@@ -529,7 +515,7 @@ class KodaTui(App):
         mcp = "  ".join(f"{x.name}({'꺼짐' if not x.enabled else '실패' if x.error else len(x.tools)})" for x in self._mcp) \
             or ("연결 중" if self._mcp_connecting else "없음")
         open_ids = ", ".join(f"{r.session.id}{'(답변 중)' if r.busy else ''}" for r in self._runs.values())
-        items = sum(len(self._memory.items(k)) for k in ("semantic", "episodic", "procedural"))
+        items = sum(len(self._memory.items(k)) for k in SCOPES)
         sections = [
             ("세션", [
                 ("ID", f"{s.id} · {len(s.turns)}턴"),
@@ -597,8 +583,7 @@ class KodaTui(App):
         t.append(_pad("남은 공간", 16))
         t.append(_pad(self._k(free), 8), style="bold")
         t.append(f"{free / budget:.1%}", style=muted)
-        observed = f"{self._k(run.ctx_used)} (마지막 LLM 호출 기준)" if run.ctx_used else "아직 없음"
-        t.append(f"\n\n  추정 {self._k(used)} · 관측 최대 {observed}", style=muted)
+        t.append("\n\n  " + ("서버가 마지막 답에서 센 값" if run.session.transcript.counted else "아직 답이 없어 추정한 값"), style=muted)
         self.push_screen(InfoScreen("컨텍스트  (ESC 닫기)", t))
 
     async def _cmd_model(self, arg: str) -> None:
@@ -629,8 +614,6 @@ class KodaTui(App):
             self.notify(f"전환 실패: {e}", severity="error", timeout=6)
             return
         self._settings = new
-        for run in self._runs.values():   # 모델이 바뀌면 어느 세션의 점유량도 더 이상 유효하지 않다
-            run.ctx_used = 0
         self._model_name = new.local_model if new.primary == "local" else new.openai_model
         self._refresh_statusline()
         self.run_worker(partial(self._check_model, new), thread=True, group="model")
@@ -1025,7 +1008,8 @@ class KodaTui(App):
 
     def _give_back(self, run: SessionRun, did: str) -> None:
         """A turn that was stopped or failed: what still waits goes back to the prompt instead of being sent into a changed situation. The request itself comes back too when nothing of it was done."""
-        texts, run.queue = [*([] if did else [run.task]), *run.queue], []
+        texts = [*([] if did else [run.task]), *run.queue]
+        run.queue.clear()
         run.unsent = "\n".join(filter(None, texts))
         if run is self._active:
             self._return_unsent(run)
@@ -1101,13 +1085,29 @@ class KodaTui(App):
         self.notify(self._memory.read() or "(비어 있음)", title="메모리", timeout=10)
 
     async def _cmd_remember(self, arg: str) -> None:
-        kind, note = parse_remember(arg)
-        saved = self._memory.remember(note, kind)
-        self.notify(f"기억함({kind})." if saved else "이미 기억하고 있거나 내용이 비어 있음.", timeout=3)
+        scope, note = parse_remember(arg)
+        try:
+            saved = self._memory.remember(note, scope)
+        except ValueError as e:
+            self.notify(f"기억하지 못했습니다: {e}", severity="warning", timeout=8)
+            return
+        self.notify(f"기억함({'사용자' if scope == 'user' else '이 프로젝트'})." if saved else "이미 기억하고 있습니다.", timeout=3)
 
     @on(MemorySaved)
     def _on_memory_saved(self, msg: MemorySaved) -> None:
-        self.notify(f"기억({msg.kind}): {msg.note[:60]}", title="메모리", timeout=4)
+        self.notify(msg.note, title="기억함 (/memory 로 보기)", timeout=5)
+
+    def _review_when_quiet(self, run: SessionRun) -> None:
+        """턴이 끝나고 조용해지면 이 세션에서 다음에도 필요한 것을 한 번 훑는다. 그 사이 다시 바빠지면 그만둔다."""
+        if run.review_timer:
+            run.review_timer.stop()
+
+        def start() -> None:
+            if self._close_requested or any(r.busy for r in self._runs.values()) or len(run.session.turns) <= run.session.reviewed:
+                return
+            self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{run.session.id}")
+
+        run.review_timer = self.set_timer(_REVIEW_AFTER_S, start)
 
     async def _cmd_theme(self, arg: str) -> None:
         # 내장 테마 + koda-dark 중 선택 (opencode/codex /theme 관례).
@@ -1188,6 +1188,8 @@ class KodaTui(App):
         self.run_worker(run.runner.compact_now, thread=True, exclusive=True, group=f"turn-{run.session.id}")
 
     async def _start_turn(self, run: SessionRun, task: str) -> None:
+        for other in self._runs.values():
+            other.runner.cancel_review()        # 로컬 서버는 한 번에 한 요청을 가장 빨리 처리한다
         run.busy = True
         run.failed = False
         run.task = task
@@ -1202,7 +1204,7 @@ class KodaTui(App):
         await run.conv.mount(Static(f"» {task}", classes="user-turn", markup=False))
         run.conv.anchor()
         self._refresh_statusline()
-        self._activity_on(run, "시작")
+        self._activity_on(run, "작업 중")
         # 세션별 group — 다른 세션의 턴을 취소하지 않고 나란히 돈다.
         self.run_worker(partial(run.runner.run_turn, task), thread=True,
                         exclusive=True, group=f"turn-{run.session.id}")
@@ -1303,6 +1305,13 @@ class KodaTui(App):
         if phase.startswith("mcp:"):
             self.notify(phase[4:], timeout=3)
             return
+        if phase.startswith("memory:"):
+            self.notify(phase[7:], title="기억함 (/memory 로 보기)", timeout=5)
+            return
+        if phase.startswith("context:"):
+            run.label = phase[8:]
+            self._refresh_statusline()
+            return
         # 자유 형식 (문맥 압축 중…, 메모리 갱신 중… 등)
         run.label = phase
 
@@ -1364,6 +1373,8 @@ class KodaTui(App):
             self._give_back(run, "답변")
         else:
             await self._start_queued(run)
+        if not run.busy:
+            self._review_when_quiet(run)
 
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
@@ -1395,13 +1406,22 @@ class KodaTui(App):
     async def _on_compact_done(self, msg: CompactDone) -> None:
         # /compact worker 완료 — busy 해제·입력 재활성(턴과 동일 경로) 후 결과 안내
         run = self._run_of(msg)
-        run.ctx_used = 0   # 히스토리가 줄었으니 점유 최대값도 다시 센다
         self._end_turn(run)
         self.notify(msg.note, title="문맥 압축", timeout=5)
         if msg.stopped:
             self._give_back(run, "압축")
         else:
             await self._start_queued(run)
+
+    @on(Delivered)
+    async def _on_delivered(self, msg: Delivered) -> None:
+        """작업 중에 보낸 말이 에이전트에게 닿은 자리에 그 말을 보인다."""
+        run = self._run_of(msg)
+        await self._close_prose(run)
+        run.cur_group = run.cur_explore = None
+        for text in msg.texts:
+            await run.conv.mount(Static(f"» {text}", classes="user-turn", markup=False))
+        run.conv.anchor()
 
     # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
 
@@ -1594,11 +1614,11 @@ class KodaTui(App):
         self._close_requested = True
         self.query_one("#prompt", PromptArea).disabled = True
         self._refresh_statusline()
-        self._activity_on(self._active, "세션 저장·메모리 갱신")
+        self._activity_on(self._active, "세션 저장")
         self.run_worker(self._close_all_sessions, thread=True, exclusive=True, group="close")
 
     def _close_all_sessions(self) -> None:
-        """/exit·Ctrl+Q: 열려 있는 세션을 모두 저장한다(worker thread). 메모리는 턴마다 이미 반영됐다."""
+        """/exit·Ctrl+Q: 열려 있는 세션을 모두 저장한다(worker thread)."""
         saved = False
         for run in list(self._runs.values()):
             try:

@@ -12,7 +12,9 @@ DANGEROUS_TOOLS = _SHELL_DANGER | _EDIT_DANGER
 # 이 목록 밖은 모두 게이트 대상(MCP 포함) — 경계는 denygate(유한 재앙 리스트) + (가용 시) bwrap.
 SAFE_TOOLS = {
     "read_file", "search_text", "list_files", "run_readonly_command",
-    "read_artifact", "analyze_image", "explore", "skill",
+    "read_artifact", "analyze_image", "explore", "skill", "recall",
+    "job",          # only commands koda has started, and those were asked about
+    "remember",     # one short line in koda's own files, which the user gets to see
     # Screen evidence tools: they only read the workspace and write under .koda/renders/.
     "parse_screen", "render_page", "screen_diff",
 }
@@ -50,6 +52,6 @@ def make_inspect_tools(ws: Workspace) -> list:
     return make_filesystem_tools(ws) + make_readonly_shell_tools(ws)
 
 
-def make_all_tools(ws: Workspace) -> list:
-    """읽기 + 셸 + 편집 도구 전체 (코더 에이전트용)."""
-    return make_filesystem_tools(ws) + make_shell_tools(ws) + make_editor_tools(ws)
+def make_all_tools(ws: Workspace, jobs=None) -> list:
+    """읽기 + 셸 + 편집 도구 전체."""
+    return make_filesystem_tools(ws) + make_shell_tools(ws, jobs) + make_editor_tools(ws)

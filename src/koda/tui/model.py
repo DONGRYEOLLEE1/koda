@@ -125,6 +125,14 @@ class ToolEnd(SessionMessage):
         super().__init__()
 
 
+class Delivered(SessionMessage):
+    """What the user sent during the turn has reached the agent."""
+
+    def __init__(self, texts: list[str]) -> None:
+        self.texts = texts
+        super().__init__()
+
+
 class ReplyStart(SessionMessage):
     """A model call begins. What it prints until the next one is one reply, and a retry takes back exactly that."""
 

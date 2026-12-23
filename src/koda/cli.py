@@ -13,8 +13,7 @@ from contextlib import contextmanager
 # with_structured_output 의 Pydantic v2 직렬화 과정에서 나오는 경고는 무해하므로 억제한다.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
-from .agents import run_task
-from .agents.toollog import ToolLog
+from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
 from .config import load_model_settings
 from .llm import explain
@@ -24,10 +23,7 @@ from .session import Session
 from .session_turn import SessionTurn, Undo
 from .workspace import Workspace
 
-_PHASE = {
-    "route": "🔎 라우팅", "answer": "💬 답변 중", "read": "📖 읽는 중", "edit": "✏️  편집 중",
-    "verify": "🔍 검증 중", "review": "🧐 독립 리뷰", "inspect": "🔎 조사 중",
-}
+_PHASE = {"verify": "🔍 검증 중", "review": "🧐 독립 리뷰"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
 
 
@@ -56,6 +52,10 @@ def _format_phase(phase: str) -> str:
         return f"· {phase[6:]}"
     if phase.startswith("mcp:"):
         return f"· {phase[4:]}"
+    if phase.startswith("context:"):
+        return f"· {phase[8:]}"
+    if phase.startswith("memory:"):
+        return f"+ 기억: {phase[7:]}"
     if phase.startswith("heartbeat:"):
         return f"· 진행 중… ({phase[10:]} 경과)"
     if phase.startswith("think:"):
@@ -247,30 +247,48 @@ async def _run_with_heartbeat(coro, on_phase, approver=None, interval: float = 3
             return await task       # a turn that only had its title left still has an answer to return
 
 
+def _open_session(ws: Workspace, session_id: str | None) -> Session | None:
+    """The session to go on with, or a new one. None when there is no session of that name."""
+    if not session_id:
+        return Session(ws.root)
+    try:
+        session = Session.load(ws.root, session_id)
+    except FileNotFoundError:
+        _err(f"세션 없음: {session_id} (목록: {', '.join(Session.list_ids(ws.root)) or '없음'})")
+        return None
+    _err(f"세션 재개: {session.id} (턴 {len(session.turns)}개 로드)")
+    return session
+
+
 def _cmd_run(args) -> int:
     if (rc := _preflight_config(need_server=True)) is not None:
         return rc
     ws = Workspace(args.workspace)
+    if (session := _open_session(ws, args.resume)) is None:
+        return 2
     approver = _auto_approver if args.yolo else SessionApprover(TerminalAsk(), ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
-    log = ToolLog()
+    turn = SessionTurn(session, args.task)
+    go_on = f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}"
     with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
         try:
             result = asyncio.run(_run_with_heartbeat(
                 run_task(args.task, ws, approver, renderer.on_token, renderer.on_phase,
-                         mcps_dir=mcps_dir, tool_log=log),
+                         mcps_dir=mcps_dir, **turn.inputs()),
                 renderer.on_phase, approver,
             ))
         except (Exception, KeyboardInterrupt) as e:
             stopped = isinstance(e, KeyboardInterrupt)
-            print("\n중단됨" if stopped else f"\n실행 실패: {explain(e, load_model_settings())}", file=sys.stderr)
-            if did := log.digest():
-                print(f"그때까지 한 일: {did}", file=sys.stderr)
+            with _undisturbed():
+                print("\n중단됨" if stopped else f"\n실행 실패: {explain(e, load_model_settings())}", file=sys.stderr)
+                if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
+                    print(f"그때까지 한 일: {did}\n{go_on}", file=sys.stderr)
             return 130 if stopped else 2
         renderer.finalize(result.get("final"))
+    with _undisturbed():
+        turn.finish(result)
     verdict = result.get("verdict")
-    tail = f" | verdict: {verdict}" if verdict else ""
-    print(f"\n\n--- route: {result['route']}{tail} ---")
+    print(f"\n\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
     if result.get("verify_detail"):
         print(f"판정 근거: {result['verify_detail']}")
     if result.get("trace_url"):
@@ -351,17 +369,9 @@ def _cmd_chat(args) -> int:
     else:
         approver = _deny_approver
     memory = Memory(ws.root)
-    budget = load_model_settings().context_budget_tokens  # 압축 임계의 기준값 (턴마다 다시 읽지 않는다)
-
-    if args.resume:
-        try:
-            session = Session.load(ws.root, args.resume)
-            _err(f"세션 재개: {session.id} (턴 {len(session.turns)}개 로드)")
-        except FileNotFoundError:
-            _err(f"세션 없음: {args.resume} (목록: {', '.join(Session.list_ids(ws.root)) or '없음'})")
-            return 2
-    else:
-        session = Session(ws.root)
+    if (session := _open_session(ws, args.resume)) is None:
+        return 2
+    if not args.resume:
         _err(f"새 세션: {session.id}")
 
     # MCP 는 세션당 1회 로드 (툴 목록 안정 = 프롬프트 캐시 prefix 안정, 턴당 로드 지연 제거)
@@ -374,7 +384,7 @@ def _cmd_chat(args) -> int:
 
     interactive = sys.stdin.isatty()
     if interactive:
-        _err("명령: /undo /remember [semantic|episodic|procedural] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)")
+        _err("명령: /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)")
 
     code = 0
     while True:
@@ -390,9 +400,11 @@ def _cmd_chat(args) -> int:
         if line in ("/exit", "/quit"):
             break
         if line.startswith("/remember"):
-            kind, note = parse_remember(line[len("/remember"):])
-            saved = memory.remember(note, kind)
-            _err(f"기억함({kind})." if saved else "이미 기억하고 있거나 내용이 비어 있음.")
+            scope, note = parse_remember(line[len("/remember"):])
+            try:
+                _err(f"기억함({scope})." if memory.remember(note, scope) else "이미 기억하고 있습니다.")
+            except ValueError as e:
+                _err(f"기억하지 못했습니다: {e}")
             continue
         if line == "/memory":
             _err(memory.read() or "(비어 있음)")
@@ -401,6 +413,13 @@ def _cmd_chat(args) -> int:
         if line == "/undo" or line.startswith("/undo "):
             _undo(session, line[len("/undo"):].strip())
             continue
+        if line == "/compact":
+            try:
+                before, after = asyncio.run(compact(session, ws, mcp_tools=mcp_tools))
+                _err(f"문맥 압축: 약 {before:,} → {after:,} 토큰")
+            except (Exception, KeyboardInterrupt) as e:
+                _err(f"문맥 압축을 끝내지 못했습니다({type(e).__name__}). 대화는 그대로입니다.")
+            continue
 
         turn = SessionTurn(session, line)
         # 턴마다 새 renderer — Live 는 턴 종료 시 완전히 정리되고 프롬프트는 context 밖에서 표시되므로 충돌하지 않는다.
@@ -408,7 +427,7 @@ def _cmd_chat(args) -> int:
             try:
                 result = asyncio.run(_run_with_heartbeat(run_task(
                     line, ws, approver, renderer.on_token, renderer.on_phase,
-                    mcp_tools=mcp_tools, mcps_dir=None, **turn.inputs(),
+                    mcp_tools=mcp_tools, **turn.inputs(),
                 ), renderer.on_phase, approver))
             except (Exception, KeyboardInterrupt) as e:
                 stopped = isinstance(e, KeyboardInterrupt)
@@ -423,19 +442,22 @@ def _cmd_chat(args) -> int:
                 continue
             renderer.finalize(result["final"])
         verdict = result.get("verdict")
-        _err(f"\n--- route: {result['route']}{f' | verdict: {verdict}' if verdict else ''} ---")
+        if verdict:
+            _err(f"\n--- verdict: {verdict} ---")
         with _undisturbed():
             turn.finish(result)
         if result.get("empty_final"):
             _err(f"(빈 응답 — 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
             continue
-        # 메모리는 세션 종료가 아니라 턴마다 판정해 저장한다 (저장할 게 없으면 조용히 지나간다)
-        try:
-            asyncio.run(turn.afterwards(memory, result, None, budget, lambda kind, note: _err(f"  + 기억({kind}): {note[:60]}"), lambda text: _err(f"  {text}")))
-        except KeyboardInterrupt:
-            _err("  메모리 정리를 건너뜀 (답은 저장됨)")
 
-    if session.history:
+    if session.turns and interactive and len(session.turns) > session.reviewed:
+        _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
+        try:
+            for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory), 30)):
+                _err(f"  + 기억({scope}): {note}")
+        except (Exception, KeyboardInterrupt):
+            _err("  건너뜀")
+    if session.turns:
         session.save()
         _err(f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
     return code
@@ -467,7 +489,7 @@ def main(argv=None) -> int:
 
     # 서브커맨드 없이 `koda [옵션]` 만 실행하면 TUI 로 진입한다 (사람용 기본 진입점).
     p = argparse.ArgumentParser(prog="koda", parents=[common],
-                                description="로컬 LLM 기반 coding-agent koda (분기 멀티에이전트)")
+                                description="로컬 LLM 기반 coding-agent koda")
     p.set_defaults(func=_cmd_tui)
     sub = p.add_subparsers(dest="cmd")
 
@@ -475,6 +497,7 @@ def main(argv=None) -> int:
     pr.add_argument("task")
     pr.add_argument("--workspace", default=".")
     pr.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인")
+    pr.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션에서 이어서 실행")
     pr.add_argument("--mcps-dir", default=None,
                     help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다")
     pr.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)")

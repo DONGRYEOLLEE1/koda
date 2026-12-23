@@ -1,0 +1,95 @@
+"""Looking back: steps of this conversation that a summary has replaced, and earlier sessions in the same workspace. Plain text search, no model and no index."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+from langchain.tools import tool
+
+from ..artifacts import redact
+from ..transcript import Transcript, text_of
+
+_HITS, _AROUND = 8, 160
+_PAGE = 6000
+_MAX_SESSIONS = 200
+
+
+def _says(entry) -> tuple[str, str]:
+    """(what the entry is, its text) for a reader."""
+    d = entry.data
+    if entry.kind == "user":
+        return "사용자", d["text"]
+    if entry.kind == "tool":
+        return f"{d.get('name') or '도구'} 결과", text_of(d["content"])
+    if entry.kind == "ai":
+        calls = "\n".join(f"{c['name']}({json.dumps(c['args'], ensure_ascii=False)})" for c in d.get("calls") or [])
+        return "호출" if calls else "답", "\n".join(filter(None, [text_of(d.get("content") or ""), calls]))
+    return "", ""
+
+
+def _snippet(text: str, words: list[str]) -> str:
+    low = text.lower()
+    at = min((i for w in words if (i := low.find(w)) >= 0), default=0)
+    start, end = max(0, at - _AROUND), at + _AROUND
+    return ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
+
+
+def _find(text: str, words: list[str]) -> bool:
+    low = text.lower()
+    return all(w in low for w in words)
+
+
+def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_id: str = "") -> list:
+    """sessions: the folder with the logs of all sessions of the workspace."""
+
+    def here(words: list[str]) -> list[str]:
+        own = {c["id"] for e in transcript.entries if e.kind == "ai" for c in e.data.get("calls") or [] if c["name"] == "recall"}
+        hits = []
+        for e in reversed(transcript.entries):
+            what, text = _says(e)
+            if what and e.data.get("call") not in own and _find(text, words) and not (e.kind == "ai" and any(c["name"] == "recall" for c in e.data.get("calls") or [])):
+                hits.append(f"[{e.n}] {what}: {_snippet(text, words)}")
+        return hits
+
+    def before(words: list[str]) -> list[str]:
+        files = sorted((p for p in sessions.glob("*.json") if p.stem != own_id), key=lambda p: p.stat().st_mtime, reverse=True) if sessions and sessions.is_dir() else []
+        hits = []
+        for p in files[:_MAX_SESSIONS]:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            day = datetime.fromtimestamp(data.get("updated_at") or p.stat().st_mtime).strftime("%Y-%m-%d")
+            for t in reversed(data.get("turns") or []):
+                text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"한 일: {t['record']}" if t.get("record") else ""]))
+                if _find(text, words):
+                    doubt = " · 검증 실패" if t.get("verdict") == "fail" else ""
+                    hits.append(f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}")
+        return hits
+
+    @tool
+    def recall(query: str = "", step: int = -1, past_sessions: bool = False) -> str:
+        """이 대화의 앞부분에서 찾는다. 길이 때문에 요약으로 바뀌어 더는 보이지 않는 도구 결과, 코드, 오류 문구도 찾을 수 있다.
+        워크스페이스 파일은 여기서 찾지 말고 `search_text` 를 써라. 파일은 그 뒤에 바뀌었을 수 있다.
+
+        Args:
+            query: 찾을 글자. 여러 단어면 모두 들어 있는 단계를 찾는다. 결과에는 단계 번호가 붙는다
+            step: 단계 번호. 그 단계의 전문을 본다
+            past_sessions: true 면 이 대화 대신 이 워크스페이스의 지난 세션에서 요청과 답을 찾는다
+        """
+        if step >= 0:
+            if step >= len(transcript.entries) or not _says(transcript.entries[step])[0]:
+                return f"오류: 단계 {step} 은(는) 없다. query 로 먼저 찾아라."
+            what, text = _says(transcript.entries[step])
+            return f"[{step}] {what}\n{text[:_PAGE]}" + (f"\n…(전체 {len(text)}자)" if len(text) > _PAGE else "")
+        words = query.lower().split()
+        if not words:
+            return "오류: query 나 step 중 하나를 주어라."
+        hits = before(words) if past_sessions else here(words)
+        if not hits:
+            return f"'{query}' 이(가) {'지난 세션' if past_sessions else '이 대화'}에 없다."
+        more = f"\n(전체 {len(hits)}건 중 최근 {_HITS}건. 단어를 더해 좁혀라)" if len(hits) > _HITS else ""
+        return redact("\n".join(hits[:_HITS]))[0] + more
+
+    return [recall]

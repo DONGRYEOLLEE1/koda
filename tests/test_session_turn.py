@@ -6,8 +6,6 @@ import time
 import pytest
 from harness import Run, calls, says
 
-import koda.session_turn as T
-from koda.memory import Memory
 from koda.session import Session
 from koda.session_turn import SessionTurn, Undo
 
@@ -19,10 +17,9 @@ def edit(old, new, path="a.py"):
 def play(session, task, steps, **kw):
     """One turn of the session through the real graph, stored the way chat and the TUI store it."""
     turn = SessionTurn(session, task)
-    given = turn.inputs()
-    run = Run(session.root, steps, task=task, history=given["history"], record=given["record"], log=turn.log, **kw)
+    run = Run(session.root, steps, task=task, transcript=session.transcript, log=turn.log, **kw)
     out = run()
-    turn.finish({"final": out["answer"], "route": out["route"], "verdict": out.get("verdict"), "empty_final": not out["answer"].strip(), "tool_calls": len(turn.log.calls), "title": "제목"})
+    turn.finish({"final": out["answer"], "verdict": out["verdict"], "verify_detail": out["verify_detail"], "empty_final": not out["answer"].strip(), "tool_calls": len(turn.log.calls), "title": "제목"})
     return run
 
 
@@ -32,22 +29,28 @@ def session(tmp_path):
     return Session(tmp_path)
 
 
-def test_next_turn_is_told_what_really_ran(session):
+def test_next_turn_sees_what_really_ran(session):
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("고쳤고 테스트도 통과했다")])
     second = play(session, "확인해줘", [calls(("read_file", {"path": "a.py"})), says("2 다")])
-    request = second.texts(0)[-1]
-    assert "수정한 파일: a.py" in request and "실행한 명령" not in request         # the answer claimed a test run, the record does not
-    assert Session.load(session.root, session.id).record == session.record == "읽기·검색 1회"
+    ran = [c["name"] for m in second.model.requests[0] for c in getattr(m, "tool_calls", [])]
+    assert ran == ["edit_file"]                                     # the answer claimed a test run, the conversation shows none
+    assert Session.load(session.root, session.id).turns[1]["record"] == "읽기·검색 1회"
+
+
+def test_failed_verdict_is_told_to_the_next_turn(session):
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("테스트도 통과했다")], verdicts=["fail"])
+    second = play(session, "다음", [says("응")], work=False)
+    assert "검증을 통과하지 못했다" in second.texts(0)[-1] and second.texts(0)[-1].endswith("다음")
 
 
 def test_undo_goes_back_one_turn_at_a_time(session):
     a = session.root / "a.py"
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
-    play(session, "읽어줘", [calls(("read_file", {"path": "a.py"})), says("2")], route="read")
+    play(session, "읽어줘", [calls(("read_file", {"path": "a.py"})), says("2")], work=False)
     play(session, "3 으로", [calls(edit("x = 2", "x = 3"), ("write_file", {"path": "b.py", "content": "y"})), says("했다")])
     loaded = Session.load(session.root, session.id)                 # survives a restart
     assert Undo(loaded).run() == (["a.py", "b.py"], []) and a.read_text() == "x = 2\n"
-    assert "/undo 로 되돌린 파일: a.py, b.py" in loaded.record
+    assert "/undo 로 되돌린 파일: a.py, b.py" in loaded.transcript.view()[-1].text
     assert Undo(loaded).run() == (["a.py"], []) and a.read_text() == "x = 1\n"
     assert Undo(loaded).turn is None
 
@@ -93,7 +96,7 @@ def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
 
     asyncio.run(asyncio.wait_for(main(), 20))
     assert "수정한 파일: a.py" in turn.interrupted("사용자가 중단함")
-    assert "중단함" in session.history[-1]["content"] and "a.py" in session.record
+    assert "중단함" in session.history[-1]["content"] and "a.py" in session.transcript.view()[-1].text
     assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n"
 
 
@@ -115,31 +118,13 @@ def test_undo_stops_at_a_turn_without_a_way_back(session, monkeypatch):
     assert older.run() == ([], ["a.py"]) and a.read_text() == "x = 3\n"       # changed since, by the turn that was skipped
 
 
-def test_turn_that_did_nothing_leaves_no_trace(session):
+def test_turn_that_did_nothing_is_not_kept(session):
     turn = SessionTurn(session, "질문")
-    assert turn.interrupted("사용자가 중단함") == ""
-    assert not turn.finish({"final": "", "empty_final": True, "route": "read", "tool_calls": 0})
+    assert turn.interrupted("사용자가 중단함") == "" and "실행된 것은 없다" in session.transcript.view()[-1].text
+    assert not turn.finish({"final": "", "empty_final": True, "tool_calls": 0})
     assert session.history == [] and session.turns == [] and Undo(session).turn is None
 
 
 def test_read_turn_has_nothing_to_undo(session):
-    play(session, "읽어줘", [calls(("read_file", {"path": "a.py"})), says("1")], route="read")
+    play(session, "읽어줘", [calls(("read_file", {"path": "a.py"})), says("1")], work=False)
     assert session.turns[0]["undo"] is None
-
-
-def test_unconfirmed_work_is_marked_for_the_next_turn(session):
-    session.add_turn("a", "했다", "edit", "unverified")
-    assert session.history[-1]["content"].endswith("(koda 검증: 확인하지 못함)")
-
-
-def test_failure_after_the_answer_is_only_mentioned(session, monkeypatch):
-    async def broken(*a, **k):
-        raise RuntimeError("model gone")
-
-    monkeypatch.setattr(T, "remember_from_turn", broken)
-    monkeypatch.setattr(T, "summarize_history", broken)
-    for i in range(6):
-        session.add_turn(f"q{i}", "답" * 100, "read", None)
-    said = []
-    asyncio.run(SessionTurn(session, "q").afterwards(Memory(session.root), {"final": "답"}, None, 1, lambda *a: None, said.append))
-    assert len(said) >= 1 and all("RuntimeError" in s or "압축 중" in s for s in said) and len(session.history) == 12

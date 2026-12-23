@@ -91,12 +91,12 @@ def test_finalize_answer_overrides_buffer():
 
 def test_plain_phase_goes_to_stderr_not_stdout(capsys):
     with MarkdownStreamRenderer(use_rich=False) as r:
-        r.on_phase("route")
+        r.on_phase("verify")
         r.on_phase("tool:read_file")
         r.on_phase("heartbeat:30s")
     cap = capsys.readouterr()
     assert cap.out == ""
-    assert "[🔎 라우팅…]" in cap.err
+    assert "[🔍 검증 중…]" in cap.err
     assert "· 도구 실행: read_file" in cap.err
     assert "· 진행 중… (30s 경과)" in cap.err
 

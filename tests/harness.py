@@ -1,4 +1,4 @@
-"""A scripted model behind the real graph: every reply, failure and odd ending can be played, and every request is checked."""
+"""A scripted model behind the real loop: every reply, failure and odd ending can be played, and every request is checked."""
 from __future__ import annotations
 
 import asyncio
@@ -10,9 +10,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
 from pydantic import PrivateAttr
 
-from koda.agents.graph import _build_graph
-from koda.agents.toollog import ToolLog
-from koda.agents.verify import Verdict
+from koda.agent.run import Agent
+from koda.agent.toollog import ToolLog
+from koda.agent.verify import Grounds, Verdict
 from koda.notes import note_kind
 from koda.workspace import Workspace
 
@@ -30,6 +30,9 @@ def says(text, finish="stop", **extra) -> AIMessage:
 def check_request(messages) -> None:
     """What every server insists on: each call has exactly one result right after it, and no result comes without a call."""
     open_calls: list[str] = []
+    kinds = [m.type for m in messages]
+    assert kinds[0] == "system" and "system" not in kinds[1:], "the system message is not the first"
+    assert not any(a == b == "human" for a, b in zip(kinds, kinds[1:])), "two messages in the user's place in a row"
     for m in messages:
         if isinstance(m, ToolMessage):
             assert m.tool_call_id in open_calls, f"result without a call: {m.tool_call_id}"
@@ -46,7 +49,8 @@ class ScriptedModel(BaseChatModel):
     """steps: AIMessage, Exception, or a function of the messages that returns one of them. The last step repeats."""
 
     steps: list
-    route: str = "edit"
+    work: bool = True           # what the judge of an answer without tools says: the request asks for work ...
+    unseen: bool = False        # ... or the answer names facts nobody has looked at
     verdicts: list = ["pass"]
     structured: bool = True     # False: a server without structured output
     _requests: list = PrivateAttr(default_factory=list)
@@ -73,8 +77,8 @@ class ScriptedModel(BaseChatModel):
         def answer(messages):
             if not self.structured:
                 raise ValueError("response_format is not supported")
-            if schema is not Verdict:
-                return schema(route=self.route)
+            if schema is Grounds:
+                return Grounds(work=self.work, unseen=self.unseen)
             self._judged.append(messages[-1].content)
             v = self.verdicts[min(len(self._judged), len(self.verdicts)) - 1]
             if isinstance(v, Exception):
@@ -99,19 +103,23 @@ class ScriptedModel(BaseChatModel):
 
 
 class Run:
-    """One turn through the real graph."""
+    """One turn through the real agent. Several with one transcript are a session."""
 
-    def __init__(self, root, steps, approver=lambda name, args: True, route="edit", verdicts=("pass",), history=(), task="고쳐줘", record="", log=None, **build):
-        self.model = ScriptedModel(steps=list(steps), route=route, verdicts=list(verdicts))
+    def __init__(self, root, steps, approver=lambda name, args: True, work=True, unseen=False, verdicts=("pass",), task="고쳐줘", log=None, transcript=None, structured=True, **build):
+        self.model = ScriptedModel(steps=list(steps), work=work, unseen=unseen, verdicts=list(verdicts), structured=structured)
         self.phases: list[str] = []
+        self.tokens: list[str] = []
         self.log = log or ToolLog()
-        self.graph = _build_graph(self.model, self.model, Workspace(root), approver, lambda t: None, self.phases.append, [], tool_log=self.log, **build)
-        self.input = {"task": task, "history": list(history), "record": record}
+        self.agent = Agent(self.model, self.model, Workspace(root), approver, self.tokens.append, self.phases.append, transcript, log=self.log, **build)
+        self.transcript = self.agent.loop.transcript
+        self.task = task
 
-    async def go(self):
-        return await self.graph.ainvoke(self.input, config={"callbacks": [self.log]})
+    async def go(self) -> dict:
+        turn, stop = await self.agent.run(self.task)
+        return {"answer": stop.answer, "verdict": turn.verdict, "verify_detail": turn.verify_detail, "retries": turn.objections.count("verify"),
+                "empty_retries": turn.objections.count("empty"), "empty_reason": stop.empty_reason}
 
-    def __call__(self):
+    def __call__(self) -> dict:
         self.result = asyncio.run(asyncio.wait_for(self.go(), 20))      # a deadlock fails instead of hanging the suite
         return self.result
 

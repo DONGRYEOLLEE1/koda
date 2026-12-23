@@ -1,0 +1,134 @@
+"""The context window: its size, what makes room in it, and what a reply may take."""
+from __future__ import annotations
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
+
+from koda.agent.context import Context, count_tokens, schema_tokens
+from koda.transcript import Transcript
+
+
+def filled(steps=20, chars=4000, thought=0) -> Transcript:
+    t = Transcript()
+    t.user("이름은 snake_case 로 해줘")
+    for i in range(steps):
+        extra = {"reasoning_content": "생각 " * thought + f"그래서 {i} 를 읽는다"} if thought else {}
+        t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"f{i}.py", "note": "n" * 600}, "id": f"c{i}"}], additional_kwargs=extra))
+        t.tool(ToolMessage(f"{i} " + "x" * chars, tool_call_id=f"c{i}", name="read_file"))
+    return t
+
+
+def pairs_hold(messages) -> bool:
+    open_calls = []
+    for m in messages:
+        if isinstance(m, ToolMessage):
+            if m.tool_call_id not in open_calls:
+                return False
+            open_calls.remove(m.tool_call_id)
+        else:
+            if open_calls:
+                return False
+            open_calls = [c["id"] for c in getattr(m, "tool_calls", [])]
+    return not open_calls
+
+
+def test_estimate_knows_korean_and_thinking():
+    english, korean = HumanMessage("a" * 400), HumanMessage("가" * 400)
+    assert count_tokens([korean]) > count_tokens([english]) * 1.8
+    silent, thinking = AIMessage("ok"), AIMessage("ok", additional_kwargs={"reasoning_content": "t" * 4000})
+    assert count_tokens([thinking]) - count_tokens([silent]) >= 1000
+
+
+def test_schemas_are_measured():
+    @tool
+    def big(x: str) -> str:
+        """d"""
+        return x
+    big.description = "설명 " * 2000
+    assert schema_tokens([]) == 0 and schema_tokens([big]) > 2000 and schema_tokens([object()]) == 4000
+
+
+def test_size_is_what_the_server_counted_plus_what_came_after():
+    t = filled(2, chars=400)
+    c = Context(t, "system", [], 100_000)
+    guess, counted = c.size()
+    assert not counted
+    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": "z"}], usage_metadata={"input_tokens": 50_000, "output_tokens": 100, "total_tokens": 50_100}))
+    t.tool(ToolMessage("x" * 4000, tool_call_id="z"))
+    size, counted = c.size()
+    assert counted and 51_000 < size < 51_600 and guess < 5000
+
+
+def test_nothing_is_touched_while_there_is_room():
+    t = filled(5)
+    c = Context(t, "system", [], 100_000)
+    assert not c.full and c.reply_limit() is None
+
+
+def test_old_results_are_shortened_first():
+    t = filled(20)
+    c = Context(t, "system", [], 32_000)
+    assert c.full
+    before = c.size()[0]
+    assert c.shorten() and not c.full and c.size()[0] < before * 0.6 and not c.shorten()
+    view = t.view()
+    assert pairs_hold(view) and view[0].content == "이름은 snake_case 로 해줘"
+    assert "줄였다" in view[2].content and view[2].content.startswith("0 xxx") and len(view[1].tool_calls[0]["args"]["note"]) == 600      # models copy the calls they see, shortened ones too
+    assert view[-1].content.endswith("x" * 4000)                    # the newest steps stay word for word
+    assert len(t.entries) == 42 and t.entries[2].data["content"].endswith("x" * 4000)       # the log itself is whole
+
+
+def test_thinking_of_old_steps_keeps_its_end():
+    t = filled(20, thought=500)
+    Context(t, "system", [], 40_000).shorten()
+    thought = t.view()[1].additional_kwargs["reasoning_content"]
+    assert len(thought) < 400 and thought.endswith("그래서 0 를 읽는다")
+
+
+def test_shortening_that_would_not_help_is_not_tried_again():
+    t = filled(80, chars=300)
+    c = Context(t, "system", [], 24_000)
+    assert c.full and not c.shorten() and t.masked_until == 0
+
+
+def test_summary_stands_for_what_it_replaces():
+    t = filled(20)
+    c = Context(t, "system", [], 28_000)
+    first = c.recent()
+    c.replace("요약: 0부터 읽었다", first)
+    view = t.view()
+    assert view[0].content == "요약: 0부터 읽었다" and pairs_hold(view) and len(view) < 12 and not c.full
+    t.user("다음")
+    assert t.view()[-1].content == "다음"
+
+
+def test_newest_step_stays_even_when_it_is_large():
+    t = filled(3, chars=30_000)
+    c = Context(t, "system", [], 16_000)
+    first = c.recent()
+    assert t.entries[first].kind == "ai" and first == 5
+
+
+def test_first_request_alone_can_not_be_cut():
+    t = Transcript()
+    t.user("가" * 90_000)
+    c = Context(t, "system", [], 32_000)
+    assert not c.shorten() and c.recent() == 0
+
+
+def test_reply_gets_what_the_prompt_leaves():
+    t = filled(20)
+    c = Context(t, "system", [], 32_000)
+    assert 1024 <= c.reply_limit() <= 8192                          # nearly full: at least the room that is kept free
+    small = Context(filled(1), "system", [], 32_000)
+    assert 20_000 < small.reply_limit() < 32_000
+    small.cap_reply(4096)
+    assert small.reply_limit() == 4096
+
+
+def test_refused_prompt_makes_the_window_smaller():
+    t = filled(20)
+    c = Context(t, "system", [], 1_000_000)
+    assert not c.full
+    c.smaller()
+    assert c.full and c.window < 40_000

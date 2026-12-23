@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from koda.agents.toollog import ToolLog, _brief
+from koda.agent.toollog import ToolLog, _brief
 
 RENDER_OK = ("렌더 완료 · .koda/renders/before.png · 1280x800 · 콘솔 에러 0건 · 외부 차단 0건\n"
              "파일: file:///ws/.koda/renders/before.png\nDOM 요소 12개 · .koda/renders/before.dom.json")

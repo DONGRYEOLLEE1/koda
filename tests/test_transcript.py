@@ -1,0 +1,101 @@
+"""The log of a session and the view a model gets of it."""
+from __future__ import annotations
+
+import json
+import os
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from koda.notes import note_kind
+from koda.transcript import Transcript
+
+
+def step(t: Transcript, i: int, text="내용", **extra) -> None:
+    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"f{i}"}, "id": f"c{i}"}], additional_kwargs=extra, response_metadata={"finish_reason": "tool_calls", "logprobs": 1}))
+    t.tool(ToolMessage(text, tool_call_id=f"c{i}", name="read_file"))
+
+
+def shape(messages):
+    return [(m.type, m.content, getattr(m, "tool_calls", None), dict(m.additional_kwargs), getattr(m, "status", "")) for m in messages]
+
+
+def test_what_is_read_back_is_what_was_sent(tmp_path):
+    t = Transcript(tmp_path / "s" / "a.jsonl")
+    t.user("고쳐줘 👍")
+    step(t, 1, reasoning_content="먼저 본다")
+    t.note("verify", "빠진 것이 있다")
+    t.ai(AIMessage([{"type": "text", "text": "끝"}, {"type": "reasoning", "id": "r1"}], usage_metadata={"input_tokens": 5, "output_tokens": 1, "total_tokens": 6}))
+    back = Transcript.load(t.path)
+    assert shape(back.view()) == shape(t.view()) and back.counted == 6
+    assert os.stat(t.path).st_mode & 0o077 == 0         # tool results can hold what only the user may read
+
+
+def test_every_message_is_on_disk_at_once(tmp_path):
+    t = Transcript(tmp_path / "a.jsonl")
+    t.user("하나")
+    assert len(t.path.read_text().splitlines()) == 1
+    t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "x"}, "id": "c"}]))
+    assert json.loads(t.path.read_text().splitlines()[-1])["calls"][0]["name"] == "run_command"        # before the tool has run
+
+
+def test_killed_in_the_middle_of_a_call(tmp_path):
+    t = Transcript(tmp_path / "a.jsonl")
+    t.user("하나")
+    t.ai(AIMessage("", tool_calls=[{"name": "write_file", "args": {}, "id": "a"}, {"name": "run_command", "args": {}, "id": "b"}]))
+    t.tool(ToolMessage("썼다", tool_call_id="a", name="write_file"))
+    with open(t.path, "a") as f:
+        f.write('{"n": 3, "kind": "tool", "call": "b", "cont')           # the line that was being written
+    back = Transcript.load(t.path)
+    results = [m for m in back.view() if m.type == "tool"]
+    assert [m.tool_call_id for m in results] == ["a", "b"] and "어디까지 됐는지 모르니" in results[1].content
+    back.user("계속")
+    again = Transcript.load(t.path)
+    assert shape(again.view()) == shape(back.view()) and again.view()[-1].content == "계속"
+
+
+def test_view_only_grows_at_its_end():
+    t = Transcript()
+    t.user("하나")
+    views = []
+    for i in range(4):
+        step(t, i)
+        views.append(shape(t.view()))
+    t.ai(AIMessage("답"))
+    t.user("둘")
+    views.append(shape(t.view()))
+    assert all(b[:len(a)] == a for a, b in zip(views, views[1:]))
+
+
+def test_messages_in_the_user_s_place_are_one():
+    t = Transcript()
+    t.user("하나")
+    t.note("stopped", "멈췄다")
+    t.user("다시")
+    view = t.view()
+    assert [m.type for m in view] == ["human"] and view[0].content == "하나\n\n멈췄다\n\n다시" and not note_kind(view[0])
+    t.ai(AIMessage("답"))
+    t.note("verify", "a")
+    t.note("limit", "b")
+    assert note_kind(t.view()[-1]) == "limit"
+    assert [m.content for m in t.view(HumanMessage("하나 더"))][-1] == "a\n\nb\n\n하나 더" and len(t.view()) == 3
+
+
+def test_summary_and_mask_change_the_view_and_not_the_log():
+    t = Transcript()
+    t.user("하나")
+    for i in range(6):
+        step(t, i, "긴 결과 " * 200)
+    t.add("mask", before=7)
+    assert ["줄였다" in m.content for m in t.view() if m.type == "tool"] == [True, True, True, False, False, False]
+    t.add("summary", text="요약", keep=9)
+    view = t.view()
+    assert view[0].content == "요약" and len(view) == 5 and len(t.entries) == 15 and t.counted == 0
+
+
+def test_damaged_line_costs_only_itself(tmp_path):
+    t = Transcript(tmp_path / "a.jsonl")
+    t.user("하나")
+    t.ai(AIMessage("답"))
+    lines = t.path.read_text().splitlines()
+    t.path.write_text("\n".join([lines[0], "{broken", lines[1]]) + "\n")
+    assert [m.content for m in Transcript.load(t.path).view()] == ["하나", "답"]

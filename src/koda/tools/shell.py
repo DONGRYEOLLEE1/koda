@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Literal
 
 from langchain.tools import tool
 
@@ -66,20 +67,10 @@ def shell_argv(command: str) -> list[str]:
     return [_BASH, "-o", "pipefail", "-c", command]
 
 
-def _run_background(ws: Workspace, command: str) -> str:
-    """장수명 프로세스(서버·watch)를 떼어 실행하고 즉시 반환한다."""
-    pid, log = proc.start_background(_bwrap_prefix(ws) + shell_argv(command), ws.root, _workspace_env(ws), ws.root / ".koda" / "run")
-    rel = os.path.relpath(log, ws.root)
-    return (
-        f"백그라운드 실행 시작: PID={pid}, 로그={rel}\n"
-        f"반환을 기다리지 않는다(koda 종료 시 함께 정리된다). 기동 확인은 포트를 직접 두드려라"
-        f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`, `lsof -nP -iTCP:PORT -sTCP:LISTEN`). "
-        f"실패로 의심되면 `cat {rel}` 로 로그를 확인하라."
-    )
-
-
-def make_shell_tools(ws: Workspace) -> list:
-    """워크스페이스에 바인딩된 셸 도구 목록 (위험)."""
+def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
+    """워크스페이스에 바인딩된 셸 도구 목록 (위험). jobs: commands of the session that go on after their call."""
+    jobs = jobs if jobs is not None else proc.Jobs()
+    folder = ws.root / ".koda" / "run"
 
     @tool
     async def run_command(command: str, timeout: int = 60, background: bool = False) -> str:
@@ -91,17 +82,19 @@ def make_shell_tools(ws: Workspace) -> list:
         `find . -maxdepth 2 -name '*.py'`). 위험 작업이므로 실행 전 사용자 승인이 필요하다.
         입력을 기다리는 명령은 쓰지 마라(stdin 이 닫혀 있다).
 
-        **끝나지 않는 장수명 프로세스(개발 서버 `uvicorn`·`npm run dev`, `--watch`, 데몬)는 반드시
-        `background=True` 로 실행하라.** foreground(기본)로 서버를 띄우면 프로세스가 종료되지 않아
-        timeout 까지 블록되고 실패로 오인된다. background 는 즉시 PID·로그경로를 돌려주며, 기동
-        여부는 포트를 직접 확인하라. 명령이 끝나는 작업은 background 를 쓰지 마라.
+        timeout 초 안에 끝나지 않으면 명령은 멈추지 않고 뒤에서 계속 돌며 작업 번호를 돌려준다. `job` 으로
+        기다리거나 멈춘다. 개발 서버·`--watch` 처럼 **끝나지 않는 프로세스는 `background=True`** 로 띄워라.
+        바로 작업 번호를 돌려주니, 기동 여부는 포트를 두드리거나 `job(action="read")` 로 확인한다.
         """
+        argv, env = shell_argv(command), _workspace_env(ws)
         try:
             if background:
-                return _run_background(ws, command)
+                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env, folder)
+                return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). koda 가 끝날 때 함께 정리된다. 기동은 포트로 확인하라"
+                        f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             # Nobody was asked about a command that only reads, so it runs where it could not write either.
             prefix = (readonly_prefix(ws) if is_read_only(command, ws.root) else None) or _bwrap_prefix(ws)
-            result = await proc.run(prefix + shell_argv(command), ws.root, _workspace_env(ws), timeout)
+            result = await jobs.run(command, prefix + argv, ws.root, env, folder, timeout)
         except FileNotFoundError:  # bash/bwrap 자체 부재
             return (
                 "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "
@@ -111,5 +104,38 @@ def make_shell_tools(ws: Workspace) -> list:
             return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
         return proc.report(result, command, timeout)
 
+    @tool
+    async def job(action: Literal["list", "read", "wait", "stop"], id: int = 0, seconds: int = 120) -> str:
+        """뒤에서 도는 명령(작업)을 다룬다.
+
+        Args:
+            action: list(작업 목록), read(지금까지의 출력), wait(끝날 때까지 기다려 종료코드와 출력을 받는다), stop(멈춘다)
+            id: run_command 가 알려 준 작업 번호. 작업이 하나뿐이면 생략할 수 있다
+            seconds: wait 가 기다릴 최대 시간(초, 600 까지). 다른 할 일이 없으면 sleep 을 되풀이하지 말고 wait 를 쓴다
+        """
+        if action == "list":
+            return "\n".join(map(str, jobs.all())) or "(뒤에서 도는 작업이 없다)"
+        found = jobs.get(id) if id else jobs.all()[0] if len(jobs.all()) == 1 else None
+        if found is None:
+            return f"오류: 작업 {id or '번호'} 을(를) 찾지 못했다. 지금 작업: {'; '.join(map(str, jobs.all())) or '없음'}"
+        if action == "wait":
+            await found.command.wait(max(1, min(seconds, 600)))
+        elif action == "stop":
+            await jobs.stop(found)
+            said = f"멈췄다: {found}\n마지막 출력:\n{found.command.output() or '(출력 없음)'}"
+            jobs.forget(found)
+            return said
+        return job_report(jobs, found)
+
     run_command.func = proc.sync_version(run_command.coroutine)
-    return [run_command]
+    return [run_command, job]
+
+
+def job_report(jobs: proc.Jobs, job: proc.Job) -> str:
+    """A finished job reads like the command itself would have, exit code first, and is done with. The command stands next to it, because the call that started it can be long ago."""
+    c = job.command
+    if c.running:
+        return f"{job}\n지금까지의 출력:\n{c.output() or '(출력 없음)'}"
+    text = f"exit_code={c.code}\n[작업 {job.id}: {' '.join(job.text.split())}] {c.seconds}초\n{c.output() or '(출력 없음)'}"
+    jobs.forget(job)
+    return text

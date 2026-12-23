@@ -4,7 +4,7 @@ import asyncio
 import threading
 import time
 
-from ..agents import run_task, summarize_history
+from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
 from ..llm import explain
@@ -13,6 +13,7 @@ from .model import (
     ApprovalExpired,
     ApprovalRequest,
     CompactDone,
+    Delivered,
     MemorySaved,
     PhaseEvent,
     TokenChunk,
@@ -75,7 +76,9 @@ class TuiTurnRunner:
         self.memory = memory
         self._turn_loop: asyncio.AbstractEventLoop | None = None   # 진행 중인 턴의 루프·태스크. cancel_turn 이 밖에서 끊는다
         self._turn_task: asyncio.Task | None = None
+        self._review: tuple | None = None       # (loop, task) of a running review
         self._run_task = run_task_fn or run_task
+        self.queue: list[str] = []      # sent while a turn runs. The agent takes it at its next step; what comes too late starts the next turn
         self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post, approval_timeout), ws.root)
 
     # 모델 설정과 MCP 도구는 세션이 아니라 앱의 것이다 — /model·/mcp 변경이 모든 세션에 같이 적용된다.
@@ -125,37 +128,31 @@ class TuiTurnRunner:
     def run_turn(self, task: str) -> None:
         post = self.post
         turn = SessionTurn(self.session, task)
-        result, stopped = None, False
+        result = None
         try:
             with asyncio.Runner() as runner:
                 result = self._run(runner, self._run_task(
                     task, self._ws, self.approver,
                     lambda t: post(TokenChunk(t)),
                     lambda p: post(PhaseEvent(p)),
-                    mcp_tools=self.mcp_tools,
-                    mcps_dir=None,  # MCP 는 세션당 1회 사전 로드 (AC 10)
+                    mcp_tools=self.mcp_tools,       # loaded once for all sessions
+                    inbox=self._taken,
                     # 툴 가시화: langfuse 와 동일한 config.callbacks 채널로만 관측(실행 로직 무변경).
                     extra_callbacks=[ToolActivityHandler(post)],
                     settings=self.settings,
                     **turn.inputs(),
                 ), lambda p: post(PhaseEvent(p)))
-                if turn.finish(result) and not result.get("empty_final"):
-                    # Cancellable like the turn itself: leaving koda must not wait for this model call.
-                    self._run(runner, turn.afterwards(
-                        self.memory, result, self.settings, self._app._ctx_budget,
-                        lambda kind, note: post(MemorySaved(kind, note)), lambda text: post(PhaseEvent(text))), lambda p: None)
+                turn.finish(result)
         except asyncio.CancelledError:
-            if result is None:
-                post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
-                return
-            stopped = True          # the answer is stored, only the work after it ended early
+            post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
+            return
         except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
             if result is None:
                 post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
             else:                   # the work is done, so the request must not come back to be sent again
                 post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
             return
-        post(TurnDone(result, turns=len(self.session.turns), stopped=stopped))
+        post(TurnDone(result, turns=len(self.session.turns), stopped=bool(result.get("stopped"))))
 
     @staticmethod
     def _keep(turn: SessionTurn, why: str) -> str:
@@ -163,6 +160,38 @@ class TuiTurnRunner:
             return turn.interrupted(why)
         except Exception:       # saving failed; the turn still has to end on the screen
             return turn.log.digest()
+
+    def review(self) -> None:
+        """What later sessions should know of this one. Worker thread; given up without a word when the user goes on or something fails."""
+        async def main():
+            self._review = asyncio.get_running_loop(), asyncio.current_task()
+            return await review_session(self.session, self.memory, self.settings)
+
+        try:
+            for scope, note in asyncio.run(main()):
+                self.post(MemorySaved(scope, note))
+            self.save_session()
+        except (asyncio.CancelledError, Exception):
+            pass
+        finally:
+            self._review = None
+
+    def cancel_review(self) -> None:
+        if review := self._review:
+            loop, task = review
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+
+    def _taken(self) -> list[str]:
+        """What the user has sent since the last look. Called by the agent between two steps, in the thread of the turn."""
+        texts = []
+        while self.queue:
+            texts.append(self.queue.pop(0))
+        if texts:
+            self.post(Delivered(texts))
+        return texts
 
     def undo(self, undo) -> None:
         try:
@@ -174,30 +203,21 @@ class TuiTurnRunner:
 
     def save_session(self) -> bool:
         """이력이 있으면 세션을 저장한다. 저장했으면 True."""
-        if not self.session.history:
+        if not self.session.turns:
             return False
         self.session.save()
         return True
 
     def compact_now(self) -> None:
-        """/compact: 현재 세션 이력을 요약 압축한다(최근 턴 유지). 임계값과 무관하게 수동으로 트리거한다."""
+        """/compact: 최근 단계만 남기고 앞부분을 요약으로 바꾼다. 창이 차기 전에 사용자가 직접 부르는 길이다."""
         post = self.post
-        old = self.session.old_messages()
-        if not old:
-            post(CompactDone("압축할 오래된 이력이 없습니다 (최근 대화만 있음)."))
-            return
-        before = len(self.session.history)
         try:
             with asyncio.Runner() as runner:
-                summary, new_title = self._run(runner, summarize_history(old, self.settings), lambda p: None)
-            self.session.apply_compaction(summary)
-            if new_title and not self.session.title_manual:
-                self.session.title = new_title
-            self.session.save()
+                before, after = self._run(runner, compact(self.session, self._ws, self.settings, self.mcp_tools), lambda p: None)
         except asyncio.CancelledError:
-            post(CompactDone("압축을 중단했습니다. 이력은 그대로입니다.", stopped=True))
+            post(CompactDone("압축을 중단했습니다. 대화는 그대로입니다.", stopped=True))
             return
         except Exception as e:
             post(CompactDone(f"압축 실패({type(e).__name__}): {e}"))
             return
-        post(CompactDone(f"문맥 압축 완료 — 이전 메시지 {len(old)}개를 요약으로 치환 (히스토리 {before}→{len(self.session.history)})."))
+        post(CompactDone(f"문맥 압축 완료: 약 {before:,} → {after:,} 토큰" if after < before else "압축할 만큼 오래된 내용이 없습니다."))

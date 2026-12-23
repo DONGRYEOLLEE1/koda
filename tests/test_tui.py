@@ -9,7 +9,7 @@ pytest.importorskip("textual")
 
 from textual.widgets.text_area import Selection
 
-import koda.session_turn as turn_mod
+import koda.tui.runner as turn_mod
 import koda.tui.runner as runner_mod
 from koda.memory import Memory
 from koda.session import Session
@@ -73,6 +73,10 @@ def _static_text(widget) -> str:
     return getattr(r, "plain", None) or str(r)
 
 
+def _fixed(app) -> int:
+    return sum(tok for _, tok, _, _ in app._static_rows())
+
+
 def _turn_done(app):
     return lambda: not app._active.busy and bool(app.conv.query(".turn-footer"))
 
@@ -83,10 +87,10 @@ def _footers(app) -> list[str]:
 
 @pytest.fixture(autouse=True)
 def _no_memory_llm(monkeypatch):
-    # 턴마다 도는 메모리 판정은 LLM 호출이라 기본으로 막는다. 필요한 테스트만 다시 패치한다.
-    async def nothing(memory, task, answer, settings=None):
+    # 조용할 때 도는 메모리 검토는 LLM 호출이라 기본으로 막는다. 필요한 테스트만 다시 패치한다.
+    async def nothing(session, memory, settings=None):
         return []
-    monkeypatch.setattr(turn_mod, "remember_from_turn", nothing)
+    monkeypatch.setattr(turn_mod, "review_session", nothing)
 
 
 # --- AC 4: 앱이 뜨고 입력을 받을 수 있다 (headless) ---
@@ -248,9 +252,7 @@ def test_turn_parity_and_session_save(tmp_path):
     calls = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        calls.append({"task": task, "history": list(kw["history"]),
-                      "mcp_tools": kw["mcp_tools"], "mcps_dir": kw["mcps_dir"],
-                      "run_id": kw["run_id"]})
+        calls.append({"task": task, "history": list(kw["session"].history), "mcp_tools": kw["mcp_tools"], "session": kw["session"]})
         on_token(f"답변 {len(calls)}")
         return _result(final=f"답변 {len(calls)}", route="read")
 
@@ -266,8 +268,7 @@ def test_turn_parity_and_session_save(tmp_path):
 
         assert [c["task"] for c in calls] == ["첫 질문", "둘째 질문"]
         assert calls[0]["mcp_tools"] is mcp_tools and calls[1]["mcp_tools"] is mcp_tools
-        assert calls[0]["mcps_dir"] is None and calls[1]["mcps_dir"] is None  # 재로드 금지
-        assert calls[0]["run_id"] == session.id == calls[1]["run_id"]
+        assert calls[0]["session"] is session is calls[1]["session"]
         assert calls[0]["history"] == []
         assert [m["content"] for m in calls[1]["history"]] == ["첫 질문", "답변 1"]
         assert session.path.exists() and len(session.turns) == 2
@@ -295,29 +296,66 @@ def test_turn_failed_recovers(tmp_path):
 
 # --- 턴 완료마다 메모리 판정 → 저장 알림. /exit 는 세션 저장만 ---
 
-def test_turn_stores_judged_memory_and_exit_saves_session(tmp_path, monkeypatch):
+def test_quiet_session_is_looked_through_for_memory_once(tmp_path, monkeypatch):
+    import koda.tui.app as A
+    monkeypatch.setattr(A, "_REVIEW_AFTER_S", 0.2)
+    reviews = []
+
+    async def review(session, memory, settings=None):
+        reviews.append(len(session.turns))
+        session.reviewed = len(session.turns)
+        memory.remember("함수명은 snake_case")
+        return [("project", "함수명은 snake_case")]
+
+    monkeypatch.setattr(turn_mod, "review_session", review)
+
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         return _result(final="답변")
-
-    async def fake_remember(memory, task, answer, settings=None):
-        memory.remember("함수명은 snake_case", "procedural")
-        return [("procedural", "함수명은 snake_case")]
-
-    monkeypatch.setattr(turn_mod, "remember_from_turn", fake_remember)
 
     async def go():
         session = Session(tmp_path)
         app = _make_app(tmp_path, fake, session=session)
         async with app.run_test() as pilot:
             await _submit(pilot, "앞으로 함수명은 snake_case 로 써")
-            assert await _wait(pilot, _turn_done(app))
-            assert Memory(tmp_path).items("procedural") == ["함수명은 snake_case"]   # 턴 직후 저장
-            await _submit(pilot, "/remember episodic 오늘 calc.py 를 고쳤다")
+            assert await _wait(pilot, lambda: Memory(tmp_path).items("project") == ["함수명은 snake_case"])
+            assert await _wait(pilot, lambda: any("snake_case" in n.message for n in app._notifications))      # the user sees what is kept
+            await asyncio.sleep(0.5)
+            assert reviews == [1]
+            await _submit(pilot, "/remember user 답변은 표로")
             await pilot.pause()
-            assert Memory(tmp_path).items("episodic") == ["오늘 calc.py 를 고쳤다"]   # 유형 지정 수동 저장
+            assert Memory(tmp_path).items("user") == ["답변은 표로"]
             await _submit(pilot, "/exit")
             assert await _wait(pilot, lambda: app.return_value is not None)
-        assert app.return_value is True and session.path.exists()
+        assert app.return_value is True and Session.load(tmp_path, session.id).reviewed == 1
+    asyncio.run(go())
+
+
+def test_next_request_ends_a_review(tmp_path, monkeypatch):
+    import koda.tui.app as A
+    monkeypatch.setattr(A, "_REVIEW_AFTER_S", 0.1)
+    state = []
+
+    async def slow(session, memory, settings=None):
+        state.append("start")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            state.append("cancelled")
+            raise
+
+    monkeypatch.setattr(turn_mod, "review_session", slow)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: state == ["start"])
+            assert not app._active.busy
+            await _submit(pilot, "둘")
+            assert await _wait(pilot, lambda: len(app._active.session.turns) == 2 and "cancelled" in state)
     asyncio.run(go())
 
 
@@ -780,7 +818,7 @@ def test_edit_tool_gets_larger_trim_limit():
 
 def test_resume_command_replays_history_and_switches_session(tmp_path):
     saved = Session(tmp_path, session_id="old1")
-    saved.add_turn("이전 질문", "이전 답변", route="read", verdict=None)
+    saved.add_turn("이전 질문", "이전 답변")
     saved.save()
 
     async def fake_run_task(task, ws, approver, on_token, on_phase=None, **kw):
@@ -969,8 +1007,6 @@ def test_thinking_toggle_hides_reasoning_steps(tmp_path):
     asyncio.run(go())
 
 
-
-
 def test_click_on_detached_paragraph_does_not_crash(tmp_path):
     # 스트리밍 재렌더로 떼어진 문단이 컴포지터 맵에 남은 채 클릭되면 textual 선택 코드가 parent=None 으로 죽는다. koda 화면은 그 클릭을 버린다.
     from textual import events
@@ -1102,9 +1138,9 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
     import koda.tui.app as A
     from koda.config import ModelSettings
     from koda.tui.app import _GRID_CELLS
-    from koda.tui.model import UsageUpdate
+    from langchain_core.messages import AIMessage
 
-    st = ModelSettings(_env_file=None, openai_model="deepseek-v4-flash", deepseek_api_key="dk", context_budget_tokens=10000)
+    st = ModelSettings(_env_file=None, openai_model="deepseek-v4-flash", deepseek_api_key="dk", context_budget_tokens=20000)
     assert ModelSettings(_env_file=None).context_budget_tokens == 122_000   # 기본 예산은 koda 의 구조적 천장
     monkeypatch.setattr(A, "select_provider", lambda settings: ("openai", ""))
 
@@ -1119,18 +1155,17 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
             line = _static_text(app.query_one("#statusline"))
             assert line.startswith("deepseek-v4-flash · yolo") and "컨텍스트" in line
             assert "대기 중" not in line and "koda" not in line     # 진행 상태는 활동바가 말한다
-            base = app._baseline_tokens()
+            base = _fixed(app)
             assert base > 0                                          # 첫 턴 전에도 고정 몫이 잡힌다
-            assert pct(app) == min(100, round(base / 10000 * 100))
+            assert pct(app) == min(100, round(base / 20000 * 100))
 
-            session.add_turn("질문", "답" * 3000, route="read", verdict=None)   # 대화가 쌓이면 오른다
+            session.transcript.user("질문 " * 3000)                   # 대화가 쌓이면 오른다
             app._refresh_statusline()
             await pilot.pause()
-            assert pct(app) > round(base / 10000 * 100)
+            assert pct(app) > round(base / 20000 * 100)
 
-            app.post_message(UsageUpdate(9000, 500))                 # 관측값이 추정보다 크면 그쪽을 쓴다
-            await pilot.pause()
-            app._refresh_statusline()
+            session.transcript.ai(AIMessage("답", usage_metadata={"input_tokens": 18000, "output_tokens": 1000, "total_tokens": 19000}))
+            app._refresh_statusline()                                # 서버가 센 값이 있으면 그것이 맞다
             assert pct(app) == 95
 
             await _submit(pilot, "/status")
@@ -1139,7 +1174,7 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
             assert "deepseek-v4-flash (deepseek)" in body
             assert "세션" in body and "모델" in body and "환경" in body      # 구획으로 나뉜다
             # 컨텍스트·압축은 /context 로 옮겼다
-            assert "9.5k / 10k 토큰" not in body and "압축까지" not in body
+            assert "19k / 20k 토큰" not in body and "압축까지" not in body
             assert "/context" in body                                        # 안내가 남는다
             await pilot.press("escape")
             assert await _wait(pilot, lambda: type(app.screen).__name__ != "InfoScreen")
@@ -1147,8 +1182,8 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
             await _submit(pilot, "/context")                                 # 범주별 내역은 /context 가 맡는다
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "InfoScreen")
             ctx = _static_text(app.screen.query_one("#info_body"))
-            assert "9.5k / 10k 토큰" in ctx and "관측 최대 9.5k" in ctx
-            for name in ("시스템 프롬프트", "내장 도구", "MCP 도구", "스킬", "메모리", "대화 이력", "남은 공간"):
+            assert "19k / 20k 토큰" in ctx and "서버가 마지막 답에서 센 값" in ctx
+            for name in ("시스템 프롬프트", "내장 도구", "MCP 도구", "스킬", "메모리", "대화", "남은 공간"):
                 assert name in ctx
             assert ctx.count("█") + ctx.count("░") >= _GRID_CELLS            # 10x5 격자
             assert "한 칸 = " in ctx
@@ -1175,12 +1210,12 @@ def test_baseline_includes_tool_schemas_and_refreshes_with_mcp(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test() as pilot:
-            base = app._baseline_tokens()
+            base = _fixed(app)
             assert base > 0
             app._mcp = [SimpleNamespace(active_tools=[아주긴설명도구], error="", enabled=True)]
             app._apply_mcp()                       # 도구 목록 변경 → 고정 몫 재계산
             await pilot.pause()
-            assert app._baseline_tokens() > base + 200
+            assert _fixed(app) > base + 200
     asyncio.run(go())
 
 
@@ -1219,7 +1254,7 @@ def _panel_row(app, i: int) -> str:
 def test_session_panel_lists_current_first_and_toggles(tmp_path):
     old = Session(tmp_path, session_id="old1")
     old.title = "지난 작업"
-    old.add_turn("이전 질문", "이전 답변", route="read", verdict=None)
+    old.add_turn("이전 질문", "이전 답변")
     old.save()
 
     async def go():
@@ -1251,7 +1286,7 @@ def test_panel_resume_and_delete_with_confirm(tmp_path):
     for sid in ("old1", "old2"):
         s = Session(tmp_path, session_id=sid)
         s.title = f"작업 {sid}"
-        s.add_turn(f"{sid} 질문", f"{sid} 답변", route="read", verdict=None)
+        s.add_turn(f"{sid} 질문", f"{sid} 답변")
         s.save()
 
     async def go():
@@ -1279,15 +1314,12 @@ def test_panel_resume_and_delete_with_confirm(tmp_path):
     asyncio.run(go())
 
 
-def test_title_set_after_first_turn_with_one_retry(tmp_path):
-    # run_task 계약의 대역: trace_name 이 비어 있을 때만 제목을 짓는다. 1턴은 빈약(빈 제목), 2턴에 성공.
-    titles = iter(["", "진짜 제목"])
-    seen = []
+def test_title_of_a_turn_reaches_the_panel(tmp_path):
+    titles = iter(["", "진짜 제목", "진짜 제목"])
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        seen.append(kw["trace_name"])
         on_token("답")
-        return _result(final="답", title=(next(titles) if not kw["trace_name"] else ""))
+        return _result(final="답", title=next(titles))
 
     async def go():
         session = Session(tmp_path)
@@ -1295,36 +1327,12 @@ def test_title_set_after_first_turn_with_one_retry(tmp_path):
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "안녕")
             assert await _wait(pilot, _turn_done(app))
-            assert session.title == "" and session.title_tries == 1      # 빈약 → 다음 실질 턴에서 재시도
-            assert "안녕" in _panel_row(app, 0)                          # 제목 전엔 질의 앞부분
+            assert session.title == "" and "안녕" in _panel_row(app, 0)   # 제목 전엔 질의 앞부분
             await _submit(pilot, "README 요약해줘")
             assert await _wait(pilot, lambda: not app._active.busy and len(app.conv.query(".turn-footer")) == 2)
-            assert session.title == "진짜 제목" and session.title_tries == 2
-            assert "진짜 제목" in _panel_row(app, 0)
-            await _submit(pilot, "셋째 질문")
-            assert await _wait(pilot, lambda: not app._active.busy and len(app.conv.query(".turn-footer")) == 3)
-            assert seen == ["", "", "진짜 제목"]                          # 확정 후엔 그대로 전달
+            assert session.title == "진짜 제목" and "진짜 제목" in _panel_row(app, 0)
     asyncio.run(go())
 
-
-def test_title_gives_up_after_two_tries(tmp_path):
-    seen = []
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        seen.append(kw["trace_name"])
-        on_token("답")
-        return _result(final="답", title="")
-
-    async def go():
-        session = Session(tmp_path)
-        app = _make_app(tmp_path, fake, session=session)
-        async with app.run_test(size=(120, 30)) as pilot:
-            for i, q in enumerate(("하나", "둘", "셋째 질문입니다"), start=1):
-                await _submit(pilot, q)
-                assert await _wait(pilot, lambda: not app._active.busy and len(app.conv.query(".turn-footer")) == i)
-            assert session.title == "" and session.title_tries == 2       # 2회로 캡
-            assert seen == ["", "", "셋째 질문입니다"]                     # 3턴부터 질의 앞부분을 trace 이름으로
-    asyncio.run(go())
 
 
 def test_rename_sets_manual_title(tmp_path):
@@ -1339,26 +1347,22 @@ def test_rename_sets_manual_title(tmp_path):
     asyncio.run(go())
 
 
-def test_compaction_updates_title_unless_manual(tmp_path, monkeypatch):
-    async def fake_sum(old, settings=None):
-        return "요약", "압축 제목"
+def test_compact_reports_what_it_saved(tmp_path, monkeypatch):
+    sizes = iter([(90_000, 12_000), (3_000, 3_000)])
 
-    monkeypatch.setattr(runner_mod, "summarize_history", fake_sum)
+    async def fake_compact(session, ws, settings=None, mcp_tools=(), on_phase=None):
+        return next(sizes)
+
+    monkeypatch.setattr(runner_mod, "compact", fake_compact)
 
     async def go():
-        session = Session(tmp_path)
-        for i in range(6):
-            session.add_turn(f"q{i}", f"a{i}", route="read", verdict=None)
-        app = _make_app(tmp_path, None, session=session)
-        async with app.run_test(size=(120, 30)):
-            await asyncio.to_thread(app.runner.compact_now)
-            assert session.title == "압축 제목"                            # 압축이 제목을 공짜로 갱신
-            session.title = "내 제목"
-            session.title_manual = True
-            for i in range(6, 12):
-                session.add_turn(f"q{i}", f"a{i}", route="read", verdict=None)
-            await asyncio.to_thread(app.runner.compact_now)
-            assert session.title == "내 제목"                              # 수동 제목은 덮지 않는다
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "/compact")
+            assert await _wait(pilot, lambda: any("90,000 → 12,000" in n.message for n in app._notifications))
+            assert await _wait(pilot, lambda: not app._active.busy)
+            await _submit(pilot, "/compact")
+            assert await _wait(pilot, lambda: any("오래된 내용이 없습니다" in n.message for n in app._notifications))
     asyncio.run(go())
 
 
@@ -1469,7 +1473,7 @@ def test_panel_state_glyphs_and_branch(tmp_path, monkeypatch):
     other = Session(tmp_path, session_id="old1")
     other.title = "지난 작업"
     other.branch = "main"
-    other.add_turn("q", "a", route="read", verdict=None)
+    other.add_turn("q", "a")
     other.save()
 
     async def boom(task, ws, approver, on_token, on_phase, **kw):
@@ -1522,7 +1526,7 @@ def test_panel_time_is_last_answer_and_order_stable_on_switch(tmp_path):
 
     old = Session(tmp_path, session_id="old1")
     old.title = "지난 작업"
-    old.add_turn("이전 질문", "이전 답변", route="read", verdict=None)
+    old.add_turn("이전 질문", "이전 답변")
     old.updated_at = _t.time() - 3 * 3600          # 3시간 전 답변
     old.save()
 
@@ -1771,18 +1775,18 @@ def test_context_grid_allocation(tmp_path):
 
 def test_context_rows_total_matches_gauge(tmp_path):
     """/context 범주 합계가 상태줄 게이지의 분자와 같다. 두 화면이 다른 값을 말하면 안 된다."""
-    from koda.tui.model import UsageUpdate
+    from langchain_core.messages import AIMessage
 
     async def go():
         session = Session(tmp_path)
         app = _make_app(tmp_path, None, session=session)
         async with app.run_test() as pilot:
-            session.add_turn("질문", "답" * 2000, route="read", verdict=None)
-            app.post_message(UsageUpdate(90_000, 500))     # 관측이 추정을 크게 넘는 경우
+            session.transcript.user("질문")
+            session.transcript.ai(AIMessage("답", usage_metadata={"input_tokens": 90_000, "output_tokens": 500, "total_tokens": 90_500}))
             await pilot.pause()
             rows = app._context_rows(app._active)
             assert sum(tok for _, tok, _, _ in rows) == app._ctx_tokens(app._active)
-            assert any(name == "턴 내부 도구 출력" for name, _, _, _ in rows)
+            assert app._ctx_tokens(app._active) == 90_500
     asyncio.run(go())
 
 
@@ -1865,7 +1869,7 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
     given = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        given.append(kw["record"])
+        given.append([m.text for m in kw["session"].transcript.view()])
         if task == "하나":
             kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함: a.py"))
             await asyncio.sleep(30)
@@ -1882,7 +1886,7 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
             assert app.query_one("#prompt").text == ""
             await _submit(pilot, "둘")
             assert await _wait(pilot, lambda: len(app._active.session.turns) == 2)
-            assert given == ["", "수정한 파일: a.py"]
+            assert given[0] == [] and "수정한 파일: a.py" in given[1][-1]
     asyncio.run(go())
 
 
@@ -1911,7 +1915,7 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path):
             assert (tmp_path / "a.py").read_text() == "x = 2\n"          # nothing happens before the answer
             await pilot.click("#confirm_yes")
             assert await _wait(pilot, lambda: (tmp_path / "a.py").read_text() == "x = 1\n" and not (tmp_path / "b.py").exists())
-            assert await _wait(pilot, lambda: "/undo" in app._active.session.record)
+            assert await _wait(pilot, lambda: "/undo" in app._active.session.transcript.view()[-1].text)       # the agent is told as well
     asyncio.run(go())
 
 
@@ -1919,7 +1923,7 @@ def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
-            app._active.session.add_turn("하나", "답", "edit", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
+            app._active.session.add_turn("하나", "답", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
             await _submit(pilot, "/undo")
             assert await _wait(pilot, lambda: any("읽을 수 없다" in n.message and "/undo skip" in n.message for n in app._notifications))
             assert not app.screen.query("#confirm_body")
@@ -1994,26 +1998,7 @@ def test_typing_does_not_answer_an_approval(tmp_path, monkeypatch):
 
 # --- 끝난 답을 지키기, 섞이지 않는 요청 ---
 
-def test_stopping_during_the_memory_step_keeps_the_answer(tmp_path, monkeypatch):
-    async def slow(memory, task, answer, settings=None):
-        await asyncio.sleep(30)
-        return []
 
-    monkeypatch.setattr(turn_mod, "remember_from_turn", slow)
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        on_token("답")
-        return _result(final="답")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await _submit(pilot, "질문")
-            assert await _wait(pilot, lambda: len(app._active.session.turns) == 1 and app.runner._turn_task is not None)
-            await pilot.press("ctrl+c")
-            assert await _wait(pilot, _turn_done(app), 5)
-            assert not any("중단됨" in f for f in _footers(app)) and app.query_one("#prompt").text == ""
-    asyncio.run(go())
 
 
 def test_failure_to_save_does_not_offer_the_finished_request_again(tmp_path, monkeypatch):
@@ -2122,7 +2107,7 @@ def test_request_sent_while_files_are_put_back_waits(tmp_path, monkeypatch):
     monkeypatch.setattr(Undo, "plan", lambda self: ([("M", "a.py")], []))
     monkeypatch.setattr(Undo, "run", slow_run)
     session = Session(tmp_path)
-    session.add_turn("고쳐줘", "고쳤다", "edit", "pass", undo={"before": "x", "after": "y", "paths": ["a.py"], "unrecorded": []})
+    session.add_turn("고쳐줘", "고쳤다", "pass", undo={"before": "x", "after": "y", "paths": ["a.py"], "unrecorded": []})
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         seen.append((task, release.get("go")))
@@ -2193,28 +2178,40 @@ def test_ctrl_c_at_a_question_is_no_refusal(tmp_path):
     asyncio.run(go())
 
 
-def test_stop_after_the_answer_hands_waiting_requests_back(tmp_path, monkeypatch):
-    seen = []
-
-    async def slow(memory, task, answer, settings=None):
-        await asyncio.sleep(30)
-        return []
-
-    monkeypatch.setattr(turn_mod, "remember_from_turn", slow)
-
+def test_stop_after_the_answer_hands_waiting_requests_back(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        seen.append(task)
-        return _result(final="답")
+        on_token("답")
+        return _result(final="답", stopped=True)            # stopped while only the title was still to be made
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            app.runner.queue.append("둘")
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, _turn_done(app))
+            await pilot.pause()
+            assert [t["task"] for t in app._active.session.turns] == ["하나"] and app.query_one("#prompt").text == "둘"
+            assert not any("중단됨" in f for f in _footers(app))
+    asyncio.run(go())
+
+
+def test_words_sent_meanwhile_are_shown_where_the_agent_takes_them(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("먼저 이것부터 ")
+        while not (texts := kw["inbox"]()):
+            await asyncio.sleep(0.02)
+        on_token(f"{texts[0]} 도 했다")
+        return _result(final="둘 다 했다")
 
     async def go():
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "하나")
-            assert await _wait(pilot, lambda: len(app._active.session.turns) == 1)
+            assert await _wait(pilot, lambda: app._active.busy)
             await _submit(pilot, "둘")
-            assert await _wait(pilot, lambda: app._active.queue == ["둘"] and app.runner._turn_task is not None)
-            await pilot.press("ctrl+c")
-            assert await _wait(pilot, lambda: not app._active.busy, 5)
-            await pilot.pause()
-            assert seen == ["하나"] and app.query_one("#prompt").text == "둘"
+            assert await _wait(pilot, _turn_done(app))
+            said = [_static_text(w) for w in app.conv.query(".user-turn")]
+            assert said == ["» 하나", "» 둘"] and len(app._active.session.turns) == 1 and not app._active.queue
+            assert len(app.conv.query("Markdown.answer")) == 2          # what came before and after it
     asyncio.run(go())
+

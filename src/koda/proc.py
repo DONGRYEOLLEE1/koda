@@ -1,4 +1,7 @@
-"""One runner for every shell command the tools start: closed stdin, its own process group, partial output on a timeout, and nothing left running after a timeout or a cancelled turn."""
+"""One runner for every shell command the tools start: closed stdin, its own process group, output in a file, and nothing left running when koda ends.
+
+A command of the shell tool that takes longer than expected is not killed. It becomes a job: it goes on, the agent gets a number to ask for it, and nothing that was computed is lost.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024   # a runaway command must not fill the disk
-_POLL_S = 0.2
+MAX_JOBS = 16
+_POLL_S = 0.1
 _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -23,10 +27,11 @@ _left_running: set[int] = set()
 
 @dataclass(frozen=True)
 class Result:
-    code: int | None          # None: koda stopped the command
+    code: int | None          # None: koda stopped the command, or it still runs
     output: str
-    reason: str = ""          # "timeout" or "output" when koda stopped it
+    reason: str = ""          # "timeout" or "output" when koda stopped it, "job" when it goes on
     left_running: int = 0     # process group a finished command left behind (`server &`)
+    job: int = 0
 
 
 def _signal(pgid: int, sig: int) -> bool:
@@ -81,64 +86,204 @@ def _groups_below(pid: int) -> set[int]:
     return groups - {os.getpgrp(), 0, 1}
 
 
-async def _stop(proc) -> None:
-    """SIGTERM, a short grace period, then SIGKILL for the command and everything it started."""
-    groups = _groups_below(proc.pid)
-    try:
-        alive = [g for g in groups if _signal(g, signal.SIGTERM)]
-        end = time.monotonic() + _GRACE_S
-        while any(_signal(g, 0) for g in alive) and time.monotonic() < end:
-            await asyncio.sleep(0.02)
-    finally:
-        for group in groups:
-            _signal(group, signal.SIGKILL)
+class Command:
+    """A started command and what it has printed so far. path: where the output goes; without one it is gone with the command."""
+
+    def __init__(self, argv: list[str], cwd: Path, env: dict, path: Path | None = None):
+        # A file instead of a pipe: a child left in the background would hold a pipe open and block the call for good.
+        self._out = open(path, "w+b") if path else tempfile.TemporaryFile()
+        self.path = path
+        try:
+            self._proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=self._out, stderr=subprocess.STDOUT, start_new_session=True)
+        except BaseException:
+            self._out.close()
+            raise
+        self.pid, self.started, self.ended = self._proc.pid, time.time(), 0.0
+        _left_running.add(self.pid)
+
+    @property
+    def running(self) -> bool:
+        if self._proc.poll() is None:
+            return True
+        self.ended = self.ended or time.time()
+        return False
+
+    @property
+    def code(self) -> int | None:
+        return self._proc.returncode
+
+    @property
+    def seconds(self) -> int:
+        return int((self.ended or time.time()) - self.started)
+
+    def _size(self) -> int:
+        return os.fstat(self._out.fileno()).st_size
+
+    def output(self) -> str:
+        cut = self._size() > MAX_OUTPUT_BYTES
+        text = _decode(os.pread(self._out.fileno(), MAX_OUTPUT_BYTES, 0))
+        return f"{text}\n(koda: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 뒷부분은 버렸다)" if cut else text
+
+    async def wait(self, seconds: float) -> str:
+        """Until it ends (""), the time is over ("timeout") or it prints without end ("output")."""
+        end, pause = time.monotonic() + seconds, 0.005
+        while self.running:
+            if self._size() > MAX_OUTPUT_BYTES:
+                return "output"
+            if time.monotonic() >= end:
+                return "timeout"
+            await asyncio.sleep(pause)
+            pause = min(_POLL_S, pause * 1.5)
+        return ""
+
+    async def stop(self) -> None:
+        """SIGTERM, a short grace period, then SIGKILL for the command and everything it started."""
+        if not self.running:
+            return
+        groups = _groups_below(self.pid)
+        try:
+            alive = [g for g in groups if _signal(g, signal.SIGTERM)]
+            end = time.monotonic() + _GRACE_S
+            while any(_signal(g, 0) for g in alive) and time.monotonic() < end:
+                self._proc.poll()       # a child nobody waits for would look alive for ever
+                await asyncio.sleep(0.02)
+        finally:
+            for group in groups:
+                _signal(group, signal.SIGKILL)
+            self._proc.wait()
+            _left_running.discard(self.pid)
+            self.ended = self.ended or time.time()
+
+    def left_behind(self) -> int:
+        """The process group, when a finished command left something running in it (`server &`)."""
+        if _signal(self.pid, 0):
+            return self.pid
+        _left_running.discard(self.pid)
+        return 0
+
+    def close(self) -> None:
+        self._out.close()
 
 
 async def run(argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
-    # A file instead of a pipe: a child left in the background would hold a pipe open and block the call until the timeout.
-    with tempfile.TemporaryFile() as out:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-        waiter = asyncio.ensure_future(proc.wait())
-        reason, end = "", time.monotonic() + max(1.0, timeout)
+    """A command that has to end in time."""
+    command = Command(argv, cwd, env)
+    try:
+        reason = await command.wait(max(1.0, timeout))
+        if reason:
+            await command.stop()
+        return Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind())
+    except asyncio.CancelledError:
+        await command.stop()
+        raise
+    finally:
+        command.close()
+
+
+@dataclass
+class Job:
+    id: int
+    text: str                   # the command as the agent wrote it
+    command: Command
+    asked: bool                 # started in the background on purpose, such as a server: nobody waits for its end
+
+    def __str__(self) -> str:
+        c = self.command
+        return f"작업 {self.id} · {'실행 중' if c.running else f'끝남(exit_code={c.code})'} · {c.seconds}초 · {' '.join(self.text.split())[:160]}"
+
+
+class Jobs:
+    """The commands of one session that go on after their call has returned."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[int, Job] = {}
+        self._last = 0
+        self._slow: list[Command] = []      # commands that outlived their call, also those that are done with
+
+    def _keep(self, text: str, command: Command, asked: bool) -> Job:
+        self._last += 1
+        self._jobs[self._last] = job = Job(self._last, text, command, asked)
+        if not asked:
+            self._slow.append(command)
+        return job
+
+    @staticmethod
+    def _log(folder: Path) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, path = tempfile.mkstemp(prefix="cmd-", suffix=".log", dir=str(folder))      # mode 0600: the raw log may hold secrets
+        os.close(fd)
+        return Path(path)
+
+    def busy(self) -> list[tuple[float, float | None]]:
+        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
+        return [(c.started, None if c.running else c.ended) for c in self._slow]
+
+    def all(self) -> list[Job]:
+        return list(self._jobs.values())
+
+    def running(self) -> list[Job]:
+        return [j for j in self._jobs.values() if j.command.running]
+
+    def get(self, id: int) -> Job | None:
+        return self._jobs.get(id)
+
+    def _full(self) -> bool:
+        return len(self.running()) >= MAX_JOBS
+
+    def start(self, text: str, argv: list[str], cwd: Path, env: dict, folder: Path) -> Job:
+        """A program that is meant to keep running."""
+        if self._full():
+            raise ValueError(f"뒤에서 도는 작업이 이미 {MAX_JOBS}개다. 필요 없는 것을 job(action=\"stop\") 으로 멈춰라")
+        return self._keep(text, Command(argv, cwd, env, self._log(folder)), True)
+
+    async def run(self, text: str, argv: list[str], cwd: Path, env: dict, folder: Path, timeout: float) -> Result:
+        """A command that should end. One that takes longer than timeout goes on as a job."""
+        command = Command(argv, cwd, env, self._log(folder))
         try:
-            while not (await asyncio.wait({waiter}, timeout=_POLL_S))[0]:
-                if time.monotonic() >= end:
-                    reason = "timeout"
-                elif os.fstat(out.fileno()).st_size > MAX_OUTPUT_BYTES:
-                    reason = "output"
-                if reason:
-                    await _stop(proc)
-                    await waiter
-                    break
+            reason = await command.wait(max(1.0, timeout))
         except asyncio.CancelledError:
-            await _stop(proc)
+            await command.stop()
+            self._drop(command)
             raise
-        left = proc.pid if not reason and _signal(proc.pid, 0) else 0
-        if left:
-            _left_running.add(left)
-        cut = not reason and os.fstat(out.fileno()).st_size > MAX_OUTPUT_BYTES      # a fast command can be done before the first look
-        out.seek(0)
-        text = _decode(out.read(MAX_OUTPUT_BYTES))
-        return Result(None if reason else proc.returncode, f"{text}\n(koda: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 뒷부분은 버렸다)" if cut else text, reason, left)
+        if reason == "timeout" and not self._full():
+            return Result(None, command.output(), "job", job=self._keep(text, command, False).id)
+        if reason:
+            await command.stop()
+        result = Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind())
+        self._drop(command)
+        return result
 
+    @staticmethod
+    def _drop(command: Command) -> None:
+        command.close()
+        if command.path:
+            command.path.unlink(missing_ok=True)
 
-def start_background(argv: list[str], cwd: Path, env: dict, log_dir: Path) -> tuple[int, Path]:
-    """Start a long-lived process and return (pid, log file) at once."""
-    log_dir.mkdir(parents=True, exist_ok=True)
-    fd, log = tempfile.mkstemp(prefix="cmd-", suffix=".log", dir=str(log_dir))   # mode 0600: the raw log may hold secrets
-    with os.fdopen(fd, "wb") as f:
-        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
-    _left_running.add(proc.pid)
-    return proc.pid, Path(log)
+    def forget(self, job: Job) -> None:
+        """A job that ended and whose result has been read."""
+        if self._jobs.pop(job.id, None):
+            job.command.left_behind()
+            self._drop(job.command)
+
+    async def stop(self, job: Job) -> None:
+        await job.command.stop()
+
+    async def stop_unasked(self) -> None:
+        """The user stopped the turn: what only runs on because it was slow has no purpose any more."""
+        for job in self.running():
+            if not job.asked:
+                await job.command.stop()
+                self.forget(job)
 
 
 def report(r: Result, command: str, timeout: float) -> str:
     """What the model reads. The exit code or the error comes first, because the tool log and the verifier look there."""
     body = r.output or "(출력 없음)"
+    if r.reason == "job":
+        return (f"아직 실행 중이다(작업 {r.job}, {timeout:g}초 지남). 멈추지 않았고 뒤에서 계속 돌고 있으니 같은 명령을 다시 실행하지 마라. "
+                f"끝날 때까지 기다리려면 job(action=\"wait\", id={r.job}), 필요 없으면 job(action=\"stop\", id={r.job}). 지금까지의 출력:\n{body}")
     if r.reason == "timeout":
-        return (f"오류: 시간 초과({timeout:g}s)로 중단했다: {command}\n끝나지 않는 서버·watch 라면 background=True 로, 오래 걸리는 작업이면 "
-                f"더 큰 timeout 으로, 아니면 더 작은 범위로 다시 실행하라. 중단 전까지의 출력:\n{body}")
+        return f"오류: 시간 초과({timeout:g}s)로 중단했다: {command}\n더 큰 timeout 이나 더 작은 범위로 다시 실행하라. 중단 전까지의 출력:\n{body}"
     if r.reason == "output":
         return f"오류: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 중단했다: {command}\n출력을 줄여 다시 실행하라. 앞부분:\n{body[:4000]}"
     note = f"\n(이 명령이 띄운 프로세스가 아직 돌고 있다: 프로세스 그룹 {r.left_running}. koda 종료 시 함께 정리된다)" if r.left_running else ""

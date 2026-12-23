@@ -1,0 +1,335 @@
+"""The tool calls of a reply. Each takes the same way (names, limits, permission, the tool, its output) and gets exactly one result, whatever happens on it."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shlex
+import threading
+
+from langchain_core.messages import ToolMessage
+from pydantic import ValidationError
+
+from ..approvals import command_text, is_read_only
+from ..artifacts import redact
+from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
+from ..denygate import check_command
+from ..notes import DECLINED
+from ..textfile import printable
+from ..tools import OWN_TOOLS, SAFE_TOOLS
+from ..tools.filesystem import paging_note
+from ..transcript import text_of
+
+SHELL_TOOLS = ("run_command", "run_readonly_command")
+
+
+def tool_error(call: dict, text: str) -> ToolMessage:
+    return ToolMessage(content=text, tool_call_id=call.get("id") or "", name=call.get("name"), status="error")
+
+
+# --- argument names ---
+
+# Names other harnesses use and models have been trained on.
+_ALIASES = {
+    "old_text": "old", "old_string": "old", "oldText": "old", "oldString": "old",
+    "new_text": "new", "new_string": "new", "newText": "new", "newString": "new",
+    "file_path": "path", "filePath": "path", "filepath": "path", "filename": "path",
+    "pattern": "query", "cmd": "command",
+}
+
+
+def _rename(item: dict) -> dict:
+    out = dict(item)
+    for alias, name in _ALIASES.items():
+        if alias in out and name not in out:
+            out[name] = out.pop(alias)
+    return out
+
+
+def normalize_args(call: dict) -> dict:
+    """The same call with koda's argument names, and a list of edits that arrived as a JSON string unpacked. Every later step, the deny gate above all, reads the arguments the tool will really get."""
+    args = call.get("args")
+    if call.get("name") not in OWN_TOOLS or not isinstance(args, dict):
+        return call
+    args = _rename(args)
+    if call["name"] in SHELL_TOOLS and "argv" in args:      # one command only, so that what the gates read is what runs
+        argv = args.pop("argv")
+        args.setdefault("command", shlex.join(map(str, argv)) if isinstance(argv, list) else str(argv))
+    edits = args.get("edits")
+    if isinstance(edits, str):
+        try:
+            edits = json.loads(edits)
+        except ValueError:
+            pass
+    if isinstance(edits, list):
+        args["edits"] = [_rename(e) if isinstance(e, dict) else e for e in edits]
+    return {**call, "args": args}
+
+
+# --- permission ---
+
+async def _in_thread(fn, *args):
+    """Runs fn in a daemon thread. A question to a person can stay open for ever, and a worker of asyncio's pool would keep koda from exiting."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def settle(value, error):
+        if not future.done():
+            future.set_exception(error) if error else future.set_result(value)
+
+    def work():
+        value, error = None, None
+        try:
+            value = fn(*args)
+        except BaseException as e:  # noqa: BLE001
+            error = e
+        try:
+            loop.call_soon_threadsafe(settle, value, error)
+        except RuntimeError:
+            pass        # the turn is over and its loop is closed
+
+    threading.Thread(target=work, daemon=True, name="koda-approval").start()
+    return await future
+
+
+class Gate:
+    """approver: (tool name, args) -> bool. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at shell commands before anybody is asked."""
+
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None):
+        self._approver = approver
+        self._root = root
+        self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
+        self._log = log
+
+    def _refuse(self, call: dict, text: str, why: str) -> ToolMessage:
+        if self._log is not None:
+            self._log.refuse(call, why)
+        return tool_error(call, text)
+
+    def _blocked(self, call: dict) -> ToolMessage | None:
+        """The static gate. No approval, --yolo included, gets past a deny."""
+        if call["name"] != "run_command" or (hit := check_command(command_text(call["args"]), self._root)) is None:
+            return None
+        tier, reason = hit
+        if tier == "deny":
+            return self._refuse(call, f"거부됨(정적 차단): {reason}. 이 명령은 승인 여부와 무관하게 실행할 수 없다.", "안전 규칙이 막음")
+        if getattr(self._approver, "auto", False):
+            return self._refuse(call, f"거부됨(HITL 필수): {reason}. 자동 승인(--yolo)으로는 실행할 수 없다.", "안전 규칙이 막음")
+        return None
+
+    def asks(self, call: dict) -> bool:
+        name, args = call["name"], call["args"] or {}
+        if name in SAFE_TOOLS or name in self._mcp_auto:
+            return False
+        return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self._root)
+
+    async def refusal(self, call: dict) -> ToolMessage | None:
+        """The answer to a call that may not run, or None."""
+        if blocked := self._blocked(call):
+            return blocked
+        if not self.asks(call):
+            return None
+        if getattr(self._approver, "auto", False):
+            ok = self._approver(call["name"], call["args"])
+        else:       # a person may take minutes, and on the event loop the question would also hold up cancelling the turn
+            try:
+                ok = await _in_thread(self._approver, call["name"], call["args"])
+            except asyncio.CancelledError:
+                if stop := getattr(self._approver, "cancel", None):
+                    stop()
+                raise
+        if ok:
+            return None
+        return self._refuse(call, f"거부됨: 사용자가 '{call['name']}' 실행을 승인하지 않았습니다. 같은 호출을 다시 요청하지 말고, "
+                                  f"다른 방법이 없으면 무엇을 못 했는지 답에 적으세요.", DECLINED)
+
+
+# --- limits ---
+
+_WARN_AT = 0.8
+_SAME_NOTE, _SAME_STOP = 3, 5      # identical calls in a row with an identical result: say so, then stop running them
+_SAME_END = 3                      # refusals of that same call before the run is wound up: the model is stuck
+
+
+class Limits:
+    """How many calls one request may make. A limit has to end the run: refusing calls alone is a request the model can ignore, and it kept calling for hundreds of rounds in tests."""
+
+    def __init__(self, max_calls: int):
+        self.max = max_calls
+        self.used = 0
+        self._last: tuple | None = None
+        self._same = self._insisted = 0
+        self._warned = False
+
+    @property
+    def over(self) -> str:
+        """Why no more tools run, or "" while they may."""
+        if self._insisted >= _SAME_END:
+            return f"같은 호출을 {self._same + self._insisted}번 되풀이해 여기서 멈춘다"
+        return f"이 요청에 쓸 수 있는 도구 호출 {self.max}회를 모두 썼다" if self.used >= self.max else ""
+
+    @staticmethod
+    def _key(call: dict) -> tuple:
+        return call["name"], json.dumps(call["args"], sort_keys=True, ensure_ascii=False, default=str)
+
+    def refusal(self, call: dict) -> ToolMessage | None:
+        if over := self.over:
+            return tool_error(call, f"실행하지 않음(도구 호출 상한): {over}. 더는 도구를 호출하지 말고, 지금까지 수집한 정보만으로 최종 답을 작성하라.")
+        self.used += 1
+        if self._last and self._last[0] == self._key(call) and self._same >= _SAME_STOP:
+            self._insisted += 1
+            return tool_error(call, f"실행하지 않음: 같은 호출을 {self._same}번 연속했고 결과가 매번 같았다. 다른 방법을 쓰거나, 확인이 끝났으면 다음 단계로 넘어가라.")
+        return None
+
+    def noted(self, call: dict, result: ToolMessage) -> ToolMessage:
+        """Adds what the model should know about its own calls: a repeated identical result, or a limit that comes near."""
+        key = self._key(call), str(result.content)
+        self._same = self._same + 1 if key == self._last else 1
+        self._insisted, self._last = 0, key
+        if isinstance(result.content, str):
+            if self._same >= _SAME_NOTE:
+                result.content += f"\n(koda: 같은 호출을 {self._same}번 연속했고 결과가 같다. 새로 알 수 있는 것이 없다.)"
+            if self.used >= max(1, int(self.max * _WARN_AT)) and not self._warned:
+                self._warned = True
+                result.content += f"\n(koda: 도구 호출 {self.used}/{self.max}회. 남은 호출 안에서 수정과 확인을 마무리하라.)"
+        return result
+
+
+# --- output ---
+
+_SEARCH_TOOLS = ("web_search", "crawl", "scrape", "deep_research")      # tools of servers that return whole pages
+_NUMBERED = re.compile(r"^\s*(\d+)\| ", re.M)
+_PAGE_TOTAL = re.compile(r"\n…\(총 (\d+)줄 중 [^\n]*$")
+
+
+def _cut_page(content: str, cap: int) -> str:
+    """Shorten a read_file page at a line end and tell the model where to continue. A bare cut would hide both the real length and the next offset."""
+    numbers = _NUMBERED.findall(content)
+    if not numbers:
+        return ""
+    total = _PAGE_TOTAL.search(content)
+    kept = content[: max(content.rfind("\n", 0, cap), content.find("\n"))]
+    last = _NUMBERED.findall(kept)[-1]
+    return kept + paging_note(int(numbers[0]), int(last), int(total.group(1) if total else numbers[-1]))
+
+
+class Output:
+    """What a tool returns, made fit for the conversation: credentials masked, long output cut with a way back to the whole (store)."""
+
+    def __init__(self, store=None, context_budget: int = DEFAULT_CONTEXT_BUDGET, max_chars: int = 8000, search_max_chars: int = 3000):
+        scale = budget_scale(context_budget)
+        self._store = store
+        self._max, self._search_max = int(max_chars * scale), int(search_max_chars * scale)
+
+    def _cap(self, name: str) -> int:
+        if name == "read_file":
+            return self._max * 2
+        if name in SHELL_TOOLS:
+            return self._max * 3 // 2
+        return self._search_max if any(k in name.lower() for k in _SEARCH_TOOLS) else self._max
+
+    def _note(self, name: str, content: str, cap: int) -> str:
+        if self._store is None:
+            return f"\n…(도구 출력 {len(content)}자 중 {cap}자로 절단)"
+        ref = self._store.save(name or "tool", content)
+        return (f"\n…(도구 출력 {len(content)}자 중 {cap}자로 절단 — 전체는 "
+                f"read_artifact('{ref['id']}', start_line, end_line) 로 조회, 총 {ref['lines']}줄)")
+
+    def _cut(self, name: str, content: str, cap: int) -> str:
+        if name == "read_file" and (page := _cut_page(content, cap)):
+            return page
+        note = self._note(name, content, cap)
+        if name in SHELL_TOOLS:     # the verdict of a test run or a build is at the end
+            return f"{content[:cap // 4]}\n…({len(content) - cap}자 생략)…\n{content[-(cap - cap // 4):]}{note}"
+        return content[:cap] + note
+
+    def fit(self, result: ToolMessage) -> ToolMessage:
+        name, content = result.name or "", result.content
+        cap = self._cap(name)
+        if isinstance(content, str):
+            content = redact(printable(content))[0]
+            result.content = self._cut(name, content, cap) if len(content) > cap else content
+            return result
+        # MCP tools return a list of blocks.
+        blocks = [{**b, "text": redact(b["text"])[0]} if isinstance(b, dict) and b.get("text") else b for b in content]
+        full = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("text"))
+        out, used = [], 0
+        for block in blocks:
+            text = block.get("text") if isinstance(block, dict) else None
+            if text and used + len(text) > cap:
+                out += [{**block, "text": text[: cap - used] + "…(절단)"}, {"type": "text", "text": self._note(name, full, cap).strip()}]
+                break
+            out.append(block)
+            used += len(text or "")
+        result.content = out
+        return result
+
+
+# --- running ---
+
+def _alone(name: str) -> bool:
+    """Whether later calls can depend on this one. A render only writes under .koda, but the comparison after it reads what it wrote; and who waits for a job wants its result before the next step."""
+    return name not in SAFE_TOOLS or name in ("render_page", "job", "remember")
+
+
+def _what_is_wrong(tool, error: ValidationError) -> str:
+    problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or '인자'}: {e['msg']}" for e in error.errors()[:5])
+    return f"오류: 인자가 맞지 않아 실행하지 않았다({problems}). {tool.name} 의 인자: {', '.join(tool.args)}"
+
+
+class Calls:
+    """before_change is awaited once, ahead of the first call that can change files."""
+
+    def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None):
+        self.tools = {t.name: t for t in tools}
+        self.gate, self.limits, self.output = gate, limits, output
+        self._config = {"callbacks": list(callbacks)}
+        self._before_change = before_change
+
+    async def run(self, calls: list[dict], done) -> None:
+        """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones, so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
+        group: list[dict] = []
+        for call in [*map(normalize_args, calls), None]:
+            if call is not None and not _alone(call["name"]):
+                group.append(call)
+                continue
+            await self._side_by_side(group, done)
+            group = []
+            if call is not None:
+                done(await self.one(call))
+
+    async def _side_by_side(self, calls: list[dict], done) -> None:
+        if len(calls) < 2:
+            for call in calls:
+                done(await self.one(call))
+            return
+        tasks = [asyncio.ensure_future(self.one(c)) for c in calls]
+        try:
+            await asyncio.wait(tasks)
+        finally:        # also when the turn is cancelled: what is finished counts
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for t in tasks:
+                if not t.cancelled() and t.exception() is None:
+                    done(t.result())
+
+    async def one(self, call: dict) -> ToolMessage:
+        tool = self.tools.get(call["name"])
+        if tool is None:
+            return tool_error(call, f"오류: '{call['name']}' 도구는 없다. 쓸 수 있는 도구: {', '.join(self.tools)}")
+        if refused := self.limits.refusal(call) or await self.gate.refusal(call):
+            return refused
+        if self._before_change and _alone(call["name"]) and self.gate.asks(call):
+            await self._before_change()
+        try:
+            result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
+        except ValidationError as e:
+            return tool_error(call, _what_is_wrong(tool, e))
+        except Exception as e:      # the model can react to an error; without this one missing permission ends the whole turn
+            return tool_error(call, f"오류: {type(e).__name__}: {e}")
+        if not isinstance(result, ToolMessage):
+            result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
+        if not text_of(result.content) and not isinstance(result.content, list):
+            result.content = "(출력 없음)"
+        return self.limits.noted(call, self.output.fit(result))

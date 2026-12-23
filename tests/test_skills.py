@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from koda.agents.specs import AGENTS
+from harness import ScriptedModel
+
+from koda.agent.run import Agent, system_prompt
 from koda.skills import Skill, load_skills
 from koda.tools import SAFE_TOOLS
 from koda.tools.skill import make_skill_tools
+from koda.workspace import Workspace
 
 
 def _write_skill(root, name, frontmatter, body="본문 지침."):
@@ -61,37 +64,16 @@ def test_skill_is_safe_tool():
     assert "skill" in SAFE_TOOLS  # 승인 게이트 없이 통과(본문 반환만)
 
 
-# --- 프롬프트 주입: build 가 create_agent 에 넘기는 실제 system 을 가로채 검증 ---
+# --- 프롬프트 주입 ---
 
-def test_build_injects_skill_list_and_orders_before_memory(monkeypatch):
-    import koda.agents.specs as S
-    captured = {}
-
-    def fake_create_agent(model, tools, system_prompt, **kw):
-        captured["system"] = system_prompt
-        captured["tool_names"] = [getattr(t, "name", "") for t in tools]
-        return object()
-
-    monkeypatch.setattr(S, "create_agent", fake_create_agent)
+def test_skill_list_stands_before_what_changes_more_often(tmp_path):
     skills = [Skill("frontend-design", "뚜렷한 시각 디자인 지침", "", "")]
-    AGENTS["coder"].build(object(), None, lambda n, a: True,
-                          memory_text="기억된 사실", skills=skills)
-
-    sys = captured["system"]
-    assert "frontend-design: 뚜렷한 시각 디자인 지침" in sys        # L1 목록 주입
-    assert "사용 가능한 스킬" in sys                                # skills_intro 헤더
-    # 캐시 prefix 순서: 정적 skills 가 동적 memory 보다 앞
-    assert sys.index("사용 가능한 스킬") < sys.index("## 메모리")
-    assert "skill" in captured["tool_names"]                        # skill 도구 주입
+    text = system_prompt("koda", skills, None, "- 기억된 사실")
+    assert "frontend-design: 뚜렷한 시각 디자인 지침" in text
+    assert text.index("사용 가능한 스킬") < text.index("## 기억 (")      # 정적인 것이 앞에 있어야 서버 캐시가 오래 산다
+    assert "사용 가능한 스킬" not in system_prompt("koda")
 
 
-def test_build_without_skills_is_unchanged(monkeypatch):
-    # skills=() 면 스킬 섹션·도구가 전혀 없다(무회귀)
-    import koda.agents.specs as S
-    captured = {}
-    monkeypatch.setattr(S, "create_agent",
-                        lambda model, tools, system_prompt, **kw: captured.update(
-                            system=system_prompt, names=[getattr(t, "name", "") for t in tools]) or object())
-    AGENTS["coder"].build(object(), None, lambda n, a: True)
-    assert "사용 가능한 스킬" not in captured["system"]
-    assert "skill" not in captured["names"]
+def test_agent_gets_the_skill_tool_only_with_skills(tmp_path):
+    tools = lambda skills: set(Agent(ScriptedModel(steps=[]), None, Workspace(tmp_path), None, None, None, skills=skills).loop.calls.tools)
+    assert "skill" in tools([Skill("a", "b", "", "")]) and "skill" not in tools([])

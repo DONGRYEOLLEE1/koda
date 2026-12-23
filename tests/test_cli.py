@@ -12,7 +12,7 @@ from koda.session import Session
 
 
 def _result(final="답", **kw):
-    return {"final": final, "route": "edit", "verdict": None, "empty_final": not final, "tool_calls": 1, "title": "", **kw}
+    return {"final": final, "verdict": None, "empty_final": not final, "tool_calls": 1, "title": "", **kw}
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def cli(monkeypatch, tmp_path):
         monkeypatch.setattr(C, "run_task", run_task)
         monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
         monkeypatch.setattr(C, "load_model_settings", lambda: SimpleNamespace(context_budget_tokens=28000, primary="local", local_base_url="http://x"))
-        monkeypatch.setattr("koda.session_turn.remember_from_turn", nothing)
+        monkeypatch.setattr(C, "review_session", nothing)
         monkeypatch.setattr(sys, "stdin", (Terminal if terminal else io.StringIO)(stdin))
         return C.main([*argv, "--workspace", str(tmp_path), "--no-mcp"])
 
@@ -71,7 +71,7 @@ def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
 
     assert cli(["chat"], [stopped, _result("이어서 했다")], stdin="하나\n둘\n/undo\n/exit\n", terminal=True) == 0
     assert [t for t, _ in cli.given] == ["하나", "둘"]
-    assert cli.given[1][1]["record"] == "수정한 파일: a.py"
+    assert "수정한 파일: a.py" in cli.given[1][1]["session"].transcript.view()[0].text       # the next request goes with it
     saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
     assert [t["task"] for t in saved.turns] == ["하나", "둘"]
 
@@ -128,31 +128,29 @@ def test_input_typed_before_a_question_does_not_answer_it():
 def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path):
     import asyncio
 
-    import koda.agents.graph as G
+    import koda.agent.run as G
     from koda.config import ModelSettings
     from koda.workspace import Workspace
 
-    class Graph:
-        async def ainvoke(self, state, config=None):
-            return {"answer": "완료", "route": "read"}
+    from harness import ScriptedModel, says
 
     async def slow_title(*a, **k):
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(G, "_build_graph", lambda *a, **k: Graph())
     monkeypatch.setattr(G, "make_title", slow_title)
-    monkeypatch.setattr(G, "build_model", lambda s: (object(), "openai", None))
+    monkeypatch.setattr(G, "build_model", lambda s: (ScriptedModel(steps=[says("완료")], work=False), "openai", None))
     for name in ("_no_think", "agent_model", "build_vision_model"):
         monkeypatch.setattr(G, name, lambda m, *a, **k: m)
 
     async def go():
         settings = ModelSettings(_env_file=None, openai_api_key="x")
         task = asyncio.create_task(C._run_with_heartbeat(G.run_task("q", Workspace(tmp_path), lambda n, a: True, lambda t: None, settings=settings), lambda p: None))
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1.5)
         task.cancel()
         return await task
 
-    assert asyncio.run(go())["final"] == "완료"
+    result = asyncio.run(go())
+    assert result["final"] == "완료" and result["stopped"]
 
 
 def test_no_progress_line_under_an_open_question():
@@ -170,20 +168,37 @@ def test_no_progress_line_under_an_open_question():
     assert seen
 
 
-def test_chat_goes_on_after_ctrl_c_in_the_memory_step(cli, monkeypatch, tmp_path):
+def test_chat_looks_for_things_to_remember_when_it_ends(cli, monkeypatch, tmp_path, capsys):
+    real = cli
+
+    async def review(session, memory, settings=None):
+        return [("project", "테스트는 make check")]
+
+    def first(kw):
+        monkeypatch.setattr(C, "review_session", review)
+        return _result("답")
+
+    assert real(["chat"], [first], stdin="하나\n/exit\n", terminal=True) == 0
+    assert "기억(project): 테스트는 make check" in capsys.readouterr().err
+
     async def stopped(*a, **k):
         raise KeyboardInterrupt
 
     def second(kw):
-        return _result("둘째 답")
+        monkeypatch.setattr(C, "review_session", stopped)
+        return _result("답")
 
-    def first(kw):
-        monkeypatch.setattr("koda.session_turn.remember_from_turn", stopped)
-        return _result("첫 답")
+    assert real(["chat"], [second], stdin="하나\n/exit\n", terminal=True) == 0         # leaving out the review loses nothing
+    assert all(Session.load(tmp_path, i).turns for i in Session.list_ids(tmp_path))
 
-    assert cli(["chat"], [first, second], stdin="하나\n둘\n") == 0
-    saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
-    assert [t["task"] for t in saved.turns] == ["하나", "둘"]
+
+def test_run_keeps_a_session_that_can_go_on(cli, tmp_path, capsys):
+    assert cli(["run", "하나"], [_result("첫 답")]) == 0
+    [name] = Session.list_ids(tmp_path)
+    assert name in capsys.readouterr().out
+    assert cli(["run", "둘", "--resume", name], [_result("둘째 답")]) == 0
+    assert [t["task"] for t in Session.load(tmp_path, name).turns] == ["하나", "둘"] and cli.given[1][1]["session"].id == name
+    assert cli(["run", "셋", "--resume", "nothere"], []) == 2
 
 
 def test_batch_ends_when_it_is_stopped(cli):
@@ -206,7 +221,7 @@ def test_text_that_does_not_count_is_marked_in_plain_output(capsys):
 def test_chat_undo_names_the_way_on(tmp_path, capsys):
     from koda.session import Session
     session = Session(tmp_path)
-    session.add_turn("하나", "답", "edit", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
+    session.add_turn("하나", "답", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
     C._undo(session)
     said = capsys.readouterr().err
     assert "스냅샷 저장소를 읽을 수 없다" in said and "/undo skip" in said

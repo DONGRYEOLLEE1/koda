@@ -1,12 +1,9 @@
 """A turn of a saved session, shared by `koda chat` and the TUI: what the agent is given, what is stored afterwards, and how its edits are taken back."""
 from __future__ import annotations
 
-from .agents import remember_from_turn, summarize_history
-from .agents.toollog import ToolLog
+from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
 from .session import Session
-
-_TITLE_TRIES = 2
 
 
 class SessionTurn:
@@ -16,34 +13,34 @@ class SessionTurn:
         self.log = ToolLog()        # filled while the turn runs, so it is still there when the turn is cancelled or fails
 
     def inputs(self) -> dict:
-        """What run_task needs from the session. Without a title run_task makes one at the end of the turn; a session that failed to get one twice uses the first words of the request."""
-        s = self.session
-        name = s.title or (" ".join(self.task.split())[:15] if s.title_tries >= _TITLE_TRIES else "")
-        return {"history": s.history, "record": s.record, "run_id": s.id, "trace_name": name, "tool_log": self.log}
+        """What run_task needs from the session."""
+        return {"session": self.session, "tool_log": self.log}
 
     def finish(self, result: dict) -> bool:
-        """Store a turn that ran to its end. False when it did nothing and said nothing: such a pair would only confuse the next turn."""
+        """Store a turn that ran to its end. False when it did nothing and said nothing."""
         s = self.session
-        if not s.title and s.title_tries < _TITLE_TRIES:
-            s.title_tries += 1
-            s.title = result.get("title", "")
+        if result.get("title"):
+            s.title = result["title"]
         answer = result["final"]
         if result.get("empty_final"):
             if not result.get("tool_calls"):
                 return False
             answer = f"(응답 없음 · 이 턴에서 실행: {result.get('tool_summary') or '도구'})"
-        self._store(answer, result["route"], result.get("verdict"))
+        if result.get("verdict") == "fail":     # an answer alone can claim work that is not there
+            s.transcript.note("doubt", f"(koda: 바로 앞 답은 검증을 통과하지 못했다. 확인되지 않은 것으로 다뤄라. 검증 의견: {result.get('verify_detail', '')[:600]})")
+        self._store(answer, result.get("verdict"))
         return True
 
     def interrupted(self, why: str) -> str:
-        """Store what a cancelled or failed turn did until then and return it. "" when it did nothing, and then nothing is stored."""
+        """Store what a cancelled or failed turn did until then and return it. "" when it did nothing."""
         did = self.log.digest()
+        self.session.transcript.note("stopped", f"(koda: 앞 요청은 답이 나오기 전에 멈췄다({why}). " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
         if did:
-            self._store(f"({why}. 답은 없다.)", "", None)
+            self._store(f"({why}. 답은 없다.)", None)
         return did
 
-    def _store(self, answer: str, route: str, verdict: str | None) -> None:
-        self.session.add_turn(self.task, answer, route, verdict, record=self.log.digest(), undo=self._checkpoints())
+    def _store(self, answer: str, verdict: str | None) -> None:
+        self.session.add_turn(self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())
         self.session.save()
 
     def _checkpoints(self) -> dict | None:
@@ -62,28 +59,6 @@ class SessionTurn:
         if not mine and not unrecorded:
             return None
         return {"before": before, "after": after, "paths": mine, "unrecorded": unrecorded}
-
-    async def afterwards(self, memory, result: dict, settings, budget: int, on_memory, on_status) -> None:
-        """Memory and the size of the history, once the answer is stored. A failure here must not make a finished turn look failed."""
-        s = self.session
-        try:
-            for kind, text in await remember_from_turn(memory, self.task, result["final"], settings):
-                on_memory(kind, text)
-        except Exception as e:
-            on_status(f"메모리 판정 생략({type(e).__name__})")
-        old = s.old_messages() if s.needs_compaction(budget) else []
-        if not old:
-            return
-        on_status("문맥 압축 중…")
-        try:
-            summary, title = await summarize_history(old, settings)
-        except Exception as e:
-            on_status(f"문맥 압축 생략({type(e).__name__})")
-            return
-        s.apply_compaction(summary)
-        if title and not s.title_manual:        # the summary saw the whole conversation, so its title fits better
-            s.title = title
-        s.save()
 
 
 _NAMED = 30        # files listed by name in a record: it becomes part of the next request
@@ -114,8 +89,7 @@ class Undo:
         if restored:        # the next turn would otherwise count on edits that are gone
             self.turn["undone"] = True
             names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
-            last = self.session.turns[-1]
-            last["record"] = " · ".join(filter(None, [last.get("record"), f"그 뒤 사용자가 /undo 로 되돌린 파일: {names}"]))
+            self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다.)")
             self.session.save()
         return restored, [*skipped, *self._entry["unrecorded"]]
 

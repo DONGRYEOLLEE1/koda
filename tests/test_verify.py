@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from koda.agents import _parse_verdict_text
+from koda.agent.verify import _parse_verdict_text
 
 
 def test_parse_verdict_text_only_when_exact():
@@ -18,7 +18,7 @@ def test_judge_falls_back_to_text_when_schema_unsupported():
 
     from langchain_core.messages import AIMessage
 
-    from koda.agents.verify import _judge
+    from koda.agent.verify import _judge
 
     class FakeStructured:
         async def ainvoke(self, msgs, config=None):
@@ -38,7 +38,7 @@ def test_judge_falls_back_to_text_when_schema_unsupported():
 def test_judge_that_cannot_run_decides_nothing():
     import asyncio
 
-    from koda.agents.verify import _judge
+    from koda.agent.verify import _judge
 
     class Broken:
         def with_structured_output(self, *a, **k):
@@ -56,7 +56,7 @@ def test_fail_must_name_what_is_missing():
 
     from langchain_core.runnables import RunnableLambda
 
-    from koda.agents.verify import Verdict, _judge
+    from koda.agent.verify import Verdict, _judge
 
     class Model:
         def __init__(self, missing):
@@ -74,7 +74,7 @@ def test_bare_fail_in_text_names_nothing():
     import asyncio
     from types import SimpleNamespace
 
-    from koda.agents.verify import _judge
+    from koda.agent.verify import _judge
 
     class TextOnly:
         def __init__(self, text):
@@ -93,12 +93,11 @@ def test_bare_fail_in_text_names_nothing():
 def test_question_to_the_user_is_not_a_false_claim():
     import asyncio
 
-    from koda.agents.toollog import ToolLog
-    from koda.agents.turn import Turn
-    from koda.agents.verify import verify_edit
+    from koda.agent.toollog import ToolLog
+    from koda.agent.verify import verify_edit
 
     def verdict(answer):
-        return asyncio.run(verify_edit(None, Turn("x", [], ToolLog()), answer, [], "", lambda p: None))[0]
+        return asyncio.run(verify_edit(None, "x", answer, ToolLog(), [], "", lambda p: None))[0]
 
     assert verdict("어느 설정 파일을 고칠까요, config.toml 인가요 .env 인가요?") == "unverified"
     assert verdict("수정하고 테스트까지 완료했습니다. 더 도와드릴까요?") == "fail"

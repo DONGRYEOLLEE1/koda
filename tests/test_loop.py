@@ -7,11 +7,10 @@ import time
 import httpx
 import pytest
 from harness import Run, calls, says
-from langchain.agents.middleware import ModelRetryMiddleware
 from langchain_core.messages import AIMessage
 
-import koda.agents.specs as S
-from koda.agents.graph import _build_graph
+import koda.agent.loop as loop
+from koda.transcript import Transcript
 from koda.workspace import Workspace
 
 EDIT = ("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"})
@@ -30,13 +29,7 @@ class Dropped(httpx.RemoteProtocolError):
 
 @pytest.fixture
 def no_wait(monkeypatch):
-    real = S._retry_model
-
-    def quick(on_event):
-        m = real(on_event)
-        return ModelRetryMiddleware(max_retries=m.max_retries, retry_on=m.retry_on, on_failure="error", initial_delay=0.0, jitter=False)
-
-    monkeypatch.setattr(S, "_retry_model", quick)
+    monkeypatch.setattr(loop, "_WAITS_S", (0, 0, 0, 0))
 
 
 # --- one conversation from request to settled answer ---
@@ -46,7 +39,7 @@ def test_edit_check_answer(ws):
     r = run()
     assert (r["answer"], r["verdict"], r["retries"]) == ("고쳤다", "pass", 0)
     assert (ws / "a.py").read_text() == "x = 2\n"
-    assert [p for p in run.phases if not p.startswith("tool:")] == ["route", "edit", "verify"]
+    assert [p for p in run.phases if not p.startswith("tool:")] == ["verify"]
     assert "M a.py" in run.model.judged[0] and "+x = 2" in run.model.judged[0]
 
 
@@ -70,7 +63,7 @@ def test_retry_after_a_nudge_keeps_the_work_done_after_it(ws):
     run = Run(ws, [says("다 했습니다"), calls(EDIT), says("고쳤다"), says("확인했다")], verdicts=["fail", "pass"])
     r = run()
     assert r["answer"] == "확인했다"
-    assert any("수정함: a.py" in t for t in run.texts(3)) and run.notes(3) == ["no_tool", "verify"]
+    assert any("수정함: a.py" in t for t in run.texts(3)) and run.notes(3) == ["no_work", "verify"]
 
 
 # --- answers that must not stand ---
@@ -79,7 +72,7 @@ def test_claim_without_any_tool_is_sent_back_once_then_fails(ws):
     run = Run(ws, [says("테스트 10건을 추가하고 커밋했습니다.")])
     r = run()
     assert r["verdict"] == "fail" and "실행된 도구가 없고" in r["verify_detail"]
-    assert "retry:도구 미사용" in run.phases and run.notes(1) == ["no_tool"] and not run.model.judged    # no model is asked whether nothing happened
+    assert "retry:도구 미사용" in run.phases and run.notes(1) == ["no_work"] and not run.model.judged    # no model is asked whether nothing happened
 
 
 def test_rejected_claim_does_not_come_back_as_the_answer(ws, no_wait):
@@ -90,10 +83,9 @@ def test_rejected_claim_does_not_come_back_as_the_answer(ws, no_wait):
     assert run()["answer"] == "x 를 2 로 바꿨다"
 
 
-def test_words_in_front_of_a_call_are_no_answer(ws, monkeypatch):
-    monkeypatch.setitem(S.AGENTS, "coder", S.AgentSpec("coder", S.make_all_tools, max_steps=1))
+def test_words_in_front_of_a_call_are_no_answer(ws):
     first = calls(EDIT, text="먼저 파일을 보겠습니다.")
-    run = Run(ws, [first, first, first, first, says("x 를 2 로 바꿨다")])
+    run = Run(ws, [first, first, first, first, says("x 를 2 로 바꿨다")], max_calls=1)
     assert run()["answer"] == "x 를 2 로 바꿨다"
 
 
@@ -162,16 +154,16 @@ def test_intact_call_next_to_a_broken_one_still_runs(ws):
 def test_thinking_that_used_up_the_reply_is_dropped(ws):
     run = Run(ws, [says("", finish="length", reasoning_content="생각 " * 5000), calls(EDIT), says("고쳤다")])
     assert run()["answer"] == "고쳤다"
-    assert run.notes(1) == ["cut"] and not any(m.additional_kwargs.get("reasoning_content") for m in run.model.requests[1])
+    assert "생각이 출력 한도를" in run.texts(1)[-1] and not any(m.additional_kwargs.get("reasoning_content") for m in run.model.requests[1])
 
 
 def test_cut_answer_is_continued_and_joined(ws):
-    run = Run(ws, [says("앞부분 ", finish="length"), says("뒷부분")], route="read")
+    run = Run(ws, [says("앞부분 ", finish="length"), says("뒷부분")], work=False)
     assert run()["answer"] == "앞부분 뒷부분"
 
 
 def test_cut_answer_is_joined_across_a_reply_that_was_all_thinking(ws):
-    run = Run(ws, [says("앞부분 ", finish="length"), says("", finish="length", reasoning_content="생각"), says("뒷부분")], route="read")
+    run = Run(ws, [says("앞부분 ", finish="length"), says("", finish="length", reasoning_content="생각"), says("뒷부분")], work=False)
     assert run()["answer"] == "앞부분 뒷부분"
 
 
@@ -252,17 +244,23 @@ def test_comparison_waits_for_the_render_it_reads(ws):
         seen.append("compare")
         return "동등"
 
-    run = Run(ws, [calls(("render_page", {"target": "a"}), ("screen_diff", {"before": "a", "after": "b"})), says("같다")], route="read")
-    run.graph = _build_graph(run.model, run.model, Workspace(ws), lambda n, a: True, lambda t: None, lambda p: None, [render_page, screen_diff])
-    run()
+    Run(ws, [calls(("render_page", {"target": "a"}), ("screen_diff", {"before": "a", "after": "b"})), says("같다")], extra_tools=[render_page, screen_diff])()
     assert seen == ["render", "compare"]
 
 
 def test_reads_of_one_reply_run_side_by_side(ws):
-    slow = ("run_readonly_command", {"command": "sleep 0.6"})
+    from langchain.tools import tool
+
+    @tool
+    async def analyze_image(path: str) -> str:
+        """a slow read"""
+        await asyncio.sleep(0.5)
+        return path
+
     t0 = time.monotonic()
-    Run(ws, [calls(slow, slow, slow, slow), says("봤다")], route="inspect")()
-    assert time.monotonic() - t0 < 2.0
+    run = Run(ws, [calls(*[("analyze_image", {"path": str(i)}) for i in range(4)]), says("봤다")], extra_tools=[analyze_image])
+    run()
+    assert time.monotonic() - t0 < 1.5 and [m.text for m in run.model.requests[1] if m.type == "tool"] == ["0", "1", "2", "3"]
 
 
 def test_argument_names_of_other_harnesses_are_understood_before_the_gates_look(ws):
@@ -292,10 +290,9 @@ def test_command_nobody_was_asked_about_cannot_write(ws, monkeypatch):
 
 # --- limits that end a run ---
 
-def test_step_limit_ends_the_run(ws, monkeypatch):
-    monkeypatch.setitem(S.AGENTS, "coder", S.AgentSpec("coder", S.make_all_tools, max_steps=12))
+def test_step_limit_ends_the_run(ws):
     n = iter(range(10_000))
-    run = Run(ws, [lambda m: calls(("run_command", {"command": f"echo {next(n)}"}))])
+    run = Run(ws, [lambda m: calls(("run_command", {"command": f"echo {next(n)} > n.txt"}))], max_calls=12)
     r = run()
     assert len(run.log.calls) == 12 and len(run.model.requests) < 25
     assert run.model.options[12].get("tool_choice") == "none" and run.notes(12) == ["limit"]
@@ -351,21 +348,6 @@ def test_server_that_stays_down_raises(ws, no_wait):
     assert "수정한 파일: a.py" in run.log.digest()          # the caller can still record what happened
 
 
-def test_overflow_is_shortened_and_retried(ws):
-    class TooLong(Exception):
-        status_code = 400
-
-    for i in range(5):
-        (ws / f"big{i}.txt").write_text(f"데이터 {i} 0123456789\n" * 380)
-    reads = [calls(("read_file", {"path": f"big{i}.txt"})) for i in range(5)]
-    run = Run(ws, [*reads, TooLong("This model's maximum context length is 131072 tokens"), calls(EDIT), says("고쳤다")])
-    assert run()["answer"] == "고쳤다"
-    size = [sum(map(len, run.texts(i)[1:])) for i in range(8)]
-    assert size[6] < size[5] * 0.6 and "고쳐줘" in run.texts(6)
-    assert run.texts(6)[-1] == run.texts(5)[-1]             # the newest result is still whole
-    assert size[7] - size[6] < 400                          # and the next request does not start from the full history again
-
-
 def test_failed_continuation_keeps_the_first_answer(ws, no_wait):
     run = Run(ws, [calls(EDIT), says("고쳤다"), Dropped("down")], verdicts=["fail"])
     r = run()
@@ -383,7 +365,7 @@ class Refused(Exception):
 
 def test_window_that_counts_the_reply_too_is_met_on_the_second_try(ws):
     # vLLM refuses a request when the prompt and the reply asked for do not fit the window together.
-    run = Run(ws, [], context_budget=32768)
+    run = Run(ws, [], window=32768)
 
     def server(messages):
         asked = run.model.options[-1].get("max_completion_tokens") or 32768
@@ -416,10 +398,10 @@ def filled(ws, n):
 
 
 def test_retry_after_a_trim_does_not_cut_again(ws, no_wait):
-    run = Run(ws, [*filled(ws, 12), Dropped("x"), Dropped("x"), Dropped("x"), says("끝")], route="read", context_budget=42000)
+    run = Run(ws, [*filled(ws, 11), Dropped("x"), Dropped("x"), Dropped("x"), says("끝")], work=False, window=42000)
     run()
-    after = [run.texts(i) for i in range(12, 16)]
-    assert after[0] == after[1] == after[2] == after[3] and len(after[0]) > 10
+    after = [run.texts(i) for i in range(11, 15)]
+    assert after[0] == after[1] == after[2] == after[3] and len(after[0]) > 10 and any("줄였다" in t for t in after[0])
 
 
 def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
@@ -435,12 +417,11 @@ def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
         return t
 
     steps = [calls(EDIT), says("했다"), *filled(ws, 9), says("다시 했다")]
-    run = Run(ws, steps, verdicts=["fail", "pass"], context_budget=42000)
-    run.graph = _build_graph(run.model, run.model, Workspace(ws), lambda n, a: True, lambda t: None, run.phases.append, [big(i) for i in range(14)], tool_log=run.log, context_budget=42000)
+    run = Run(ws, steps, verdicts=["fail", "pass"], window=42000, extra_tools=[big(i) for i in range(14)])
     run()
     last = run.texts(-1)
     assert sum("데이터 0123456789" in t and "줄였다" not in t for t in last) >= 2       # whole results of the newest steps
-    assert any("빠진 요구" in t for t in last) and "고쳐줘" in last
+    assert any("빠진 요구" in t for t in last) and any("고쳐줘" in t for t in last)
 
 
 def test_cancel_stops_the_command_and_leaves_a_record(ws):
@@ -460,18 +441,170 @@ def test_cancel_stops_the_command_and_leaves_a_record(ws):
 
 # --- what the model is told ---
 
-def test_previous_turn_is_vouched_for_by_koda(ws):
-    history = [{"role": "user", "content": "a.py 봐줘"}, {"role": "assistant", "content": "x 는 1 이다"}]
-    run = Run(ws, [calls(EDIT), says("고쳤다")], history=history, record="읽기·검색 1회", task="그 값을 2 로")
-    run()
-    first = run.texts(0)
-    assert first[-3:-1] == ["a.py 봐줘", "x 는 1 이다"]
-    assert first[-1].startswith("[koda 기록") and "읽기·검색 1회" in first[-1] and first[-1].endswith("그 값을 2 로")
-    judged = run.model.judged[0]
-    assert "x 는 1 이다" in judged and "koda 기록" not in judged
+def test_next_turn_sees_what_the_last_one_did(ws):
+    first = Run(ws, [calls(EDIT), says("고쳤다")], task="x 를 2 로")
+    first()
+    second = Run(ws, [says("a.py 하나다")], task="방금 뭘 바꿨지?", work=False, transcript=first.transcript)
+    r = second()
+    assert (r["answer"], r["verdict"]) == ("a.py 하나다", None)            # nothing changed in this turn, so there is nothing to judge
+    sent = second.model.requests[0]
+    assert [m.type for m in sent] == ["system", "human", "ai", "tool", "ai", "human"] and sent[2].tool_calls[0]["name"] == "edit_file"
+    before = first.model.requests[1]
+    assert [m.content for m in sent[:len(before)]] == [m.content for m in before]       # what a server has in its cache still holds
 
 
-def test_read_routes_have_no_write_tools_and_no_verdict(ws):
-    run = Run(ws, [calls(EDIT), says("바꿀 수 없다")], route="inspect")
+def test_answer_about_files_nobody_has_opened_is_sent_back(ws):
+    run = Run(ws, [says("a.py 3번째 줄에 y 가 있다"), calls(("read_file", {"path": "a.py"})), says("x 하나뿐이다")], work=False, unseen=True, task="a.py 에 뭐가 있어?")
     r = run()
-    assert r.get("verdict") is None and (ws / "a.py").read_text() == "x = 1\n"
+    assert (r["answer"], r["verdict"]) == ("x 하나뿐이다", None) and run.notes(1) == ["no_work"]
+
+
+def test_question_of_general_knowledge_is_just_answered(ws):
+    run = Run(ws, [says("배스천은 접속 관문이다")], work=False)
+    r = run()
+    assert r["answer"] == "배스천은 접속 관문이다" and len(run.model.requests) == 1 and r["verdict"] is None
+
+
+def test_reading_alone_is_not_judged_and_costs_no_snapshot(ws):
+    run = Run(ws, [calls(("read_file", {"path": "a.py"}), ("run_command", {"command": "ls"})), says("x 는 1 이다")])
+    assert run()["verdict"] is None and not (ws / ".koda" / "checkpoints").exists()
+
+
+# --- what the user says meanwhile ---
+
+def test_words_of_the_user_reach_the_agent_at_the_next_step(ws):
+    sent = ["b.py 도 만들어줘"]
+    inbox = lambda: [sent.pop()] if sent and run.log.calls else []
+    run = Run(ws, [calls(EDIT), calls(("write_file", {"path": "b.py", "content": "y"})), says("둘 다 했다")], inbox=inbox)
+    run()
+    assert run.texts(1)[-1] == "b.py 도 만들어줘" and "덧붙인 요청) b.py 도 만들어줘" in run.model.judged[0]
+
+
+def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
+    waiting = []
+
+    def last(messages):
+        waiting.append("이름은 c.py 로")
+        return says("끝")
+
+    run = Run(ws, [calls(EDIT), last, says("알겠다")], inbox=lambda: [waiting.pop()] if waiting else [])
+    assert run()["answer"] == "알겠다" and run.texts(2)[-1] == "이름은 c.py 로"
+
+
+# --- a conversation that outgrows the window ---
+
+SUMMARY = "## 목표\n모두 읽는다\n\n## 한 일\n1. 앞의 파일들을 읽었다\n\n## 남은 일\n아직 읽지 않은 나머지 파일을 번호 순서대로 읽는다\n\n## 다음 단계\n다음 번호의 파일을 `read_file` 로 읽는다"
+
+
+def long_work(ws, steps, window=24_000, summaries=(SUMMARY,), believed=0, **kw):
+    """A run of many steps against a model with a small window: every prompt that does not fit is refused, and a request for a summary gets the next one of the list. believed: the window koda thinks the model has."""
+    from koda.agent.context import count_tokens
+    from koda.notes import note_kind as kind
+    for i in range(steps):
+        (ws / f"f{i}.txt").write_text(f"파일 {i}\n" + "abcdefgh " * 300)
+    asked = []
+
+    def server(messages):
+        if count_tokens(messages) + 2500 > window:
+            return Refused(f"This model's maximum context length is {window} tokens")
+        if "요약" in messages[-1].text:
+            asked.append(messages)
+            return says(summaries[min(len(asked), len(summaries)) - 1])
+        done = sum(e.kind == "ai" and bool(e.data["calls"]) for e in run.transcript.entries)
+        return calls(("read_file", {"path": f"f{done}.txt"})) if done < steps else says("다 읽었다")
+
+    run = Run(ws, [server], task="파일을 모두 읽어줘. 이름은 snake_case 로", work=False, window=believed or window, **kw)
+    return run, asked
+
+
+def test_long_run_is_summarised_as_often_as_needed(ws):
+    run, asked = long_work(ws, 60)
+    assert run()["answer"] == "다 읽었다"
+    reads = [c for c in run.log.calls if c[0] == "read_file"]
+    assert len(reads) == 60 and 2 <= len(asked) < 12                   # nothing was done twice, and one cut lasts for many steps
+    first = run.model.requests[-1][1].text
+    assert "## 한 일" in first and "이름은 snake_case 로" in first and "읽은 파일" in first and "f40.txt" in first
+    assert first.count("snake_case") == 1 and first.count("(koda: 이 대화의 앞부분은") == 1         # a summary of a summary does not pile up
+
+
+def test_window_that_is_smaller_than_believed(ws):
+    run, asked = long_work(ws, 40, window=20_000, believed=122_000)
+    assert run()["answer"] == "다 읽었다"
+    assert len([c for c in run.log.calls if c[0] == "read_file"]) == 40 and run.agent.loop.context.window < 24_000
+    assert len(run.model.requests) < 40 + 1 + 12                        # it learns the size once and does not run into the wall at every step
+
+
+def test_question_for_a_summary_is_put_to_the_cached_conversation(ws):
+    run, asked = long_work(ws, 20)
+    run()
+    before = next(r for r, following in zip(run.model.requests, run.model.requests[1:]) if following == asked[0])
+    assert [m.text for m in asked[0][:len(before)]] == [m.text for m in before]
+    assert run.model.options[run.model.requests.index(asked[0])]["tool_choice"] == "none"
+
+
+@pytest.mark.parametrize("bad", ["계속해서 다음 파일을 읽겠습니다.", ""])
+def test_reply_that_is_no_summary_is_asked_for_again_then_done_without(ws, bad):
+    run, asked = long_work(ws, 20, summaries=(bad,))
+    assert run()["answer"] == "다 읽었다" and len(asked) == 3
+    first = run.model.requests[-1][1].text
+    assert "요약을 만들지 못했다" in first and "f0.txt" in first and "이름은 snake_case 로" in first       # koda's own record is enough to go on
+    good, asked = long_work(ws, 20, summaries=(bad, SUMMARY))
+    good()
+    assert "## 한 일" in good.model.requests[-1][1].text and len(asked) == 2 and "이것은 요약이 아니다" in asked[1][-1].text
+    assert [m.text for m in asked[1][:40]] == [m.text for m in asked[0][:40]]        # still the cached conversation
+
+
+def test_summary_that_does_not_fit_is_asked_for_with_shortened_results(ws):
+    run, asked = long_work(ws, 20, window=24_000)
+    real, seen = run.model.steps[0], []
+
+    def tighter(messages):          # the server counts more than koda thinks
+        if "요약" in messages[-1].text:
+            seen.append(any("줄였다" in m.text for m in messages))
+            if len(seen) == 1:
+                return Refused("maximum context length")
+        return real(messages)
+
+    run.model.steps = [tighter]
+    assert run()["answer"] == "다 읽었다" and seen == [False, True] and "## 한 일" in run.model.requests[-1][1].text
+
+
+def test_resumed_session_sends_what_it_would_have_sent(ws, tmp_path):
+    kept = Transcript(tmp_path / "s.jsonl")
+    run, _ = long_work(ws, 20, transcript=kept)
+    run()
+    again = Transcript.load(kept.path)
+    assert [(m.type, m.text) for m in again.view()] == [(m.type, m.text) for m in kept.view()] and len(again.entries) == len(kept.entries)
+
+
+# --- commands that take longer than their call ---
+
+def test_answer_waits_for_a_command_that_still_runs(ws):
+    slow = ("run_command", {"command": "sleep 1.8; echo 'passed: 3' > r.txt; cat r.txt; exit 4", "timeout": 1})
+    run = Run(ws, [calls(EDIT, slow), says("테스트를 돌려 두었다"), says("4 로 끝났다")])
+    r = run()
+    assert r["answer"] == "4 로 끝났다" and run.notes(2) == ["job"] and "exit_code=4" in run.texts(2)[-1] and "passed: 3" in run.texts(2)[-1]
+    assert "A r.txt" in run.model.judged[0]                                    # what it wrote after its call is still the work of this turn
+
+
+def test_result_of_a_job_counts_as_the_check_it_was(ws):
+    slow = ("run_command", {"command": "sleep 1.3; python3 -m pytest --version", "timeout": 1})
+    run = Run(ws, [calls(EDIT), calls(slow), calls(("job", {"action": "wait"})), says("끝")])
+    run()
+    assert "[마지막 확인 명령]" in run.model.judged[0] and "마지막 수정 이후에 실행됨" in run.model.judged[0]
+
+
+def test_look_back_behind_a_summary(ws):
+    run, _ = long_work(ws, 20)
+    real = run.model.steps[0]
+
+    def then_look(messages):
+        reply = real(messages)
+        if reply.text == "다 읽었다" and not any(c["name"] == "recall" for m in messages for c in getattr(m, "tool_calls", [])):
+            return calls(("recall", {"query": "파일 3"}))
+        return reply
+
+    run.model.steps = [then_look]
+    run()
+    found = run.model.requests[-1][-1].text
+    assert "read_file 결과" in found and "파일 3" in found and found.startswith("[")

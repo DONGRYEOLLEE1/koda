@@ -1,0 +1,104 @@
+"""Model replies: how one is received, and what happens to those that cannot be used as they are.
+
+Left alone, half a file is written as if it were whole, and a reply whose only tool call is broken JSON ends the work as if it were done.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages.ai import add_ai_message_chunks
+from langchain_core.messages.utils import message_chunk_to_message
+
+from ..transcript import own_content, text_of
+from .calls import tool_error
+
+_CUT_CALL = ("오류: 응답이 출력 한도에서 잘려 이 도구 호출은 실행하지 않았다. 파일은 바뀌지 않았다. "
+             "내용을 나눠라: write_file 로 앞부분을 먼저 만들고, 나머지는 patch_file 의 파일 끝 삽입이나 edit_file 로 이어 붙여라.")
+_BAD_JSON = "오류: 도구 인자가 올바른 JSON 이 아니라 실행하지 않았다({error}). 따옴표와 역슬래시를 이스케이프해 같은 호출을 다시 하라."
+_GO_ON = "(koda: 답이 출력 한도에서 잘렸다. 같은 내용을 되풀이하지 말고 끊긴 자리부터 이어서 써라.)"
+_THOUGHT_TOO_LONG = "(koda: 생각이 출력 한도를 다 써서 답도 도구 호출도 나오지 않았다. 다음 한 단계만 짧게 정하고 바로 도구를 호출하거나 답하라.)"
+_KEPT_ARG_CHARS = 400
+
+
+async def receive(stream, on_token, on_phase) -> AIMessage:
+    """One reply from the model, passed on piece by piece while it arrives."""
+    chunks: list = []
+    thinking, told = 0, 0.0
+    async for chunk in stream:
+        chunks.append(chunk)
+        for call in getattr(chunk, "tool_call_chunks", None) or []:
+            if name := call.get("name"):
+                on_phase(f"tool:{name}")
+        if text := text_of(chunk.content):
+            on_token(text)
+        elif isinstance(chunk, AIMessageChunk) and chunk.chunk_position != "last":      # thinking, or arguments of a call: a sign of life once a second
+            thinking += 1
+            if (now := time.monotonic()) - told >= 1.0:
+                on_phase(f"think:{thinking}")
+                told = now
+    if not chunks:
+        return AIMessage("")
+    if not isinstance(chunks[0], AIMessageChunk):       # a model that does not stream
+        return chunks[-1]
+    return message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
+
+
+def was_cut(message) -> bool:
+    meta = getattr(message, "response_metadata", None) or {}
+    return meta.get("finish_reason") == "length" or meta.get("status") == "incomplete"
+
+
+def _shorten(args):
+    """The model only needs to recognise its own cut call; the full text would fill the context for nothing."""
+    if not isinstance(args, dict):
+        return {}
+    return {k: v[:_KEPT_ARG_CHARS] + "…(잘림)" if isinstance(v, str) and len(v) > _KEPT_ARG_CHARS else v for k, v in args.items()}
+
+
+@dataclass
+class Sorted:
+    """A reply taken apart. Everything that is stored goes back to a server later, so it has to be valid there: arguments as JSON, a result for every call, no empty message."""
+
+    keep: AIMessage | None                                      # what joins the conversation
+    calls: list[dict] = field(default_factory=list)             # to run
+    answers: list[ToolMessage] = field(default_factory=list)    # to the calls that must not run
+    note: str = ""                                              # what the model is told next
+    bad: bool = False
+
+
+def _own_ids(calls: list[dict]) -> list[dict]:
+    """The same calls, each with an id of its own. Some servers leave it out or use one twice, and then nobody could tell the results apart."""
+    seen, out = set(), []
+    for i, c in enumerate(calls):
+        name = c.get("id") or f"call-{i}"
+        while name in seen:
+            name = f"{name}-{i}"
+        seen.add(name)
+        out.append(c if name == c.get("id") else {**c, "id": name})
+    return out
+
+
+def sort_out(reply: AIMessage) -> Sorted:
+    cut, broken = was_cut(reply), list(reply.invalid_tool_calls or [])
+    cut_ids = set(reply.additional_kwargs.get("cut_calls") or [])       # not every server says that it cut a reply
+    refused = [c for c in reply.tool_calls if cut or c["id"] in cut_ids]
+    if not (cut or refused or broken):
+        calls = _own_ids(reply.tool_calls)
+        if calls != reply.tool_calls:
+            reply = reply.model_copy(update={"tool_calls": calls})
+        return Sorted(reply if calls or reply.text.strip() else None, calls=calls)
+    if not reply.tool_calls and not broken:
+        return Sorted(reply, note=_GO_ON, bad=True) if reply.text.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
+    names = _own_ids([*reply.tool_calls, *broken])
+    whole, broken = names[:len(reply.tool_calls)], names[len(reply.tool_calls):]
+    refused_at = {i for i, c in enumerate(reply.tool_calls) if c in refused}
+    kept = [{**c, "args": _shorten(c["args"])} if i in refused_at else c for i, c in enumerate(whole)]
+    emptied = [{"name": c.get("name") or "unknown", "args": {}, "id": c["id"], "type": "tool_call"} for c in broken]
+    answers = [tool_error(whole[i], _CUT_CALL) for i in sorted(refused_at)]
+    answers += [tool_error(c, _CUT_CALL if cut else _BAD_JSON.format(error=str(c.get("error") or "파싱 실패")[:160])) for c in broken]
+    extra = {k: v for k, v in reply.additional_kwargs.items() if k != "cut_calls"}
+    # Without its usage: what the server counted was the whole reply, not what is kept of it.
+    keep = reply.model_copy(update={"tool_calls": [*kept, *emptied], "invalid_tool_calls": [], "additional_kwargs": extra, "content": own_content(reply), "usage_metadata": None})
+    return Sorted(keep, calls=[c for i, c in enumerate(whole) if i not in refused_at], answers=answers, bad=True)

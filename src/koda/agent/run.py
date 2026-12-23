@@ -1,0 +1,326 @@
+"""A turn from end to end: the model and the tools the settings ask for, the agent at work, and what the caller gets back."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import tool
+
+from ..artifacts import ArtifactStore
+from ..checkpoint import Checkpoints
+from ..config import DEFAULT_CONTEXT_BUDGET, MAX_OUTPUT_TOKENS, load_model_settings
+from ..llm import (
+    STRUCTURED_METHODS,
+    Served,
+    _no_think,
+    agent_model,
+    build_model,
+    build_vision_model,
+    coder_thinks,
+    match_local_server,
+    reply_limit,
+    set_structured_method,
+)
+from ..mcp import load_mcp_tools
+from ..memory import Memory
+from ..project import Project, load_project
+from ..prompts import load_prompt
+from ..session import Session
+from ..proc import Jobs
+from ..skills import load_skills
+from ..tools import make_all_tools, make_readonly_tools, with_own_names
+from ..tools.artifact import make_artifact_tools
+from ..tools.memory import make_memory_tool
+from ..tools.recall import make_recall_tool
+from ..tools.screen import make_screen_tools
+from ..tools.shell import job_report
+from ..tools.skill import make_skill_tools
+from ..tools.vision import make_vision_tools
+from ..tracing import get_tracer
+from ..transcript import Transcript, text_of
+from ..workspace import Workspace
+from .calls import Calls, Gate, Limits, Output
+from .context import Context
+from .recall import make_title
+from .loop import Check, Loop, Stop, Turn
+from .toollog import ToolLog
+from .verify import lacks_grounds, verify_edit
+
+MAX_CALLS = 400             # stops a run that got lost, it does not plan the work
+EXPLORE_CALLS = 30
+EXPLORES = 6                # explorers per request
+JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
+_told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
+
+
+def _today() -> str:
+    now = datetime.now(ZoneInfo("Asia/Seoul"))
+    return f"{now:%Y-%m-%d} ({'월화수목금토일'[now.weekday()]}요일, KST)"
+
+
+def system_prompt(name: str, skills=(), project: Project | None = None, memory_text: str = "") -> str:
+    """What changes least comes first: a server keeps what it has read up to the first difference."""
+    parts = [load_prompt(name)]
+    if skills:
+        parts.append(load_prompt("skills_intro") + "\n" + "\n".join(f"- {s.name}: {s.description}" for s in skills))
+    if project and (text := project.prompt()):
+        parts.append(text)
+    if memory_text:
+        parts.append("## 기억 (지난 세션에서 남긴 것. 참고하되 지금 요청과 파일이 우선이다)\n\n" + memory_text)
+    # Without the date a model takes the time of its training for today.
+    parts.append(f"## 현재 날짜\n\n오늘은 {_today()} 이다. 날짜·기간·최신 여부는 네 학습 시점이 아니라 이 날짜를 기준으로 판단한다.")
+    return "\n\n".join(parts)
+
+
+class Head:
+    """The system prompt of a conversation. It is written once and sent unchanged, also after a restart, because a server that finds another first line reads everything again. What changes later is told in a note; the prompt itself is written anew when the conversation is summarised, which costs that reading anyway."""
+
+    def __init__(self, session: Session, skills, project: Project, memory: Memory):
+        self._transcript, self._skills, self._project, self._memory = session.transcript, skills, project, memory
+
+    def _facts(self) -> dict:
+        return {"date": _today(), "rules": self._project.rules, "skills": "\n".join(f"- {s.name}: {s.description}" for s in self._skills)}
+
+    def write(self) -> str:
+        text = system_prompt("koda", self._skills, self._project, self._memory.read())
+        self._transcript.add("head", system=text, **self._facts())
+        return text
+
+    def current(self) -> str:
+        """The prompt for the next request, after a note on what has changed since it was written."""
+        last = self._transcript.last("head", "facts")
+        if last is None:
+            return self.write()
+        now = self._facts()
+        said = []
+        if now["date"] != last.data["date"]:
+            said.append(f"날짜가 바뀌었다. 오늘은 {now['date']} 이다.")
+        if now["rules"] != last.data["rules"]:
+            said.append("프로젝트 규칙 파일이 바뀌었다. 앞의 규칙 대신 이것을 지켜라.\n\n" + (now["rules"] or "(규칙이 없어졌다)"))
+        if now["skills"] != last.data["skills"]:
+            said.append("쓸 수 있는 스킬이 바뀌었다. 지금 목록:\n" + (now["skills"] or "(없음)"))
+        if said:
+            self._transcript.add("facts", **now)
+            self._transcript.note("changed", "(koda: " + "\n\n".join(said) + ")")
+        return self._transcript.last("head").data["system"]
+
+
+class Agent:
+    """Everything one turn needs, put together. model thinks as the settings say, fast_model does not. extra_tools go to explorers too, own_tools do not."""
+
+    def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
+                 head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
+                 mcp_auto_approve=(), log: ToolLog | None = None, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=None, session_id: str = ""):
+        self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
+        self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
+        self.log, self.store, self.window = log if log is not None else ToolLog(), store, window
+        self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
+        self.callbacks = [*callbacks, *([] if self.log in callbacks else [self.log])]
+        self.config = {"callbacks": self.callbacks}
+        self.checkpoints = Checkpoints(ws.root)
+        self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
+        transcript = transcript if transcript is not None else Transcript()
+        self._explored = 0
+        self._work_wanted = False
+        tools = [*make_all_tools(ws, self.jobs), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
+        self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
+                               tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None)
+
+    def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None) -> Loop:
+        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)
+        return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head)
+
+    # --- sub-agent ---
+
+    def _explore_tool(self):
+        @tool
+        async def explore(question: str) -> str:
+            """읽기 전용 탐색 보조 에이전트에 위임한다. 여러 파일·문서를 훑어야 하는 넓은 탐색에
+            쓰고, 결과는 요약으로 돌아온다. 보조 에이전트는 이 대화를 모르니 알아야 할 것을 질문에 모두 적는다.
+            단일 파일 확인은 직접 read_file 을 써라.
+
+            Args:
+                question: 탐색으로 알아내야 할 것 (구체적으로)
+            """
+            if self._explored >= EXPLORES:
+                return "오류: 이 요청에서 쓸 수 있는 탐색 횟수를 다 썼다. 지금까지 수집한 정보로 답하거나 직접 찾아라."
+            self._explored += 1
+            self.on_phase("tool:explore(위임)")
+            tools = [*make_readonly_tools(self.ws), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else [])]
+            loop = self._loop(self.explore_model, system_prompt("explore", project=self.project), Transcript(), tools, EXPLORE_CALLS, lambda t: None, lambda p: None)
+            # Only the summary joins the conversation; the files the explorer has read stay in its own.
+            stop = await loop.run(Turn(question), [Check("empty", _answered)])
+            return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
+        return explore
+
+    def _running(self) -> str:
+        """For a summary: what goes on in the background."""
+        return "\n".join(["- 뒤에서 도는 작업:", *(f"  - {j}" for j in self.jobs.all())]) if self.jobs.all() else ""
+
+    # --- checks at a stop ---
+
+    async def _jobs_done(self, stop: Stop) -> str:
+        """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result."""
+        waiting = [j for j in self.jobs.all() if not j.asked]
+        if not waiting:
+            return ""
+        self.on_phase("context:뒤에서 도는 명령을 기다리는 중")
+        await asyncio.gather(*(j.command.wait(JOB_WAIT_S) for j in waiting))
+        results = "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(job_report(self.jobs, j), tool_call_id="", name="run_command")).content) for j in waiting)
+        return f"(koda: 답이 나왔지만 뒤에서 도는 명령이 있어 기다렸다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라.)\n\n{results}"
+
+    async def _snapshot(self) -> None:
+        """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
+        if self.log.checkpoint is None:
+            self.log.checkpoint = await asyncio.to_thread(self.checkpoints.take)
+
+    def _seen(self) -> str:
+        """What the agent has looked at in this session, for the judge of an answer without tools."""
+        lines = [f"{c['name']}({', '.join(str(v)[:100] for v in c['args'].values())})" for e in self.loop.transcript.entries if e.kind == "ai" for c in e.data["calls"]]
+        return "\n".join(dict.fromkeys(lines[-60:]))
+
+    async def _grounded(self, stop: Stop) -> str:
+        """An answer without a single tool call: fine for a question of general knowledge, not for work or for facts of the workspace."""
+        if self.loop.tool_calls or stop.empty:
+            return ""
+        grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.config)
+        self._work_wanted = bool(grounds and grounds.work)
+        return load_prompt("no_tool_retry") if grounds and (grounds.work or grounds.unseen) else ""
+
+    async def _verified(self, stop: Stop) -> str:
+        turn, log, before = self.loop.turn, self.log, self.log.checkpoint
+        if before is None and not self._work_wanted and not log.refused:
+            return ""           # nothing was changed or run, and nobody asked for it
+        self.on_phase("verify")
+        try:
+            changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log))
+        except OSError as e:
+            turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
+            return ""
+        earlier = [e.data["text"] for e in self.loop.transcript.entries[:turn.start] if e.kind == "user"][-1:]
+        turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.on_phase, self.config,
+                                                             context="\n".join(f"user: {t[-600:]}" for t in earlier), rules=self.project.rules if self.project else "")
+        # A person's no is an answer, so the agent is not sent back to ask again.
+        return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
+
+    async def run(self, task: str) -> tuple[Turn, Stop]:
+        turn = Turn(task)
+        checks = [Check("empty", _answered), Check("job", self._jobs_done, times=3), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
+        try:
+            return turn, await self.loop.run(turn, checks)
+        except asyncio.CancelledError:
+            await self.jobs.stop_unasked()
+            raise
+
+
+async def _answered(stop: Stop) -> str:
+    return load_prompt("empty_retry") if stop.empty else ""
+
+
+def _vision_methods(settings) -> tuple[str, ...] | None:
+    """Structured-output methods for the vision model: VISION_STRUCTURED_METHOD alone when set, every method for auto, None keeps the global rule."""
+    method = settings.vision_structured_method
+    if not method:
+        return None
+    return STRUCTURED_METHODS if method == "auto" else (method,)
+
+
+_TITLE_TRIES = 2
+
+
+async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list) -> tuple[Agent, dict]:
+    """The agent of a session as the settings want it, and what the caller may show of it."""
+    model, provider, _reason = build_model(settings)
+    served = Served()
+    if provider == "local":
+        settings, served, said = match_local_server(settings)
+        if said and said not in _told:
+            _told.add(said)
+            on_phase(f"model:{said}")
+    elif settings.primary == "local":
+        on_phase(f"model:로컬 서버가 응답하지 않아 클라우드 모델 {settings.openai_model} 로 보낸다")
+    set_structured_method(settings.structured_method)
+
+    if mcp_tools is None:
+        mcp_tools = []
+        if mcps_dir:
+            try:
+                mcp_tools = await load_mcp_tools(mcps_dir, on_log=lambda m: on_phase(f"mcp:{m}"), cwd=ws.root)
+            except Exception as e:
+                on_phase(f"mcp:로드 실패 {type(e).__name__}")
+
+    fast = _no_think(model, settings)
+    def thinking(think: bool, budget: int):
+        return agent_model(model, settings, provider, think, budget, served.engine)
+    model_name = settings.local_model if provider == "local" else settings.openai_model
+    # Images go to VISION_MODEL when set, else to the fast model. The probe looks at the server those calls actually hit;
+    # a llama.cpp without mmproj then makes the tools return a recoverable error.
+    vision = build_vision_model(settings, fast, provider)
+    base_url = settings.vision_base_url or (settings.local_base_url if provider == "local" else settings.openai_base_url)
+    props_url = base_url.rstrip("/").removesuffix("/v1") + "/props"
+    skills, project, memory = load_skills(ws.root), load_project(ws.root, model_name), Memory(ws.root)
+    return Agent(
+        thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
+        head=Head(session, skills, project, memory),
+        extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings))],
+        store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore),
+        skills=skills, window=settings.context_budget_tokens, mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
+        project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
+        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}")), jobs=session.jobs, sessions=session.path.parent, session_id=session.id,
+    ), {"model": model_name, "provider": provider}
+
+
+async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, *, session: Session | None = None, settings=None, mcps_dir=None,
+                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list) -> dict:
+    """One request in a session. mcp_tools: loaded once per session, so that the tool list, which stands at the front of every prompt, stays the same. mcps_dir: folders to load them from when they are not given. tool_log: the caller's own, so that what a cancelled or failed turn did is still known. inbox: what the user has sent since the last look."""
+    on_phase = on_phase or (lambda p: None)
+    settings = settings or load_model_settings()
+    session = session or Session(ws.root)
+    log = tool_log if tool_log is not None else ToolLog()
+    tracer = get_tracer()
+    agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
+    title, stopped = session.title, False
+    first_words = " ".join(task.split())[:15] or "koda"
+    with tracer.turn(title or first_words, task, session_id=session.id) as span:
+        turn, stop = await agent.run(task)
+        if not title and session.title_tries < _TITLE_TRIES:
+            session.title_tries += 1
+            try:
+                title = await make_title(task, stop.answer, settings)
+            except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
+                asyncio.current_task().uncancel()
+                stopped = True
+        span.done(stop.answer, name=title or first_words)
+    tracer.flush()
+    return {
+        "final": stop.answer,
+        "stopped": stopped,
+        "title": title,
+        "verdict": turn.verdict,
+        "verify_detail": turn.verify_detail,
+        "empty_final": stop.empty,
+        "empty_reason": stop.empty_reason,
+        "empty_retries": turn.objections.count("empty"),
+        "retries": turn.objections.count("verify"),
+        "tool_calls": len(log.calls),
+        "tool_summary": log.summary(),
+        "record": log.digest(),
+        **about,
+        "trace_url": tracer.trace_url(),
+    }
+
+
+async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), on_phase=None) -> tuple[int, int]:
+    """/compact: everything but the newest steps becomes a summary now. (tokens before, tokens after)"""
+    on_phase = on_phase or (lambda p: None)
+    log = ToolLog()
+    agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase, settings or load_model_settings(), None, list(mcp_tools), [log], log)
+    context = agent.loop.context
+    before = context.size()[0]
+    first = context.recent(4000)
+    if context.old(first):
+        await agent.loop.start_over(first, len(session.transcript.entries))
+    return before, context.size()[0]

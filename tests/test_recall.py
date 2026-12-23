@@ -1,79 +1,137 @@
+"""Titles, the review of a session for things to remember, and looking back into earlier steps and sessions."""
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
-import koda.agents.recall as R
-from koda.memory import MAX_CHARS, Memory
+import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 
+import koda.agent.recall as R
+from koda.config import ModelSettings
+from koda.memory import Memory
+from koda.session import Session
+from koda.tools.memory import make_memory_tool
+from koda.tools.recall import make_recall_tool
 
-def _settings():
-    from koda.config import ModelSettings
-    return ModelSettings(_env_file=None, primary="openai", openai_api_key="k", openai_model="deepseek-v4-flash")
-
-
-def test_judge_memory_caps_and_filters(monkeypatch):
-    # 판단은 LLM, 상한(유형당 2개·200자)과 빈 항목 제거는 코드가 집행한다.
-    async def fake_astructured(model, schema, messages, config=None, methods=None):
-        return schema(semantic=["a", " ", "b", "c"], episodic=["x" * 300], procedural=[])
-
-    monkeypatch.setattr(R, "astructured", fake_astructured)
-    monkeypatch.setattr(R, "build_model", lambda s: (object(), "openai", ""))
-    monkeypatch.setattr(R, "_no_think", lambda m, s: m)
-    out = asyncio.run(R.judge_memory("q", "a", settings=_settings()))
-    assert out == {"semantic": ["a", "b"], "episodic": [], "procedural": []}
+SETTINGS = ModelSettings(_env_file=None, primary="openai", openai_api_key="k", openai_model="deepseek-v4-flash")
 
 
-def test_judge_memory_returns_empty_when_structured_output_fails(monkeypatch):
-    async def none(*a, **k):
-        return None
-
-    monkeypatch.setattr(R, "astructured", none)
-    monkeypatch.setattr(R, "build_model", lambda s: (object(), "openai", ""))
-    monkeypatch.setattr(R, "_no_think", lambda m, s: m)
-    assert asyncio.run(R.judge_memory("q", "a", settings=_settings())) == {}
-
-
-class _FixedModel:
+class Fixed:
     def __init__(self, out):
         self.out = out
 
     async def ainvoke(self, msgs, config=None):
-        from langchain_core.messages import AIMessage
-        return AIMessage(self.out)
+        return SimpleNamespace(content=self.out)
 
 
-def test_make_title_limits_and_none_marker(monkeypatch):
+def test_title_is_cut_and_may_be_none(monkeypatch):
     monkeypatch.setattr(R, "build_model", lambda s: (None, "openai", ""))
-    monkeypatch.setattr(R, "_no_think", lambda m, s: _FixedModel('"세션 패널 구현 계획서 정리본"'))
-    assert asyncio.run(R.make_title("질문", "답", settings=_settings())) == "세션 패널 구현 계획서 정리"   # 15자 절단
-    monkeypatch.setattr(R, "_no_think", lambda m, s: _FixedModel("없음"))
-    assert asyncio.run(R.make_title("안녕", "", settings=_settings())) == ""                            # 빈약 → 빈 제목
+    monkeypatch.setattr(R, "_no_think", lambda m, s: Fixed('"세션 패널 구현 계획서 정리본"'))
+    assert asyncio.run(R.make_title("질문", "답", settings=SETTINGS)) == "세션 패널 구현 계획서 정리"
+    monkeypatch.setattr(R, "_no_think", lambda m, s: Fixed("없음"))
+    assert asyncio.run(R.make_title("안녕", "", settings=SETTINGS)) == ""
 
 
-def test_summarize_history_splits_title_line(monkeypatch):
-    monkeypatch.setattr(R, "build_model", lambda s: (None, "openai", ""))
-    monkeypatch.setattr(R, "_no_think", lambda m, s: _FixedModel("본문 요약이다.\n제목: 패널 리팩토링"))
-    out = asyncio.run(R.summarize_history([{"role": "user", "content": "q"}], settings=_settings()))
-    assert out == ("본문 요약이다.", "패널 리팩토링")
-    monkeypatch.setattr(R, "_no_think", lambda m, s: _FixedModel("제목 줄 없는 요약"))
-    assert asyncio.run(R.summarize_history([{"role": "user", "content": "q"}], settings=_settings())) == ("제목 줄 없는 요약", "")
+# --- review ---
+
+@pytest.fixture
+def review(monkeypatch, tmp_path):
+    """review(session, found) with what the model proposes: (text, scope, evidence[, replaces])"""
+    memory, asked = Memory(tmp_path), []
+
+    def go(session, *found, broken=False):
+        async def answer(model, schema, messages, config=None):
+            asked.append(messages[-1].content)
+            return None if broken else schema(found=[dict(zip(("text", "scope", "evidence", "replaces"), f)) for f in found])
+
+        monkeypatch.setattr(R, "astructured", answer)
+        monkeypatch.setattr(R, "_fast_model", lambda s: None)
+        return asyncio.run(R.review_session(session, memory))
+
+    go.memory, go.asked = memory, asked
+    return go
 
 
-def test_remember_from_turn_stores_by_kind_and_compacts(tmp_path, monkeypatch):
-    m = Memory(tmp_path)
-    m.remember("이미 있음", "procedural")
+def told(tmp_path, *turns):
+    s = Session(tmp_path)
+    for t in turns:
+        s.add_turn(*t[:2], **(t[2] if len(t) > 2 else {}))
+    return s
 
-    async def fake_judge(task, answer, existing="", settings=None):
-        assert "이미 있음" in existing                       # 기존 메모리를 판정 입력으로 넘긴다
-        return {"semantic": ["사용자는 부산에 산다"], "episodic": [], "procedural": ["이미 있음", "x" * (MAX_CHARS + 1)]}
 
-    async def fake_compact(text, settings=None):
-        return "- 압축됨"
+def test_only_what_the_user_said_or_a_check_that_worked_is_kept(review, tmp_path):
+    s = told(tmp_path, ("앞으로 커밋 메시지는   영어로 써줘", "알겠습니다"), ("고쳐줘", "고쳤습니다", {"verdict": "pass", "worked": ["uv run pytest -q"]}))
+    saved = review(s, ("커밋 메시지는 영어로 쓴다", "project", "커밋 메시지는 영어로 써줘"), ("테스트는 uv run pytest -q", "project", "uv run pytest -q"), ("항상 한국어로 답한다", "user", "한국어로 답해줘"))
+    assert saved == [("project", "커밋 메시지는 영어로 쓴다"), ("project", "테스트는 uv run pytest -q")]       # nobody asked for Korean
+    assert "[성공한 명령] uv run pytest -q" in review.asked[0] and s.reviewed == 2
+    assert review(s, ("x", "project", "고쳐줘")) == [] and len(review.asked) == 1                          # every turn is looked at once
 
-    monkeypatch.setattr(R, "judge_memory", fake_judge)
-    monkeypatch.setattr(R, "compact_memory", fake_compact)
-    saved = asyncio.run(R.remember_from_turn(m, "내 이름은 드리, 부산 살아", "반갑습니다"))
-    assert ("semantic", "사용자는 부산에 산다") in saved
-    assert ("procedural", "이미 있음") not in saved                # 중복은 저장 안 함
-    assert m.items("procedural") == ["압축됨"]                     # 상한 초과 유형만 압축
-    assert m.items("semantic") == ["사용자는 부산에 산다"]
+
+def test_failed_turn_proves_nothing(review, tmp_path):
+    s = told(tmp_path, ("고쳐줘", "테스트는 make x 로 돌립니다", {"verdict": "fail", "worked": ["make x"]}))
+    assert review(s, ("테스트는 make x", "project", "make x")) == [] and "make x" not in review.asked[0]
+
+
+def test_review_that_can_not_run_is_tried_again_later(review, tmp_path):
+    s = told(tmp_path, ("앞으로 표로 답해", "네"))
+    assert review(s, broken=True) == [] and s.reviewed == 0
+    assert review(s, ("답변은 표로", "user", "앞으로 표로 답해")) == [("user", "답변은 표로")]
+
+
+def test_newer_word_of_the_user_takes_the_place_of_the_older(review, tmp_path):
+    review.memory.remember("커밋은 영어로")
+    s = told(tmp_path, ("이제 커밋은 한국어로 해줘", "네"))
+    review(s, ("커밋은 한국어로", "project", "커밋은 한국어로 해줘", "영어로"))
+    assert review.memory.items("project") == ["커밋은 한국어로"]
+
+
+# --- tools ---
+
+def test_remember_tool_tells_the_model_what_went_wrong(tmp_path):
+    seen = []
+    [tool] = make_memory_tool(Memory(tmp_path), lambda scope, text: seen.append((scope, text)))
+    assert tool.invoke({"text": "답변은 표로", "scope": "user"}).startswith("기억했다") and seen == [("user", "답변은 표로")]
+    assert tool.invoke({"text": "답변은 표로", "scope": "user"}) == "이미 기억하고 있다." and len(seen) == 1
+    assert tool.invoke({"text": "x" * 300}).startswith("오류:")
+
+
+def conversation(tmp_path):
+    s = Session(tmp_path, "now")
+    s.transcript.user("빌드 오류를 고쳐줘")
+    s.transcript.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "make build"}, "id": "a"}]))
+    s.transcript.tool(ToolMessage("exit_code=2\n" + "줄\n" * 500 + "undefined symbol: frobnicate_v2\n" + "끝\n" * 500, tool_call_id="a", name="run_command"))
+    return s
+
+
+def test_recall_finds_steps_and_shows_them_whole(tmp_path):
+    s = conversation(tmp_path)
+    [tool] = make_recall_tool(s.transcript)
+    found = tool.invoke({"query": "undefined FROBNICATE"})
+    assert found.startswith("[2] run_command 결과:") and "undefined symbol: frobnicate_v2" in found and len(found) < 600
+    assert "make build" in tool.invoke({"query": "make build"})
+    whole = tool.invoke({"step": 2})
+    assert whole.startswith("[2] run_command 결과\nexit_code=2") and "undefined symbol" in whole
+    assert "없다" in tool.invoke({"query": "없는글자"}) and tool.invoke({}).startswith("오류") and tool.invoke({"step": 99}).startswith("오류")
+
+
+def test_recall_does_not_find_itself(tmp_path):
+    s = conversation(tmp_path)
+    [tool] = make_recall_tool(s.transcript)
+    s.transcript.ai(AIMessage("", tool_calls=[{"name": "recall", "args": {"query": "zebra"}, "id": "r"}]))
+    s.transcript.tool(ToolMessage("'zebra' 이(가) 이 대화에 없다.", tool_call_id="r", name="recall"))
+    assert "없다" in tool.invoke({"query": "zebra"})
+
+
+def test_recall_looks_into_earlier_sessions(tmp_path):
+    old = Session(tmp_path, "old")
+    old.title = "로그인 수정"
+    old.add_turn("로그인 버그를 고쳐줘", "세션 만료 시간을 30분으로 바꿨습니다.", "pass", record="수정한 파일: auth.py")
+    old.add_turn("하나 더", "만료 시간을 못 고쳤습니다.", "fail")
+    old.save()
+    s = conversation(tmp_path)
+    s.add_turn("만료 시간", "답")
+    s.save()
+    [tool] = make_recall_tool(s.transcript, s.path.parent, s.id)
+    found = tool.invoke({"query": "만료 시간", "past_sessions": True})
+    assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session

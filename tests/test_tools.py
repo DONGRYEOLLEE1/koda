@@ -12,7 +12,7 @@ def test_tool_names_are_namespaced(make_workspace):
     names = {t.name for t in make_all_tools(make_workspace({"a.txt": "x"}))}
     assert names == {
         "read_file", "search_text", "list_files",
-        "run_command",
+        "run_command", "job",
         "write_file", "edit_file", "multi_edit", "patch_file",
         "create_dir", "delete_path",
     }
@@ -125,42 +125,16 @@ def test_reader_tools_include_readonly_shell(make_workspace):
 
 def test_long_command_output_keeps_both_ends(make_workspace):
     # The tool returns everything; the trim middleware is the only place that cuts, and it keeps the end where a test run reports.
-    from types import SimpleNamespace
-
     from langchain_core.messages import ToolMessage
 
+    from koda.agent.calls import Output
     from koda.artifacts import ArtifactStore
-    from koda.middleware import ToolOutputTrimMiddleware
     ws = make_workspace()
     out = {t.name: t for t in make_shell_tools(ws)}["run_command"].invoke({"command": "seq 1 20000"})
     assert "\n10000\n" in out
-    mw = ToolOutputTrimMiddleware(store=ArtifactStore(ws.root, "r"))
-    cut = mw.wrap_tool_call(SimpleNamespace(tool_call={}), lambda r: ToolMessage(content=out, tool_call_id="1", name="run_command")).content
+    cut = Output(ArtifactStore(ws.root, "r")).fit(ToolMessage(content=out, tool_call_id="1", name="run_command")).content
     assert cut.startswith("exit_code=0\n1\n2\n3\n") and "\n20000\n" in cut
     assert "생략" in cut and "read_artifact('001-run_command'" in cut and len(cut) < 13_000
-
-
-def test_run_command_background_returns_immediately(make_workspace):
-    # 장수명 프로세스(서버)를 background 로 띄우면 timeout 까지 블록하지 않고 즉시 PID·로그를 돌려준다
-    # (foreground 로 서버를 띄워 60초 타임아웃까지 블록하던 실측 병목의 수정, issue #19)
-    import os as _os
-    import re as _re
-    import signal as _signal
-    import time as _time
-    ws = make_workspace()
-    tools = {t.name: t for t in make_shell_tools(ws)}
-    t0 = _time.monotonic()
-    out = tools["run_command"].invoke({"command": "sleep 30", "background": True, "timeout": 60})
-    elapsed = _time.monotonic() - t0
-    assert elapsed < 3.0                                   # 30초 sleep 인데도 즉시 반환(비블로킹)
-    assert "백그라운드" in out and "PID=" in out
-    assert ".koda/run/" in out                             # 로그 경로 안내
-    assert (ws.root / ".koda" / "run").is_dir()            # 로그 디렉터리 생성
-    pid = int(_re.search(r"PID=(\d+)", out).group(1))
-    try:  # 정리 — start_new_session 로 세션 리더이므로 프로세스 그룹째 종료
-        _os.killpg(pid, _signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
 
 
 def test_editor_write_creates_file(make_workspace):
@@ -431,17 +405,14 @@ def test_search_follows_gitignore(make_workspace):
 
 
 def test_long_read_ends_with_the_real_length_and_next_offset(make_workspace):
-    from types import SimpleNamespace
-
     from langchain_core.messages import ToolMessage
 
-    from koda.middleware import ToolOutputTrimMiddleware
+    from koda.agent.calls import Output
     ws = make_workspace({"big.py": "\n".join(f"value_{i} = {i}  # {'x' * 60}" for i in range(1, 1501)) + "\n"})
     read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
-    mw, seen, offset = ToolOutputTrimMiddleware(), [], 1
+    output, seen, offset = Output(), [], 1
     for _ in range(12):
-        out = mw.wrap_tool_call(SimpleNamespace(tool_call={}), lambda r: ToolMessage(
-            content=read.invoke({"path": "big.py", "offset": offset}), tool_call_id="1", name="read_file")).content
+        out = output.fit(ToolMessage(content=read.invoke({"path": "big.py", "offset": offset}), tool_call_id="1", name="read_file")).content
         seen += [int(n) for n in __import__("re").findall(r"^\s*(\d+)\| ", out, __import__("re").M)]
         if "더 보려면" not in out:
             break
@@ -513,8 +484,8 @@ def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
 def test_stray_bytes_never_reach_a_request():
     from langchain_core.messages import ToolMessage
 
-    from koda.middleware import ToolOutputTrimMiddleware
-    out = ToolOutputTrimMiddleware()._trim(ToolMessage("a\udca9b", tool_call_id="1", name="read_file"))
+    from koda.agent.calls import Output
+    out = Output().fit(ToolMessage("a\udca9b", tool_call_id="1", name="read_file"))
     assert out.content == "a\ufffdb" and out.content.encode()
 
 

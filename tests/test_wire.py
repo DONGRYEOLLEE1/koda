@@ -10,11 +10,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from langchain.agents.middleware import ModelRetryMiddleware
 
-import koda.agents.specs as S
-from koda.agents.graph import _build_graph
-from koda.agents.toollog import ToolLog
+import koda.agent.loop as loop
+from koda.agent.run import Agent
+from koda.agent.toollog import ToolLog
 from koda.config import ModelSettings
 from koda.llm import _no_think, agent_model, build_model
 from koda.workspace import Workspace
@@ -61,9 +60,8 @@ class Server:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if not body.get("stream"):         # router and verifier
-                    name = json.dumps(body.get("response_format") or {})
-                    answer = {"route": "edit"} if '"route"' in name else {"reasoning": "ok", "missing": "", "verdict": "pass"}
+                if not body.get("stream"):         # the judges
+                    answer = {"work": True, "unseen": False} if '"unseen"' in json.dumps(body.get("response_format") or {}) else {"reasoning": "ok", "missing": "", "verdict": "pass"}
                     return self.send(200, {"id": "c", "object": "chat.completion", "created": 1, "model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(answer)}, "finish_reason": "stop"}]})
                 server.bodies.append(body)
                 reply = server.replies.pop(0)
@@ -90,17 +88,16 @@ class Server:
 @pytest.fixture
 def play(tmp_path, monkeypatch):
     servers = []
-    real = S._retry_model
-    monkeypatch.setattr(S, "_retry_model", lambda on: ModelRetryMiddleware(max_retries=3, retry_on=real(on).retry_on, on_failure="error", initial_delay=0.0, jitter=False))
+    monkeypatch.setattr(loop, "_WAITS_S", (0, 0, 0))
 
     def go(*replies):
         servers.append(server := Server(replies))
         settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
         model, provider, _ = build_model(settings)
         fast, log = _no_think(model, settings), ToolLog()
-        graph = _build_graph(fast, fast, Workspace(tmp_path), lambda n, a: True, lambda t: None, lambda p: None, [], tool_log=log,
-                             coder_model=agent_model(model, settings, provider, True, 2048, "splash"))
-        return server, asyncio.run(asyncio.wait_for(graph.ainvoke({"task": "고쳐줘", "history": []}, config={"callbacks": [log]}), 20)), log
+        agent = Agent(agent_model(model, settings, provider, True, 2048, "splash"), fast, Workspace(tmp_path), lambda n, a: True, lambda t: None, lambda p: None, log=log)
+        _, stop = asyncio.run(asyncio.wait_for(agent.run("고쳐줘"), 20))
+        return server, {"answer": stop.answer}, log
 
     yield go
     for s in servers:

@@ -1,0 +1,199 @@
+"""The conversation of a session: one log that only grows, and the view of it that a model is sent.
+
+Every message joins the log once, when it is complete, and is never changed afterwards. What no longer fits the context window is taken out of the view by further entries (mask, summary), so the log itself stays whole: a session can go on after a crash, be searched later and be shown again. Between two such entries the view only grows at its end, which is what a server's prompt cache needs to read nothing twice.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+
+from .notes import note, note_kind
+
+MESSAGES = ("user", "note", "ai", "tool")
+KEEP_CHARS = 240            # what is left of an old tool result
+KEEP_THOUGHT = 300          # ... and of old thinking: its end, where the decision is
+INTERRUPTED = "오류: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라."
+
+
+@dataclass
+class Entry:
+    """One line of the log. n is its position, so other entries can point at it."""
+
+    n: int
+    kind: str               # user | note | ai | tool, and entries that are not messages: head | facts | mask | summary
+    data: dict
+    at: float = field(default_factory=time.time)
+    _message: BaseMessage | None = None
+
+    @property
+    def message(self) -> BaseMessage:
+        """The message this entry stands for. The same whether the entry was just made or read back from disk, or the prompt cache would miss after a resume."""
+        if self._message is None:
+            d = self.data
+            if self.kind == "user":
+                self._message = HumanMessage(d["text"])
+            elif self.kind == "note":
+                self._message = note(d["note"], d["text"])
+            elif self.kind == "ai":
+                extra = {"reasoning_content": d["thinking"]} if d.get("thinking") else {}
+                self._message = AIMessage(d.get("content") or "", tool_calls=[{**c, "type": "tool_call"} for c in d.get("calls") or []],
+                                          additional_kwargs=extra, usage_metadata=d.get("usage"), response_metadata=d.get("meta") or {})
+            else:
+                self._message = ToolMessage(d["content"], tool_call_id=d["call"], name=d.get("name"), status="success" if d.get("ok", True) else "error")
+        return self._message
+
+
+def text_of(content) -> str:
+    """The words of a message. The Responses API and MCP tools give a list of blocks; reasoning and call blocks are not words."""
+    if isinstance(content, str):
+        return content
+    return "".join(b if isinstance(b, str) else b.get("text") or "" for b in content or []
+                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text"))
+
+
+def own_content(message: AIMessage):
+    """The content without its copies of the tool calls. The Responses API keeps them there too, and LangChain writes them again from tool_calls, so a call that is changed must not survive in the content."""
+    content = message.content
+    return [b for b in content if not (isinstance(b, dict) and b.get("type") == "function_call")] if isinstance(content, list) else content
+
+
+def masked(m: BaseMessage) -> BaseMessage:
+    """An old step without its bulk: how the result began and how the thinking ended. The model can look again if it needs more. Arguments stay whole, because models copy the calls they see, shortened ones too."""
+    if isinstance(m, ToolMessage):
+        text = text_of(m.content)
+        if len(text) <= KEEP_CHARS:
+            return m
+        return m.model_copy(update={"content": f"{text[:KEEP_CHARS]}…\n(koda: 오래된 결과라 줄였다. 전체 {len(text)}자. 필요하면 다시 확인하라)"})
+    if isinstance(m, AIMessage):
+        thought = m.additional_kwargs.get("reasoning_content") or ""
+        if len(thought) > KEEP_THOUGHT:
+            end = thought[-KEEP_THOUGHT:]
+            return m.model_copy(update={"additional_kwargs": {**m.additional_kwargs, "reasoning_content": end[end.find(" ") + 1:]}})
+    return m
+
+
+class Transcript:
+    """path None: a conversation that is not kept, such as a sub-agent's."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self.entries: list[Entry] = []
+
+    # --- writing ---
+
+    def add(self, kind: str, message: BaseMessage | None = None, **data) -> Entry:
+        entry = Entry(len(self.entries), kind, data, _message=message)
+        self.entries.append(entry)
+        self._write(entry)
+        return entry
+
+    def _write(self, entry: Entry) -> None:
+        if self.path is None:
+            return
+        new = not self.path.exists()
+        if new:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        # One write per line: a killed koda leaves whole lines, and at most the last one broken.
+        line = json.dumps({"n": entry.n, "at": round(entry.at, 3), "kind": entry.kind, **entry.data}, ensure_ascii=False) + "\n"
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)      # tool results can hold what only the user may read
+        try:
+            os.write(fd, line.encode("utf-8", "surrogatepass" if new else "replace"))
+        finally:
+            os.close(fd)
+
+    def user(self, text: str) -> Entry:
+        return self.add("user", text=text)
+
+    def note(self, kind: str, text: str) -> Entry:
+        return self.add("note", note=kind, text=text)
+
+    def ai(self, m: AIMessage) -> Entry:
+        meta = {k: v for k, v in (m.response_metadata or {}).items() if k in ("finish_reason", "status", "model_name", "id")}
+        return self.add("ai", content=m.content, thinking=(m.additional_kwargs or {}).get("reasoning_content") or "",
+                        calls=[{"name": c["name"], "args": c["args"], "id": c["id"]} for c in m.tool_calls],
+                        usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta)
+
+    def tool(self, m: ToolMessage) -> Entry:
+        return self.add("tool", call=m.tool_call_id, name=m.name, content=m.content, ok=m.status != "error")
+
+    # --- reading ---
+
+    @classmethod
+    def load(cls, path: Path) -> "Transcript":
+        """A log from disk. Calls that never got their result, because koda was killed while they ran, are answered first: no server takes a call without one."""
+        t = cls(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for line in text.splitlines():
+            try:
+                d = json.loads(line)
+                t.entries.append(Entry(len(t.entries), d.pop("kind"), {k: v for k, v in d.items() if k not in ("n", "at")}, d.get("at") or 0.0))
+            except (ValueError, KeyError, AttributeError):
+                continue
+        if text and not text.endswith("\n"):        # the line koda was writing when it was killed
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n")
+        for call in t.open_calls():
+            t.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))
+        return t
+
+    def open_calls(self) -> list[dict]:
+        """Calls of the last reply without a result."""
+        last = next((e for e in reversed(self.entries) if e.kind == "ai"), None)
+        if last is None:
+            return []
+        done = {e.data["call"] for e in self.entries[last.n + 1:] if e.kind == "tool"}
+        return [c for c in last.data.get("calls") or [] if c["id"] not in done]
+
+    def last(self, *kinds: str) -> Entry | None:
+        return next((e for e in reversed(self.entries) if e.kind in kinds), None)
+
+    @property
+    def start(self) -> int:
+        """First entry the model still sees in its own words. What lies before it is in the summary."""
+        summary = self.last("summary")
+        return summary.data["keep"] if summary else 0
+
+    @property
+    def masked_until(self) -> int:
+        mask = self.last("mask")
+        return mask.data["before"] if mask else 0
+
+    @property
+    def changed_at(self) -> int:
+        """Position of the last entry that changed the view behind the model's back. What a server counted before it no longer holds."""
+        return max((e.n for kind in ("summary", "mask") if (e := self.last(kind))), default=-1)
+
+    @property
+    def counted(self) -> int:
+        """Tokens the server counted for the newest reply and its prompt. 0 before the first reply and right after the view was cut."""
+        for e in reversed(self.entries[self.changed_at + 1:]):
+            if e.kind == "ai" and (usage := e.data.get("usage")):
+                return (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+        return 0
+
+    def steps(self) -> list[Entry]:
+        """The messages the model still sees."""
+        return [e for e in self.entries[self.start:] if e.kind in MESSAGES]
+
+    def view(self, *more: BaseMessage, until: int | None = None) -> list[BaseMessage]:
+        """The messages of the next request, without the system message. more: what this one request adds at the end. until: shorten results before this entry, for this one request."""
+        until, out = self.masked_until if until is None else until, []
+        if summary := self.last("summary"):
+            out.append(note("summary", summary.data["text"]))
+        for m in [*(masked(e.message) if e.n < until else e.message for e in self.steps()), *more]:
+            if isinstance(m, HumanMessage) and out and isinstance(out[-1], HumanMessage):       # some chat templates insist on turns
+                m = _joined(out.pop(), m)
+            out.append(m)
+        return out
+
+
+def _joined(a: HumanMessage, b: HumanMessage) -> HumanMessage:
+    """Two messages in the user's place as one. It counts as the user's as soon as one of them is."""
+    text = f"{text_of(a.content)}\n\n{text_of(b.content)}"
+    kinds = note_kind(a), note_kind(b)
+    return note(kinds[1], text) if all(kinds) else HumanMessage(text)

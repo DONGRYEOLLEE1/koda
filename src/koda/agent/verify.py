@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from ..llm import astructured
 from ..prompts import load_prompt
-from .streaming import _to_text
+from ..transcript import text_of
 
 VERDICTS = ("pass", "fail", "unverified")
 # Above this much change a second reader who sees only the diff is worth a call.
@@ -44,7 +44,7 @@ async def _judge(model, vtask: str, config=None) -> tuple[str, str]:
             [SystemMessage(load_prompt("verifier")), HumanMessage(vtask + "\n\n첫 줄에 PASS, FAIL, UNVERIFIED 중 하나만 써라.")],
             config=config,
         )
-        text = _to_text(resp.content).strip()
+        text = text_of(resp.content).strip()
         verdict = _parse_verdict_text(text)
         if verdict == "fail" and not text.partition("\n")[2].strip():
             verdict = "unverified"      # a bare FAIL names nothing to fix
@@ -60,12 +60,11 @@ async def _review(model, task: str, changed: list[str], diff: str, config=None) 
             load_prompt("reviewer_task").format(task=task, changed="\n".join(changed), diff=diff))], config=config)
     except Exception:
         return ""
-    return _to_text(reply.content).strip()
+    return text_of(reply.content).strip()
 
 
-async def verify_edit(model, turn, answer: str, changed: list[str], diff: str, on_phase, config=None, context: str = "", rules: str = "") -> tuple[str, str]:
-    """(verdict, reason) for an edit turn, from the diff and the tool log. The answer is passed along as a claim."""
-    log = turn.log
+async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, on_phase, config=None, context: str = "", rules: str = "") -> tuple[str, str]:
+    """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim."""
     if not log.calls and not changed:
         if log.refused:
             return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
@@ -73,13 +72,26 @@ async def verify_edit(model, turn, answer: str, changed: list[str], diff: str, o
             return "unverified", "작업하기 전에 사용자에게 물었다. 실행된 것도 바뀐 것도 없다."
         return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
     vtask = load_prompt("verifier_task").format(
-        task=turn.task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
+        task=task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
     if context:
         vtask = f"[이전 대화 (현재 요청이 가리키는 맥락)]\n{context}\n\n{vtask}"
     if rules:
         vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
     if len(changed) >= _REVIEW_FILES or len(diff) > _REVIEW_CHARS:
         on_phase("review")
-        if review := await _review(model, turn.task, changed, diff, config):
+        if review := await _review(model, task, changed, diff, config):
             vtask += f"\n\n[독립 리뷰 소견]\n{review}"
     return await _judge(model, vtask, config)
+
+
+class Grounds(BaseModel):
+    """Whether an answer that came without a single tool call may stand."""
+
+    work: bool = Field(description="요청이 파일을 바꾸거나 명령을 실행하라는 것이면 true")
+    unseen: bool = Field(description="답이 이 세션에서 본 적 없는 워크스페이스의 사실을 말하면 true")
+
+
+async def lacks_grounds(model, task: str, answer: str, seen: str, config=None) -> Grounds | None:
+    """Small models sometimes answer from the shape of earlier answers: they name line numbers of a file nobody has opened. None when the model cannot judge."""
+    return await astructured(model, Grounds, [SystemMessage(load_prompt("grounds")), HumanMessage(
+        f"[이 세션에서 본 것]\n{seen or '(없음)'}\n\n[요청]\n{task[-4000:]}\n\n[답]\n{answer[:4000]}")], config)

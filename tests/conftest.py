@@ -23,6 +23,14 @@ def _isolate_settings_env(monkeypatch):
             monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_memory(monkeypatch, tmp_path_factory):
+    """What koda remembers lies in the home folder. Tests neither read nor change the developer's."""
+    import koda.memory
+    home = tmp_path_factory.mktemp("koda-home")
+    monkeypatch.setattr(koda.memory, "koda_home", lambda: home)
+
+
 @pytest.fixture
 def make_workspace(tmp_path):
     """임시 파일을 깔고 Workspace 를 반환하는 팩토리."""

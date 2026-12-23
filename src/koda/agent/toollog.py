@@ -25,6 +25,7 @@ _SCREEN_TIMELINE_LIMIT = 30
 _FAILED = ("오류:", "실패", "거부됨", "실행하지 않음")   # how koda's tools and gates report a call that did not do its job
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 _EXIT_IN_SUMMARY = re.compile(r"^exit_code=(-?\d+)")
+_JOB_DONE = re.compile(r"^(exit_code=-?\d+\n)\[작업 \d+: (.*)\] \d+초\n")
 _RENDERS_DIR = ".koda/renders/"
 _RENDER_HEAD = re.compile(r"렌더 완료 · (\S+\.png)")   # the path on the first line is the render's canonical name
 _RENDER_SUFFIXES = (".parse.json", ".dom.json", ".meta.json", ".png")
@@ -126,6 +127,7 @@ class ToolLog(BaseCallbackHandler):
         self._commands: dict[str, str] = {}         # shell commands in full; calls only keep their beginning
         self._full: dict[int, str] = {}             # ... by position in calls
         self._busy: dict[str, tuple[float, float | None]] = {}      # when a tool that can change files was running
+        self.jobs = None            # proc.Jobs of the session: commands that went on after their call
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
         name = (serialized or {}).get("name") or "tool"
@@ -145,13 +147,16 @@ class ToolLog(BaseCallbackHandler):
             at = path.lstat().st_ctime
         except OSError:
             return True         # it is gone, and nothing can be lost by taking that back
-        return any(start - _CLOCK_SLACK_S <= at <= (time.time() if end is None else end) + _CLOCK_SLACK_S for start, end in self._busy.values())
+        return any(start - _CLOCK_SLACK_S <= at <= (time.time() if end is None else end) + _CLOCK_SLACK_S for start, end in [*self._busy.values(), *(self.jobs.busy() if self.jobs else ())])
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         self._idle(run_id)
         if entry := self._pending.pop(str(run_id), None):
             text = _text(output)
-            self._full[len(self.calls)] = self._commands.pop(str(run_id), entry[1])
+            command = self._commands.pop(str(run_id), entry[1])
+            if m := _JOB_DONE.match(text):      # the end of a command that was started earlier
+                entry, command, text = ("run_command", _cut(m.group(2), _ARG_LIMIT)), m.group(2), m.group(1) + text[m.end():]
+            self._full[len(self.calls)] = command
             self._record(entry, not _is_error(text), _outcome(text, entry[0]), text)
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
@@ -179,6 +184,11 @@ class ToolLog(BaseCallbackHandler):
     def commands_that_write(self) -> list[str]:
         """Shell commands of the turn that may have changed files."""
         return [arg for i, (name, arg, *_) in enumerate(self.calls) if name == "run_command" and not is_read_only(self._full.get(i, arg))]
+
+    def worked(self) -> list[str]:
+        """Tests, linters and builds of the turn that ended well, in full: commands worth remembering."""
+        return list(dict.fromkeys(self._full.get(i, arg) for i, (name, arg, _, out) in enumerate(self.calls)
+                                  if name == "run_command" and out.startswith("exit_code=0") and check_result(self._full.get(i, arg)) == "decides"))
 
     @property
     def edited(self) -> list[str]:
