@@ -28,7 +28,7 @@ def test_list_and_read(make_workspace):
 
 def test_search_text(make_workspace):
     ws = make_workspace({"a.py": "alpha\nbeta\n", "b.py": "gamma\n"})
-    assert "a.py:2:beta" in ws.search_text("beta")
+    assert "a.py:2:beta" in ws.search_text("beta").hits
 
 
 def test_files_behind_a_link_are_not_the_projects(tmp_path):

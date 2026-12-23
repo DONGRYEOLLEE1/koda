@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from typing import Literal
@@ -7,7 +8,7 @@ from typing import Literal
 from langchain_core.tools import tool
 
 from .. import proc
-from ..approvals import is_read_only
+from ..approvals import check_result, is_read_only
 from ..workspace import Workspace
 from .sandbox import _bwrap_prefix, readonly_prefix
 
@@ -15,7 +16,8 @@ from .sandbox import _bwrap_prefix, readonly_prefix
 DANGEROUS_TOOLS = {"run_command"}
 
 # Nobody can answer a prompt or save an editor buffer behind a tool call.
-NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
+NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
+                   "PYTHONUNBUFFERED": "1"}     # output goes to a file, where Python would hold it back until the end: a script that still runs looks stuck then
 _BASH = shutil.which("bash") or "bash"      # found once in koda's own PATH, not in a project's .venv/bin
 
 
@@ -61,7 +63,7 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
         argv, env = shell_argv(command), _workspace_env(ws)
         try:
             if background:
-                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env)
+                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env, asked=not check_result(command))      # the result of a test run is wanted, wherever it runs
                 return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). koda 가 끝날 때 함께 정리된다. 기동은 포트로 확인하라"
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             prefix = None
@@ -92,7 +94,7 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
         if found is None:
             return f"오류: 작업 {id or '번호'} 을(를) 찾지 못했다. 지금 작업: {'; '.join(map(str, jobs.all())) or '없음'}"
         if action == "wait":
-            await found.command.wait(max(1, min(seconds, 600)))
+            await found.command.wait(max(1, min(seconds, 600)), bounded=False)
         elif action == "stop":
             await jobs.stop(found)
             said = f"멈췄다: {found}\n마지막 출력:\n{found.command.output() or '(출력 없음)'}"
@@ -109,6 +111,6 @@ def job_report(jobs: proc.Jobs, job: proc.Job) -> str:
     c = job.command
     if c.running:
         return f"{job}\n지금까지의 출력:\n{c.output() or '(출력 없음)'}"
-    text = f"exit_code={c.code}\n[작업 {job.id}: {' '.join(job.text.split())}] {c.seconds}초\n{c.output() or '(출력 없음)'}"
+    text = f"exit_code={c.code}\n[작업 {job.id}: {json.dumps(job.text, ensure_ascii=False)}] {c.seconds}초\n{c.output() or '(출력 없음)'}"
     jobs.forget(job)
     return text

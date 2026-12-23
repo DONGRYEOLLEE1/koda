@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import time
+import unicodedata
+
 import pytest
 
 from koda.tools import DANGEROUS_TOOLS, SAFE_TOOLS, make_all_tools, make_editor_tools
 from koda.tools.filesystem import make_filesystem_tools
 from koda.tools.shell import make_shell_tools
-from koda.workspace import SandboxError
+from koda.workspace import SandboxError, Workspace
 
 
 def test_tool_names_are_namespaced(make_workspace):
@@ -422,7 +427,7 @@ def test_search_follows_gitignore(make_workspace):
     import subprocess
     ws = make_workspace({".gitignore": "out/\n", "out/gen.py": "needle\n", "src/a.py": "needle\n", "new.py": "needle\n"})
     subprocess.run(["git", "init", "-q"], cwd=ws.root, check=True)
-    assert [h.split(":")[0] for h in ws.search_text("needle")] == ["new.py", "src/a.py"]
+    assert [h.split(":")[0] for h in ws.search_text("needle").hits] == ["new.py", "src/a.py"]
 
 
 def test_long_read_ends_with_the_real_length_and_next_offset(make_workspace):
@@ -465,18 +470,69 @@ def test_no_repository_can_be_changed(make_workspace, path):
             t[name].invoke({"path": path, **args})
 
 
+@pytest.mark.parametrize("glob, found", [
+    ("*.ts", ["src/a.ts"]), ("*.{ts,tsx}", ["src/a.ts", "src/deep/b.tsx"]), ("*.ts, *.tsx", ["src/a.ts", "src/deep/b.tsx"]), ("**/*.py", ["src/deep/c.py", "top.py"]),
+    ("src/**/*.ts*", ["src/a.ts", "src/deep/b.tsx"]), ("src/*.py", ["src/deep/c.py"]), ("src/", ["src/a.ts", "src/deep/b.tsx", "src/deep/c.py"]), ("/src/a.ts", ["src/a.ts"]), ("*.rs", []), ("./top.py", ["top.py"]), ("보고서.*", ["보고서.md"]), (".github/*", [".github/w.yml"]),
+])
+def test_search_takes_globs_as_models_write_them(make_workspace, glob, found):
+    names = ["src/a.ts", "src/deep/b.tsx", "src/deep/c.py", "top.py", ".github/w.yml", unicodedata.normalize("NFD", "보고서.md")]
+    ws = make_workspace(dict.fromkeys(names, "needle\n"))
+    assert [unicodedata.normalize("NFC", h.split(":")[0]) for h in ws.search_text("needle", glob=glob).hits] == found
+
+
+def test_search_says_what_it_did_not_look_at(make_workspace, monkeypatch):
+    monkeypatch.setattr("koda.workspace._SEARCH_MAX_BYTES", 100)
+    search = {t.name: t for t in make_filesystem_tools(make_workspace({"a.py": "x\n", "big.json": "needle" * 100}))}["search_text"]
+    assert "찾아볼 파일이 하나도 없었다" in search.invoke({"query": "x", "glob": "*.rs"})
+    assert "찾아보지 않은 파일 1개: big.json" in search.invoke({"query": "needle"}) and "찾아보지" not in search.invoke({"query": "x", "glob": "*.py"})
+    assert "[1-1/총 1 히트]" in search.invoke({"query": "needle", "path": "big.json"})        # asked for by name
+    assert "a.py:1:x" in search.invoke({"query": "nothing\\|x"})        # as grep writes it
+
+
+def test_listing_shows_the_project_and_not_what_it_builds(make_workspace):
+    ws = make_workspace({"package.json": "{}", "src/a.ts": "", "src/deep/er/b.ts": "", ".gitignore": ".next/\n", ".next/cache/1.js": "", "node_modules/x/i.js": ""})
+    subprocess.run(["git", "init", "-q", str(ws.root)], check=True)
+    look = {t.name: t for t in make_filesystem_tools(ws)}["list_files"]
+    assert look.invoke({}).splitlines() == [".gitignore", "package.json", "src/a.ts", "src/deep/er/b.ts"]
+    assert look.invoke({"max_depth": 1}).splitlines() == [".gitignore", "package.json", "src/a.ts"]
+    assert look.invoke({"path": ".next"}) == ".next/cache/1.js" and look.invoke({"path": "src/deep", "max_depth": 1}) == "src/deep/er/b.ts"
+
+
+def test_search_ends(make_workspace, monkeypatch):
+    ws = make_workspace({"one.json": ",".join('{"user":"u%d"}' % i for i in range(60_000)), "evil.txt": "a" * 5000 + "!\n", "z.py": "needle a!\n"})
+    start = time.monotonic()
+    assert ws.search_text("user.*login")[1:3] == (3, True) and time.monotonic() - start < 3       # the time for this grows with the square of the length
+    assert ws.search_text("(a|aa)+$|needle") [0] == ["z.py:1:needle a!"] and not ws.search_text("(a|aa)+$").whole
+    assert time.monotonic() - start < 8
+
+
+def test_paths_as_people_and_models_write_them(tmp_path, monkeypatch, home):
+    root = home / unicodedata.normalize("NFD", "작업")
+    (root / "src").mkdir(parents=True)
+    (root / "src/a.py").write_text("x = 1\n")
+    ws = Workspace(root)
+    composed = str(home / unicodedata.normalize("NFC", "작업") / "src/a.py")
+    if os.path.exists(composed):        # a file system that does not tell the two apart
+        assert ws.read_file(composed) == "x = 1\n"
+    assert ws.read_file(f"~/{root.name}/src/a.py") == ws.read_file(str(root / "src/a.py")) == ws.read_file("src/a.py") == "x = 1\n"
+    with pytest.raises(SandboxError):
+        ws.resolve("~/elsewhere.py")
+    read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
+    assert "폴더다" in read.invoke({"path": "src"})
+
+
 def test_search_does_not_follow_a_link_out_of_the_workspace(tmp_path):
     from koda.workspace import Workspace
     (tmp_path / "outside.txt").write_text("needle\n")
     (tmp_path / "ws").mkdir()
     (tmp_path / "ws/notes.txt").symlink_to("../outside.txt")
     (tmp_path / "ws/a.txt").write_text("needle\n")
-    assert Workspace(tmp_path / "ws").search_text("needle") == ["a.txt:1:needle"]
+    assert Workspace(tmp_path / "ws").search_text("needle").hits == ["a.txt:1:needle"]
 
 
 def test_match_in_a_very_long_line_is_shown(make_workspace):
     ws = make_workspace({"c.json": "{" + '"k": 1, ' * 900 + '"session_timeout": 37}' + " " * 400})
-    hit = ws.search_text("session_timeout")[0]
+    hit = ws.search_text("session_timeout").hits[0]
     assert '"session_timeout": 37' in hit and len(hit) < 340
     read = make_filesystem_tools(ws)[0].invoke({"path": "c.json"})
     assert "cut -c" in read and "자다" in read
@@ -493,7 +549,7 @@ def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
     raw = "# 저작권 ".encode() + b"\xa9" + " 우리 회사\ndef 로그인():\n    return 1\n".encode()
     ws = make_workspace({})
     (ws.root / "auth.py").write_bytes(raw)
-    assert ws.search_text("로그인") == ["auth.py:2:def 로그인():"]
+    assert ws.search_text("로그인").hits == ["auth.py:2:def 로그인():"]
     out = _editors(ws)["edit_file"].invoke({"path": "auth.py", "old": "return 1", "new": "return 2  # 고침"})
     assert out.startswith("수정함") and (ws.root / "auth.py").read_bytes() == raw.replace(b"return 1", "return 2  # 고침".encode())
     for other in ("안녕하세요 반갑습니다\n".encode("cp949"), "caf\xe9 25\xb0C\n".encode("latin-1")):

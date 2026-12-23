@@ -81,7 +81,7 @@ def _printable(text: str) -> str:
 def preview(name: str, args) -> str:
     """What a person is asked to allow: the command, or the path with the lines that go and come. Never the raw arguments, which can hold a key."""
     limit = 500
-    if name == "run_command":
+    if name in SHELLS_ASKED:
         text, limit = "$ " + command_text(args), 1200
     elif not isinstance(args, dict):
         text = repr(args)
@@ -177,6 +177,8 @@ def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
         return _git_reads(args)
     if name == "sed":
         return len(args) >= 2 and args[0] == "-n" and bool(_PRINT_LINES.fullmatch(args[1])) and not any(a.startswith("-") for a in args[2:])
+    if name == "exit":
+        return all(a.isdecimal() for a in args)
     if name == "uniq":      # a second name is its output file, and on macOS anything after the first name is a name
         return all(re.fullmatch(r"-[cdiu]+", a) for a in args[:-1]) and not any(a.wild for a in args)
     if name == "jq":        # its filters can print koda's own environment
@@ -277,6 +279,9 @@ def check_result(command: str, code: int | None = None) -> str:
     return "decides" if code == 0 or not any(can_fail[last:]) else "unclear"
 
 
+SHELLS_ASKED = ("run_command", "run_readonly_command")      # tools whose command decides, not their name
+
+
 @dataclass(frozen=True)
 class Scope:
     """Something the user can allow until the session ends."""
@@ -303,7 +308,7 @@ class Grants:
     def covers(self, name: str, args) -> bool:
         if name in EDIT_TOOLS:
             return bool(self._allowed("edits"))
-        if name != "run_command":
+        if name not in SHELLS_ASKED:
             return (name,) in self._allowed("tool")
         command = command_text(args)
         if check_command(command, self._root):
@@ -320,7 +325,7 @@ class Grants:
             return [Scope("edits", "파일 만들기와 고치기")]
         if name == "delete_path":
             return []
-        if name != "run_command":
+        if name not in SHELLS_ASKED:
             return [Scope("tool", f"{name} 도구", (name,))]
         command = command_text(args)
         if check_command(command, self._root):

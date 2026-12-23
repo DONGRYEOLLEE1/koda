@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from langchain_core.tools import tool
 from ..artifacts import redact
 from ..transcript import Transcript, text_of
 
+NOTE = "koda 의 안내"
 _HITS, _AROUND = 8, 160
 _MAX_SESSIONS = 200
 
@@ -22,13 +24,28 @@ def _says(entry) -> tuple[str, str]:
     if entry.kind == "tool":
         return f"{d.get('name') or '도구'} 결과", text_of(d["content"])
     if entry.kind == "ai":
-        calls = "\n".join(f"{c['name']}({json.dumps(c['args'], ensure_ascii=False)})" for c in d.get("calls") or [])
+        calls = "\n".join(f"{c['name']}({', '.join(f'{k}={_plain(v)}' for k, v in (c['args'] or {}).items())})" for c in d.get("calls") or [])
         return "호출" if calls else "답", "\n".join(filter(None, [text_of(d.get("content") or ""), calls]))
+    if entry.kind == "note":
+        return NOTE, d["text"]
     return "", ""
+
+
+def _plain(value) -> str:
+    """An argument as it was meant: in JSON every quote of a piece of code would have a backslash in front."""
+    if isinstance(value, list):
+        return "\n".join(map(_plain, value))
+    return "\n".join(f"{k}: {_plain(v)}" for k, v in value.items()) if isinstance(value, dict) else str(value)
+
+
+def _folded(text: str) -> str:
+    """Mac programs write Korean file names in decomposed letters, people do not."""
+    return unicodedata.normalize("NFC", text).lower()
 
 
 def _snippet(text: str, words: list[str]) -> str:
     """The place where the words stand together, or else where the longest of them stands."""
+    text = unicodedata.normalize("NFC", text)
     low = text.lower()
     at = next((i for w in (" ".join(words), max(words, key=len)) if (i := low.find(w)) >= 0), 0)
     start, end = max(0, at - _AROUND), at + _AROUND
@@ -37,7 +54,7 @@ def _snippet(text: str, words: list[str]) -> str:
 
 def _find(text: str, words: list[str]) -> int:
     """2 when the words stand together as they were asked for, 1 when all of them are there, 0 otherwise."""
-    low = text.lower()
+    low = _folded(text)
     return 2 if " ".join(words) in low else int(all(w in low for w in words))
 
 
@@ -49,11 +66,11 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
     """sessions: the folder with the logs of all sessions of the workspace."""
 
     def here(words: list[str]) -> list[str]:
-        own = {c["id"] for e in transcript.entries if e.kind == "ai" for c in e.data.get("calls") or [] if c["name"] == "recall"}
         hits = []
         for e in reversed(transcript.entries):
             what, text = _says(e)
-            if what and e.data.get("call") not in own and (fit := _find(text, words)) and not (e.kind == "ai" and any(c["name"] == "recall" for c in e.data.get("calls") or [])):
+            own = e.data.get("name") == "recall" or any(c["name"] == "recall" for c in e.data.get("calls") or [])
+            if what not in ("", NOTE) and not own and (fit := _find(text, words)):
                 hits.append((fit, f"[{e.n}] {what}: {_snippet(text, words)}"))
         return _best(hits)
 
@@ -88,7 +105,7 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
                 return f"오류: 단계 {step} 은(는) 없다. query 로 먼저 찾아라."
             what, text = _says(transcript.entries[step])
             return f"[{step}] {what}\n{text}"
-        words = query.lower().split()
+        words = _folded(query).split()
         if not words:
             return "오류: query 나 step 중 하나를 주어라."
         hits = before(words) if past_sessions else here(words)

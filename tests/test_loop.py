@@ -10,6 +10,7 @@ from harness import Run, calls, says
 from langchain_core.messages import AIMessage
 
 import koda.agent.loop as loop
+from koda import proc
 from koda.agent.context import count_tokens
 from koda.config import store_of
 from koda.transcript import Transcript
@@ -669,3 +670,86 @@ def test_result_of_a_job_counts_as_the_check_it_was(ws):
     run = Run(ws, [calls(EDIT), calls(slow), calls(("job", {"action": "wait"})), says("끝")])
     run()
     assert "[마지막 확인 명령]" in run.model.judged[0] and "마지막 수정 이후에 실행됨" in run.model.judged[0]
+
+
+SERVER = ("run_command", {"command": "echo ready at http://localhost:4321/; sleep 35.51", "timeout": 1})
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(proc, "_LOOK_S", 0.1)
+    monkeypatch.setattr(proc, "_STILL_SERVER_S", 0.3)
+    monkeypatch.setattr(proc, "_STILL_S", 1)
+    jobs = proc.Jobs()
+    yield jobs
+    for j in jobs.running():
+        os.killpg(j.command.pid, 9)
+
+
+def test_a_server_holds_up_no_answer(ws, quick):
+    run = Run(ws, [calls(SERVER), says("http://localhost:4321 에서 돈다")], jobs=quick)
+    r = run()
+    assert r["answer"].endswith("돈다") and run.notes() == [] and len(quick.running()) == 1
+    start = time.monotonic()
+    later = Run(ws, [says("4")], work=False, transcript=run.transcript, jobs=quick)
+    assert later()["answer"] == "4" and later.notes() == [] and time.monotonic() - start < 0.8
+
+
+def test_a_command_that_stands_still_is_waited_for_once(ws, quick):
+    run = Run(ws, [calls(("run_command", {"command": "sleep 35.52", "timeout": 1})), says("돌고 있다"), says("멈춰 있다")], jobs=quick)
+    r = run()
+    assert r["answer"] == "멈춰 있다" and run.notes() == ["job"] and "실행 중" in run.texts()[-1] and "더 기다리지 않는다" in run.texts()[-1]
+    assert Run(ws, [says("4")], work=False, transcript=run.transcript, jobs=quick)()["retries"] == 0
+
+
+def test_what_the_user_says_ends_the_waiting(ws, quick):
+    sent, asked = ["그만 기다리고 b.txt 도 만들어줘"], []
+
+    def inbox():
+        asked.append(1)
+        return [sent.pop()] if sent and quick.running() and len(run.model.requests) == 2 and len(asked) > 5 else []
+
+    slow = ("run_command", {"command": "for i in $(seq 100); do echo $i; sleep 0.1; done", "timeout": 1})
+    run = Run(ws, [calls(slow), says("돌려 두었다"), calls(("write_file", {"path": "b.txt", "content": "b"})), calls(("job", {"action": "stop"})), says("만들었다")], jobs=quick, inbox=inbox)
+    start = time.monotonic()
+    assert run()["answer"] == "만들었다" and time.monotonic() - start < 8 and (ws / "b.txt").exists()
+    said = run.texts(2)
+    assert "그만 기다리고" in said[-1] and run.notes(2) == [] or "그만 기다리고" in "".join(said[-2:])
+
+
+def test_stopping_the_turn_leaves_the_server_alone(ws, quick):
+    run = Run(ws, [calls(SERVER, ("run_command", {"command": "sleep 35.53", "timeout": 1})), lambda messages: time.sleep(1) or says("돈다")], jobs=quick)
+
+    async def stopped():
+        turn = asyncio.ensure_future(run.go())
+        while len(quick.running()) < 2:
+            await asyncio.sleep(0.05)
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+    asyncio.run(stopped())
+    assert [j.text for j in quick.running()] == [SERVER[1]["command"]]
+
+
+def test_result_koda_has_waited_for_is_on_record(ws):
+    slow = ("run_command", {"command": "sleep 1.3\npython3 -m py_compile a.py nothing.py", "timeout": 1})
+    run = Run(ws, [calls(EDIT, slow), says("테스트가 통과했다"), says("실패했다")])
+    run()
+    assert "exit_code=1" in run.model.judged[0].split("[마지막 확인 명령]")[1] and "마지막 수정 이후에 실행됨" in run.model.judged[0]
+
+
+def test_a_check_that_began_before_the_edit_does_not_speak_for_it(ws):
+    slow = ("run_command", {"command": "sleep 1.3; python3 -m py_compile a.py", "timeout": 1})
+    run = Run(ws, [calls(slow), calls(EDIT), calls(("job", {"action": "wait"})), says("통과했다")])
+    run()
+    assert "그 뒤에 파일이 더 수정됨" in run.model.judged[0]
+
+
+def test_server_that_died_at_once_is_noticed(ws, quick):
+    dead = ("run_command", {"command": "echo 'address already in use'; exit 1", "background": True})
+    stopped = ("run_command", {"command": "kill -TERM $$", "background": True})
+    run = Run(ws, [calls(dead, stopped), lambda messages: time.sleep(0.3) or says("서버를 띄웠다"), says("포트가 이미 쓰이고 있다")], jobs=quick)
+    r = run()
+    assert r["answer"] == "포트가 이미 쓰이고 있다" and "address already in use" in run.texts()[-1] and "kill" not in run.texts()[-1]
+    assert "exit_code=1" in run.model.judged[0]

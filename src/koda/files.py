@@ -219,5 +219,5 @@ def list_project(folder: Path, seconds: float = float("inf")) -> Listing:
     return out
 
 
-def project_files(folder: Path) -> dict[str, os.stat_result]:
-    return list_project(folder).files
+def project_files(folder: Path, seconds: float = float("inf")) -> dict[str, os.stat_result]:
+    return list_project(folder, seconds).files

@@ -70,7 +70,9 @@ def make_filesystem_tools(ws: Workspace) -> list:
             data = ws.resolve(path).read_bytes()
         except SandboxError as e:
             return f"오류: {e}"
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        except IsADirectoryError:
+            return f"오류: '{path}' 은(는) 폴더다. list_files 로 보라."
+        except (FileNotFoundError, NotADirectoryError):
             return not_found_help(ws, path)
         try:
             text, _ = decode(data)
@@ -84,34 +86,41 @@ def make_filesystem_tools(ws: Workspace) -> list:
 
         path 는 디렉터리나 파일 하나. query 가 전부 소문자면 대소문자를 가리지 않는다. .gitignore 대상은 제외한다.
         고빈도 쿼리는 max_hits(기본 80, 하드 상한 200)에서 잘리고 생략 개수를 안내한다.
-        glob(예: '*.py')로 검색 대상 파일을 좁힐 수 있다.
+        glob 으로 검색 대상 파일을 좁힐 수 있다(예: '*.py', '*.{ts,tsx}', 'src/**/*.ts').
         """
         cap = min(max(1, max_hits), _MAX_HITS)
         try:
-            hits = ws.search_text(query, path, glob=glob)
+            hits, files, whole, too_big = ws.search_text(query, path, glob=glob)
         except SandboxError as e:
             return f"오류: {e}"
         except FileNotFoundError:
             similar = ws.suggest_similar(path)
             return f"오류: 검색할 경로가 없다: {path}." + (f" 이름이 비슷한 파일: {', '.join(similar)}." if similar else "")
         total = len(hits)
+        if not total and "\\|" in query:       # the "or" of grep
+            query = query.replace("\\|", "|")
+            hits, files, whole, too_big = ws.search_text(query, path, glob=glob)
+            total = len(hits)
         meta = f"query='{query}' path='{path}'" + (f" glob='{glob}'" if glob else "")
+        left = "" if whole else "\n(시간이 다 되어 끝까지 찾지 못했다. path 나 glob 으로 좁히거나 셸의 grep 을 써라)"
+        if too_big:
+            left += f"\n(너무 커서 찾아보지 않은 파일 {len(too_big)}개: {', '.join(too_big[:3])}{' 등' if len(too_big) > 3 else ''}. 필요하면 셸의 grep 으로 보라)"
         if total == 0:
-            return f"[0 히트] {meta}"
+            return f"[0 히트] {meta}" + (left or ("" if files else "\n(찾아볼 파일이 하나도 없었다. path 와 glob 을 확인하라)"))
         shown = hits[:cap]
         note = (f"\n…({total - cap} 히트 생략 — path/glob 을 좁히거나 query 를 구체화)"
-                if total > cap else "")
+                if total > cap else "") + left
         return f"[1-{len(shown)}/총 {total} 히트] {meta}\n" + "\n".join(shown) + note
 
     @tool
     def list_files(path: str = ".", max_depth: int = 3, max_entries: int = 200) -> str:
-        """워크스페이스 디렉터리의 파일 목록을 반환한다(.git/.venv/.koda 등 내부 디렉터리 제외).
+        """워크스페이스 디렉터리의 파일 목록을 반환한다(.gitignore 대상과 .git/.venv/.koda 등은 제외).
 
         max_depth: 하위 디렉터리 깊이 상한. max_entries 초과 시 절단하고 안내한다.
         """
         try:
             files = ws.list_files(path, max_depth=max_depth)
-        except SandboxError as e:
+        except (SandboxError, TimeoutError) as e:
             return f"오류: {e}"
         if not files:
             deeper = ws.list_files(path)

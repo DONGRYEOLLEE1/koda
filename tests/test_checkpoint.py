@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 import unicodedata
 from types import SimpleNamespace
@@ -248,7 +249,7 @@ def test_workspace_that_an_outer_repository_ignores(tmp_path):
     # A home folder kept in git with "*" in .gitignore, or a listed playground/
     _repo(tmp_path, {".gitignore": "*\n", "play/a.py": "x = 1\n", "play/node_modules/x.js": "1"}, commit=False)
     assert Turn(tmp_path / "play").writes({"a.py": "x = 2\n"}).end().told == ["M a.py"]
-    assert Workspace(tmp_path / "play").search_text("x = 2") == ["a.py:1:x = 2"]
+    assert Workspace(tmp_path / "play").search_text("x = 2").hits == ["a.py:1:x = 2"]
 
 
 @pytest.mark.parametrize("git", [True, False])
@@ -399,6 +400,27 @@ def test_edits_of_another_session_are_not_claimed(tmp_path):
     a.run(lambda: b.edit("b.py", "2\n").edit("new.py", "1\n"), "pytest -q")         # b works while the tests of a run
     assert a.end().told == [] and a.record() is None
     assert b.end().told == ["M b.py", "A new.py"] and b.undo() == (["b.py", "new.py"], [])
+
+
+def test_edits_of_another_koda_window_are_not_claimed(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n"})
+    other = """
+import sys
+from pathlib import Path
+from uuid import uuid4
+from koda.agent.toollog import ToolLog
+root = Path(sys.argv[1])
+log = ToolLog(root)
+for name, text in (("b.py", "2\\n"), ("new.py", "1\\n")):
+    call = uuid4()
+    log.on_tool_start({"name": "write_file"}, "", run_id=call, inputs={"path": name})
+    (root / name).write_text(text)
+    log.on_tool_end("ok", run_id=call)
+"""
+    source = checkpoint.Path(checkpoint.__file__).resolve().parents[1]
+    turn = Turn(tmp_path).edit("a.py", "2\n")
+    turn.run(lambda: subprocess.run([sys.executable, "-c", other, str(tmp_path)], check=True, env={**os.environ, "PYTHONPATH": str(source)}), "pytest -q")       # the other one works while the tests of this one run
+    assert turn.end().told == ["M a.py"] and turn.undo() == (["a.py"], ["b.py", "new.py"])
 
 
 @pytest.mark.parametrize("ahead", [-3.0, 0.4, 3600.0])

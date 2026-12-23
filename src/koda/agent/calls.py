@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import threading
@@ -18,6 +19,7 @@ from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import OWN_TOOLS, SAFE_TOOLS
 from ..tools.filesystem import paging_note
+from ..tools.sandbox import can_seal
 
 SHELL_TOOLS = ("run_command", "run_readonly_command")
 
@@ -34,7 +36,7 @@ _ALIASES = {
     "new_text": "new", "new_string": "new", "newText": "new", "newString": "new",
     "file_path": "path", "filePath": "path", "filepath": "path", "filename": "path",
     "pattern": "query", "cmd": "command",
-    "run_in_background": "background", "is_background": "background", "timeout_ms": "timeout", "workdir": "cwd", "directory": "cwd", "working_directory": "cwd",
+    "run_in_background": "background", "is_background": "background", "workdir": "cwd", "directory": "cwd", "working_directory": "cwd",
 }
 _MS_FROM = 10_000       # a time limit from here on was meant in milliseconds
 
@@ -47,20 +49,43 @@ def _rename(item: dict) -> dict:
     return out
 
 
-def normalize_args(call: dict) -> dict:
-    """The same call with koda's argument names, and a list of edits that arrived as a JSON string unpacked. Every later step, the deny gate above all, reads the arguments the tool will really get."""
+def _number(value) -> float | None:
+    """Also one that was written as a string."""
+    try:
+        return None if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _limit(args: dict) -> None:
+    """A time limit in seconds, whatever unit and name it came with."""
+    ms, given = _number(args.pop("timeout_ms", None)), _number(args.get("timeout"))
+    if given is None and ms is not None:
+        args["timeout"] = max(1, round(ms / 1000))
+    elif given is not None:
+        args["timeout"] = max(1, round(given / 1000 if given >= _MS_FROM else given))
+
+
+def _same_folder(root, folder: str) -> bool:
+    try:
+        return root is not None and os.path.samefile(os.path.join(root, os.path.expanduser(folder)), root)
+    except (OSError, ValueError):
+        return False
+
+
+def normalize_args(call: dict, root=None) -> dict:
+    """The same call with koda's argument names, and a list of edits that arrived as a JSON string unpacked. Every later step, the deny gate above all, reads the arguments the tool will really get. root: the workspace, where commands start anyway."""
     args = call.get("args")
     if call.get("name") not in OWN_TOOLS or not isinstance(args, dict):
         return call
-    args = _rename(args)
+    args = {k: v for k, v in _rename(args).items() if v is not None}       # some models send null for everything they leave open
     if call["name"] in SHELL_TOOLS and "argv" in args:      # one command only, so that what the gates read is what runs
         argv = args.pop("argv")
         args.setdefault("command", shlex.join(map(str, argv)) if isinstance(argv, list) else str(argv))
     if call["name"] in SHELL_TOOLS and isinstance(args.get("command"), str):
-        if isinstance(folder := args.pop("cwd", None), str) and folder.strip() not in ("", "."):
+        if isinstance(folder := args.pop("cwd", None), str) and folder.strip() not in ("", ".") and not _same_folder(root, folder):
             args["command"] = f"cd {shlex.quote(folder)} || exit 1\n{args['command']}"        # after a cd that failed nothing may run in the wrong folder
-        if isinstance(limit := args.get("timeout"), (int, float)) and limit >= _MS_FROM:
-            args["timeout"] = int(limit / 1000)
+        _limit(args)
     edits = args.get("edits")
     if isinstance(edits, str):
         try:
@@ -103,7 +128,7 @@ class Gate:
 
     def __init__(self, approver, root=None, mcp_auto_approve=(), log=None):
         self._approver = approver
-        self._root = root
+        self.root = root
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
         self._log = log
 
@@ -116,7 +141,7 @@ class Gate:
         """The static gate. No approval, --yolo included, gets past a deny."""
         if call["name"] == "run_command" and MASK in command_text(call["args"]):
             return self._refuse(call, f"실패: 명령에 든 {MASK} 는 koda 가 비밀값을 가린 표시이지 실제 값이 아니다. 값을 옮겨 적지 말고 파일을 옮기거나 변수로 읽는 명령을 써라.", "비밀값 표시가 든 명령")
-        if call["name"] != "run_command" or (hit := check_command(command_text(call["args"]), self._root)) is None:
+        if call["name"] != "run_command" or (hit := check_command(command_text(call["args"]), self.root)) is None:
             return None
         tier, reason = hit
         if tier == "deny":
@@ -127,9 +152,11 @@ class Gate:
 
     def asks(self, call: dict) -> bool:
         name, args = call["name"], call["args"] or {}
+        if name == "run_readonly_command":      # without a sandbox it is a shell like the other one
+            return not can_seal() and not is_read_only(command_text(args), self.root)
         if name in SAFE_TOOLS or name in self._mcp_auto:
             return False
-        return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self._root)
+        return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self.root)
 
     async def refusal(self, call: dict) -> ToolMessage | None:
         """The answer to a call that may not run, or None."""
@@ -224,6 +251,7 @@ class Limits:
 
 # --- output ---
 
+_ENDS_COUNT = (*SHELL_TOOLS, "job")       # the verdict of a test run or a build is at the end, and so is what a server has just said
 _AT_ONCE = 0.8         # characters the results of one reply may have together, per token of the window
 _SEARCH_TOOLS = ("web_search", "crawl", "scrape", "deep_research")      # tools of servers that return whole pages
 _NUMBERED = re.compile(r"^\s*(\d+)\| ", re.M)
@@ -267,7 +295,7 @@ class Output:
         cap = self._max
         if name in ("read_file", "recall", "read_artifact"):
             cap *= 2
-        elif name in SHELL_TOOLS:
+        elif name in _ENDS_COUNT:
             cap = cap * 3 // 2
         elif any(k in name.lower() for k in _SEARCH_TOOLS):
             cap = self._search_max
@@ -287,7 +315,7 @@ class Output:
         if name == "read_file" and (page := _cut_page(content, cap)) or name == "read_artifact" and (page := _cut_artifact(content, cap)):
             return page
         note = self._note(name, content, cap)
-        if name in SHELL_TOOLS:     # the verdict of a test run or a build is at the end
+        if name in _ENDS_COUNT:
             return f"{content[:cap // 4]}\n…({len(content) - cap}자 생략)…\n{content[-(cap - cap // 4):]}{note}"
         return content[:cap] + note
 
@@ -318,6 +346,16 @@ def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
     return f"오류: 인자가 맞지 않아 실행하지 않았다({problems}). {tool.name} 의 인자: {', '.join(tool.args)}"
 
 
+def _wrong(tool, args: dict) -> str:
+    """Why the tool cannot take these arguments, or ""."""
+    if isinstance(tool.args_schema, type):      # tools of servers bring a JSON schema, and the server checks
+        try:
+            tool.args_schema.model_validate(args)
+        except ValidationError as e:
+            return _what_is_wrong(tool, args, e)
+    return ""
+
+
 _HARMLESS = {"description", "explanation", "reason", "justification"}      # other harnesses ask for these; leaving them out changes nothing
 
 
@@ -340,7 +378,7 @@ class Calls:
         """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones, so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
         group: list[dict] = []
         self.output.together = max(1, len(calls))
-        for call in [*map(normalize_args, calls), None]:
+        for call in [*(normalize_args(c, self.gate.root) for c in calls), None]:
             if call is not None and not _alone(call["name"]):
                 group.append(call)
                 continue
@@ -366,10 +404,15 @@ class Calls:
                     done(t.result())
 
     async def one(self, call: dict) -> ToolMessage:
+        return self.limits.refusal(call) or self.limits.noted(call, await self._result(call))
+
+    async def _result(self, call: dict) -> ToolMessage:
         tool = self.tools.get(call["name"])
         if tool is None:
             return tool_error(call, f"오류: '{call['name']}' 도구는 없다. 쓸 수 있는 도구: {', '.join(self.tools)}")
-        if refused := self.limits.refusal(call) or await self.gate.refusal(call):
+        if wrong := _wrong(tool, call["args"]):     # before a person is asked about a call that cannot run
+            return tool_error(call, wrong)
+        if refused := await self.gate.refusal(call):
             return refused
         if self._before_change and _alone(call["name"]) and self.gate.asks(call):
             await self._before_change()
@@ -383,4 +426,4 @@ class Calls:
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
         result = self.output.fit(result)
         result.content += _left_out(tool, call["args"])
-        return self.limits.noted(call, result)
+        return result

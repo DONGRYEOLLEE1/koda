@@ -4,12 +4,20 @@ import fnmatch
 import os
 import re
 import stat
+import time
+import unicodedata
 from pathlib import Path
+from typing import NamedTuple
 
-from .files import is_ignored_dir, project_files
+import regex        # like re, with a time limit
+
+from .files import project_files
 from .textfile import NotTextError, decode
 
 _SEARCH_MAX_BYTES = 2_000_000
+_SEARCH_S = 20      # nobody can stop a search, so it stops by itself
+_LINE_S = 1         # one line can keep a pattern like (a+)+b busy for ever
+_PIECE, _OVERLAP = 6000, 1000       # of a file that is one long line
 _HIT_CHARS = 300   # a hit in a minified file must not fill the whole answer
 
 
@@ -26,12 +34,61 @@ def _around(line: str, at: int) -> str:
     return ("…" if start else "") + line[start:end].strip() + ("…" if end < len(line) else "")
 
 
+class Found(NamedTuple):
+    hits: list[str] = []        # 'file:line:text'
+    files: int = 0              # that were looked through
+    whole: bool = True          # False when time ran out
+    too_big: tuple[str, ...] = ()       # files that were not looked into
+
+
+def _spelled_out(pattern: str) -> list[str]:
+    """'*.{ts,tsx}' and '*.ts,*.tsx' as single patterns."""
+    if m := re.search(r"\{([^{}]*)\}", pattern):
+        return [p for part in m[1].split(",") for p in _spelled_out(pattern[:m.start()] + part + pattern[m.end():])]
+    return [pattern, *(p.strip() for p in pattern.split(",") if "," in pattern and p.strip())]
+
+
+def _matcher(pattern: str):
+    """A test for a path as seen from the root and from the folder that is searched. In doubt it lets a file pass: one hit too many can be seen, a file that was left out cannot."""
+    patterns = set()
+    for p in _spelled_out(unicodedata.normalize("NFC", pattern)):
+        p = p.removeprefix("./").lstrip("/")
+        p += "*" if p.endswith("/") else ""
+        patterns |= {p, p.replace("**/", "")}       # * takes in a slash here, but **/ would ask for at least one
+
+    def matches(*paths: str) -> bool:
+        paths = {unicodedata.normalize("NFC", p) for p in paths}
+        return any(fnmatch.fnmatch(p, pattern) for path in paths for p in (path, os.path.basename(path)) for pattern in patterns)
+    return matches
+
+
+def _match(pattern: regex.Pattern, line: str) -> int:
+    """Where the pattern matches, or -1. A very long line is taken in pieces, because the time for something like a.*b grows with the square of the length. TimeoutError when it takes too long."""
+    end = time.monotonic() + _LINE_S
+    for i in range(0, max(1, len(line) - _OVERLAP), _PIECE - _OVERLAP):
+        if m := pattern.search(line, i, i + _PIECE, timeout=max(0.001, end - time.monotonic()), concurrent=True):
+            return m.start()
+    return -1
+
+
 class Workspace:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
 
+    def _place(self, rel: str | Path) -> Path:
+        """The path as people and models write it: with ~, or absolute in another spelling than the root has (Korean in decomposed form, other case)."""
+        p = Path(os.path.expanduser(rel) if str(rel) == "~" or str(rel).startswith("~/") else rel)
+        n = len(self.root.parts)
+        if p.is_absolute() and p.parts[:n] != self.root.parts and len(p.parts) >= n:
+            try:
+                if os.path.samefile(Path(*p.parts[:n]), self.root):
+                    p = self.root.joinpath(*p.parts[n:])
+            except OSError:
+                pass
+        return self.root / p
+
     def resolve(self, rel: str) -> Path:
-        p = (self.root / rel).resolve()
+        p = self._place(rel).resolve()
         if p != self.root and self.root not in p.parents:
             raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
         parts = p.relative_to(self.root).parts if p != self.root else ()
@@ -46,15 +103,10 @@ class Workspace:
         base = self.resolve(rel)
         if not base.exists():
             return []
-        out: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(base):
-            # 무거운/무관한 디렉토리는 순회 자체를 가지친다 (.venv 등)
-            dirnames[:] = [d for d in dirnames if not is_ignored_dir(d)]
-            if max_depth is not None and len(Path(dirpath).relative_to(base).parts) >= max_depth:
-                dirnames[:] = []  # 이 깊이 아래로는 더 내려가지 않는다
-            for name in filenames:
-                out.append(str((Path(dirpath) / name).relative_to(self.root)))
-        return sorted(out)
+        if base.is_file():
+            return [str(base.relative_to(self.root))]
+        prefix = "" if base == self.root else str(base.relative_to(self.root)) + "/"
+        return [prefix + name for name in project_files(base, _SEARCH_S) if (max_depth is None or name.count("/") <= max_depth) and not (prefix + name).startswith(".koda/")]
 
     def suggest_similar(self, rel: str, n: int = 3) -> list[str]:
         """없는 경로에 대해 이름이 비슷한 실제 파일을 제안한다 (파일명 오질의 복구용)."""
@@ -64,8 +116,9 @@ class Workspace:
         close = difflib.get_close_matches(base, {os.path.basename(f) for f in files}, n=n, cutoff=0.5)
         return [f for f in files if os.path.basename(f) in close][:n]
 
-    def search_text(self, query: str, rel: str = ".", glob: str | None = None) -> list[str]:
-        """'file:line:text' for every line that contains query or matches it as a regular expression. rel is a directory or a single file; a query in lower case ignores case."""
+    def search_text(self, query: str, rel: str = ".", glob: str | None = None) -> Found:
+        """Every line that contains query or matches it as a regular expression. rel is a directory or a single file; a query in lower case ignores case."""
+        end, wanted = time.monotonic() + _SEARCH_S, _matcher(glob) if glob else None
         base = self.resolve(rel)
         if not base.exists():
             raise FileNotFoundError(rel)
@@ -73,31 +126,42 @@ class Workspace:
             files = {str(base.relative_to(self.root)): base.stat()}
         else:
             prefix = "" if base == self.root else str(base.relative_to(self.root)) + "/"
-            files = {prefix + name: st for name, st in project_files(base).items()}
+            try:
+                files = {prefix + name: st for name, st in project_files(base, _SEARCH_S).items()}
+            except TimeoutError:
+                return Found(whole=False)
         fold = query == query.lower()
         needle = query.lower() if fold else query
         try:
-            pattern = re.compile(query, re.IGNORECASE if fold else 0)
-        except re.error:
+            pattern = regex.compile(query, regex.IGNORECASE if fold else 0)
+        except regex.error:
             pattern = None
-        hits: list[str] = []
+        hits, looked, whole, too_big = [], 0, True, []
         for f, st in files.items():
-            if st.st_size > _SEARCH_MAX_BYTES or f.startswith(".koda/"):
+            if time.monotonic() > end:
+                whole = False
+                break
+            if f.startswith(".koda/"):
                 continue
             if stat.S_ISLNK(st.st_mode) and not (self.root / f).resolve().is_relative_to(self.root):
                 continue        # read_file refuses it too
-            if glob and not (fnmatch.fnmatch(f, glob) or fnmatch.fnmatch(os.path.basename(f), glob)):
+            if wanted and not wanted(f, f.removeprefix(prefix) if base != self.root and not base.is_file() else f):
                 continue
+            if st.st_size > _SEARCH_MAX_BYTES and not base.is_file():
+                too_big.append(f)
+                continue
+            looked += 1
             try:
                 text, _ = decode((self.root / f).read_bytes())
             except (OSError, NotTextError):
                 continue
             for i, line in enumerate(text.splitlines(), 1):
                 at = (line.lower() if fold else line).find(needle)
-                if at < 0:
-                    found = pattern.search(line) if pattern else None
-                    if not found:
-                        continue
-                    at = found.start()
-                hits.append(f"{f}:{i}:{_around(line, at)}")
-        return hits
+                if at < 0 and pattern:
+                    try:
+                        at = _match(pattern, line)
+                    except TimeoutError:
+                        whole = False
+                if at >= 0:
+                    hits.append(f"{f}:{i}:{_around(line, at)}")
+        return Found(hits, looked, whole, tuple(too_big))

@@ -6,9 +6,10 @@ import sys
 from langchain_core.tools import tool
 
 from .. import proc
+from ..approvals import is_read_only
 from ..denygate import check_command
 from ..workspace import Workspace
-from .sandbox import _readonly_home, _readonly_path, sealed_prefix
+from .sandbox import _readonly_home, _readonly_path, readonly_prefix, sealed_prefix
 from .shell import NON_INTERACTIVE, only_real_repositories, shell_argv
 
 _no_sandbox_warned = False
@@ -50,8 +51,9 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
           - 구조: `find tests -type f | sort` / `ls -al tests` / `find src -maxdepth 2`
           - 일괄 발췌: `head -n 40 tests/*.py`
           - 검색: `grep -rn "def test_" tests | head -50`
-        이 도구는 승인 없이 자동 실행되니 **파일을 바꾸거나 테스트를 실행하는 명령은 넣지 마라**
-        (그건 편집 경로가 필요하다). 재앙적 명령(rm -rf·sudo·자격증명 접근 등)은 자동 차단된다.
+        **파일을 바꾸거나 테스트를 실행하는 명령은 넣지 마라**(그건 편집 경로가 필요하다). 재앙적 명령
+        (rm -rf·sudo·자격증명 접근 등)은 자동 차단된다. 읽기만 하는 명령이 아니면 쓰기, 네트워크, 다른
+        프로세스가 막힌 곳에서 돈다.
 
         Args:
             command: 한 줄 셸 명령(파이프·글롭 허용). 예 `grep -rn TODO src | head`
@@ -62,14 +64,16 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
         hit = check_command(command, ws.root)  # 유한한 재앙 deny-list 만 하드 차단
         if hit is not None:
             return f"거부됨(안전 차단): {hit[1]}. 이 명령은 조사 경로에서 실행할 수 없다."
-        prefix = sealed_prefix(ws)
+        sealed = not is_read_only(command, ws.root)
+        prefix = sealed_prefix(ws) if sealed else readonly_prefix(ws)
         if prefix is None:
             _warn_no_sandbox_once()
         try:
             result = await proc.run((prefix or []) + shell_argv(command), ws.root, _readonly_env(ws), timeout)
         except (OSError, ValueError) as e:
             return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
-        return proc.report(result, command, timeout)
+        hint = "\n(koda: 이 명령은 네트워크와 쓰기가 막힌 곳에서 돌았다. 그 때문에 실패했을 수 있으니 '없다' 나 '로그인되지 않았다' 로 결론 내지 마라)" if sealed and prefix and result.code else ""
+        return proc.report(result, command, timeout) + hint
 
     run_readonly_command.func = proc.sync_version(run_readonly_command.coroutine)
     return [run_readonly_command]

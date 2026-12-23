@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import unicodedata
 from types import SimpleNamespace
 
 import pytest
@@ -121,6 +122,23 @@ def test_recall_does_not_find_itself(tmp_path):
     s.transcript.ai(AIMessage("", tool_calls=[{"name": "recall", "args": {"query": "zebra"}, "id": "r"}]))
     s.transcript.tool(ToolMessage("'zebra' 이(가) 이 대화에 없다.", tool_call_id="r", name="recall"))
     assert "없다" in tool.invoke({"query": "zebra"})
+
+
+def test_recall_finds_what_is_there(tmp_path):
+    s = Session(tmp_path)
+    t = s.transcript
+    t.user("고쳐줘")
+    t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "ls"}, "id": "call-0"}]))        # a server that numbers the calls of every reply from 0
+    t.tool(ToolMessage(unicodedata.normalize("NFD", "월간보고서.txt"), tool_call_id="call-0", name="run_command"))
+    t.ai(AIMessage("", tool_calls=[{"name": "write_file", "args": {"path": "b.py", "content": 'raise ValueError("bad colour")'}, "id": "call-0"}]))
+    t.tool(ToolMessage("씀", tool_call_id="call-0", name="write_file"))
+    n = t.note("verify", "(koda: 검증에서 빠진 것: 나머지 절반)").n
+    t.ai(AIMessage("", tool_calls=[{"name": "recall", "args": {"query": "없음"}, "id": "call-0"}]))
+    t.tool(ToolMessage("없다", tool_call_id="call-0", name="recall"))
+    [tool] = make_recall_tool(t)
+    assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command 결과")
+    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출")
+    assert "나머지 절반" in tool.invoke({"step": n}) and "없다" in tool.invoke({"query": "나머지 절반"})        # a record names its number, but what koda says is not what was found out
 
 
 def test_recall_looks_into_earlier_sessions(tmp_path):

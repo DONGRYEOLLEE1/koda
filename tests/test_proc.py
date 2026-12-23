@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from koda import proc
+from koda.project import load_project
 from koda.tools import sandbox
 from koda.tools.readonly_shell import _readonly_env, make_readonly_shell_tools
 from koda.tools.sandbox import _seatbelt_works
@@ -128,7 +130,20 @@ def test_commands_see_the_machine_under_bwrap(make_workspace, with_bwrap, comman
 
 def test_workspace_in_the_temp_folder_is_not_hidden_by_the_new_one(with_bwrap):
     argv = sandbox._bwrap_prefix(SimpleNamespace(root=Path("/tmp/ws")))
-    assert argv[argv.index("--tmpfs") + 2:][:3] == ["--bind", "/tmp/ws", "/tmp/ws"]
+    assert argv[argv.index("/tmp") + 1:][:3] == ["--bind", "/tmp/ws", "/tmp/ws"]
+
+
+def test_commands_share_a_temp_folder_and_write_to_the_stores_of_package_managers(make_workspace, with_bwrap, home):
+    (home / ".npm").mkdir()
+    ws = make_workspace()
+    first, second, looking = sandbox._bwrap_prefix(ws), sandbox._bwrap_prefix(ws), sandbox._bwrap_prefix(ws, writable=False)
+    assert first == second and looking[looking.index("/tmp") - 1] == first[first.index("/tmp") - 1] and Path(first[first.index("/tmp") - 1]).is_dir()        # `pytest > /tmp/log` and then `tail /tmp/log`
+    assert " ".join(["--bind", str(home / ".npm")]) in " ".join(first) and ".cargo" not in " ".join(first)
+    assert "~/.npm" in load_project(ws.root).environment and "/tmp" in load_project(ws.root).environment
+
+
+def test_nothing_is_said_about_places_where_everything_can_be_written(make_workspace):
+    assert "쓸 수 있는 곳" not in load_project(make_workspace().root).environment
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="seatbelt is macOS only")
@@ -141,6 +156,25 @@ def test_readonly_shell_cannot_write_on_macos(make_workspace):
     assert (ws.root / "keep.txt").read_text() == "data" and not (ws.root / "new.txt").exists()
     assert "Operation not permitted" in out and out.rstrip().endswith("data")
     assert "exit_code=0" in run.invoke({"command": "cat keep.txt > /dev/null && sort keep.txt | head -1"})
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="seatbelt is macOS only")
+def test_an_explorer_s_command_reaches_nothing_but_files(make_workspace):
+    if not _seatbelt_works():
+        pytest.skip("already inside a sandbox")
+    run = make_readonly_shell_tools(make_workspace({"a.txt": "data"}))[0]
+    other = subprocess.Popen(["sleep", "33.71"])
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port = server.getsockname()[1]
+            connect = f"python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 2); print('connected')\""
+            assert "connected" not in (out := run.invoke({"command": connect})) and "네트워크" in out.splitlines()[-1]
+            assert "not permitted" in run.invoke({"command": f"kill -CONT {other.pid}"})
+    finally:
+        other.kill()
+        other.wait()
+    assert "네트워크" not in run.invoke({"command": "grep nothing a.txt"})        # reads only, so it is not shut off, and its 1 means what it says
+    assert run.invoke({"command": "sleep 5 & kill $!; wait $! 2>/dev/null; python3 -c 'print(6 * 7)'"}).endswith("42")
 
 
 @pytest.mark.skipif(not shutil.which("perl"), reason="needs perl to start a group of its own")
@@ -218,7 +252,7 @@ def test_slow_command_goes_on_and_gives_its_result_later(shell):
     use, jobs, ws = shell
     first, waited = use(("run_command", {"command": "echo start; sleep 1.6; echo end; exit 3", "timeout": 1}), ("job", {"action": "wait", "seconds": 10}))
     assert first.startswith("아직 실행 중이다(작업 1") and "start" in first and "다시 실행하지 마라" in first
-    assert waited.startswith("exit_code=3\n[작업 1: echo start; sleep 1.6; echo end; exit 3]") and waited.endswith("start\nend")
+    assert waited.startswith('exit_code=3\n[작업 1: "echo start; sleep 1.6; echo end; exit 3"]') and waited.endswith("start\nend")
     assert not jobs.all() and not (ws.root / ".koda").exists()
 
 
@@ -251,6 +285,60 @@ def test_stopping_the_turn_ends_slow_commands_but_no_servers(shell):
     use(("run_command", {"command": "sleep 38.32", "timeout": 1}), ("run_command", {"command": "sleep 39.33", "background": True}))
     asyncio.run(jobs.stop_unasked())
     assert not _alive("38.32") and _alive("39.33") and len(jobs.running()) == 1
+
+
+def test_a_server_that_was_not_announced_is_no_slow_command(shell):
+    use, jobs, _ = shell
+    use(("run_command", {"command": "echo Local: http://localhost:5173/; sleep 38.52", "timeout": 1}))
+    asyncio.run(jobs.stop_unasked())
+    assert _alive("38.52")
+
+
+@pytest.mark.parametrize("command, comes_back_after", [
+    ("sleep 0.6", 0.6),                                                     # it has ended
+    ("echo http://127.0.0.1:8000/; sleep 36.61", 0.5),                      # a server
+    ("sleep 36.62", 1.5),                                                   # stands still
+    ("end=$((SECONDS + 3)); while [ $SECONDS -lt $end ]; do :; done", 2.0),  # computes, longer than a quiet one may stand still
+    ("for i in $(seq 30); do echo $i; sleep 0.1; done", 2.8),               # prints
+])
+def test_waiting_as_long_as_it_makes_sense(shell, monkeypatch, command, comes_back_after):
+    monkeypatch.setattr(proc, "_LOOK_S", 0.2)
+    monkeypatch.setattr(proc, "_STILL_S", 1.5)
+    monkeypatch.setattr(proc, "_STILL_SERVER_S", 0.5)
+    use, jobs, _ = shell
+    use(("run_command", {"command": command, "background": True}))
+    start = time.monotonic()
+    asyncio.run(jobs.all()[0].command.settled(20))
+    assert comes_back_after - 0.3 <= time.monotonic() - start < comes_back_after + 2.5
+
+
+def test_waiting_ends_when_there_is_something_else_to_do(shell, monkeypatch):
+    monkeypatch.setattr(proc, "_LOOK_S", 0.1)
+    use, jobs, _ = shell
+    use(("run_command", {"command": "sleep 36.63", "background": True}))
+    looks = iter([False, False, True])
+    start = time.monotonic()
+    asyncio.run(jobs.all()[0].command.settled(20, lambda: next(looks)))
+    assert time.monotonic() - start < 3
+
+
+def test_newest_output_of_a_job_that_never_stops_printing(shell, monkeypatch):
+    monkeypatch.setattr(proc, "MAX_OUTPUT_BYTES", 50)
+    use, jobs, _ = shell
+    out = use(("run_command", {"command": "seq 1 500; sleep 36.64", "background": True}), 0.4, ("job", {"action": "read"}), ("job", {"action": "wait", "seconds": 1}))
+    assert out[2].endswith("499\n500") and "앞부분은 버렸다" in out[2] and "실행 중" in out[3]
+
+
+def test_python_prints_at_once_although_nobody_looks(shell):
+    use, _, _ = shell
+    out = use(("run_command", {"command": "python3 -c \"import time; print('first'); time.sleep(36.65)\"", "background": True}), 0.8, ("job", {"action": "read"}))
+    assert "first" in out[2]
+
+
+def test_a_test_run_in_the_background_is_still_waited_for(shell):
+    use, jobs, _ = shell
+    use(("run_command", {"command": "python3 -m pytest --version", "background": True}), ("run_command", {"command": "sleep 1; make test", "background": True}), ("run_command", {"command": "npm run dev", "background": True}))
+    assert [j.asked for j in jobs.all()] == [True, False, True]
 
 
 def test_there_is_a_limit_of_jobs(shell, monkeypatch):

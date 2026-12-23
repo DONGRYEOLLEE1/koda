@@ -19,6 +19,10 @@ from pathlib import Path
 
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024   # a runaway command must not fill the disk
 MAX_JOBS = 16
+_SERVES = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|\b(?:listening|serving|ready) (?:on|at)\b", re.I)
+_LOOK_S = 2                             # between two looks at a command that nobody stands and waits for
+_STILL_S, _STILL_SERVER_S = 60, 4       # how long it may stand still, and how long when its output names an address to visit
+_IDLE = 0.05                            # share of a processor under which it only waits
 _POLL_S = 0.1
 _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -59,27 +63,40 @@ def _decode(data: bytes) -> str:
     return "\n".join(out).strip("\n")
 
 
-def _groups_below(*pids: int) -> set[int]:
-    """Process groups of these processes and of everything they started. `timeout 600 pytest` moves into a group of its own, so a signal to the shell's group alone would miss it."""
-    if not pids:
-        return set()
+def _seconds(clock: str) -> float:
+    """The [[days-]hours:]minutes:seconds of ps."""
+    days, _, clock = clock.rpartition("-")
+    total = 0.0
+    for part in clock.split(":"):
+        total = total * 60 + float(part)
+    return total + 86400 * int(days or 0)
+
+
+def _family(*pids: int) -> dict[int, tuple[int, float]]:
+    """These processes and everything they started: {pid: (process group, processor time in seconds)}."""
     try:
-        rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=2).stdout.split("\n")
+        rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,time="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=2).stdout.split("\n")
     except (OSError, subprocess.SubprocessError):
-        return set(pids)
-    children: dict[int, list[tuple[int, int]]] = {}
+        rows = []
+    known, children = {}, {}
     for row in rows:
         try:
-            child, parent, group = map(int, row.split())
+            pid, parent, group, spent = row.split()
+            known[int(pid)] = int(group), _seconds(spent)
         except ValueError:
             continue
-        children.setdefault(parent, []).append((child, group))
-    groups, todo = set(pids), list(pids)
+        children.setdefault(int(parent), []).append(int(pid))
+    family, todo = {}, list(pids)
     while todo:
-        for child, group in children.pop(todo.pop(), []):
-            groups.add(group)
-            todo.append(child)
-    return groups - {os.getpgrp(), 0, 1}
+        pid = todo.pop()
+        family[pid] = known.get(pid, (pid, 0.0))
+        todo += children.pop(pid, [])
+    return family
+
+
+def _groups_below(*pids: int) -> set[int]:
+    """Process groups of these processes and of everything they started. `timeout 600 pytest` moves into a group of its own, so a signal to the shell's group alone would miss it."""
+    return ({group for group, _ in _family(*pids).values()} | set(pids)) - {os.getpgrp(), 0, 1} if pids else set()
 
 
 def _reap() -> None:
@@ -145,6 +162,11 @@ class Command:
         return self._proc.returncode
 
     @property
+    def failed(self) -> bool:
+        """Whether it has ended with an error, and not because somebody stopped it."""
+        return not self.running and self.code not in (0, -signal.SIGTERM, -signal.SIGINT, -signal.SIGKILL, 128 + signal.SIGTERM, 128 + signal.SIGINT, 128 + signal.SIGKILL)
+
+    @property
     def seconds(self) -> int:
         return int((self.ended or time.time()) - self.started)
 
@@ -152,21 +174,45 @@ class Command:
         return os.fstat(self._out.fileno()).st_size
 
     def output(self) -> str:
-        cut = self._size() > MAX_OUTPUT_BYTES
-        text = _decode(os.pread(self._out.fileno(), MAX_OUTPUT_BYTES, 0))
-        return f"{text}\n(koda: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 뒷부분은 버렸다)" if cut else text
+        """The newest part of what it has printed."""
+        start = max(0, self._size() - MAX_OUTPUT_BYTES)
+        text = _decode(os.pread(self._out.fileno(), MAX_OUTPUT_BYTES, start))
+        return f"(koda: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 앞부분은 버렸다)\n{text}" if start else text
 
-    async def wait(self, seconds: float) -> str:
-        """Until it ends (""), the time is over ("timeout") or it prints without end ("output")."""
+    async def wait(self, seconds: float, bounded: bool = True) -> str:
+        """Until it ends (""), the time is over ("timeout") or it prints without end ("output", when bounded)."""
         end, pause = time.monotonic() + seconds, 0.005
         while self.running:
-            if self._size() > MAX_OUTPUT_BYTES:
+            if bounded and self._size() > MAX_OUTPUT_BYTES:
                 return "output"
             if time.monotonic() >= end:
                 return "timeout"
             await asyncio.sleep(pause)
             pause = min(_POLL_S, pause * 1.5)
         return ""
+
+    def serves(self) -> bool:
+        """Whether it has said that it can be visited now."""
+        ends = (os.pread(self._out.fileno(), 65536, at) for at in {0, max(0, self._size() - 65536)})
+        return any(_SERVES.search(_decode(data)) for data in ends)
+
+    def _signs(self) -> tuple[int, frozenset, float]:
+        family = _family(self.pid)
+        return self._size(), frozenset(family), sum(spent for _, spent in family.values())
+
+    async def settled(self, seconds: float, heard=lambda: False) -> None:
+        """Waits as long as that makes sense: until the command ends, only stands there, as a server does or a test that hangs, or heard() says that there is something else to do."""
+        end = time.monotonic() + seconds
+        still_since, last = time.monotonic(), await asyncio.to_thread(self._signs)
+        while self.running and not heard() and (left := end - time.monotonic()) > 0:
+            start = time.monotonic()
+            await self.wait(min(_LOOK_S, left), bounded=False)
+            now, signs = time.monotonic(), await asyncio.to_thread(self._signs)
+            if signs[:2] != last[:2] or signs[2] - last[2] > _IDLE * (now - start):
+                still_since = now
+            elif now - still_since >= (_STILL_SERVER_S if self.serves() else _STILL_S):
+                return
+            last = signs
 
     async def stop(self) -> None:
         """SIGTERM, a short grace period, then SIGKILL for the command and everything it started."""
@@ -217,7 +263,7 @@ class Job:
     id: int
     text: str                   # the command as the agent wrote it
     command: Command
-    asked: bool                 # started in the background on purpose, such as a server: nobody waits for its end
+    asked: bool                 # meant to run on, such as a server: nobody waits for its end
 
     def __str__(self) -> str:
         c = self.command
@@ -269,11 +315,11 @@ class Jobs:
     def _full(self) -> bool:
         return len(self.running()) >= MAX_JOBS
 
-    def start(self, text: str, argv: list[str], cwd: Path, env: dict) -> Job:
-        """A program that is meant to keep running."""
+    def start(self, text: str, argv: list[str], cwd: Path, env: dict, asked: bool = True) -> Job:
+        """A command that nobody waits for now. asked: nor later."""
         if self._full():
             raise ValueError(f"뒤에서 도는 작업이 이미 {MAX_JOBS}개다. 필요 없는 것을 job(action=\"stop\") 으로 멈춰라")
-        return self._keep(text, Command(argv, cwd, env, _new_log()), True)
+        return self._keep(text, Command(argv, cwd, env, _new_log()), asked)
 
     async def run(self, text: str, argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         """A command that should end. One that takes longer than timeout goes on as a job."""
@@ -310,7 +356,7 @@ class Jobs:
     async def stop_unasked(self) -> None:
         """The user stopped the turn: what only runs on because it was slow has no purpose any more."""
         for job in self.running():
-            if not job.asked:
+            if not job.asked and not job.command.serves():
                 await job.command.stop()
                 self.forget(job)
 

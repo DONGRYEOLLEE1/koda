@@ -1,10 +1,12 @@
 """The operating system's own guard for shell commands: bubblewrap on Linux, sandbox-exec on macOS."""
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,16 +22,40 @@ def _warn_no_sandbox_once():
         sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
 
 
+def _has_bwrap() -> bool:
+    return os.environ.get("BH_SANDBOX") != "off" and bool(shutil.which("bwrap"))
+
+
+# Where package managers keep what they have downloaded. Without these no `npm install` works.
+_STORES = (".cache", ".npm", ".cargo/registry", ".cargo/git", "go/pkg", ".m2/repository", ".gradle", ".yarn", ".bun/install/cache", ".local/share/pnpm", ".local/share/uv")
+
+
+@lru_cache(maxsize=1)
+def _shared_tmp() -> str:
+    """The /tmp of all commands of this koda. With a new one each, `pytest > /tmp/log` would leave nothing for the next command to read."""
+    folder = tempfile.mkdtemp(prefix="koda-tmp-")
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return folder
+
+
 def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
-    """bubblewrap for run_command: everything is as the user has it, the machine's processes and ports included, but only the workspace and ~/.cache can be written, or nothing. Empty without bwrap or with BH_SANDBOX=off."""
-    if os.environ.get("BH_SANDBOX") == "off" or not shutil.which("bwrap"):
+    """bubblewrap for run_command: everything is as the user has it, the machine's processes and ports included, but only the workspace, a /tmp of koda's own and the stores of package managers can be written, or nothing. Empty without bwrap or with BH_SANDBOX=off."""
+    if not _has_bwrap():
         _warn_no_sandbox_once()     # the user should know whether there is a real boundary
         return []
     root = ["--bind" if writable else "--ro-bind", str(ws.root), str(ws.root)]
-    cache = Path.home() / ".cache"
-    return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    stores = [str(p) for name in _STORES if (p := Path.home() / name).is_dir()] if writable else []
+    return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", "--proc", "/proc", "--bind" if writable else "--ro-bind", _shared_tmp(), "/tmp",
             *(root if ws.root.is_relative_to("/tmp") else []),      # the new /tmp hides what was mounted there before
-            *(["--bind", str(cache), str(cache)] if writable and cache.is_dir() else []), "--die-with-parent", "--new-session", "--"]
+            *(arg for p in stores for arg in ("--bind", p, p)), "--die-with-parent", "--new-session", "--"]
+
+
+def writable_places() -> str:
+    """For the system prompt: what a command can write, where that is not everything."""
+    if not _has_bwrap():
+        return ""
+    stores = ", ".join(f"~/{name}" for name in _STORES if (Path.home() / name).is_dir())
+    return "셸이 쓸 수 있는 곳: 작업 폴더, `/tmp`(이 koda 의 명령끼리만 보인다)" + (f", {stores}" if stores else "") + ". 다른 곳은 읽기 전용이니 `Read-only file system` 이 나오면 쓰는 위치를 바꿔라"
 
 
 # PATH 가 통째로 비어 있는 환경에서만 쓰는 최후 폴백. 평시에는 사용자 PATH 를 그대로 계승한다.
@@ -75,7 +101,7 @@ def _ro_binds(paths) -> list[str]:
 
 def _readonly_bwrap_prefix(ws: Workspace) -> list[str] | None:
     """있으면 read-only 심층방어 샌드박스: 호스트 루트는 노출하지 않고 필요한 경로만 읽기 전용으로 들인다. 부재/off 면 None."""
-    if os.environ.get("BH_SANDBOX") == "off" or not shutil.which("bwrap"):
+    if not _has_bwrap():
         return None
     prefix = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
@@ -86,8 +112,9 @@ def _readonly_bwrap_prefix(ws: Workspace) -> list[str] | None:
               "/etc/ld.so.conf", "/etc/localtime"):
         if os.path.exists(f):
             prefix += ["--ro-bind", f, f]
-    if os.path.isdir("/etc/ld.so.conf.d"):
-        prefix += ["--ro-bind", "/etc/ld.so.conf.d", "/etc/ld.so.conf.d"]
+    for d in ("/etc/ld.so.conf.d", "/etc/alternatives"):        # awk and others are links into the second on Debian
+        if os.path.isdir(d):
+            prefix += ["--ro-bind", d, d]
     prefix += ["--chdir", str(ws.root), "--"]
     return prefix
 
@@ -105,9 +132,18 @@ def _seatbelt_works() -> bool:
         return False
 
 
-def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
-    """macOS counterpart of the bwrap prefix. Only writes are denied: reads, the network and the keychain stay as the user has them, or `gh auth status` would report a logged-out account."""
-    if os.environ.get("BH_SANDBOX") == "off" or sys.platform != "darwin" or not _seatbelt_works():
+def _has_seatbelt() -> bool:
+    return os.environ.get("BH_SANDBOX") != "off" and sys.platform == "darwin" and _seatbelt_works()
+
+
+# No network and no sockets (docker), no other processes, settings or programs. What is left can look at files and compute.
+_SEALED = ('(deny network*)(deny signal)(allow signal (target same-sandbox))(deny appleevent-send)(deny user-preference-write)'
+           '(deny process-exec* (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl"))')
+
+
+def _seatbelt_prefix(ws: Workspace, sealed: bool = False) -> list[str] | None:
+    """macOS counterpart of the bwrap prefixes. Unless it is sealed only writes are denied: reads, the network and the keychain stay as the user has them, or `gh auth status` would report a logged-out account."""
+    if not _has_seatbelt():
         return None
     root = str(ws.root).replace("\\", "\\\\").replace('"', '\\"')
     profile = ('(version 1)(allow default)(deny file-write*)'
@@ -116,7 +152,7 @@ def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
                f'(deny file-write* (subpath "{root}"))'    # last rule wins, also for a workspace under a temp directory
                # ps and top are setuid programs, which a sandbox does not start. They cannot write.
                '(allow process-exec* (literal "/bin/ps") (literal "/usr/bin/top") (with no-sandbox))')
-    return [_SANDBOX_EXEC, "-p", profile]
+    return [_SANDBOX_EXEC, "-p", profile + (_SEALED if sealed else "")]
 
 
 def readonly_prefix(ws: Workspace) -> list[str] | None:
@@ -124,6 +160,10 @@ def readonly_prefix(ws: Workspace) -> list[str] | None:
     return _seatbelt_prefix(ws) or _bwrap_prefix(ws, writable=False) or None
 
 
+def can_seal() -> bool:
+    return _has_bwrap() or _has_seatbelt()
+
+
 def sealed_prefix(ws: Workspace) -> list[str] | None:
-    """The same for a shell that runs anything without asking. On Linux it does not see the machine's processes, ports and other files either."""
-    return _readonly_bwrap_prefix(ws) or _seatbelt_prefix(ws)
+    """For a command nobody was asked about that may do more than print: it cannot write and has no network and no hold on other processes. On Linux it does not see the machine's other files either."""
+    return _readonly_bwrap_prefix(ws) or _seatbelt_prefix(ws, sealed=True)

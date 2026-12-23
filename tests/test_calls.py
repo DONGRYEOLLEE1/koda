@@ -57,6 +57,29 @@ def test_who_decides(c, approver, says):
     assert (says in answer) if says else answer == ""
 
 
+@pytest.mark.parametrize("sealed, command, asked", [(True, "make deploy", False), (False, "make deploy", True), (False, "grep -rn x src | head", False)])
+def test_an_explorer_s_shell_asks_like_the_other_one_unless_it_is_sealed(monkeypatch, tmp_path, sealed, command, asked):
+    monkeypatch.setattr("koda.agent.calls.can_seal", lambda: sealed)
+    assert bool(refused(Gate(no, tmp_path), call("run_readonly_command", command=command))) is asked
+
+
+def test_a_call_that_cannot_run_is_not_put_to_a_person():
+    questions = []
+
+    @tool
+    def careful(number: int) -> str:
+        """d"""
+        return "ran"
+
+    def ask(name, args):
+        questions.append(args)
+        return True
+
+    calls = Calls([careful], Gate(ask), Limits(9), Output())
+    assert asyncio.run(calls.one(call("careful", number="many"))).content.startswith("오류: 인자가 맞지 않아") and questions == []
+    assert asyncio.run(calls.one(call("careful", number=1))).content == "ran" and len(questions) == 1
+
+
 def test_a_refusal_is_on_record():
     log = ToolLog()
     refused(Gate(no, log=log), call("write_file", path="a", content="b"))
@@ -91,7 +114,8 @@ def test_tools_of_servers_never_go_by_a_name_of_koda():
 def test_only_koda_s_own_tools_get_their_arguments_renamed():
     assert normalize_args(call("edit_file", file_path="a", old_string="b", new_string="c"))["args"] == {"path": "a", "old": "b", "new": "c"}
     assert normalize_args(call("multi_edit", path="a", edits='[{"oldText": "b", "newText": "c"}]'))["args"]["edits"] == [{"old": "b", "new": "c"}]
-    foreign = call("server_tool", file_path="a")
+    assert normalize_args(call("read_file", path="a", offset=None, limit=None))["args"] == {"path": "a"}        # null for what they leave open
+    foreign = call("server_tool", file_path="a", limit=None)
     assert normalize_args(foreign) is foreign
 
 
@@ -101,9 +125,22 @@ def test_only_koda_s_own_tools_get_their_arguments_renamed():
     ({"cmd": "npm run dev", "run_in_background": True}, {"command": "npm run dev", "background": True}),
     ({"command": "make", "timeout": 120000}, {"command": "make", "timeout": 120}),
     ({"command": "make", "timeout": 7200}, {"command": "make", "timeout": 7200}),
+    ({"command": "make", "timeout": "120000"}, {"command": "make", "timeout": 120}),
+    ({"command": "make", "timeout_ms": 5000}, {"command": "make", "timeout": 5}),
+    ({"command": "make", "timeout_ms": "300"}, {"command": "make", "timeout": 1}),
+    ({"command": "make", "timeout_ms": 5000, "timeout": 30}, {"command": "make", "timeout": 30}),
+    ({"command": "make", "timeout": "soon"}, {"command": "make", "timeout": "soon"}),        # the tool says what is wrong with it
 ])
 def test_shell_arguments_of_other_harnesses(given, runs):
     assert normalize_args(call("run_command", **given))["args"] == runs
+
+
+def test_folder_argument_that_names_the_workspace_changes_nothing(tmp_path):
+    (tmp_path / "src").mkdir()
+    for folder in (str(tmp_path), str(tmp_path) + "/", str(tmp_path / "src" / "..")):
+        assert normalize_args(call("run_command", command="ls", cwd=folder), tmp_path)["args"] == {"command": "ls"}
+    inside = normalize_args(call("run_command", command="ls -la", cwd="src"), tmp_path)
+    assert inside["args"]["command"].startswith("cd src || exit 1") and refused(Gate(no, tmp_path), inside) == ""
 
 
 def test_folder_argument_does_not_hide_where_a_command_goes():
@@ -251,7 +288,7 @@ def test_unknown_tool_and_wrong_arguments_are_explained():
     a, b, c = play(calls, call("nothing_like_it", "1"), call("touchy", "2", path="a"), call("touchy", "3", path="a", times=2))
     assert "도구는 없다" in a.content and "touchy" in a.content and a.status == "error"
     assert "times" in b.content and "touchy 의 인자: path, times" in b.content
-    assert c.content == "a*2" and [m.tool_call_id for m in (a, b, c)] == ["1", "2", "3"] and [ok for _, _, ok, _ in log.calls] == [False, True]
+    assert c.content == "a*2" and [m.tool_call_id for m in (a, b, c)] == ["1", "2", "3"] and [ok for _, _, ok, _ in log.calls] == [True]
 
 
 def test_arguments_the_tool_does_not_have_are_named():

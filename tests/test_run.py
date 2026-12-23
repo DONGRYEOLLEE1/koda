@@ -12,6 +12,7 @@ from langchain_core.tools import tool
 
 import koda.agent.run as R
 from koda.config import ModelSettings
+from koda.memory import Memory
 from koda.session import Session
 from koda.workspace import Workspace
 
@@ -60,7 +61,7 @@ def run(monkeypatch, tmp_path):
 
     def go(*steps, task="질의", work=False, provider="openai", **kw):
         script(*steps, work=work, provider=provider)
-        result = asyncio.run(R.run_task(task, Workspace(tmp_path), lambda n, a: True, lambda t: None, settings=kw.pop("settings", settings()), **kw))
+        result = asyncio.run(R.run_task(task, Workspace(kw.pop("ws", tmp_path)), lambda n, a: True, lambda t: None, settings=kw.pop("settings", settings()), **kw))
         if session := kw.get("session"):
             session.transcript.end()        # SessionTurn does this when it has stored the turn
         return result
@@ -116,6 +117,37 @@ def test_changed_rules_and_a_new_day_are_told_in_a_note(run, monkeypatch):
     assert sent[0].content == before and "커밋은 영어로" in sent[-1].content and "2031-01-02" in sent[-1].content and sent[-1].content.endswith("커밋해줘")
     run(says("답"), session=session, task="또")
     assert run.model.requests[0][-1].content == "또"            # told once
+
+
+def test_what_is_remembered_elsewhere_reaches_an_open_session(run):
+    session, memory = Session(run.root), Memory(run.root)
+    run(calls(("remember", {"text": "테스트는 make check 로 돌린다"})), says("답"), session=session)
+    run(says("답"), session=session, task="또")
+    assert run.model.requests[0][-1].content == "또"            # it has written that itself
+    memory.remember("커밋 제목은 PROJ-번호 로 시작한다")           # /remember, or another session
+    session.save()
+    session = Session.load(run.root, session.id)
+    run(says("답"), session=session, task="커밋해줘")
+    said = run.model.requests[0][-1].content
+    assert "기억이 바뀌었다" in said and "PROJ-번호" in said and "make check" in said and said.endswith("커밋해줘")
+    memory.remember("커밋 제목은 영어로 쓴다", replaces="PROJ")
+    run(says("답"), session=session, task="다시")
+    assert "영어로 쓴다" in (said := run.model.requests[0][-1].content) and "PROJ" not in said
+    run(says("답"), session=session, task="끝")
+    assert run.model.requests[0][-1].content == "끝"
+
+
+def test_a_session_that_is_continued_in_another_folder_is_told_so(run, tmp_path_factory):
+    session = Session(run.root)
+    run(says("답"), session=session)
+    there = tmp_path_factory.mktemp("copy")
+    copy = Session(there, session.id)
+    copy.path.parent.mkdir(parents=True, exist_ok=True)
+    session.save()
+    for p in session.path.parent.glob(f"{session.id}.*"):
+        (copy.path.parent / p.name).write_bytes(p.read_bytes())
+    run(says("답"), session=Session.load(there, session.id), ws=there)
+    assert f"작업 폴더: {there}" in run.model.requests[0][-1].content
 
 
 def test_callbacks_of_the_caller_see_the_tools(run):

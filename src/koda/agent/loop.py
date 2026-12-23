@@ -146,9 +146,7 @@ class Loop:
         limits = self.calls.limits
         told = False
         while True:
-            for text in self.inbox():
-                self.turn.task += f"\n\n(작업 중에 덧붙인 요청) {text}"
-                self.transcript.user(text)
+            self.heard()
             if limits.over and not told:
                 told = True
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
@@ -168,11 +166,11 @@ class Loop:
                 await self.calls.run(got.calls, self.transcript.tool)
             if stuck or ignored > _IGNORED:
                 return self._stop(reply)
-            if not got.calls and not got.bad and not (more := self._more()):
+            if not got.calls and not got.bad and not self.heard():
                 return self._stop(reply)
 
-    def _more(self) -> bool:
-        """Whether the user has said something the agent has not seen."""
+    def heard(self) -> bool:
+        """Takes what the user has said meanwhile into the conversation. False when there is nothing."""
         texts = self.inbox()
         for text in texts:
             self.turn.task += f"\n\n(작업 중에 덧붙인 요청) {text}"

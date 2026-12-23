@@ -481,6 +481,7 @@ dependencies = [
     { name = "langfuse" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
+    { name = "regex" },
     { name = "rich" },
 ]
 
@@ -507,6 +508,7 @@ requires-dist = [
     { name = "playwright", marker = "extra == 'visual'", specifier = ">=1.64" },
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
+    { name = "regex", specifier = ">=2026.1.15" },
     { name = "rich", specifier = ">=13.0.0,<15" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=8.2,<9" },
 ]

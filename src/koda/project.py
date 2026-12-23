@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import koda_home
+from .tools.sandbox import writable_places
 
 RULE_FILES = ("AGENTS.md", "CLAUDE.md")     # the first one a directory has
 MAX_RULE_CHARS = 16_000
@@ -65,6 +66,8 @@ def load_project(root: Path, model_name: str = "", window: int = 0) -> Project:
     lines = [f"- 작업 폴더: {root} (셸은 여기서 시작하고 파일 도구의 경로는 여기를 기준으로 한다. `cd` 로 다른 폴더를 추측하지 마라)",
              "- OS: " + ("macOS. 기본 명령은 BSD 판이다(`sed -i ''`, `grep -P` 없음)" if mac else platform.system()),
              "- git 저장소: " + (f"예 (루트 {top})" if top and top != root else "예" if top else "아니오")]
+    if places := writable_places():
+        lines.append(f"- {places}")
     if model_name:
         lines.append(f"- 모델: {model_name}")
     return Project("\n".join(lines), _rules(root, top, min(MAX_RULE_CHARS, int(window * _RULE_SHARE)) if window else MAX_RULE_CHARS))

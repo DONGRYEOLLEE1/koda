@@ -26,7 +26,7 @@ from ..llm import (
     window_of,
 )
 from ..mcp import load_mcp_tools
-from ..memory import Memory
+from ..memory import SCOPES, Memory
 from ..project import Project, load_project
 from ..prompts import load_prompt
 from ..session import Session
@@ -55,6 +55,7 @@ EXPLORE_CALLS = 30
 EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
+JOB_NOTES = 3               # how often in a request
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
 
@@ -84,7 +85,15 @@ class Head:
         self._transcript, self._skills, self._project, self._memory = session.transcript, skills, project, memory
 
     def _facts(self) -> dict:
-        return {"date": _today(), "rules": self._project.rules, "skills": "\n".join(f"- {s.name}: {s.description}" for s in self._skills)}
+        return {"date": _today(), "rules": self._project.rules, "skills": "\n".join(f"- {s.name}: {s.description}" for s in self._skills),
+                "environment": self._project.environment, "memory": [t for scope in SCOPES for t in self._memory.items(scope)]}
+
+    def _news(self, before: list[str], now: list[str]) -> bool:
+        """Whether the memory holds something else than what this conversation has read or written itself."""
+        wrote = [c["args"] for e in self._transcript.entries if e.kind == "ai" for c in e.data["calls"] if c["name"] == "remember"]
+        added = {" ".join(str(a.get("text") or "").split()) for a in wrote}
+        gone = [t for t in before if t not in now and not any(r and r in t for a in wrote if (r := " ".join(str(a.get("replaces") or "").split())))]
+        return bool(gone) or any(t not in before and t not in added for t in now)
 
     def write(self) -> str:
         text = system_prompt("koda", self._skills, self._project, self._memory.read())
@@ -97,15 +106,21 @@ class Head:
         if last is None:
             return self.write()
         now = self._facts()
+        then = {**now, **last.data}         # a session of an older koda does not say everything
         said = []
+        if now["environment"] != then["environment"]:
+            said.append("실행 환경이 바뀌었다. 지금은 이렇다.\n" + now["environment"])
+        if self._news(then["memory"], now["memory"]):
+            said.append("기억이 바뀌었다. 앞의 기억 대신 지금 것은 이렇다.\n\n" + (self._memory.read() or "(없음)"))
         if now["date"] != last.data["date"]:
             said.append(f"날짜가 바뀌었다. 오늘은 {now['date']} 이다.")
         if now["rules"] != last.data["rules"]:
             said.append("프로젝트 규칙 파일이 바뀌었다. 앞의 규칙 대신 이것을 지켜라.\n\n" + (now["rules"] or "(규칙이 없어졌다)"))
         if now["skills"] != last.data["skills"]:
             said.append("쓸 수 있는 스킬이 바뀌었다. 지금 목록:\n" + (now["skills"] or "(없음)"))
-        if said:
+        if said or now["memory"] != then["memory"]:
             self._transcript.add("facts", **now)
+        if said:
             self._transcript.note("changed", "(koda: " + "\n\n".join(said) + ")")
         return self._transcript.last("head").data["system"]
 
@@ -167,14 +182,35 @@ class Agent:
     # --- checks at a stop ---
 
     async def _jobs_done(self, stop: Stop) -> str:
-        """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result."""
-        waiting = [j for j in self.jobs.all() if not j.asked]
-        if not waiting:
+        """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result. It also hears of a server that died right after its start."""
+        failed = [j for j in self.jobs.all() if j.asked and j.command.started >= self.log.began and j.command.failed]
+        waiting = [j for j in self.jobs.all() if not j.asked] + failed
+        if not waiting or self.loop.turn.objections.count("job") >= JOB_NOTES:
             return ""
         self.on_phase("context:뒤에서 도는 명령을 기다리는 중")
-        await asyncio.gather(*(j.command.wait(LOOK_WAIT_S if is_read_only(j.text, self.ws.root) else JOB_WAIT_S) for j in waiting))
-        results = "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(job_report(self.jobs, j), tool_call_id="", name="run_command")).content) for j in waiting)
-        return f"(koda: 답이 나왔지만 뒤에서 도는 명령이 있어 기다렸다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라.)\n\n{results}"
+        spoken = []
+
+        def heard() -> bool:
+            if not spoken and self.loop.heard():
+                spoken.append(True)
+            return bool(spoken)
+
+        await asyncio.gather(*(j.command.settled(LOOK_WAIT_S if is_read_only(j.text, self.ws.root) else JOB_WAIT_S, heard) for j in waiting))
+        running = [j for j in waiting if j.command.running]
+        if not spoken:
+            for j in running:
+                j.asked = True
+        if len(running) == len(waiting) and all(j.command.serves() for j in running) and not spoken:
+            return ""           # a server that is up is a result, and the answer can stand
+        reports = [job_report(self.jobs, j) for j in waiting]
+        for text in reports:
+            self.log.job_done(text)
+        results = "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name="run_command")).content) for text in reports)
+        said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라."
+        if running and not spoken:
+            said += (" '실행 중' 인 것은 더 기다리지 않는다. 서버처럼 계속 돌 것이면 그대로 두고 답하라. 끝나야 하는 것이면 job(action=\"wait\") 로 더 기다리거나, "
+                     "멈춘 채 아무것도 하지 않으면 job(action=\"stop\") 으로 멈추고 원인을 찾아라.")
+        return f"(koda: {said})\n\n{results}"
 
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
@@ -214,7 +250,7 @@ class Agent:
 
     async def run(self, task: str) -> tuple[Turn, Stop]:
         turn = Turn(task)
-        checks = [Check("empty", _answered), Check("job", self._jobs_done, times=3), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
+        checks = [Check("empty", _answered), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:

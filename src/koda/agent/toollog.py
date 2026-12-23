@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -10,6 +11,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 
 from ..approvals import check_result, is_read_only
 from ..artifacts import redact
+from ..config import store_of
 from ..files import content_id, fold, trail
 from ..notes import DECLINED
 from ..textfile import printable
@@ -28,7 +30,8 @@ _SCREEN_TIMELINE_LIMIT = 30
 _FAILED = ("오류:", "실패", "거부됨", "실행하지 않음")   # how koda's tools and gates report a call that did not do its job
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 _EXIT_IN_SUMMARY = re.compile(r"^exit_code=(-?\d+)")
-_JOB_DONE = re.compile(r"^(exit_code=-?\d+\n)\[작업 \d+: (.*)\] \d+초\n")
+_JOB_STARTED = re.compile(r"^(?:아직 실행 중이다\(|뒤에서 실행을 시작했다: )작업 (\d+)")
+_JOB_DONE = re.compile(r"^(exit_code=-?\d+\n)\[작업 (\d+): (\".*\")\] \d+초\n")
 _RENDERS_DIR = ".koda/renders/"
 _RENDER_HEAD = re.compile(r"렌더 완료 · (\S+\.png)")   # the path on the first line is the render's canonical name
 _RENDER_SUFFIXES = (".parse.json", ".dom.json", ".meta.json", ".png")
@@ -125,6 +128,34 @@ class Sight(NamedTuple):
     end: float
 
 
+def _tell_others(root: Path, path: str, left: str | None, at: float) -> None:
+    """Every koda process has a file with what its edit tools did, for the others that work in the same folder."""
+    try:
+        folder = store_of(root) / "edits"
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / f"{os.getpid()}.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps([at, path, left]) + "\n")
+    except OSError:
+        pass
+
+
+def _said_by_others(root: Path, path: str, since: float) -> list[str | None]:
+    """The content another koda process has left at this path since then: [content], or [] when none was there."""
+    found = []
+    try:
+        files = [(p, p.stat().st_mtime) for p in (store_of(root) / "edits").glob("*.jsonl") if p.stem != str(os.getpid())]
+        for p, changed in files:
+            if changed < time.time() - 86400:
+                p.unlink(missing_ok=True)
+            elif changed >= since:
+                rows = map(json.loads, p.read_text(encoding="utf-8").splitlines())
+                found += [(at, left) for at, name, left in rows if at >= since and fold(name) == fold(path)]
+    except (OSError, ValueError):
+        pass
+    return [max(found, key=lambda f: f[0])[1]] if found else []
+
+
+
 class ToolLog(BaseCallbackHandler):
     """Records the tools that actually ran this turn and their output. The verifier's evidence and the no-tool gate read it.
 
@@ -147,6 +178,8 @@ class ToolLog(BaseCallbackHandler):
         self._sights: dict[str, list[Sight]] = {}
         self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call
+        self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
+        self._since: dict[int, int] = {}            # position in calls of its result: the same number, -1 for a job of an earlier turn
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, metadata=None, **kwargs) -> None:
         name, call, now = (serialized or {}).get("name") or "tool", str(run_id), time.time()
@@ -185,6 +218,8 @@ class ToolLog(BaseCallbackHandler):
             if left != sight.found or (left is None and ok):
                 self._sights.setdefault(path, []).append(sight._replace(left=left, end=now))
                 _last[self.root, fold(path)] = self, left, now
+                if self.root:
+                    _tell_others(self.root, path, left, now)
 
     @property
     def sights(self) -> dict[str, list[Sight]]:
@@ -197,7 +232,7 @@ class ToolLog(BaseCallbackHandler):
     def left_by_another(self, path: str, content: str) -> bool:
         """Whether an edit tool of another session has put this content there since the turn began."""
         log, left, at = _last.get((self.root, fold(path)), (self, "", 0.0))
-        return log is not self and left == content and at >= self.began
+        return log is not self and left == content and at >= self.began or bool(self.root) and _said_by_others(self.root, path, self.began) == [content]
 
     def busy(self) -> list[tuple[float, float]]:
         """When commands and tools of servers were at work, which can change any file, also behind their call. One that only reads is left out: what changed meanwhile was the user or another session. One that was cancelled counts until now."""
@@ -214,10 +249,22 @@ class ToolLog(BaseCallbackHandler):
         self._done(run_id, not _is_error(text))
         if entry := self._pending.pop(str(run_id), None):
             command = self._commands.pop(str(run_id), entry[1])
-            if m := _JOB_DONE.match(text):      # the end of a command that was started earlier
-                entry, command, text = ("run_command", _cut(m.group(2), _ARG_LIMIT)), m.group(2), m.group(1) + text[m.end():]
+            if self.job_done(text):
+                return
+            if m := _JOB_STARTED.match(text):
+                self._started[int(m.group(1))] = len(self.calls)
             self._full[len(self.calls)] = command
             self._record(entry, not _is_error(text), _outcome(text, entry[0]), text)
+
+    def job_done(self, report: str) -> bool:
+        """Takes the end of a command that was started earlier for the result of that command. False when the text is something else."""
+        m = _JOB_DONE.match(report)
+        if not m:
+            return False
+        command, text = json.loads(m.group(3)), m.group(1) + report[m.end():]
+        self._full[len(self.calls)], self._since[len(self.calls)] = command, self._started.get(int(m.group(2)), -1)
+        self._record(("run_command", _cut(" ".join(command.split()), _ARG_LIMIT)), not _is_error(text), _outcome(text, "run_command"), text)
+        return True
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
         self._done(run_id, False)
@@ -266,7 +313,7 @@ class ToolLog(BaseCallbackHandler):
         at, arg, outcome = found
         edits = [i for i, (name, _, ok, _) in enumerate(self.calls) if name in EDIT_TOOLS and ok]
         others = sum(name == "run_command" and not is_read_only(self._full.get(i, a)) and not check_result(self._full.get(i, a)) for i, (name, a, *_) in enumerate(self.calls) if i > at)
-        place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if at > edits[-1] else "그 뒤에 파일이 더 수정됨"
+        place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if self._since.get(at, at) > edits[-1] else "그 뒤에 파일이 더 수정됨"
         return f"{arg} → {outcome}, {place}" + (f". 그 뒤 다른 명령이 {others}건 더 실행됨" if others else "")
 
     def digest(self) -> str:
