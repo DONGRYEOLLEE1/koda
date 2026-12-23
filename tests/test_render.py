@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 import pytest
 
@@ -44,6 +45,33 @@ def _rich_renderer():
 
     r._Live = region
     return r
+
+
+class _Window:
+    """A terminal of a few rows, with enough of its language for what Rich writes. What scrolls out of it stays above for good."""
+
+    def __init__(self, width=100, height=30):
+        from rich.console import Console
+        self.rows, self.above, self._at, self._read = [""] * height, [], 0, 0
+        self.renderer = MarkdownStreamRenderer(use_rich=True)
+        self.renderer._console = Console(file=io.StringIO(), force_terminal=True, width=width, height=height, color_system=None)
+
+    def look(self) -> str:
+        written = self.renderer._console.file.getvalue()
+        for part in re.findall(r"\x1b\[[?0-9;]*[A-Za-z]|\r|\n|[^\x1b\r\n]+", written[self._read:]):
+            if part == "\n" and self._at == len(self.rows) - 1:
+                self.above.append(self.rows.pop(0))
+                self.rows.append("")
+            elif part == "\n":
+                self._at += 1
+            elif part == "\x1b[2K":
+                self.rows[self._at] = ""
+            elif part.startswith("\x1b[") and part.endswith("A"):
+                self._at = max(0, self._at - int(part[2:-1] or 1))
+            elif part[0] not in "\x1b\r":
+                self.rows[self._at] += part
+        self._read = len(written)
+        return "\n".join(self.rows)
 
 
 def _md_prints(r):
@@ -98,15 +126,48 @@ def test_question_gets_a_screen_of_its_own():
     assert [p[0].markup for p in _md_prints(r)] == ["설치가 필요한 이유\n\n", "설치했다"]
 
 
-def test_answer_longer_than_the_window_is_not_drawn_twice():
-    from rich.console import Console
-    r = MarkdownStreamRenderer(use_rich=True)
-    r._console = Console(file=io.StringIO(), force_terminal=True, width=100, height=24)
-    with r:
+def test_answer_longer_than_the_window_is_seen_while_it_is_written_and_stays_once():
+    window = _Window(height=24)
+    with window.renderer as r:
         for i in range(40):
             r.on_token(f"{i}번째 문단입니다.\n\n")
+            assert f"{i}번째" in window.look()
         r.finalize()
-    assert r._console.file.getvalue().count("39번째") == 1      # the region shows 24 rows; the rest would stay above them for good
+    window.look()
+    left = "\n".join([*window.above, *window.rows])
+    assert [left.count(f"\n{i}번째") + left.startswith(f"{i}번째") for i in range(40)] == [1] * 40
+
+
+def test_the_window_shows_what_happens_now_however_long_the_turn_is():
+    window = _Window()
+    with window.renderer as r:
+        for i in range(40):
+            r.on_reply()
+            r.on_token(f"단계 {i}: `src/mod_{i}.py` 를 엽니다.")
+            r.on_phase("tool:read_file")
+            r.on_phase(f"think:{i + 100}")
+            seen = window.look()
+            assert f"단계 {i}:" in seen and f"~{i + 100} tok" in seen
+        r.on_reply()
+        r.on_token("## 결과\n\n끝")
+        r.finalize("## 결과\n\n끝났습니다.")
+    seen = window.look()
+    assert "끝났습니다." in seen and "tok" not in seen and "단계 39" not in seen          # the region is gone, the answer is there
+    assert sum("도구 실행: read_file" in row for row in [*window.above, *window.rows]) == 40
+
+
+@pytest.mark.parametrize("sent, kept", [("retry:RemoteProtocolError", "앞의 답"), ("tool:read_file", "앞의 답\n\n절반만 온")])
+def test_a_retry_takes_back_one_reply_and_not_the_turn(sent, kept):
+    r = _rich_renderer()
+    with r:
+        r.on_reply()
+        r.on_token("앞의 답")
+        r.on_phase("tool:read_file")
+        r.on_reply()
+        r.on_token("절반만 온")
+        r.on_phase(sent)
+        assert r._buffer == kept
+        r.finalize()
 
 
 # --- 재시도 버퍼 리셋(on_phase) ---
@@ -119,6 +180,31 @@ def test_retry_phase_resets_buffer():
         r.on_token("2차 최종 답변")
         r.finalize(None)  # answer 미제공 → 버퍼가 정본
     assert _md_prints(r)[0][0].markup == "2차 최종 답변"  # 1차 부분 출력이 남지 않음
+
+
+def test_replies_stay_apart_in_plain_output(capsys):
+    with MarkdownStreamRenderer(use_rich=False) as r:
+        for text in ("먼저 a.py 를 읽겠습니다.", "이제 고칩니다.\n"):
+            r.on_reply()
+            r.on_token(text)
+            r.on_phase("tool:read_file")
+        r.on_reply()
+        r.on_phase("retry:APIConnectionError")      # nothing of this reply is on the screen yet, so nothing is taken back
+        r.on_reply()
+        r.on_token("## 결과\n\n값은 1")
+        r.on_reply()                                # it was cut by the output limit and goes on in the middle of the number
+        r.on_token("0 입니다")
+        r.finalize("## 결과\n\n값은 10 입니다")
+    assert capsys.readouterr().out == "먼저 a.py 를 읽겠습니다.\n\n이제 고칩니다.\n\n## 결과\n\n값은 10 입니다"
+
+
+def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
+    with MarkdownStreamRenderer(use_rich=False) as r:
+        r.on_reply()
+        r.on_token("테스트를 돌리고 있습니다.")
+        r.on_phase("retry:job")                     # and then the server is gone, so there is no other answer
+        r.finalize("테스트를 돌리고 있습니다.")
+    assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n테스트를 돌리고 있습니다."
 
 
 def test_finalize_answer_overrides_buffer():

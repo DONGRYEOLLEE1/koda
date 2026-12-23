@@ -13,27 +13,34 @@ from contextlib import contextmanager
 # with_structured_output 의 Pydantic v2 직렬화 과정에서 나오는 경고는 무해하므로 억제한다.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
+from langchain_core.callbacks import BaseCallbackHandler
+
 from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
 from .config import load_model_settings
 from .llm import explain
 from .memory import Memory, parse_remember
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
+from .notes import ASIDE
 from .session import Session, SessionBusy
 from .session_turn import UNDO_MARKS, SessionTurn, Undo
 from .textfile import printable
 from .workspace import Workspace
 
-_PHASE = {"verify": "🔍 검증 중"}
+_PHASE = {"verify": "🔍 검증 중", "edit": "검증에서 걸린 것을 고치는 중"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
+_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함"}
+
+
+def server_lost(reason: str) -> bool:
+    """Whether koda tries again because it could not reach the model server. The reason is the name of the error then."""
+    return reason not in _SENT_BACK and reason not in ("no_content", "length_truncation", "unknown", "empty")
 
 
 def retry_text(reason: str) -> str:
-    if reason == "도구 미사용":
-        return "도구를 쓰지 않고 답해 다시 요청함"
-    if reason in ("no_content", "length_truncation", "unknown", "empty"):
-        return f"빈 응답({reason}), 이어서 다시 요청함"
-    return f"모델 연결 오류({reason}), 그 호출만 다시 시도함"
+    if server_lost(reason):
+        return f"모델 연결 오류({reason}), 그 호출만 다시 시도함"
+    return _SENT_BACK.get(reason) or f"빈 응답({reason}), 이어서 다시 요청함"
 
 
 def _use_rich_renderer() -> bool:
@@ -64,24 +71,42 @@ def _format_phase(phase: str) -> str:
     return f"· {phase}"
 
 
+class _Tail:
+    """What a window has room for of the text of a turn: its last rows, where something happens, and the status below. Rich alone would draw the first ones and stop there."""
+
+    def __init__(self, markdown, text: str, replies: list[int], status):
+        """replies: where in the text one begins. Each is a document of its own, so reading can start there."""
+        self._markdown, self._text, self._replies, self._status = markdown, text, replies, status
+
+    def __rich_console__(self, console, options):
+        from rich.segment import Segment
+        width, height = options.size
+        since = next((at for at in reversed(self._replies) if len(self._text) - at > 2 * width * height), 0)       # a turn can be hours long, and all of it is not worth reading for every frame
+        status = console.render_lines(self._status, options, pad=False) if self._status else []
+        for line in [*console.render_lines(self._markdown(self._text[since:]), options, pad=False)[-max(1, height - 1 - len(status)):], *status]:
+            yield from line
+            yield Segment.line()
+
+
 class MarkdownStreamRenderer:
     """The answer while it is written: on a terminal a Markdown region that is drawn over again, elsewhere plain text as it comes. Either way the text stays on the screen exactly once; a region leaves it there in finalize()."""
 
     def __init__(self, use_rich: bool):
         self._rich = use_rich
         self._buffer = ""
-        self._buffer_shown = False
+        self._replies = [0]        # where in the buffer the replies of the turn begin
+        self._over = False         # the text so far belongs to a reply that is complete
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
         self._last_flush = 0.0     # 시간 기반 쓰로틀
         self._char_since_flush = 0  # 문자 수 기반 쓰로틀
         self._live = None           # the region, from the first thing to show until finalize()
         if use_rich:
-            from rich.console import Console, Group
+            from rich.console import Console
             from rich.live import Live
             from rich.markdown import Markdown
             from rich.text import Text
-            self._Live, self._Group, self._Markdown, self._Text = Live, Group, Markdown, Text
+            self._Live, self._Markdown, self._Text = Live, Markdown, Text
             self._console = Console()
 
     def __enter__(self):
@@ -91,9 +116,16 @@ class MarkdownStreamRenderer:
         self.finalize()         # a turn that breaks off keeps what it has written so far
         return False
 
+    def on_reply(self):
+        """The model is asked for the next reply. What it writes from here on is what a retry takes back."""
+        self._replies.append(len(self._buffer))
+
     def on_token(self, text: str):
+        if self._over and self._buffer:     # a heading would otherwise stand in the last line of the reply before. One that was cut and goes on is still the same text
+            end = self._buffer[-2:]
+            text = "\n\n"[len(end) - len(end.rstrip("\n")):] + text
+        self._over = False
         self._buffer += text
-        self._buffer_shown = True
         if not self._rich:
             sys.stdout.write(text)
             sys.stdout.flush()
@@ -110,9 +142,11 @@ class MarkdownStreamRenderer:
             self._render()
 
     def on_phase(self, phase: str):
-        if phase.startswith("retry:"):
-            # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
-            self._buffer = ""
+        dropped = phase.startswith("retry:") and len(self._buffer) > self._replies[-1]
+        if dropped:     # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
+            self._buffer = self._buffer[:self._replies[-1]]
+        elif phase.startswith("tool:") or phase == "edit":
+            self._over = True
         if phase.startswith("think:"):
             # Only the status line: a label for each would fill the scrollback. Plain output stays silent, the heartbeat is its sign of life.
             if self._rich:
@@ -127,28 +161,31 @@ class MarkdownStreamRenderer:
             self._console.print(label, style="dim italic")
             self._render()
         else:
-            if phase.startswith("retry:") and self._buffer_shown:       # what was printed cannot be taken back, so say that it does not count
+            if dropped:         # what was printed cannot be taken back, so say that it does not count
                 sys.stdout.write("\n[koda: 위의 답은 버리고 다시 씁니다]\n")
                 sys.stdout.flush()
-                self._buffer_shown = False
             prefix = "\n\n" if phase in _PHASE else "  "
             sys.stderr.write(f"{prefix}{label}\n")
             sys.stderr.flush()
 
     def finalize(self, answer: str | None = None):
         """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one."""
-        text, self._buffer = answer if answer and answer.strip() else self._buffer, ""
+        if not self._rich:
+            if answer and answer.strip() and not self._buffer.rstrip().endswith(answer.strip()):       # koda fell back on an answer it had already taken back
+                self._over = True
+                self.on_token(answer)
+            return
+        text, self._buffer, self._replies = answer if answer and answer.strip() else self._buffer, "", [0]
         if self._live:
             self._live.update("")       # stop() draws the last frame once more in full length, and what scrolls off the window with it cannot be taken back
             self._live.stop()
             self._live = None
-        if self._rich and text.strip():
+        if text.strip():
             self._console.print(self._Markdown(text))
 
     def _render(self):
-        """Draws the text so far. The status below it is a Text of its own, because Markdown does not read Rich's markup."""
-        md = self._Markdown(self._buffer)
-        view = self._Group(md, self._Text(self._status, style="dim italic")) if self._status else md
+        """Draws the end of the text so far. The status below it is a Text of its own, because Markdown does not read Rich's markup."""
+        view = _Tail(self._Markdown, self._buffer, list(self._replies), self._Text(self._status, style="dim italic"))
         if self._live is None:      # transient: closing it takes the last frame off the screen
             self._live = self._Live(console=self._console, transient=True, auto_refresh=False)
             self._live.start()
@@ -158,11 +195,25 @@ class MarkdownStreamRenderer:
         self._last_flush = time.monotonic()
 
 
+class _Replies(BaseCallbackHandler):
+    """Tells the renderer where a reply of the agent begins. A call beside the conversation, such as a judge's, writes nothing on the screen."""
+
+    def __init__(self, renderer: MarkdownStreamRenderer):
+        self._renderer = renderer
+
+    def on_chat_model_start(self, serialized, messages, *, tags=None, **kwargs) -> None:
+        if ASIDE not in (tags or ()):
+            self._renderer.on_reply()
+
+
 class TerminalAsk:
     """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
 
     asking = False
     renderer: MarkdownStreamRenderer | None = None      # writes on the same terminal
+
+    def __init__(self):
+        self.typed: list[str] = []      # requests that were typed before a question came up. They wait for their turn
 
     def __call__(self, name, args, offers, stop):
         self.asking = True
@@ -182,14 +233,16 @@ class TerminalAsk:
         answer = self._read(stop).strip().lower()
         return True if answer in ("y", "yes") else scopes.get(answer, False)
 
-    @staticmethod
-    def _forget_typed() -> None:
-        """What was typed before the question appeared does not answer it."""
+    def _forget_typed(self) -> None:
+        """What was typed before the question appeared does not answer it. A whole line was the next request, unless it looks like an answer to an earlier question."""
         try:
             import termios
         except ImportError:
             return
         try:
+            while sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0] and (line := sys.stdin.readline()):
+                if line.strip().lower() not in ("", "y", "yes", "a", "s", "n", "no"):
+                    self.typed.append(line)
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
         except (termios.error, OSError, ValueError, TypeError):
             pass        # not a terminal: a script answers its questions in advance
@@ -262,35 +315,48 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
     return session
 
 
-def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool]:
-    """A turn from its request to the session, with the answer on the screen: (result, whether the user stopped it). None when it broke off; what it had written and done until then is kept all the same."""
+def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool, bool | None]:
+    """A turn from its request to the session, with the answer on the screen: (result, whether the user stopped it, whether it was saved). The result is None when it broke off; what it had written and done until then is kept all the same. The last is None when there was nothing to save."""
+    saved = None
     try:
         with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
             ask.renderer = renderer
             result = asyncio.run(_run_with_heartbeat(
-                run_task(turn.task, ws, approver, renderer.on_token, renderer.on_phase, **mcp, **turn.inputs()),
+                run_task(turn.task, ws, approver, renderer.on_token, renderer.on_phase, extra_callbacks=[_Replies(renderer)], **mcp, **turn.inputs()),
                 renderer.on_phase, approver,
             ))
             with _undisturbed():
                 renderer.finalize(result["final"])
     except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
         _err(f"\n{e}")
-        return None, False
+        return None, False, None
     except (Exception, KeyboardInterrupt) as e:
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():
             _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, load_model_settings())}")
             try:
                 did = turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}")
+                saved = True if did else None
             except OSError as full:         # the disk may be why the turn broke off
-                did = turn.log.digest()
+                did, saved = turn.log.digest(), False
                 _err(f"세션에 기록하지 못했습니다: {full}")
             if did:
                 _err(f"그때까지 한 일: {did}")
-        return None, stopped
+        return None, stopped, saved
     with _undisturbed():
-        turn.finish(result)
-    return result, bool(result.get("stopped"))
+        try:
+            saved = turn.finish(result) or None
+        except Exception as e:      # the work is done and its answer on the screen, so only the record is missing
+            saved = False
+            _err(f"\n답은 나왔지만 세션에 저장하지 못했습니다: {type(e).__name__}: {e}")
+    return result, bool(result.get("stopped")), saved
+
+
+def _exit_code(result: dict) -> int:
+    """What a script learns from a turn that has ended: 1 when it failed or gave no answer, 3 when koda could not confirm it."""
+    if result.get("empty_final"):       # 빈 final 은 verdict 유무와 무관하게 실패다
+        return 1
+    return {None: 0, "": 0, "pass": 0, "unverified": _UNVERIFIED}.get(result.get("verdict"), 1)
 
 
 def _cmd_run(args) -> int:
@@ -302,7 +368,7 @@ def _cmd_run(args) -> int:
     ask = TerminalAsk()
     approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
-    result, stopped = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir)
+    result, stopped, _ = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir)
     if result is None:
         if session.turns:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
@@ -313,10 +379,9 @@ def _cmd_run(args) -> int:
         print(f"판정 근거: {result['verify_detail']}")
     if result.get("trace_url"):
         print(f"langfuse trace: {result['trace_url']}")
-    if result.get("empty_final"):  # 빈 final 은 verdict 유무와 무관하게 실패다
+    if result.get("empty_final"):
         print(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})", file=sys.stderr)
-        return 1
-    return {None: 0, "": 0, "pass": 0, "unverified": _UNVERIFIED}.get(verdict, 1)
+    return _exit_code(result)
 
 
 def _err(msg: str) -> None:
@@ -377,7 +442,10 @@ def _undo(session, arg: str = "") -> None:
     except SessionBusy as e:
         _err(str(e))
         return
-    except OSError as e:
+    except (OSError, ValueError) as e:
+        if arg == "skip":
+            _err(f"건너뛰지 못했습니다: {e}")
+            return
         restored, skipped = [], []
         _err(f"되돌릴 수 없는 턴입니다 ({task}): {e}")
     if restored:
@@ -386,6 +454,21 @@ def _undo(session, arg: str = "") -> None:
         _err(f"그대로 둔 파일 (이 턴이 바꾼 것이 아니거나, 그 뒤에 또 바뀌었거나, 기록이 없음): {', '.join(skipped[:20])}")
     if not restored:
         _err("되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip")
+
+
+def _never_read() -> list[str]:
+    """The requests of a batch that koda will not run any more, as far as they are there: whoever writes them may go on for hours."""
+    lines = []
+    while True:
+        try:
+            if not select.select([sys.stdin], [], [], 0.1)[0]:
+                break
+        except (OSError, ValueError, TypeError):        # no file behind it, so nothing to wait for
+            pass
+        if not (line := sys.stdin.readline()):
+            break
+        lines.append(line.strip())
+    return list(filter(None, lines))
 
 
 def _cmd_chat(args) -> int:
@@ -419,13 +502,17 @@ def _cmd_chat(args) -> int:
     if interactive:
         _err("명령: /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)")
 
-    code = 0
+    code, unsaved = 0, False
     while True:
         if interactive:
             sys.stderr.write("\n» ")
             sys.stderr.flush()
         try:
-            line = sys.stdin.readline()
+            if ask.typed:
+                line = ask.typed.pop(0)
+                _err(line.rstrip("\n"))         # it was typed long ago, so say what goes on now
+            else:
+                line = sys.stdin.readline()
         except KeyboardInterrupt:       # often a second press for an answer that the first one has stopped already
             if interactive:
                 _err("\n(끝내려면 Ctrl-D 또는 /exit)")
@@ -443,11 +530,14 @@ def _cmd_chat(args) -> int:
             scope, note = parse_remember(line[len("/remember"):])
             try:
                 _err(f"기억함({scope})." if memory.remember(note, scope) else "이미 기억하고 있습니다.")
-            except ValueError as e:
+            except (OSError, ValueError) as e:
                 _err(f"기억하지 못했습니다: {e}")
             continue
         if line == "/memory":
-            _err(memory.read() or "(비어 있음)")
+            try:
+                _err(memory.read() or "(비어 있음)")
+            except (OSError, ValueError) as e:
+                _err(f"메모리를 읽지 못했습니다: {e}")
             continue
 
         if line == "/undo" or line.startswith("/undo "):
@@ -458,21 +548,31 @@ def _cmd_chat(args) -> int:
             try:
                 before, after = asyncio.run(compact(session, ws, mcp_tools=mcp_tools))
                 _err(f"문맥 압축: 약 {before:,} → {after:,} 토큰")
+            except SessionBusy as e:
+                _err(str(e))
             except (Exception, KeyboardInterrupt) as e:
                 _err(f"문맥 압축을 끝내지 못했습니다({type(e).__name__}). 대화는 그대로입니다.")
             continue
 
-        result, stopped = _run_turn(SessionTurn(session, line), ws, approver, ask, "턴 실패", mcp_tools=mcp_tools)
+        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "턴 실패", mcp_tools=mcp_tools)
+        unsaved = unsaved if saved is None else not saved       # what a turn could not write goes with the next that can
+        if stopped and ask.typed:       # as the terminal itself forgets on Ctrl+C what was typed ahead
+            _err("실행하지 않은 요청: " + " · ".join(t.strip()[:200] for t in ask.typed))
+            ask.typed.clear()
         if result:
+            if not interactive:
+                code = max(code, _exit_code(result), key=(0, _UNVERIFIED, 1).index)
             if verdict := result.get("verdict"):
-                _err(f"\n--- verdict: {verdict} ---")
+                _err(f"\n--- verdict: {verdict} ---" + (f"\n판정 근거: {result['verify_detail']}" if result.get("verify_detail") else ""))
             if result.get("empty_final"):
                 _err(f"(빈 응답, 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
-        if stopped and not interactive:     # the rest of a batch was written for a run that went well
+        if (stopped or result is None) and not interactive:     # the rest of a batch was written for a run that went well
             _err("남은 요청은 실행하지 않습니다.")
-            code = 130
+            code = 130 if stopped else 2
             break
 
+    if code in (2, 130) and (rest := _never_read()):
+        _err(f"실행하지 않은 요청 {len(rest)}건:\n" + "\n".join(f"  {line[:200]}" for line in rest[:50]) + (f"\n  외 {len(rest) - 50}건" if len(rest) > 50 else ""))
     if interactive and len(session.turns) > max(opened_with, session.reviewed):
         _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
         try:
@@ -481,8 +581,14 @@ def _cmd_chat(args) -> int:
             session.save()
         except (Exception, KeyboardInterrupt):
             _err("  건너뜀")
-    if session.turns:       # saved after every turn. Once more could take back what another window has added since
-        _err(f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
+    if unsaved:             # everything else was saved after its turn
+        try:
+            session.save()
+            unsaved = False
+        except OSError:
+            pass
+    if session.turns:
+        _err(f"세션을 저장하지 못했습니다: {session.id}" if unsaved else f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
     return code
 
 

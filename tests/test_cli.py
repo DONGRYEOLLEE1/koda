@@ -56,6 +56,52 @@ def test_run_tells_scripts_how_it_ended(cli, verdict, code):
     assert cli(["run", "해줘"], [_result(verdict=verdict)]) == code
 
 
+@pytest.mark.parametrize("verdicts, code", [(["pass", "unverified", None], 3), (["unverified", "fail", "pass"], 1), (["pass", "pass"], 0)])
+def test_a_batch_tells_scripts_the_worst_that_happened(cli, verdicts, code):
+    lines = "".join(f"요청 {i}\n" for i in range(len(verdicts)))
+    assert cli(["chat"], [_result(verdict=v) for v in verdicts], stdin=lines) == code
+    assert len(cli.given) == len(verdicts)              # a verdict stops nothing
+    assert cli(["chat"], [_result(verdict=v) for v in verdicts], stdin=lines, terminal=True) == 0          # a person has seen it
+
+
+def test_an_empty_answer_in_a_batch_is_a_failure(cli):
+    assert cli(["chat"], [_result("", empty_reason="no_content"), _result(verdict="unverified")], stdin="하나\n둘\n") == 1
+
+
+def test_a_batch_that_breaks_names_the_requests_it_left_out(cli, capsys):
+    def broken(kw):
+        raise RuntimeError("server gone")
+
+    assert cli(["chat"], [_result(verdict="fail"), broken], stdin="만들어줘\n적용해줘\n\n배포해줘\n알려줘\n") == 2
+    said = capsys.readouterr().err
+    assert [t for t, _ in cli.given] == ["만들어줘", "적용해줘"] and "실행하지 않은 요청 2건:\n  배포해줘\n  알려줘" in said
+
+
+def test_a_full_disk_at_the_end_of_a_turn_does_not_end_the_chat(cli, tmp_path, monkeypatch, capsys):
+    from koda.memory import Memory
+    save, disk = Session.save, {"full": True}
+
+    def sometimes(self):
+        if disk["full"]:
+            raise OSError(28, "No space left on device")
+        return save(self)
+
+    def odd(self):
+        raise UnicodeDecodeError("utf-8", b"\xc7", 0, 1, "invalid start byte")
+
+    def second(kw):
+        disk["full"] = False
+        raise KeyboardInterrupt         # stopped before anything was done, so there is nothing to save
+
+    monkeypatch.setattr(Session, "save", sometimes)
+    monkeypatch.setattr(Memory, "read", odd)
+    monkeypatch.setattr(Memory, "remember", lambda *a: sometimes(None))
+    assert cli(["chat"], [_result("답"), second], stdin="하나\n/remember 표로\n/memory\n둘\n/exit\n", terminal=True) == 0
+    said = capsys.readouterr().err
+    assert "세션에 저장하지 못했습니다" in said and "기억하지 못했습니다" in said and "메모리를 읽지 못했습니다" in said and "세션 저장됨" in said
+    assert [t["task"] for t in Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns] == ["하나"]
+
+
 def test_run_that_breaks_says_what_was_done(cli, capsys):
     def broken(kw):
         kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
@@ -103,6 +149,7 @@ def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
 def test_retry_says_what_went_wrong():
     assert "연결 오류(RemoteProtocolError)" in C._format_phase("retry:RemoteProtocolError")
     assert "빈 응답" in C._format_phase("retry:no_content") and "도구를 쓰지 않고" in C._format_phase("retry:도구 미사용")
+    assert "뒤에서 돌린 명령" in C._format_phase("retry:job") and "오류" not in C._format_phase("retry:job")       # nothing went wrong
 
 
 def test_input_typed_before_a_question_does_not_answer_it():
@@ -127,6 +174,51 @@ def test_input_typed_before_a_question_does_not_answer_it():
             sys.stdin = old
     os.close(master)
     assert got == [False]
+
+
+def test_a_request_typed_before_a_question_waits_for_its_turn(cli, capsys):
+    import os
+    import pty
+    import time
+
+    master, slave = pty.openpty()
+    answers = []
+
+    def type(text):
+        os.write(master, text.encode())
+        time.sleep(0.2)
+
+    def first(kw):
+        type("y\n둘\n절반")                    # an answer that came too late for an earlier question, the next request, and the beginning of another
+        threading.Timer(0.5, type, ["y\n"]).start()
+        answers.append(kw["approver"]("run_command", {"command": "touch x"}))
+        threading.Timer(1.0, type, ["/exit\n"]).start()
+        return _result("답")
+
+    with os.fdopen(slave, "r") as terminal:
+        threading.Timer(0.3, type, ["하나\n"]).start()
+        assert cli(["chat"], [first, _result("답")], stdin=terminal) == 0
+    os.close(master)
+    assert answers == [True] and [t for t, _ in cli.given] == ["하나", "둘"] and "» 둘" in capsys.readouterr().err
+
+
+def test_a_claim_koda_takes_back_is_marked_in_plain_output(tmp_path, monkeypatch, capsys):
+    # The judge that finds it out is asked in between, and its call is no reply.
+    import koda.agent.run as G
+    from koda.config import ModelSettings
+    from test_wire import Server, call, chunk, text
+
+    server = Server([text("a.py 를 고쳤습니다."), [*text("이제 씁니다.")[:1], *call("write_file", '{"path": "a.py", "content": "x"}'), chunk(finish="tool_calls")], text("파일을 만들었습니다.")])
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+    monkeypatch.setattr(C, "load_model_settings", lambda: settings)
+    monkeypatch.setattr(G, "load_model_settings", lambda: settings)
+    try:
+        assert C.main(["run", "고쳐줘", "--yolo", "--no-mcp", "--workspace", str(tmp_path)]) == 0
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+    out = capsys.readouterr().out
+    assert out.startswith("a.py 를 고쳤습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n이제 씁니다.\n\n파일을 만들었습니다.\n\n--- 세션")
 
 
 def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path):
