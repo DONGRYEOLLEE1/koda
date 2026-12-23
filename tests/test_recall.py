@@ -238,7 +238,12 @@ def test_a_word_the_agent_has_brought_in_itself_is_no_quotation(tmp_path):
 def test_chinese_that_is_meant_stays(corrected):
     for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
         assert corrected(text) == text and corrected.asked == []
-    assert R.about_chinese("'안녕' 을 중국어로 뭐라고 해?") and R.about_chinese("错误 가 무슨 뜻이야?") and not R.about_chinese("로그인을 고쳐줘")
+    assert R.about_foreign("'안녕' 을 중국어로 뭐라고 해?") and R.about_foreign("错误 가 무슨 뜻이야?") and not R.about_foreign("로그인을 고쳐줘")
+
+
+def test_other_languages_slip_in_as_well(corrected):
+    assert corrected("형식에 맞게 `x` 로 chỉnh 했고, FAIL был 났던 건 고쳤다", "고쳤고", "고쳤고,", "이었던") != "" and corrected.asked == ["chỉnh", "был"]
+    assert corrected("Müller 와 Dvořák 의 café 는 그대로 두었다") and corrected.asked == []        # names, not slips
 
 
 def test_words_somebody_else_has_used_are_quoted(corrected):

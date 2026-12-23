@@ -54,7 +54,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import about_chinese, has_chinese, in_korean, is_korean, make_title, quotable
+from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, quotable
 from .loop import Check, Loop, Stop, Turn
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
@@ -268,7 +268,7 @@ class Agent:
 
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
-        if not has_chinese(stop.answer) or is_korean(stop.answer) or not self._in_korean():
+        if not has_foreign(stop.answer) or is_korean(stop.answer) or not self._in_korean():
             return ""
         if not is_korean(self.loop.turn.said):      # an answer in Korean from before the user added something stays
             self.loop.turn.said = ""
@@ -277,13 +277,13 @@ class Agent:
     def _in_korean(self) -> bool:
         """Whether the user writes Korean and has not come to speak of another language."""
         said = [e.data["text"] for e in self.loop.transcript.entries if e.kind == "user"]
-        return is_korean(self.loop.turn.task) and not any(map(about_chinese, [*said[-3:], self.loop.turn.task]))
+        return is_korean(self.loop.turn.task) and not any(map(about_foreign, [*said[-3:], self.loop.turn.task]))
 
     async def polish(self, answer: str) -> dict[str, str]:
-        """{line: the same without stray words of Chinese}, for the answer and for what the agent said on its way. What the user or a file has used stays."""
+        """{line: the same without stray foreign words}, for the answer and for what the agent said on its way. What the user or a file has used stays."""
         entries = self.loop.transcript.entries
         said = "\n".join([answer, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
-        if not has_chinese(said) or not self._in_korean():
+        if not has_foreign(said) or not self._in_korean():
             return {}
         put = await in_korean(said, quotable(entries), self.fast, self.aside)
         return {old: new for old, new in zip(said.split("\n"), put.split("\n")) if old != new}

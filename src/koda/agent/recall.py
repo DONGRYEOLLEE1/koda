@@ -93,7 +93,8 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 
 # --- words of another language in an answer ---
 
-_FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
+# Chinese and Japanese, which are nearly all of it, Russian, Thai, and words with the letters only Vietnamese has
+_FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u04ff]+|[\u0e00-\u0e7f]+|[A-Za-z\u00c0-\u00ff]*[\u0111\u01a1\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
@@ -101,7 +102,7 @@ _NOT = (re.compile("不(?![同过過断斷])|[无無未没勿]|非(?!常)|(?<![�
         re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|지 [마말]|(?<![가-힣])[안불비무미부]"))
 _WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]")
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
-_MEANT = re.compile(r"중국|일본|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)
+_MEANT = re.compile(r"중국|일본|러시아|베트남|태국|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)
 _MOST_SPOTS = 30
 
 
@@ -123,7 +124,7 @@ def _rest(text: str) -> str:
 
 
 def _spots(answer: str, known: str) -> list[tuple[int, int]]:
-    """Where words of Chinese or Japanese stand that neither the user nor a file has used, each with what is written together with it."""
+    """Where foreign words stand that neither the user nor a file has used, each with what is written together with it."""
     code, out = [m.span() for pattern in (_CODE, _GLOSS) for m in pattern.finditer(answer)], []
     for m in _FOREIGN.finditer(answer):
         if m[0] in known or any(a <= m.start() < b for a, b in code):
@@ -137,12 +138,12 @@ def _spots(answer: str, known: str) -> list[tuple[int, int]]:
     return out[:_MOST_SPOTS]
 
 
-def has_chinese(text: str) -> bool:
+def has_foreign(text: str) -> bool:
     return bool(_FOREIGN.search(_CODE.sub("", text)))
 
 
-def about_chinese(words: str) -> bool:
-    """Whether somebody who asks this may well want to read Chinese or Japanese."""
+def about_foreign(words: str) -> bool:
+    """Whether somebody who asks this may well want to read another language."""
     return bool(_MEANT.search(words) or _FOREIGN.search(words))
 
 
@@ -165,7 +166,7 @@ def _trusted(old: str, new: str, before: str, after: str) -> bool:
 
 
 async def in_korean(answer: str, known: str, model, config=None) -> str:
-    """The answer with stray words of Chinese put into Korean. Qwen models mix them into a third of their Korean answers, whatever the prompt says. known: what was said and read, which an answer may quote."""
+    """The answer with stray foreign words put into Korean. Qwen models mix them into a third of their Korean answers, whatever the prompt says. known: what was said and read, which an answer may quote."""
     async def ask(items: list[dict]) -> dict[int, str]:
         brief = model.model_copy(update={"max_tokens": 200 + 150 * len(items)}) if getattr(model, "max_tokens", None) else model       # it can go on without end
         got = await astructured(brief, _Spots, [SystemMessage(load_prompt("wording")), HumanMessage(json.dumps(items, ensure_ascii=False, indent=0))], config)
