@@ -83,10 +83,12 @@ def make_filesystem_tools(ws: Workspace) -> list:
         except (FileNotFoundError, NotADirectoryError):
             return not_found_help(ws, path)
         try:
-            text, _ = decode(data)
+            text, fmt = decode(data)
         except NotTextError:
             return "오류: 바이너리/비텍스트 파일로 보인다. 이 도구로 읽지 마라(텍스트 파일만)."
-        return _page(text, path, offset, limit)
+        # Without this a model that knows the file is in CP949 looks at its bytes and patches them with a script.
+        kept = f"(koda: 이 파일의 형식은 {fmt} 이다. edit_file 같은 파일 도구로 고치면 그대로 유지되니 바이트를 직접 다루지 않아도 된다)\n" if str(fmt) else ""
+        return kept + _page(text, path, offset, limit)
 
     @tool
     def search_text(query: str, path: str = ".", max_hits: int = 80, glob: str | None = None) -> str:

@@ -121,6 +121,12 @@ def _patch_success(path: str, text: str, new_text: str, start: int, end: int, re
     return f"{summary}\n{hunk}" if hunk else summary
 
 
+def _kept(result: str, fmt: TextFormat) -> str:
+    """The first line of a result, with word that an unusual format has survived."""
+    line, end, rest = result.partition("\n")
+    return f"{line} · 형식 유지({fmt}){end}{rest}" if str(fmt) else result
+
+
 def _mark_error(path: str, before: str, after: str) -> str:
     """Refuse to write one of koda's own marks: the file would hold it in place of what is really there."""
     mark = next((m for m in MARKS if after.count(m) > before.count(m)), "")
@@ -226,8 +232,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
                 pass
         if err := _write(p, path, before, content, fmt):
             return err
-        return (f"{'덮어씀' if existed else '생성함'}: {path} "
-                f"({len(content)} chars, {len(content.splitlines())} lines)") + _broke_syntax(path, before, content)
+        return _kept(f"{'덮어씀' if existed else '생성함'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)", fmt) + _broke_syntax(path, before, content)
 
     @tool
     def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> str:
@@ -255,7 +260,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
         new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
         if err := _write(p, path, text, new_text, fmt):
             return err
-        return _edit_success(path, text, old, new, count if replace_all else 1) + _broke_syntax(path, text, new_text)
+        return _kept(_edit_success(path, text, old, new, count if replace_all else 1), fmt) + _broke_syntax(path, text, new_text)
 
     @tool
     def multi_edit(path: str, edits: list) -> str:
@@ -282,7 +287,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
             return err
         hunk, add, rem = _diff_block(text, work)
         summary = f"수정함: {path} (multi_edit {len(edits)}건 적용, +{add}/-{rem})"
-        return (f"{summary}\n{hunk}" if hunk else summary) + _broke_syntax(path, text, work)
+        return _kept(f"{summary}\n{hunk}" if hunk else summary, fmt) + _broke_syntax(path, text, work)
 
     @tool
     def patch_file(path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> str:
@@ -322,7 +327,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
         new_text = _apply_patch(text, start_line, end_line, replacement)
         if err := _write(p, path, text, new_text, fmt):
             return err
-        return _patch_success(path, text, new_text, start_line, end_line, replacement) + _broke_syntax(path, text, new_text)
+        return _kept(_patch_success(path, text, new_text, start_line, end_line, replacement), fmt) + _broke_syntax(path, text, new_text)
 
     @tool
     def create_dir(path: str) -> str:

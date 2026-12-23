@@ -27,6 +27,11 @@ class TextFormat:
     crlf: bool = False
     stray: bool = False         # UTF-8 with a few bytes that are not. They come back as they were
 
+    def __str__(self) -> str:
+        """What sets it apart from the usual UTF-8 with LF, "" when nothing does."""
+        encoding = {"utf-8": "UTF-8(BOM)" if self.bom else "", "latin-1": "알 수 없는 인코딩"}.get(self.encoding, self.encoding.upper())
+        return "·".join(filter(None, [encoding, "CRLF" if self.crlf else ""]))
+
 
 def _round_trips(text: str, encoding: str, raw: bytes) -> bool:
     try:

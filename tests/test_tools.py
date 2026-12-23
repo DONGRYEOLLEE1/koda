@@ -615,6 +615,20 @@ def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
         assert (ws.root / "o.txt").read_bytes() == other + b"x\n"
 
 
+def test_model_hears_that_an_unusual_format_is_kept(make_workspace):
+    # Told nothing, a model looked at the bytes of such a file nine times and patched it with a script of its own.
+    ws = make_workspace({"plain.py": "x = 1\n"})
+    (ws.root / "win.py").write_bytes("# 환불\r\nx = 1\r\ny = 1\r\n".encode("cp949"))
+    t = {x.name: x for x in [*make_filesystem_tools(ws), *make_editor_tools(ws)]}
+    told, first, *_ = t["read_file"].invoke({"path": "win.py"}).splitlines()
+    assert "CP949·CRLF" in told and first == "1| # 환불"
+    for name, args in (("edit_file", {"old": "x = 1", "new": "x = 2"}), ("multi_edit", {"edits": [{"old": "x = 2", "new": "x = 3"}]}),
+                       ("patch_file", {"start_line": 2, "end_line": 2, "replacement": "x = 4", "expected_head": "x = 3"}), ("write_file", {"content": "# 환불\nx = 5\n"})):
+        assert t[name].invoke({"path": "win.py", **args}).splitlines()[0].endswith("형식 유지(CP949·CRLF)")
+    assert (ws.root / "win.py").read_bytes() == "# 환불\r\nx = 5\r\n".encode("cp949")
+    assert "koda:" not in t["read_file"].invoke({"path": "plain.py"}) and "형식" not in t["edit_file"].invoke({"path": "plain.py", "old": "1", "new": "2"})
+
+
 def test_stray_bytes_never_reach_a_request():
     from langchain_core.messages import ToolMessage
 
