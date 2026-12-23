@@ -17,6 +17,7 @@ from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import SAFE_TOOLS
 from ..transcript import text_of
+from ..workspace import Workspace
 
 _ARG_LIMIT = 200      # 명령 한 줄이 잘리면 검증자가 '확인 명령이 없다'고 오판한다
 _OUT_LIMIT = 160      # 도구 출력 요약 한 건
@@ -200,7 +201,7 @@ class ToolLog(BaseCallbackHandler):
         """The file an edit tool will change, relative to the workspace. delete_path takes a link itself, the others what it points to."""
         if self.root is None:
             return path
-        p = self.root / path
+        p = Workspace(self.root).place(path)
         try:
             p = p.parent.resolve() / p.name if name == "delete_path" else p.resolve()
         except (OSError, ValueError, RuntimeError):

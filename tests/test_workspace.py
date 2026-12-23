@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import subprocess
+import time
 
 import pytest
 
@@ -98,6 +100,40 @@ def test_ignore_rules_hold_in_a_repository_of_another_user(tmp_path, monkeypatch
         pytest.skip("this git does not ask whose repository it is")
     found = list_project(tmp_path)
     assert set(found.files) == {".gitignore"} and found.left_out == {"dev.sqlite"}
+
+
+def test_ignored_build_output_inside_packages_does_not_bring_the_packages_in(tmp_path):
+    # An ignore pattern such as dist/ also matches inside node_modules, which .gitignore does not name.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for name in ("server.py", *(f"node_modules/pkg{i}/index.js" for i in range(5)), "node_modules/pkg3/dist/a.js", "venv/lib/x.py", "venv/lib/__pycache__/x.pyc"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x")
+    (tmp_path / ".gitignore").write_text("dist/\n__pycache__/\n")
+    assert set(project_files(tmp_path)) == {".gitignore", "server.py"}
+
+
+@pytest.mark.parametrize("query, hits", [("Error: {e}", ["a.py:2"]), ("${i}", ["a.py:3"]), ("x{2}", ["a.py:4"]), (r"count\{", ["a.py:5"]), (r"\p{Lu}rr", ["a.py:1", "a.py:2"])])
+def test_braces_in_a_query_are_no_fuzzy_match(make_workspace, query, hits):
+    ws = make_workspace({"a.py": 'log("Error: code 0")\nexit(f"Error: {e}")\n`row-${i}`\nxx\ncount{s}\n'})
+    assert [":".join(h.split(":")[:2]) for h in ws.search_text(query).hits] == hits
+
+
+def test_search_of_one_large_file_keeps_to_the_time_and_to_the_lines(make_workspace, monkeypatch):
+    import koda.workspace as W
+    monkeypatch.setattr(W, "_SEARCH_MAX_BYTES", 2000)
+    ws = make_workspace({"log.txt": "".join(f"{i} 서버\n" for i in range(3000)) + "x" * 5000 + " needle\nlast needle"})
+    assert [h.split(":")[1] for h in ws.search_text("needle", "log.txt").hits] == ["3001", "3002"] and ws.search_text("2999 서버", "log.txt").hits == ["log.txt:3000:2999 서버"]
+    monkeypatch.setattr(W, "_SEARCH_S", 0.5)
+    monkeypatch.setattr(W, "_LINE_S", 0.2)
+    (ws.root / "slow.csv").write_text(("a," * 40 + "b\n") * 200)
+    start = time.monotonic()
+    assert not ws.search_text("^(.*?,)+(.*?,)+(.*?,)+P", "slow.csv").whole and time.monotonic() - start < 3
+
+
+def test_a_pipe_does_not_hold_up_a_search(make_workspace):
+    ws = make_workspace({"a.txt": "needle\n"})
+    os.mkfifo(ws.root / "pipe")
+    assert ws.search_text("needle").hits == ["a.txt:1:needle"]
 
 
 def test_listing_gives_up_in_time(tmp_path):

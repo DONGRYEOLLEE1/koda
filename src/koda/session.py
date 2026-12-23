@@ -87,9 +87,17 @@ class Session:
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
             if self.transcript.outdated:
                 self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "seen", "_held")})
+            self.turns[:] = [t for t in self.turns if "cut_off" not in t]
+            self._show_cut_off(held=True)
+            cut_off = [t for t in self.turns if "cut_off" in t]
+            for t in cut_off:       # the log no longer tells of it once it is mended, so from now on it is a turn like any other
+                del t["cut_off"]
+                t["at"] = time.time()
             self.transcript.mend()
             self._held = True
             try:
+                if cut_off:
+                    self.save()
                 yield
             finally:
                 self._held = False
@@ -198,8 +206,9 @@ class Session:
         if start < 0 or any(t.get("cut_off") == start for t in self.turns):
             return
         steps = [c["name"] for e in self.transcript.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
-        answer = "(다른 koda 창에서 작업 중이다.)" if not held and self._busy() else f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
-        self.turns.append({"task": self.transcript.asked, "answer": answer, "verdict": None, "record": "", "worked": [], "cut_off": start,
+        elsewhere, said = not held and self._busy(), self.transcript.answer       # an answer that came, and only its check was missing
+        answer = "(다른 koda 창에서 작업 중이다.)" if elsewhere else said or f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
+        self.turns.append({"task": self.transcript.asked, "answer": answer, "verdict": "unverified" if said and not elsewhere else None, "record": "", "worked": [], "cut_off": start,
                            "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if any(name not in SAFE_TOOLS for name in steps) else None})
         self.updated_at = self.transcript.entries[-1].at or self.updated_at
 

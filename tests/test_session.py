@@ -189,6 +189,42 @@ def test_two_windows_on_one_session(tmp_path):
     assert one.transcript.outdated and not two.transcript.outdated
 
 
+def test_a_turn_that_was_cut_off_stays_when_going_on_fails(tmp_path):
+    s = Session(tmp_path, "cut")
+    s.transcript.user("전부 옮겨줘")
+    s.transcript.ai(AIMessage("", tool_calls=[{"name": "edit_file", "args": {"path": "a.py"}, "id": "1"}]))
+    again = Session.load(tmp_path, "cut")
+    with pytest.raises(ConnectionError), again.working():
+        raise ConnectionError("the server is not up yet")
+    [turn] = Session.load(tmp_path, "cut").turns
+    assert turn["task"] == "전부 옮겨줘" and "koda 가 꺼졌다" in turn["answer"] and turn["undo"]["why"] and turn["at"]
+
+
+def test_an_answer_that_came_before_koda_was_killed_is_shown(tmp_path):
+    s = Session(tmp_path, "late")
+    s.transcript.user("x 를 바꿔줘")
+    s.transcript.ai(AIMessage("바꿨습니다"))
+    [_, answer] = Session.load(tmp_path, "late").history
+    assert answer["content"].startswith("바꿨습니다") and "확인하지 못함" in answer["content"]
+
+
+def test_only_the_user_may_look_into_the_store(tmp_path, home):
+    (home / ".koda/projects").mkdir(parents=True, mode=0o755)
+    Session(tmp_path).save()
+    assert (home / ".koda/projects").stat().st_mode & 0o077 == 0
+
+
+def test_a_home_folder_that_cannot_be_written_is_none(tmp_path, home):
+    home.chmod(0o500)
+    try:
+        s = Session(tmp_path, "s")
+        s.add_turn("질문", "답")
+        s.save()
+        assert s.path == tmp_path / ".koda/sessions/s.json" and Session.load(tmp_path, "s").turns
+    finally:
+        home.chmod(0o700)
+
+
 def test_without_a_home_folder_the_workspace_has_to_do(tmp_path, monkeypatch):
     import koda.config
     monkeypatch.setattr(koda.config, "koda_home", lambda: None)

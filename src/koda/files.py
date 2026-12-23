@@ -198,7 +198,7 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
     closed = _CLOSED.findall(seen.stderr.decode("utf-8", "surrogateescape"))
     out.left_out |= {prefix + name.removeprefix(above) for name in closed} | {prefix + name for name in disk.closed}
     for real, entry in disk.rest(repositories).items():     # git does not speak of folders without files
-        if prefix + real not in out.left_out:
+        if prefix + real not in out.left_out and _packages(real) in own | {""}:
             _collect(Path(entry.path), prefix + real, out, False)
     return True
 

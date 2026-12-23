@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -54,13 +55,26 @@ def _as_on_disk(folder: Path) -> str:
         return str(folder)
 
 
+@lru_cache
+def _stores(home: Path) -> Path | None:
+    """The folder of all stores. Only the user may look into it, because it holds copies of files that nobody else may read. None where it cannot be written."""
+    place = home / "projects"
+    try:
+        place.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if place.stat().st_mode & 0o077:
+            place.chmod(0o700)
+    except OSError:
+        return None
+    return place if os.access(place, os.W_OK) else None
+
+
 def store_of(root: str | Path) -> Path:
-    """Where koda keeps what belongs to this folder: sessions, stored outputs, snapshots. Not in the folder itself: `grep -r` would read the conversation back to the agent there, `git clean` would delete it, and a folder that cannot be written could not hold it. Without a home folder there is no other place."""
-    if (home := koda_home()) is None:
+    """Where koda keeps what belongs to this folder: sessions, stored outputs, snapshots. Not in the folder itself: `grep -r` would read the conversation back to the agent there, `git clean` would delete it, and a folder that cannot be written could not hold it. Without a home folder of one's own, as in many containers, there is no other place."""
+    if (home := koda_home()) is None or (stores := _stores(home)) is None:
         return Path(root) / KODA_HOME
     root = unicodedata.normalize("NFC", _as_on_disk(Path(root).resolve()))
     name = re.sub(r"[^\w.-]+", "-", Path(root).name)[:40] or "root"
-    return home / "projects" / f"{name}-{hashlib.sha256(root.encode('utf-8', 'surrogateescape')).hexdigest()[:10]}"
+    return stores / f"{name}-{hashlib.sha256(root.encode('utf-8', 'surrogateescape')).hexdigest()[:10]}"
 
 
 def _env_files(env_file: str | None = None) -> tuple[str, ...]:

@@ -338,7 +338,7 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
     @tool
     def delete_path(path: str) -> str:
         """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음). 링크는 링크만 지운다. 워크스페이스 루트와 .git, .koda 는 지울 수 없다."""
-        named = ws.root / path
+        named = ws.place(path)
         # Only the folder it lies in is resolved. Resolving the name itself would delete what a link points to and leave the link.
         p = _target(path) if named.name in ("", "..") or named == ws.root else _guarded(ws.resolve(str(named.parent)) / named.name, path)
         if p == ws.root:

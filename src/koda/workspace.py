@@ -6,6 +6,7 @@ import re
 import stat
 import time
 import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,6 +20,7 @@ _SEARCH_S = 20      # nobody can stop a search, so it stops by itself
 _LINE_S = 1         # one line can keep a pattern like (a+)+b busy for ever
 _PIECE, _OVERLAP = 6000, 1000       # of a file that is one long line
 _HIT_CHARS = 300   # a hit in a minified file must not fill the whole answer
+_BRACE = re.compile(r"(?<!\\)(?<!\\[pPNx])\{(?!\d*,?\d*\})")        # one that is no number of repeats. Behind a letter regex takes {e} for "with any number of errors"
 
 
 class SandboxError(Exception):
@@ -71,11 +73,29 @@ def _match(pattern: regex.Pattern, line: str) -> int:
     return -1
 
 
+def _lines(file: Path, size: int) -> Iterator[tuple[int, str]]:
+    """(number, text) of every line. A large file is never in memory as a whole."""
+    if size <= _SEARCH_MAX_BYTES:
+        yield from enumerate(decode(file.read_bytes())[0].splitlines(), 1)
+        return
+    with open(file, "rb") as f:
+        head = f.read(65536)
+        encoding = decode(head[:head.rfind(b"\n") + 1] or head)[1].encoding
+        if encoding.startswith("utf-16"):       # its line ends are two bytes long
+            yield from enumerate(decode(head + f.read())[0].splitlines(), 1)
+            return
+        f.seek(0)
+        number = 1
+        while piece := f.readline(_SEARCH_MAX_BYTES):       # or a part of a line without end
+            yield number, piece.decode(encoding, "replace").rstrip("\r\n")
+            number += piece.endswith(b"\n")
+
+
 class Workspace:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
 
-    def _place(self, rel: str | Path) -> Path:
+    def place(self, rel: str | Path) -> Path:
         """The path as people and models write it: with ~, or absolute in another spelling than the root has (Korean in decomposed form, other case)."""
         p = Path(os.path.expanduser(rel) if str(rel) == "~" or str(rel).startswith("~/") else rel)
         n = len(self.root.parts)
@@ -88,7 +108,7 @@ class Workspace:
         return self.root / p
 
     def resolve(self, rel: str) -> Path:
-        p = self._place(rel).resolve()
+        p = self.place(rel).resolve()
         if p != self.root and self.root not in p.parents:
             raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
         parts = p.relative_to(self.root).parts if p != self.root else ()
@@ -136,7 +156,7 @@ class Workspace:
         fold = query == query.lower()
         needle = query.lower() if fold else query
         try:
-            pattern = regex.compile(query, regex.IGNORECASE if fold else 0)
+            pattern = regex.compile(_BRACE.sub(r"\\{", query), regex.IGNORECASE if fold else 0)
         except regex.error:
             pattern = None
         hits, looked, whole, too_big = [], 0, True, []
@@ -148,23 +168,31 @@ class Workspace:
                 continue
             if stat.S_ISLNK(st.st_mode) and not (self.root / f).resolve().is_relative_to(self.root):
                 continue        # read_file refuses it too
+            if not stat.S_ISREG(st.st_mode) and not (self.root / f).is_file():
+                continue        # reading a pipe waits for somebody to write
             if wanted and not wanted(f, f.removeprefix(prefix) if base != self.root and not base.is_file() else f):
                 continue
             if st.st_size > _SEARCH_MAX_BYTES and not base.is_file():
                 too_big.append(f)
                 continue
             looked += 1
+            hit = 0
             try:
-                text, _ = decode((self.root / f).read_bytes())
+                for i, line in _lines(self.root / f, st.st_size):
+                    if time.monotonic() > end:
+                        whole = False
+                        break
+                    if i == hit:        # more of the same long line
+                        continue
+                    at = (line.lower() if fold else line).find(needle)
+                    if at < 0 and pattern:
+                        try:
+                            at = _match(pattern, line)
+                        except TimeoutError:
+                            whole = False
+                    if at >= 0:
+                        hits.append(f"{f}:{i}:{_around(line, at)}")
+                        hit = i
             except (OSError, NotTextError):
                 continue
-            for i, line in enumerate(text.splitlines(), 1):
-                at = (line.lower() if fold else line).find(needle)
-                if at < 0 and pattern:
-                    try:
-                        at = _match(pattern, line)
-                    except TimeoutError:
-                        whole = False
-                if at >= 0:
-                    hits.append(f"{f}:{i}:{_around(line, at)}")
         return Found(hits, looked, whole, tuple(too_big))

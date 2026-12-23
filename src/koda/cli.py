@@ -307,7 +307,7 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
         return None
     if not session_id:
         if left := Session.unfinished(ws.root):
-            _err(f"지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\"  (이어서 하려면 --continue)")
+            _err(f"지난번에 끝나기 전에 꺼진 세션이 있습니다: \"{left}\"  (이어서 하려면 --continue)")
         return Session(ws.root)
     try:
         session = Session.load(ws.root, session_id)

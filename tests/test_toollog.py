@@ -236,6 +236,18 @@ def test_edit_tools_are_seen_at_the_file_they_really_change(tmp_path):
     assert log.sights["c.py"][0].left is None           # stopped halfway: nobody knows
 
 
+def test_a_file_is_known_by_every_spelling_of_its_path(home):
+    root = home / "proj"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n")
+    for i, path in enumerate(("~/proj/a.py", str(root / "a.py"), *([str(home / "PROJ/a.py")] if (home / "PROJ").exists() else []))):
+        log = ToolLog(root)
+        log.on_tool_start({"name": "edit_file"}, "", run_id="1", inputs={"path": path})
+        (root / "a.py").write_text(f"x = {i + 2}\n")
+        log.on_tool_end("수정함", run_id="1")
+        assert list(log.sights) == ["a.py"] and log.edited == [path]
+
+
 def test_helper_script_is_no_change_of_the_project(tmp_path, monkeypatch):
     log, script = ToolLog(tmp_path), tmp_path.parent / "check.py"
     _run(log, "write_file", {"path": "a.py"}, "생성함: a.py", "1")
