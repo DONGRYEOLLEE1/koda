@@ -10,8 +10,6 @@ from ..prompts import load_prompt
 from ..transcript import text_of
 
 VERDICTS = ("pass", "fail", "unverified")
-# Above this much change a second reader who sees only the diff is worth a call.
-_REVIEW_FILES, _REVIEW_CHARS = 2, 2000
 
 
 class Verdict(BaseModel):
@@ -51,17 +49,7 @@ async def _judge(model, vtask: str, config=None) -> tuple[str, str]:
         return "unverified", f"검증을 실행하지 못했다: {type(e).__name__}"
 
 
-async def _review(model, task: str, changed: list[str], diff: str, config=None) -> str:
-    """Findings of a reader who sees nothing but the diff. A failed review never blocks the verdict."""
-    try:
-        reply = await model.ainvoke([SystemMessage(load_prompt("reviewer")), HumanMessage(
-            load_prompt("reviewer_task").format(task=task, changed="\n".join(changed), diff=diff))], config=config)
-    except Exception:
-        return ""
-    return text_of(reply.content).strip()
-
-
-async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, on_phase, config=None, context: str = "", rules: str = "") -> tuple[str, str]:
+async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, config=None, context: str = "", rules: str = "") -> tuple[str, str]:
     """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim."""
     if not log.calls and not changed:
         if log.refused:
@@ -75,10 +63,6 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
         vtask = f"[이전 대화 (현재 요청이 가리키는 맥락)]\n{context}\n\n{vtask}"
     if rules:
         vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
-    if len(changed) >= _REVIEW_FILES or len(diff) > _REVIEW_CHARS:
-        on_phase("review")
-        if review := await _review(model, task, changed, diff, config):
-            vtask += f"\n\n[독립 리뷰 소견]\n{review}"
     return await _judge(model, vtask, config)
 
 

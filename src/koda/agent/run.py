@@ -202,7 +202,7 @@ class Agent:
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
             return ""
         earlier = [e.data["text"] for e in self.loop.transcript.entries[:turn.start] if e.kind == "user"][-1:]
-        turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.on_phase, self.config,
+        turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.config,
                                                              context="\n".join(f"user: {t[-600:]}" for t in earlier), rules=self.project.rules if self.project else "")
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""

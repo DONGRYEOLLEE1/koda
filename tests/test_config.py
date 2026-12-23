@@ -8,7 +8,7 @@ from koda.config import ModelSettings, load_model_settings
 _ENV_KEYS = [
     "PRIMARY", "LOCAL_API_KEY", "LOCAL_OPENAI_BASE_URL", "LOCAL_MODEL_NAME",
     "FALLBACK_ENABLED", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL_NAME",
-    "THINKING_BUDGET_READER", "THINKING_BUDGET_EXPLORE",
+    "THINKING_BUDGET_EXPLORE",
     "MODEL", "DEEPSEEK_API_KEY", "REASONING_STYLE", "STRUCTURED_METHOD",
 ]
 
@@ -69,12 +69,9 @@ def test_load_from_env_file_and_types(tmp_path):
 def test_thinking_budgets_default_and_override(monkeypatch):
     # 예산은 비밀값이 아닌 튜닝 노브 — 소스 기본값 허용, .env/환경변수로 재정의
     s = ModelSettings(_env_file=None, **_FULL)
-    assert s.thinking_budget_reader == 1024
     assert s.thinking_budget_explore == 512
-    monkeypatch.setenv("THINKING_BUDGET_READER", "2048")
     monkeypatch.setenv("THINKING_BUDGET_EXPLORE", "128")
     s2 = ModelSettings(_env_file=None, **_FULL)
-    assert s2.thinking_budget_reader == 2048
     assert s2.thinking_budget_explore == 128
 
 

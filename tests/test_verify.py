@@ -97,7 +97,7 @@ def test_nothing_done_fails_without_asking_a_model():
     from koda.agent.verify import verify_edit
 
     def verdict(answer):
-        return asyncio.run(verify_edit(None, "x", answer, ToolLog(), [], "", lambda p: None))[0]
+        return asyncio.run(verify_edit(None, "x", answer, ToolLog(), [], ""))[0]
 
     assert verdict("설정 파일이 두 개 있습니다. 어느 것을 고칠까요?") == "unverified"
     assert verdict("파일을 고쳤습니다.") == "fail"
