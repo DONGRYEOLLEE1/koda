@@ -182,10 +182,11 @@ _efforts: dict[tuple[str, str], str] = {}       # (model name, an effort of thin
 
 
 def nearest_effort(wanted: str, offered) -> str:
-    """Models name their efforts differently: Qwen3.8 has low, medium and xhigh, Qwen4 low, high and xhigh. The next higher one of those a model has, or its highest: at low Qwen4 does not think at all and fails at the hard tasks."""
+    """Models name their efforts differently: Qwen3.8 has low, medium and xhigh, Qwen4 low, high and xhigh. For medium, which is koda's default, the one below: at low Qwen4 thinks where a step needs it and solves as many of our tasks as at high in less than half of the time. Whoever asks for more gets the next higher one a model has, or its highest."""
     known = sorted({e for e in offered if e in EFFORTS}, key=EFFORTS.index)
-    rank = EFFORTS.index(wanted) if wanted in EFFORTS else EFFORTS.index("medium")
-    return next((e for e in known if EFFORTS.index(e) >= rank), known[-1] if known else "")
+    if wanted not in EFFORTS or wanted == "medium":
+        return next((e for e in ("medium", "low", "high", "xhigh", "max", "minimal") if e in known), "")
+    return next((e for e in known if EFFORTS.index(e) >= EFFORTS.index(wanted)), known[-1] if known else "")
 
 
 def effort_instead(exc: BaseException, asked: str) -> str:

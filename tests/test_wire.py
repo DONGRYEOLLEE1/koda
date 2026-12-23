@@ -134,7 +134,7 @@ def test_thinking_goes_back_with_the_call_it_led_to(play):
 
 def test_effort_the_model_has_no_name_for_is_asked_for_by_another(play):
     server, out, _ = play((400, "Unexpected reasoning effort medium. Supported types are xhigh (default), high, and low."), [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
-    assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "high", "high"]
+    assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "low", "low"]
 
 
 def test_a_memo_the_server_refuses_for_its_effort_is_asked_for_again(tmp_path):
