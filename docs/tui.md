@@ -26,7 +26,7 @@ koda --yolo                       # 자동 승인
 | `/help` | 명령 목록 |
 | `/status` | 세션·모델·MCP 상태, 세션의 git 브랜치·시작 커밋, 이번 세션 동안 허용한 범위 |
 | `/context` | 컨텍스트 예산을 범주별(시스템 프롬프트·내장 도구·MCP 도구·스킬·메모리·대화)로 나눠 본다 |
-| `/model` | 세션 중 모델 전환. local·openai·deepseek 중 고르면 모델명·base_url·API 키를 차례로 묻는 창이 뜬다. 단축으로 `/model <모델명> [provider=…] [base_url=…] [key=…]` 도 된다. provider 가 바뀌면 그 프로필을 다시 적용한다 |
+| `/model` | 세션 중 모델 전환. local·openai·deepseek 중 고르면 모델명·base_url·API 키를 차례로 묻는 창이 뜬다. 단축으로 `/model <모델명> [provider=…] [base_url=…] [key=…]` 도 된다. provider 가 바뀌면 그 프로필을 다시 적용한다. `/model effort=low` 처럼 사고 강도만 바꿀 수도 있다. 지금 쓰는 강도는 `/status` 에 보인다 |
 | `/mcp` | MCP 서버 상태·도구 보기와 재연결·끄기·추가·삭제 ([MCP 가이드](mcp/README.md)) |
 | `/resume [id]` | 저장된 세션을 골라 열고 이어서 진행 (인자 없으면 목록에서 선택) |
 | `/rename <이름>` | 세션 이름 바꾸기 (인자 없으면 현재 이름 표시) |

@@ -50,7 +50,7 @@ curl -s -H "Authorization: Bearer $LOCAL_API_KEY" $LOCAL_OPENAI_BASE_URL/models
 ## 알아둘 것
 
 - 파라미터 계열은 기본값 그대로 쓴다(`REASONING_STYLE=effort`, `STRUCTURED_METHOD=function_calling`). 실측(`qwen3.8-27b`)으로 `qwen` 스타일, `json_schema`, 도구 + reasoning 도 모두 동작한다.
-- **`REASONING_EFFORT` 는 `low`·`medium`·`xhigh` 만 받는다.** 로컬 서버에서는 에이전트가 reasoning 을 켜므로 `high` 를 주면 `400 Unexpected reasoning effort high` 로 실패한다. koda 기본값은 `medium` 이지만, 다른 provider 에서 쓰던 값이 셸에 남아 있으면 위 블록처럼 명시한다.
+- **`REASONING_EFFORT` 는 `low`·`medium`·`xhigh` 만 받는다.** 로컬 서버에서는 에이전트가 reasoning 을 켜므로 `high` 를 주면 서버가 `400 Unexpected reasoning effort high` 로 거절한다. 그러면 koda 가 거절 답에 적힌 이름 가운데 한 단계 높은 것(`xhigh`)으로 다시 요청한다. koda 기본값은 `medium` 이지만, 다른 provider 에서 쓰던 값이 셸에 남아 있으면 위 블록처럼 명시한다.
 - 서버가 본문과 따로 주는 사고 내용(`reasoning_content`)은 TUI 에서 답변 앞 `과정` 그룹에 `∙ 첫 문장` 줄로 보인다. 쉬운 질문은 사고가 200자 안팎이라 빨리 끝나고, 어려운 문제는 xhigh 에서 8천 자를 넘기도 한다(실측).
 - koda 는 시작할 때 헬스체크(`GET /models`, 키 포함)로 이 서버를 확인하고, 통과하지 못하면 주소를 대고 알린다. `koda run` 은 거기서 종료 코드 2 로 끝난다. `FALLBACK_ENABLED=true` 면 DeepSeek·OpenAI 키가 있는 쪽으로 넘어가면서 화면에 알린다. 어느 모델을 쓰는지는 TUI 상태줄에 보인다.
 
@@ -59,6 +59,6 @@ curl -s -H "Authorization: Bearer $LOCAL_API_KEY" $LOCAL_OPENAI_BASE_URL/models
 | 증상 | 원인 → 조치 |
 |---|---|
 | `로컬 모델 서버가 응답하지 않습니다`, 또는 statusline 에 `deepseek-v4-flash` 가 뜸 (`FALLBACK_ENABLED=true`) | 헬스체크 실패 → 게이트웨이 기동 여부, `LOCAL_API_KEY`, 주소(WSL 안이면 `127.0.0.1`) 확인 |
-| `Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.` | `REASONING_EFFORT=high` → `medium` |
+| 답이 느리고 사고가 길다 | `REASONING_EFFORT=high` 가 `xhigh` 로 나가고 있다 → `medium` |
 | `Authentication` 401 | `LOCAL_API_KEY` 가 비었거나 틀림 |
 | `curl` 이 `000` / 연결 실패 | WSL 안에서 게이트웨이 호스트 주소를 씀 → `127.0.0.1:4000/v1` 로. 다른 PC 에서는 방화벽·VPN 확인 |
