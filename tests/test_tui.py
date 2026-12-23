@@ -11,6 +11,7 @@ from textual.widgets.text_area import Selection
 
 import koda.tui.runner as turn_mod
 import koda.tui.runner as runner_mod
+from koda.agent.calls import in_thread         # as the agent asks. A thread of asyncio would keep the tests from ending when a question gets no answer
 from koda.memory import Memory
 from koda.config import store_of
 from koda.session import Session
@@ -1952,7 +1953,6 @@ def test_panel_time_is_last_answer_and_order_stable_on_switch(tmp_path):
 
 def test_background_approval_waits_until_session_is_opened(tmp_path):
     """배경 세션의 승인 요청은 보고 있는 화면을 가로채지 않고, 그 세션을 열 때 모달로 묻는다."""
-    from koda.agent.calls import in_thread
     go_on = {"go": False}
     record = []
 
@@ -2694,7 +2694,6 @@ def test_every_session_keeps_its_own_half_written_request(tmp_path):
 @pytest.mark.parametrize("ending", ["say when done", "add a test", "yes"])
 def test_the_next_word_of_a_half_written_request_does_not_answer_an_approval(tmp_path, ending):
     # The question comes up while the user thinks about how to go on, so the pause before the next word says nothing. Enter ends the request, and the next one can follow right behind it.
-    from koda.agent.calls import in_thread
     record = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
@@ -2737,13 +2736,13 @@ def test_an_answer_and_enter_that_arrive_at_once_are_an_answer(tmp_path):
     from textual.events import Key
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        return _result(final=f"approved={await asyncio.to_thread(approver, 'run_command', {'command': 'touch x'})}")
+        return _result(final=f"approved={await in_thread(approver, 'run_command', {'command': 'touch x'})}")
 
     async def go():
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "하나")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
+            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and bool(app.screen.query("#question_keys")))
             question = app.screen
             for early in (0.05, question.QUIET_S + 1):
                 keys = [Key("y", "y"), Key("enter", None)]
@@ -2759,7 +2758,7 @@ def test_an_answer_and_enter_that_arrive_at_once_are_an_answer(tmp_path):
 
 def test_question_waits_for_a_pause_after_enter_too(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        await asyncio.to_thread(approver, "run_command", {"command": "touch x"})
+        await in_thread(approver, "run_command", {"command": "touch x"})
         return _result(final="끝")
 
     async def go():
@@ -2776,7 +2775,6 @@ def test_question_waits_for_a_pause_after_enter_too(tmp_path):
 
 
 def test_two_questions_at_once_come_one_after_the_other(tmp_path):
-    from koda.agent.calls import in_thread
     record = {}
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
@@ -2803,7 +2801,7 @@ def test_keys_typed_ahead_do_not_press_a_button(tmp_path, keys):
     record = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        record.append(await asyncio.to_thread(approver, "run_command", {"command": "touch x"}))
+        record.append(await in_thread(approver, "run_command", {"command": "touch x"}))
         return _result(final="끝")
 
     async def go():
