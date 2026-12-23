@@ -66,6 +66,17 @@ def test_a_batch_tells_scripts_the_worst_that_happened(cli, verdicts, code):
     assert cli(["chat"], [_result(verdict=v) for v in verdicts], stdin=lines, terminal=True) == 0          # a person has seen it
 
 
+def test_answers_of_a_batch_stay_apart(cli, capsys):
+    def says(words):
+        def step(kw):
+            kw["on_token"](words)
+            return _result(words)
+        return step
+
+    assert cli(["chat"], [says("하나 끝."), says("## 둘")], stdin="하나\n둘\n") == 0
+    assert capsys.readouterr().out == "하나 끝.\n\n## 둘\n\n"
+
+
 def test_an_empty_answer_in_a_batch_is_a_failure(cli):
     assert cli(["chat"], [_result("", empty_reason="no_content"), _result(verdict="unverified")], stdin="하나\n둘\n") == 1
 

@@ -87,7 +87,7 @@ def test_plain_mode_streams_once_finalize_no_reprint(capsys):
         r.on_token("world")
         r.finalize("hello world")
     out = capsys.readouterr().out
-    assert out == "hello world"  # on_token 1회 통과 출력, finalize 재출력 없음
+    assert out == "hello world\n"  # on_token 1회 통과 출력, finalize 재출력 없음
 
 
 def test_rich_mode_finalize_prints_rendered_body_exactly_once():
@@ -195,7 +195,7 @@ def test_replies_stay_apart_in_plain_output(capsys):
         r.on_reply()                                # it was cut by the output limit and goes on in the middle of the number
         r.on_token("0 입니다")
         r.finalize("## 결과\n\n값은 10 입니다")
-    assert capsys.readouterr().out == "먼저 a.py 를 읽겠습니다.\n\n이제 고칩니다.\n\n## 결과\n\n값은 10 입니다"
+    assert capsys.readouterr().out == "먼저 a.py 를 읽겠습니다.\n\n이제 고칩니다.\n\n## 결과\n\n값은 10 입니다\n"
 
 
 def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
@@ -204,11 +204,11 @@ def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
         r.on_token("테스트를 돌리고 있습니다.")
         r.on_phase("retry:job")                     # and then the server is gone, so there is no other answer
         r.finalize("테스트를 돌리고 있습니다.")
-    assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n테스트를 돌리고 있습니다."
+    assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n테스트를 돌리고 있습니다.\n"
     with MarkdownStreamRenderer(use_rich=False) as r:
         r.on_token("원인을找到了")
         r.finalize("원인을 찾았다", "원인을找到了")          # it stands there already, but for a word
-    assert capsys.readouterr().out == "원인을找到了"
+    assert capsys.readouterr().out == "원인을找到了\n"
 
 
 def test_finalize_answer_overrides_buffer():

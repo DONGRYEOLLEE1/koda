@@ -117,6 +117,9 @@ class MarkdownStreamRenderer:
 
     def __exit__(self, *args):
         self.finalize()         # a turn that breaks off keeps what it has written so far
+        if not self._rich and self._buffer and not self._buffer.endswith("\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
         return False
 
     def on_reply(self):
@@ -385,7 +388,7 @@ def _cmd_run(args) -> int:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
         return 130 if stopped else 2
     verdict = result.get("verdict")
-    print(f"\n\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
+    print(f"\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
     if result.get("verify_detail"):
         print(f"판정 근거: {result['verify_detail']}")
     if result.get("trace_url"):
@@ -575,6 +578,8 @@ def _cmd_chat(args) -> int:
         if stopped and ask.typed:       # as the terminal itself forgets on Ctrl+C what was typed ahead
             _err("실행하지 않은 요청: " + " · ".join(t.strip()[:200] for t in ask.typed))
             ask.typed.clear()
+        if not interactive:
+            print(flush=True)       # keeps the answers of a batch apart
         if result:
             if not interactive:
                 code = max(code, _exit_code(result), key=(0, _UNVERIFIED, 1).index)
