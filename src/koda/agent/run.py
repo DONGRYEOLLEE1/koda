@@ -136,11 +136,10 @@ class Agent:
 
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
-                 mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
+                 mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
                  callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
-        self._brief = brief_model
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
         self.callbacks = [*callbacks, *([] if self.log in callbacks else [self.log])]
@@ -152,11 +151,11 @@ class Agent:
         self._work_wanted = False
         tools = [*make_all_tools(ws, self.jobs, self._last_look), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
-                               tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None)
+                               tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None, brief=brief_model, short=short_model, thinks=thinks)
 
-    def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None) -> Loop:
+    def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, **thinking) -> Loop:
         calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)
-        return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, self._brief)
+        return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, **thinking)
 
     # --- sub-agent ---
 
@@ -378,6 +377,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         head=Head(session, skills, project, memory),
         extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings))],
         store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
+        short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=settings.thinking_budget_coder * coder_thinks(settings, provider),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
         own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, sessions=lambda: Session.files(ws.root), session_id=session.id)

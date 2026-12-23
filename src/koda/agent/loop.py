@@ -71,8 +71,8 @@ class Turn:
 
 class Loop:
     def __init__(self, model, system: str, transcript: Transcript, context: Context, calls: Calls, on_token, on_phase, callbacks=(), inbox: Callable[[], list[str]] = list, facts: Callable[[], str] = str,
-                 new_head: Callable[[], str] | None = None, brief=None):
-        """brief: the same model with little room to think. inbox: what the user has sent since the last look, while the agent is at work. facts: what a record has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is cut."""
+                 new_head: Callable[[], str] | None = None, brief=None, short=None, thinks: int = 0):
+        """brief: the same model with little room to think. short: with less than usual, and thinks: tokens of thinking it usually has, 0 for no limit. inbox: what the user has sent since the last look, while the agent is at work. facts: what a record has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is cut."""
         self.model, self.system = model, SystemMessage(system)
         self.transcript, self.context, self.calls = transcript, context, calls
         self.on_token, self.on_phase = on_token, on_phase
@@ -87,6 +87,7 @@ class Loop:
         self._with_tools = model.bind_tools(tools) if tools else model
         self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
         self._brief = (brief or model).bind_tools(tools, tool_choice="none") if tools else brief or model
+        self._short, self._thinks = (short.bind_tools(tools) if tools else short) if short else None, thinks
 
     # --- a request ---
 
@@ -221,7 +222,7 @@ class Loop:
         refused = 0
         while True:
             try:
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0))
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if self._thought_long() and not answer_only else None)
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -239,6 +240,12 @@ class Loop:
                     self.context.cap_reply(limit)
                 else:
                     raise
+
+    def _thought_long(self) -> bool:
+        """Whether the last thought ran into its limit. Its end is missing then, and the model thinks the same again from the beginning, up to eight times in a row in recorded runs. With less room it goes on from what is there."""
+        last = next((e for e in reversed(self.transcript.entries[self.turn.start:]) if e.kind == "ai"), None)
+        used = ((last.data.get("usage") or {}).get("output_token_details") or {}).get("reasoning") if last else 0
+        return bool(self._thinks) and (used or 0) >= self._thinks * 0.99
 
     async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""

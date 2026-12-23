@@ -6,8 +6,9 @@ import time
 
 import httpx
 import pytest
-from harness import Run, calls, says
+from harness import Run, ScriptedModel, calls, says
 from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 
 import koda.agent.loop as loop
 from koda import proc
@@ -927,3 +928,25 @@ def test_names_no_server_takes_back(ws):
     sent = [c["name"] for m in run.model.requests[1] for c in getattr(m, "tool_calls", [])]
     results = [m.text for m in run.model.requests[1] if m.type == "tool"]
     assert sent == ["read_file", "multi_tool_use_parallel", "unknown"] and "x = 1" in results[0] and "도구는 없다" in results[1]
+
+
+def test_a_thought_that_ran_into_its_limit_is_not_thought_twice(ws):
+    def thought(tokens, message):
+        message.usage_metadata = {"input_tokens": 5000, "output_tokens": tokens + 50, "total_tokens": 5050 + tokens, "output_token_details": {"reasoning": tokens}}
+        return message
+
+    steps = [thought(4096, calls(READ)), thought(900, calls(("read_file", {"path": "a.py", "offset": 1}))), thought(4096, calls(READ)), says("읽었다")]
+    asked = []
+
+    class Named(ScriptedModel):
+        name: str = ""
+
+        def _generate(self, messages, stop=None, run_manager=None, **kw):
+            asked.append(self.name)
+            message = steps[len(asked) - 1]
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    run = Run(ws, [], work=False, short_model=Named(steps=[], name="short"), thinks=4096)
+    run.agent.loop._with_tools = Named(steps=[], name="usual").bind_tools([])
+    run()
+    assert asked == ["usual", "short", "usual", "short"]
