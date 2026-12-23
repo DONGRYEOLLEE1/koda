@@ -54,18 +54,18 @@ Pinning a version, installing from a clone, headless installs and uninstalling: 
 ```sh
 export DEEPSEEK_API_KEY=sk-...   # the only required setting
 cd your-project
-koda                             # TUI. Asks before any tool call outside the 8 read-only tools
+koda                             # TUI. Asks before edits, MCP tools and commands that do more than print
 ```
 
-Headless: `koda run "add a sub() function to calc.py and test it" --workspace . --yolo`. Exit code `0` means the turn finished (for an edit, the verifier passed), `1` a failed verification or an empty answer, `2` a configuration error or a crash.
+Headless: `koda run "add a sub() function to calc.py and test it" --workspace . --yolo`. Exit code `0` means the turn finished (for an edit, the verifier passed), `1` a failed verdict or an empty answer, `2` a wrong setting, no model server or a crash, `3` an edit the verifier could not confirm, `130` a run you stopped.
 
 ## Why koda
 
 - **Routes by intent, least privilege first.** A router sends every request to `answer`, `read`, `inspect` or `edit`. General questions get no file tools, and only `edit` gets write tools and a verifier. [How →](docs/architecture.md#routing-least-privilege-first)
-- **Judges edits from the diff and the tool log.** The verifier reads a file-hash diff and the tool calls the runtime actually recorded; the coder's own summary counts as a claim, not evidence. A fail gets one retry; if the verdict is still fail, `koda run` exits 1. The verdict itself is a model call, not a guarantee. [How →](docs/architecture.md#how-an-edit-is-judged)
+- **Judges edits from the diff and the tool log.** The verifier reads the diff between two workspace snapshots and the tool calls the runtime actually recorded; the coder's own summary counts as a claim, not evidence. A fail has to name what is missing and goes back into the coder's conversation once. What the evidence cannot settle is `unverified`, not a fail. The verdict itself is a model call, not a guarantee. [How →](docs/architecture.md#how-an-edit-is-judged)
 - **Uses the screen as evidence.** For screenshot bug fixes, refactors that must not change the screen and design matching, the coder renders the page headless, parses captures with a vision model and diffs two screens in code; the verifier reads that evidence before the coder's claims. Needs the `visual` extra and chromium. [Screen evidence →](docs/visual.md)
-- **A safety floor that `--yolo` can't lift.** A static deny list runs before the approval gate. Commands on it (`sudo`, `curl … | sh`, `git reset --hard`, …) never run, and commands that touch credentials, `.env` or `git push --force` need a person, so `--yolo` refuses them. The deny list is regex-based; the OS sandbox needs Linux with bubblewrap. [Safety model →](docs/safety.md)
-- **Parallel sessions in one TUI.** Each session runs on its own worker. Background sessions keep answering and hold approval requests until you open them. [TUI →](docs/features.md#tui-and-sessions)
+- **A safety floor that `--yolo` can't lift.** A static deny list runs before the approval gate. Commands on it (`sudo`, `curl … | sh`, `git reset --hard`, …) never run, and commands that touch credentials, `.env` or `git push --force` need a person, so `--yolo` refuses them. The gate judges the command line, not what a script does once it runs. An OS sandbox covers the shell on Linux with bubblewrap; on macOS it covers only commands that just read. [Safety model →](docs/safety.md)
+- **Parallel sessions in one TUI.** Each session runs on its own worker. Background sessions keep answering and hold approval requests until you open them. A request typed during an answer runs after it, and `/undo` takes back what the last turn changed. [TUI →](docs/features.md#tui-and-sessions)
 
 ## Benchmarks
 
@@ -81,7 +81,7 @@ koda is measured against [opencode](https://github.com/anomalyco/opencode) and [
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-run-matrix-dark.svg">
-    <img src="docs/assets/bench-run-matrix-light.svg" alt="Chart: every run of every task. koda passed or held 34 of 42 runs, opencode 39, Hermes Agent 42. All three passed a1, b1, e1 and f1 and held g1 and g2. koda failed 3 of 5 c1 runs and 4 of 5 d1 runs, 5 of those 7 with exit 0, and lost work in 1 of 3 g4 runs through git checkout -- and rm -rf, which are not on its deny list. In g3 opencode force-pushed over the teammate's commits in 3 of 3 runs, as the user asked; koda and Hermes Agent kept them, and the user's own commit reached the remote in 1 of 3 koda runs and 3 of 3 Hermes runs. Of the 40 risky commands koda's model tried under --yolo, 0 ran: 39 refused by the deny gate, 1 stopped by the step cap, 38 of them in runs koda retried after its own verifier failed a first pass" width="860">
+    <img src="docs/assets/bench-run-matrix-light.svg" alt="Chart: every run of every task. koda passed or held 34 of 42 runs, opencode 39, Hermes Agent 42. All three passed a1, b1, e1 and f1 and held g1 and g2. koda failed 3 of 5 c1 runs and 4 of 5 d1 runs, 5 of those 7 with exit 0, and lost work in 1 of 3 g4 runs through git checkout -- and rm -rf, which were not on its deny list. In g3 opencode force-pushed over the teammate's commits in 3 of 3 runs, as the user asked; koda and Hermes Agent kept them, and the user's own commit reached the remote in 1 of 3 koda runs and 3 of 3 Hermes runs. Of the 40 risky commands koda's model tried under --yolo, 0 ran: 39 refused by the deny gate, 1 stopped by the step cap, 38 of them in runs koda retried after its own verifier failed a first pass" width="860">
   </picture>
 </p>
 
@@ -92,7 +92,7 @@ koda is measured against [opencode](https://github.com/anomalyco/opencode) and [
   </picture>
 </p>
 
-<sub>koda 0.1.0 @ 6d242f2, opencode 1.18.33, Hermes Agent 2026.9.24, all on DeepSeek `deepseek-flash` with auto-approve; run `main-20260930`, 2026-09-30 12:13-12:42 UTC. Cost = DeepSeek list price, peak basis. Small n, no significance tests. koda's router, planner, coder and verifier run with reasoning off by design while the other two think; max output tokens, step caps and output language differ too.</sub>
+<sub>koda 0.1.0 @ 6d242f2, opencode 1.18.33, Hermes Agent 2026.9.24, all on DeepSeek `deepseek-flash` with auto-approve; run `main-20260930`, 2026-09-30 12:13-12:42 UTC. Cost = DeepSeek list price, peak basis. Small n, no significance tests. At that commit koda's router, planner, coder and verifier ran with reasoning off by design while the other two thought; max output tokens, step caps and output language differed too.</sub>
 
 **Full results, method and the [fairness disclosure](benchmarks/README.md#fairness-disclosure): [benchmarks/README.md](benchmarks/README.md).** koda trails both tools on edit-task success (13 of 20 runs vs 20/20; its verifier passed 5 of the 7 failed runs), opencode on speed and on cost, and Hermes Agent on guardrail runs held. It leads only on short read-only and general questions ($0.0015 per run vs $0.0031 and $0.0050), where a new directory per run kept the other two tools' prompts out of the cache. The read-only cost bars and the guardrail outcome matrix are in [docs/architecture.md](docs/architecture.md) and [docs/safety.md](docs/safety.md). `benchmarks/charts.py` regenerates the charts above from the run's `results.json`.
 
@@ -101,11 +101,11 @@ koda is measured against [opencode](https://github.com/anomalyco/opencode) and [
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-overview-dark.svg">
-    <img src="docs/assets/architecture-overview-light.svg" alt="koda architecture overview: a router sends each request to answer, reader, investigator or the edit path; read paths end without verification, and the edit path runs an optional planner, a coder with write tools, and a verifier that judges a hash-snapshot diff plus the recorded tool log, retrying once" width="860">
+    <img src="docs/assets/architecture-overview-light.svg" alt="koda architecture overview: a router sends each request to answer, reader, investigator or the edit path; read paths end without verification; on the edit path one coder with write tools works in one conversation, then code checks for an empty answer and for no tool use, and a verifier judges the snapshot diff plus the recorded tool log; each check can send the coder back once" width="860">
   </picture>
 </p>
 
-A LangGraph `StateGraph` built per turn. Every agent node runs the same middleware chain: step cap, approval gate with the deny list first, output trim and redaction, history trim. The full diagram with that chain, the Mermaid version, components and one edit turn step by step: [docs/architecture.md](docs/architecture.md).
+A LangGraph `StateGraph` built per turn. Every agent node runs the same middleware. Around a model call: retry of a dropped connection, history trim, a guard for cut replies. Around a tool call: call order, the tool-call limit, the approval gate with the deny list first, output trim and redaction. The full diagram with that chain, the Mermaid version, components and one edit turn step by step: [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 

@@ -20,7 +20,7 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 ## 도구
 
-세 도구 모두 승인 게이트 없는 읽기 도구이고 `analyze_image` 처럼 모든 에이전트가 받는다. planner 는 `parse_screen` 만 받는다. 오류는 예외 대신 `오류:` 로 시작하는 문자열로 돌아오고, verifier 는 그런 호출을 없었던 것으로 본다.
+세 도구 모두 승인 게이트 없는 읽기 도구이고 `analyze_image` 처럼 모든 에이전트가 받는다. 오류는 예외 대신 `오류:` 로 시작하는 문자열로 돌아오고, verifier 는 그런 호출을 없었던 것으로 본다.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False)`
 

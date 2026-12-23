@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1822" viewBox="0 0 1600 1822" role="img" aria-labelledby="arch-title arch-desc" lang="ko" xml:lang="ko" font-family="&quot;Apple SD Gothic Neo&quot;, &quot;Pretendard&quot;, &quot;Noto Sans KR&quot;, &quot;Noto Sans CJK KR&quot;, &quot;Malgun Gothic&quot;, system-ui, sans-serif">
 <title id="arch-title">koda 에이전트 아키텍처</title>
-<desc id="arch-desc">턴 하나가 LangGraph 실행 한 번이다. router 가 요청을 answer, reader, investigator, 편집 경로 중 하나로 보낸다. 읽기 경로는 검증 없이 끝난다. 편집 경로는 선택적인 planner, 쓰기 도구를 가진 coder, 해시 스냅샷 diff 와 관측된 도구 실행 기록으로 판정하는 verifier 로 이어지고, 실패하면 한 번 다시 시도한다. 모든 에이전트 노드는 같은 미들웨어 체인을 거친다: 스텝 상한, 권한(차단 게이트 다음 승인), 워크스페이스 안으로 제한한 도구 실행(bubblewrap 은 Linux 에서만), 출력 시크릿 가림과 자르기, 모델 호출 전 이력 자르기.</desc>
+<desc id="arch-desc">턴 하나가 LangGraph 실행 한 번이다. router 가 요청을 answer, reader, investigator, 편집 경로 중 하나로 보낸다. 읽기 경로는 검증 없이 끝난다. 편집 경로에서는 쓰기 도구를 가진 coder 하나가 한 대화 안에서 일을 끝까지 맡는다. coder 가 멈추면 검사 셋이 차례로 돈다. 빈 답, 도구 미사용, 그리고 스냅샷 diff 와 관측된 도구 실행 기록을 pass, fail, unverified 로 판정하는 verifier 다. 처음으로 문제를 찾은 검사가 같은 대화에 지시를 덧붙여 돌려보내고, 검사마다 많아야 한 번이다. 모든 에이전트 노드는 같은 미들웨어 체인을 거친다: 호출 순서와 도구 호출 상한, 권한(차단 게이트 다음 승인), 워크스페이스 안으로 제한한 도구 실행(Linux 는 셸을 bubblewrap 안에서, macOS 는 읽기만 하는 명령을 sandbox-exec 안에서), 출력 시크릿 가림과 자르기, 그리고 모델 호출마다 끊긴 연결 재시도, 이력 트림, 잘린 응답 처리.</desc>
 <defs><marker id="arch-arrow-muted" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#8a8a8a"/></marker><marker id="arch-arrow-fg" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#626262"/></marker><marker id="arch-arrow-primary" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#006fea"/></marker><marker id="arch-arrow-green" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#0a7e3a"/></marker><marker id="arch-arrow-rose" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#e7000b"/></marker><marker id="arch-arrow-amber" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#aa6a00"/></marker></defs>
 <rect width="1600" height="1822" fill="#ffffff"/>
 <text x="48" y="66" font-size="36" fill="#262626"><tspan fill="#0a0a0a" font-weight="800">koda</tspan><tspan fill="#626262" font-weight="400">  에이전트 아키텍처</tspan></text>
@@ -23,11 +23,10 @@
 <text x="590" y="236" font-size="16" fill="#626262" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace">task +</text>
 <text x="590" y="270" font-size="16" fill="#626262" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace">history</text>
 <rect x="660" y="150" width="400" height="152" rx="14" fill="#f3f3f3" stroke="#a1a1a1" stroke-width="2" id="arch-route"/>
-<text x="684" y="196" font-size="36" font-weight="700" fill="#0a0a0a" data-box="arch-route">route</text>
-<text x="808" y="194" font-size="18" fill="#626262" data-box="arch-route">구조화된 LLM 호출 1회</text>
-<text x="684" y="228" font-size="17" fill="#262626" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-route">answer | read | inspect | edit</text>
-<text x="684" y="256" font-size="18" fill="#262626" data-box="arch-route">+ 편집이면 plan_needed 도 판정</text>
-<text x="684" y="284" font-size="18" fill="#626262" data-box="arch-route">파싱 실패 → inspect(읽기 전용)</text>
+<text x="684" y="200" font-size="36" font-weight="700" fill="#0a0a0a" data-box="arch-route">route</text>
+<text x="808" y="198" font-size="18" fill="#626262" data-box="arch-route">구조화된 LLM 호출 1회</text>
+<text x="684" y="236" font-size="17" fill="#262626" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-route">answer | read | inspect | edit</text>
+<text x="684" y="268" font-size="18" fill="#626262" data-box="arch-route">파싱 실패 → inspect(읽기 전용)</text>
 <text x="1100" y="164" font-size="17" font-weight="700" fill="#626262" letter-spacing="0.4">범례</text>
 <rect x="1100" y="178" width="93" height="28" rx="14" fill="#ffffff" stroke="#626262" stroke-width="1.5" id="arch-chip26"/>
 <text x="1146.5" y="197.4" font-size="15" font-weight="700" fill="#626262" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip26">도구 없음</text>
@@ -39,7 +38,7 @@
 <path d="M1100 234 H1144" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <text x="1156" y="240" font-size="18" fill="#626262">항상</text>
 <path d="M1230 234 H1274" fill="none" stroke="#e7000b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#arch-arrow-rose)"/>
-<text x="1286" y="240" font-size="18" fill="#626262">검증 실패 시 재시도(1회)</text>
+<text x="1286" y="240" font-size="18" fill="#626262">되돌려 보냄(검사마다 1회)</text>
 <text x="1100" y="272" font-size="18" fill="#626262"><tspan fill="#262626" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace">explore</tspan><tspan > = 읽기 전용 서브에이전트 도구.</tspan></text>
 <text x="1100" y="296" font-size="18" fill="#626262">요약만 돌려주고, 턴당 한 번만 쓸 수 있다</text>
 <path d="M860 302 V334" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -54,7 +53,7 @@
 <path d="M788 334 V396" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <rect x="743.84" y="348" width="88.32" height="26" rx="6" fill="#ffffff" stroke="#a1a1a1" stroke-width="1.5" id="arch-drop-inspect"/>
 <text x="788" y="366" font-size="16" fill="#262626" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-drop-inspect">inspect</text>
-<path d="M988 334 V482" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M988 334 V556 Q988 568 1000 568 H1048" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
 <rect x="958.48" y="348" width="59.04" height="26" rx="6" fill="#ffffff" stroke="#006fea" stroke-width="1.5" id="arch-drop-edit"/>
 <text x="988" y="366" font-size="16" fill="#0055dc" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-drop-edit">edit</text>
 <rect x="48" y="398" width="280" height="300" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-col-answer"/>
@@ -64,10 +63,10 @@
 <text x="136.5" y="505.4" font-size="15" font-weight="700" fill="#626262" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip57">파일 도구 없음</text>
 <path d="M70 532 H306" fill="none" stroke="#e5e5e5" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="70" y="560" font-size="18" fill="#262626" data-box="arch-col-answer">MCP 도구</text>
-<text x="70" y="586" font-size="18" fill="#262626" data-box="arch-col-answer">analyze_image</text>
+<text x="70" y="586" font-size="18" fill="#262626" data-box="arch-col-answer">이미지·화면 도구</text>
 <text x="70" y="612" font-size="18" fill="#262626" data-box="arch-col-answer">read_artifact</text>
 <text x="70" y="638" font-size="18" fill="#626262" data-box="arch-col-answer">explore·skills 없음</text>
-<text x="70" y="678" font-size="18" fill="#626262" data-box="arch-col-answer">사고 켬 · ≤ 5스텝</text>
+<text x="70" y="678" font-size="18" fill="#626262" data-box="arch-col-answer">사고 켬 · 도구 호출 ≤ 5회</text>
 <rect x="348" y="398" width="280" height="300" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-col-read"/>
 <text x="370" y="442" font-size="32" font-weight="700" fill="#0a0a0a" data-box="arch-col-read">reader</text>
 <text x="370" y="470" font-size="18" fill="#626262" data-box="arch-col-read">파일을 읽고 답한다</text>
@@ -79,7 +78,7 @@
 <text x="370" y="586" font-size="18" fill="#262626" data-box="arch-col-read">읽기 전용 셸</text>
 <text x="370" y="612" font-size="18" fill="#262626" data-box="arch-col-read">explore 서브에이전트</text>
 <text x="370" y="638" font-size="18" fill="#262626" data-box="arch-col-read">MCP · skills · 비전</text>
-<text x="370" y="678" font-size="18" fill="#626262" data-box="arch-col-read">사고 켬 · ≤ 20스텝</text>
+<text x="370" y="678" font-size="18" fill="#626262" data-box="arch-col-read">사고 켬 · 도구 호출 ≤ 30회</text>
 <rect x="648" y="398" width="280" height="300" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-col-inspect"/>
 <text x="670" y="442" font-size="32" font-weight="700" fill="#0a0a0a" data-box="arch-col-inspect">investigator</text>
 <text x="670" y="470" font-size="18" fill="#626262" data-box="arch-col-inspect">셸 위주로 조사</text>
@@ -91,56 +90,53 @@
 <text x="670" y="586" font-size="18" fill="#262626" data-box="arch-col-inspect">셸 우선 프롬프트</text>
 <text x="670" y="612" font-size="18" fill="#626262" data-box="arch-col-inspect">router 응답을 파싱하지</text>
 <text x="670" y="638" font-size="18" fill="#626262" data-box="arch-col-inspect">못하면 여기로 온다</text>
-<text x="670" y="678" font-size="18" fill="#626262" data-box="arch-col-inspect">사고 켬 · ≤ 25스텝</text>
+<text x="670" y="678" font-size="18" fill="#626262" data-box="arch-col-inspect">사고 켬 · 도구 호출 ≤ 30회</text>
 <text x="1024" y="428" font-size="17" font-weight="800" fill="#0055dc" letter-spacing="0.4" data-box="arch-edit">편집 경로</text>
 <text x="1024" y="454" font-size="18" fill="#626262" data-box="arch-edit">쓰기 도구를 받는 유일한 경로 · 검증도 이 경로만</text>
-<path d="M988 482 L1002 496 L988 510 L974 496 Z" fill="#ffffff" stroke="#006fea" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="1014" y="502" font-size="17" fill="#262626" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace">plan_needed?</text>
-<path d="M988 510 V755 Q988 767 1000 767 H1048" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
-<path d="M988 596 H1048" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
-<text x="1019" y="586" font-size="16" fill="#0055dc" text-anchor="middle">예</text>
-<text x="1019" y="757" font-size="16" fill="#0055dc" text-anchor="middle">아니오</text>
-<rect x="1050" y="540" width="312" height="112" rx="14" fill="#ffffff" stroke="#006fea" stroke-width="2" stroke-dasharray="8 6" id="arch-plan"/>
-<text x="1072" y="584" font-size="34" font-weight="700" fill="#0a0a0a" data-box="arch-plan">plan</text>
-<rect x="1251" y="558" width="93" height="28" rx="14" fill="#ffffff" id="arch-chip99-bg"/>
-<rect x="1251" y="558" width="93" height="28" rx="14" fill="#262626" fill-opacity="0.08" stroke="#262626" stroke-width="1" id="arch-chip99"/>
-<text x="1297.5" y="577.4" font-size="15" font-weight="700" fill="#262626" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip99">읽기 전용</text>
-<text x="1072" y="616" font-size="18" fill="#262626" data-box="arch-plan">체크리스트 ≤ 5개, 코드로 강제</text>
-<text x="1072" y="642" font-size="18" fill="#626262" data-box="arch-plan">선택 · 사고 끔 · ≤ 15스텝</text>
-<rect x="1050" y="696" width="312" height="142" rx="14" fill="#ffffff" stroke="#006fea" stroke-width="2.5" id="arch-coder"/>
-<text x="1072" y="740" font-size="34" font-weight="700" fill="#0a0a0a" data-box="arch-coder">coder</text>
-<rect x="1230" y="714" width="114" height="28" rx="14" fill="#006fea" id="arch-chip106"/>
-<text x="1287" y="733.4" font-size="15" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip106">읽기 + 쓰기</text>
-<text x="1072" y="772" font-size="18" fill="#262626" data-box="arch-coder">읽기 · 셸 · 편집 도구 6개</text>
-<text x="1072" y="798" font-size="18" fill="#626262" data-box="arch-coder">편집 전 워크스페이스 스냅샷</text>
-<text x="1072" y="824" font-size="18" fill="#626262" data-box="arch-coder">사고 끔 · ≤ 35스텝</text>
+<rect x="1050" y="484" width="312" height="168" rx="14" fill="#ffffff" stroke="#006fea" stroke-width="2.5" id="arch-coder"/>
+<text x="1072" y="528" font-size="34" font-weight="700" fill="#0a0a0a" data-box="arch-coder">coder</text>
+<rect x="1230" y="502" width="114" height="28" rx="14" fill="#006fea" id="arch-chip106"/>
+<text x="1287" y="521.4" font-size="15" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip106">읽기 + 쓰기</text>
+<text x="1072" y="560" font-size="18" fill="#262626" data-box="arch-coder">읽기 · 셸 · 편집 도구 6개</text>
+<text x="1072" y="586" font-size="18" fill="#262626" data-box="arch-coder">처음부터 끝까지 한 대화</text>
+<text x="1072" y="612" font-size="18" fill="#626262" data-box="arch-coder">도구 호출 ≤ 120회</text>
+<text x="1072" y="638" font-size="18" fill="#626262" data-box="arch-coder">로컬 모델이면 사고 켬</text>
+<rect x="1050" y="696" width="312" height="142" rx="14" fill="#ffffff" stroke="#006fea" stroke-width="2.5" id="arch-checks"/>
+<text x="1072" y="740" font-size="32" font-weight="700" fill="#0a0a0a" data-box="arch-checks">검사</text>
+<rect x="1251" y="714" width="93" height="28" rx="14" fill="#ffffff" stroke="#626262" stroke-width="1.5" id="arch-chip-code"/>
+<text x="1297.5" y="733.4" font-size="15" font-weight="700" fill="#626262" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip-code">LLM 없음</text>
+<text x="1072" y="772" font-size="18" fill="#262626" data-box="arch-checks">1 · 답이 비었나?</text>
+<text x="1072" y="798" font-size="18" fill="#262626" data-box="arch-checks">2 · 도구를 하나도 안 썼나?</text>
+<text x="1072" y="824" font-size="18" fill="#626262" data-box="arch-checks">verify 가 셋째 검사다</text>
 <rect x="1050" y="882" width="312" height="164" rx="14" fill="#ffffff" stroke="#006fea" stroke-width="2.5" id="arch-verify"/>
 <text x="1072" y="926" font-size="34" font-weight="700" fill="#0a0a0a" data-box="arch-verify">verify</text>
 <rect x="1251" y="900" width="93" height="28" rx="14" fill="#ffffff" stroke="#626262" stroke-width="1.5" id="arch-chip113"/>
 <text x="1297.5" y="919.4" font-size="15" font-weight="700" fill="#626262" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip113">도구 없음</text>
 <text x="1072" y="958" font-size="18" fill="#262626" data-box="arch-verify">스냅샷 diff + 도구 실행 기록</text>
-<text x="1072" y="984" font-size="18" fill="#262626" data-box="arch-verify">→ 구조화된 판정 1개</text>
+<text x="1072" y="984" font-size="18" fill="#262626" data-box="arch-verify">→ pass · fail · unverified</text>
 <text x="1072" y="1010" font-size="18" fill="#626262" data-box="arch-verify">+ reviewer: 파일 ≥ 2개</text>
 <text x="1072" y="1036" font-size="18" fill="#626262" data-box="arch-verify">  또는 diff &gt; 2,000자일 때</text>
 <path d="M1206 652 V694" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
 <path d="M1206 838 V880" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
-<path d="M1362 964 H1502 Q1514 964 1514 952 V608 Q1514 596 1502 596 H1364" fill="none" stroke="#e7000b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
-<path d="M1514 767 H1364" fill="none" stroke="#e7000b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
-<text x="1438" y="584" font-size="16" fill="#c8000a" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace"><tspan >plan_needed</tspan><tspan font-family="&quot;Apple SD Gothic Neo&quot;, &quot;Pretendard&quot;, &quot;Noto Sans KR&quot;, &quot;Noto Sans CJK KR&quot;, &quot;Malgun Gothic&quot;, system-ui, sans-serif"> 이면</tspan></text>
-<text x="1438" y="755" font-size="16" fill="#c8000a" text-anchor="middle">아니면</text>
+<path d="M1362 964 H1502 Q1514 964 1514 952 V580 Q1514 568 1502 568 H1364" fill="none" stroke="#e7000b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
+<path d="M1362 767 H1514" fill="none" stroke="#e7000b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6"/>
+<text x="1438" y="600" font-size="16" fill="#c8000a" text-anchor="middle">같은 대화에</text>
+<text x="1438" y="622" font-size="16" fill="#c8000a" text-anchor="middle">지시를 덧붙인다</text>
+<rect x="1392" y="753" width="92" height="28" rx="14" fill="#ffffff" stroke="#e7000b" stroke-width="1.5" id="arch-chip-each"/>
+<text x="1438" y="772.4" font-size="15" font-weight="700" fill="#c8000a" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip-each">각각 1회</text>
 <rect x="1382.5" y="950" width="111" height="28" rx="14" fill="#ffffff" stroke="#e7000b" stroke-width="1.5" id="arch-chip125"/>
 <text x="1438" y="969.4" font-size="15" font-weight="700" fill="#c8000a" text-anchor="middle" letter-spacing="0.3" data-box="arch-chip125">실패 · 1회</text>
-<text x="1438" y="1006" font-size="16" fill="#c8000a" text-anchor="middle">verifier 피드백을</text>
-<text x="1438" y="1028" font-size="16" fill="#c8000a" text-anchor="middle">들고 돌아간다</text>
+<text x="1438" y="1006" font-size="16" fill="#c8000a" text-anchor="middle">빠진 점을</text>
+<text x="1438" y="1028" font-size="16" fill="#c8000a" text-anchor="middle">적어 보낸다</text>
 <path d="M1206 1046 V1094" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
-<text x="1220" y="1084" font-size="16" fill="#0055dc">통과, 또는 재시도 소진</text>
+<text x="1220" y="1084" font-size="16" fill="#0055dc">통과, unverified, 또는 두 번째 실패</text>
 <path d="M188 698 V1094" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <path d="M488 698 V1094" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <path d="M788 698 V1094" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <rect x="48" y="834" width="880" height="116" rx="24" fill="#ffffff" stroke="#a1a1a1" stroke-width="1.5" stroke-dasharray="5 5" id="arch-noverify"/>
 <text x="488" y="870" font-size="21" font-weight="700" fill="#262626" text-anchor="middle" data-box="arch-noverify">읽기 경로에는 검증 단계가 없다</text>
 <text x="488" y="900" font-size="18" fill="#626262" text-anchor="middle" data-box="arch-noverify">쓰기 도구를 받지 않기 때문이다. 검증은 답변 글이 아니라 부수효과를 거른다</text>
-<text x="488" y="928" font-size="18" fill="#8a5600" text-anchor="middle" data-box="arch-noverify">bwrap 이 없으면(macOS) 자동 승인되는 읽기 전용 셸도 파일을 쓸 수 있다</text>
+<text x="488" y="928" font-size="18" fill="#8a5600" text-anchor="middle" data-box="arch-noverify">OS 샌드박스가 없으면 자동 승인되는 읽기 전용 셸도 파일을 쓸 수 있다</text>
 <rect x="48" y="1096" width="1504" height="54" rx="12" fill="#f3f3f3" stroke="#a1a1a1" stroke-width="1.5" id="arch-end"/>
 <text x="800" y="1131" font-size="19" fill="#262626" text-anchor="middle" data-box="arch-end"><tspan fill="#0a0a0a" font-weight="800" font-size="22">END</tspan><tspan fill="#626262">   답변을 사용자에게 스트리밍 · chat / TUI 는 턴을 세션에 덧붙임 · Langfuse 를 설정했으면 턴마다 trace 하나</tspan></text>
 <text x="48" y="1200" font-size="17" font-weight="700" fill="#626262" letter-spacing="0.4">모든 에이전트 노드 안</text>
@@ -148,9 +144,10 @@
 <path d="M48 1274 H148" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <text x="48" y="1258" font-size="16" fill="#626262">도구 호출</text>
 <rect x="150" y="1222" width="296" height="134" rx="12" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-mw0"/>
-<text x="170" y="1258" font-size="22" font-weight="700" fill="#0a0a0a" data-box="arch-mw0">StepBudget</text>
-<text x="170" y="1290" font-size="18" fill="#262626" data-box="arch-mw0">에이전트별 도구 호출 상한(5–35)</text>
-<text x="170" y="1316" font-size="18" fill="#626262" data-box="arch-mw0">넘으면 → "최종 답을 작성하라"</text>
+<text x="170" y="1258" font-size="22" font-weight="700" fill="#0a0a0a" data-box="arch-mw0">ToolOrder, StepBudget</text>
+<text x="170" y="1290" font-size="18" fill="#262626" data-box="arch-mw0">호출은 적힌 순서대로</text>
+<text x="170" y="1316" font-size="18" fill="#262626" data-box="arch-mw0">에이전트별 5~120회</text>
+<text x="170" y="1342" font-size="18" fill="#626262" data-box="arch-mw0">상한이면 마지막 답만 받는다</text>
 <path d="M446 1274 H478" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <rect x="480" y="1222" width="296" height="134" rx="12" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-mw1"/>
 <text x="500" y="1258" font-size="22" font-weight="700" fill="#0a0a0a" data-box="arch-mw1">Permission</text>
@@ -168,32 +165,33 @@
 <text x="841" y="1288.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">3</text>
 <text x="858" y="1290" font-size="18" fill="#262626" data-box="arch-mw2">워크스페이스 안으로 제한</text>
 <text x="830" y="1316" font-size="18" fill="#262626" data-box="arch-mw2">+ 셸은 bwrap 안에서(Linux)</text>
-<text x="830" y="1342" font-size="18" fill="#8a5600" data-box="arch-mw2">macOS: 셸 샌드박스 없음</text>
+<text x="830" y="1342" font-size="18" fill="#8a5600" data-box="arch-mw2">macOS: 읽기만 하는 명령만 격리</text>
 <path d="M1106 1274 H1138" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <rect x="1140" y="1222" width="296" height="134" rx="12" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-mw3"/>
 <text x="1160" y="1258" font-size="22" font-weight="700" fill="#0a0a0a" data-box="arch-mw3">ToolOutputTrim</text>
 <circle cx="1171" cy="1284" r="10" fill="#006fea" stroke="#006fea" stroke-width="1.5"/>
 <text x="1171" y="1288.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">4</text>
 <text x="1188" y="1290" font-size="18" fill="#262626" data-box="arch-mw3">시크릿 가림</text>
-<text x="1160" y="1316" font-size="18" fill="#262626" data-box="arch-mw3">~8k자 넘으면 → artifact</text>
+<text x="1160" y="1316" font-size="18" fill="#262626" data-box="arch-mw3">도구별 상한 3k~16k자</text>
 <text x="1160" y="1342" font-size="18" fill="#626262" data-box="arch-mw3">원문은 read_artifact 로</text>
 <path d="M1436 1274 H1550" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <text x="1552" y="1258" font-size="16" fill="#626262" text-anchor="end">모델로</text>
 <rect x="48" y="1372" width="1504" height="50" rx="12" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-histtrim"/>
-<text x="68" y="1404" font-size="18" fill="#262626" data-box="arch-histtrim"><tspan fill="#0a0a0a" font-weight="700">HistoryTrim</tspan><tspan fill="#262626">   모델을 부르기 전에 매번 이력을 예산 − 시스템 프롬프트 − 실측한 도구 스키마 − 출력 4,096토큰 안에 맞춘다</tspan></text>
+<text x="68" y="1404" font-size="18" fill="#262626" data-box="arch-histtrim"><tspan fill="#0a0a0a" font-weight="700">모델을 부를 때마다</tspan><tspan fill="#262626">   ModelRetry 는 끊긴 호출만 다시 · HistoryTrim 은 답변 자리 8,192토큰을 남기고 예산에 맞춤 · ReplyGuard 는 잘리거나 깨진 응답을 돌려보냄</tspan></text>
 <rect x="48" y="1462" width="358" height="292" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-aux0"/>
 <text x="70" y="1500" font-size="17" font-weight="700" fill="#626262" letter-spacing="0.4" data-box="arch-aux0">메모리와 세션</text>
 <text x="70" y="1536" font-size="18" fill="#262626" data-box="arch-aux0">semantic · episodic · procedural</text>
 <text x="70" y="1562" font-size="18" fill="#626262" data-box="arch-aux0">chat 턴마다 판정하고 저장</text>
 <text x="70" y="1588" font-size="18" fill="#626262" data-box="arch-aux0">주입 대상: answer · reader ·</text>
-<text x="70" y="1614" font-size="18" fill="#626262" data-box="arch-aux0">investigator · plan · coder</text>
-<text x="70" y="1652" font-size="18" fill="#262626" data-box="arch-aux0">세션에는 최종 답변만 남김</text>
+<text x="70" y="1614" font-size="18" fill="#626262" data-box="arch-aux0">investigator · coder</text>
+<text x="70" y="1652" font-size="18" fill="#262626" data-box="arch-aux0">세션: 답변 + 실제 실행 기록</text>
 <text x="70" y="1678" font-size="18" fill="#626262" data-box="arch-aux0">~36k자를 넘으면 압축하고</text>
 <text x="70" y="1704" font-size="18" fill="#626262" data-box="arch-aux0">최근 4턴은 그대로 둠</text>
+<text x="70" y="1730" font-size="18" fill="#626262" data-box="arch-aux0">/undo 용 스냅샷</text>
 <rect x="430" y="1462" width="358" height="292" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-aux1"/>
 <text x="452" y="1500" font-size="17" font-weight="700" fill="#626262" letter-spacing="0.4" data-box="arch-aux1">프롬프트 캐시 앞부분</text>
 <text x="452" y="1536" font-size="18" fill="#262626" data-box="arch-aux1">에이전트 프롬프트 → 예산 → 스킬</text>
-<text x="452" y="1562" font-size="18" fill="#262626" data-box="arch-aux1">→ 메모리 → 날짜(일 단위까지)</text>
+<text x="452" y="1562" font-size="18" fill="#262626" data-box="arch-aux1">→ 프로젝트 → 메모리 → 날짜</text>
 <text x="452" y="1600" font-size="18" fill="#626262" data-box="arch-aux1">정적인 것 먼저, 동적인 것 나중</text>
 <text x="452" y="1626" font-size="18" fill="#626262" data-box="arch-aux1">MCP 도구 목록은 세션 동안 고정</text>
 <text x="452" y="1652" font-size="18" fill="#626262" data-box="arch-aux1">이력은 압축 전까지 덧붙이기만</text>
@@ -205,6 +203,8 @@
 <text x="834" y="1588" font-size="18" fill="#626262" data-box="arch-aux2">기본적으로 승인 대상</text>
 <text x="834" y="1626" font-size="18" fill="#262626" data-box="arch-aux2">skills/*/SKILL.md</text>
 <text x="834" y="1652" font-size="18" fill="#626262" data-box="arch-aux2">목록만 싣고 본문은 필요할 때 읽음</text>
+<text x="834" y="1690" font-size="18" fill="#262626" data-box="arch-aux2">AGENTS.md 또는 CLAUDE.md</text>
+<text x="834" y="1716" font-size="18" fill="#626262" data-box="arch-aux2">에이전트와 verifier 가 따르는 규칙</text>
 <rect x="1194" y="1462" width="358" height="292" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-aux3"/>
 <text x="1216" y="1500" font-size="17" font-weight="700" fill="#626262" letter-spacing="0.4" data-box="arch-aux3">provider 와 추적</text>
 <text x="1216" y="1536" font-size="18" fill="#262626" data-box="arch-aux3">모델명으로 프로필을 고름</text>
@@ -213,5 +213,5 @@
 <text x="1216" y="1614" font-size="18" fill="#626262" data-box="arch-aux3">OpenAI 호환 URL 이면 무엇이든</text>
 <text x="1216" y="1652" font-size="18" fill="#262626" data-box="arch-aux3">Langfuse(키가 있을 때):</text>
 <text x="1216" y="1678" font-size="18" fill="#626262" data-box="arch-aux3">1턴 = trace 1개, 세션으로 묶음</text>
-<text x="48" y="1796" font-size="16" fill="#626262" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace"><tspan font-family="&quot;Apple SD Gothic Neo&quot;, &quot;Pretendard&quot;, &quot;Noto Sans KR&quot;, &quot;Noto Sans CJK KR&quot;, &quot;Malgun Gothic&quot;, system-ui, sans-serif">기준: </tspan><tspan >koda @ 6d242f2 — src/koda/agents/graph.py · agents/specs.py · middleware/ · denygate.py · workspace.py</tspan></text>
+<text x="48" y="1796" font-size="16" fill="#626262" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace"><tspan font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, &quot;Helvetica Neue&quot;, Arial, &quot;Noto Sans&quot;, sans-serif">기준: </tspan><tspan >src/koda/agents/graph.py · agents/turn.py · agents/specs.py · middleware/ · denygate.py · workspace.py</tspan></text>
 </svg>

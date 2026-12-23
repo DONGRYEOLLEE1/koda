@@ -7,20 +7,20 @@
 koda 는 워크스페이스(작업 디렉터리) 안에서 파일을 읽고 고치고 명령을 실행하는 코딩 에이전트다. 요청이 들어오면 라우터가 성격을 분류해 알맞은 에이전트로 보낸다.
 
 ```
-요청 → router ─┬─ answer        워크스페이스와 무관한 일반 질문 (파일 도구 없음)
-               ├─ reader        파일을 읽어 답한다
-               ├─ investigator  읽기 전용 셸로 조사한다
-               └─ [plan →] coder → verify   파일을 바꾸거나 명령을 실행한다
+요청 → router ─┬─ answer          워크스페이스와 무관한 일반 질문 (파일 도구 없음)
+               ├─ reader          파일을 읽어 답한다
+               ├─ investigator    읽기 전용 셸로 조사한다
+               └─ coder → verify  파일을 바꾸거나 명령을 실행한다
 ```
 
-읽기 경로는 워크스페이스를 바꾸지 않으므로 검증을 거치지 않는다. 편집 경로만 verify 가 턴 시작 대비 변경분(diff)과 실제 도구 실행 기록을 증거로 판정하고, 실패하면 한 번 다시 시도한다. 에이전트의 "했다" 는 주장은 증거로 치지 않는다.
+읽기 경로는 워크스페이스를 바꾸지 않으므로 검증을 거치지 않는다. 편집 경로에서는 coder 하나가 한 대화 안에서 살펴보고, 고치고, 확인하고, 보고한다. 그다음 verify 가 턴 시작 대비 변경분(diff)과 실제 도구 실행 기록을 증거로 `pass`·`fail`·`unverified`(증거로 가를 수 없음) 중 하나로 판정한다. `fail` 이면 빠진 점을 적어 같은 대화로 한 번 돌려보낸다. 에이전트의 "했다" 는 주장은 증거로 치지 않는다.
 
 ## 2. 준비물
 
 - Python 3.13 이상, [uv](https://docs.astral.sh/uv/)
 - OpenAI 호환 엔드포인트 하나와 그 키. 기본은 DeepSeek(`deepseek-v4-flash`)이고, OpenAI·로컬 llama.cpp·자체 호스팅 서버도 쓸 수 있다
-- (선택) Docker — langfuse 추적 스택
-- (선택, Linux) bubblewrap — 셸 명령을 OS 수준으로 격리한다. macOS 에는 없으며, 없으면 정적 차단 목록만 적용된다
+- (선택) Docker. langfuse 추적 스택에 쓴다
+- (선택, Linux) bubblewrap. 셸 명령을 OS 수준으로 격리한다. macOS 에는 없어서 읽기만 하는 명령만 `sandbox-exec` 로 쓰기를 막고, 나머지 셸 명령에는 정적 차단 목록과 승인만 적용된다
 
 ## 3. 설치
 
@@ -77,7 +77,7 @@ koda                               # TUI 진입 (= koda tui)
 
 승인 모드는 두 가지다.
 
-- `koda`: 파일 쓰기·삭제·명령 실행·MCP 도구를 쓰기 전에 승인을 묻는다
+- `koda`: 파일 쓰기·삭제·명령 실행·MCP 도구를 쓰기 전에 승인을 묻는다. `ls`·`grep`·`git diff` 처럼 워크스페이스 안을 보기만 하는 명령은 묻지 않고, 승인할 때 이번 세션 동안 허용할 수도 있다(7절)
 - `koda --yolo`: 자동으로 승인한다. 그래도 재앙적 명령(`sudo`·`rm -rf /`·`curl … | sh`·`git reset --hard` 등)은 막히고, 자격증명·`.env` 접근이나 `git push --force` 처럼 사람이 확인해야 하는 명령은 실행되지 않는다
 
 처음 해 볼 만한 요청이다.
@@ -90,7 +90,7 @@ koda                               # TUI 진입 (= koda tui)
 
 ## 5. 설정이 읽히는 순서
 
-설정은 세 곳에서 읽고, 위에 있는 것이 이긴다.
+설정은 세 곳에서 읽고, 위에 있는 것이 이긴다. 비워 둔 값은 주지 않은 것으로 본다.
 
 1. 셸 환경변수
 2. 작업 디렉터리의 `.env`
@@ -106,7 +106,7 @@ koda 는 모델명으로 provider 를 유추해 base_url·reasoning 방식·구�
 | `gpt-*` · `o1` · `o3` · `o4` · `chatgpt-*` | OpenAI | `OPENAI_API_KEY` |
 | 그 밖의 이름 | 자체 호스팅 | `OPENAI_BASE_URL` 을 직접 준다 |
 
-로컬 llama.cpp 를 주로 쓰려면 `PRIMARY=local` 로 바꾼다. 그때 API 는 로컬 서버가 죽었을 때의 폴백이 된다. provider 별 환경변수 블록과 문제 해결은 [providers/](providers/README.md) 에 있다.
+로컬 llama.cpp 를 주로 쓰려면 `PRIMARY=local` 로 바꾼다. 로컬 서버가 꺼져 있으면 koda 가 시작할 때 알리고, `FALLBACK_ENABLED=true` 를 준 경우에만 API 로 넘어간다. provider 별 환경변수 블록과 문제 해결은 [providers/](providers/README.md) 에 있다.
 
 > **셸에 남은 변수를 조심한다.** 환경변수가 파일을 이기므로, 다른 provider 를 쓰던 셸에 `OPENAI_BASE_URL`·`REASONING_STYLE`·`STRUCTURED_METHOD` 가 남아 있으면 `.env` 를 아무리 고쳐도 반영되지 않고 401·400 이 난다. 먼저 이렇게 확인한다.
 >
@@ -132,7 +132,7 @@ koda 는 모델명으로 provider 를 유추해 base_url·reasoning 방식·구�
 | `--mcps-dir <경로>` | 프로젝트 MCP 설정 폴더 (기본: `<workspace>/mcps`) |
 | `--resume <세션ID>` | 저장된 세션을 이어서 연다 (`koda`·`koda chat`) |
 
-`koda run` 은 검증이 실패하거나 최종 응답이 비면 종료 코드 1 을, 설정 오류나 예외면 2 를 낸다.
+`koda run` 의 종료 코드로 결과를 가를 수 있다. 턴을 마치면 0(편집이면 검증 통과), 판정이 fail 이거나 최종 응답이 비면 1, 설정 오류·꺼진 모델 서버·예외면 2, verifier 가 확인하지 못한 편집이면 3, 중단하면 130 이다. 파이프로 넘긴 `koda chat` 도 중단하면 남은 요청을 실행하지 않고 130 으로 끝난다.
 
 ```bash
 koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
@@ -142,13 +142,14 @@ koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
 
 | 키 | 동작 |
 |---|---|
-| `Enter` | 보내기 |
+| `Enter` | 보내기. 답변 중이면 그 답변 뒤에 차례로 돈다 |
 | `Ctrl+J` | 줄바꿈 (터미널이 지원하면 `Alt+Enter`·`Shift+Enter` 도 된다) |
 | `/` | 슬래시 명령 후보. 이어서 치는 글자로 좁혀진다 |
 | `@` | 워크스페이스 파일·폴더 후보 |
 | `Ctrl+B` | 세션 패널 접기·펼치기. 패널에서 `Enter` 전환 · `n` 새 세션 · `d` 삭제 |
 | `Ctrl+C` | 답변 중이면 그 턴을 중단한다. 2초 안에 한 번 더 누르면 저장하고 끝낸다 |
 | `Ctrl+Q` | 바로 저장하고 끝낸다 |
+| 승인 창의 `y` · `a` · `s` · `n` | 이번 한 번 · 창에 적힌 범위를 이번 세션 동안 · 모든 셸 명령을 이번 세션 동안 · 거부. 손을 잠깐 멈춘 뒤에 누른 것만 받는다. `Esc` 는 바로 거부한다 |
 
 | 명령 | 동작 |
 |---|---|
@@ -159,6 +160,7 @@ koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
 | `/mcp` | MCP 서버 상태·도구 목록, 추가·삭제·재연결 |
 | `/resume` · `/rename <이름>` · `/clear` | 세션 재개 · 이름 바꾸기 · 새 스레드 |
 | `/compact` | 대화 이력을 요약해 압축한다 |
+| `/undo` | 마지막 턴이 바꾼 파일을 되돌린다. 한 번 더 쓰면 그 앞 턴이다. 되돌릴 수 없는 턴은 `/undo skip` 으로 건너뛴다 (`koda chat` 에도 있다) |
 | `/remember <내용>` · `/memory` | 영구 메모리에 넣기 · 보기 |
 | `/thinking [show\|hide]` · `/theme [이름]` | 사고 줄 표시 전환 · 테마 전환 |
 | `/exit` | 끝내기 |
@@ -167,16 +169,18 @@ koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
 
 ## 8. koda 가 만드는 파일
 
-워크스페이스 안에 `.koda/` 가 생긴다. 저장소라면 `.gitignore` 에 `.koda` 를 넣어 둔다.
+워크스페이스 안에 `.koda/` 가 생긴다. 첫 편집 턴이 `.koda/.gitignore` 를 만들어 git 에 잡히지 않게 한다. 읽기만 한 저장소에서도 가리려면 `.gitignore` 에 `.koda` 를 넣어 둔다.
 
 ```
 <workspace>/.koda/
-  ├─ sessions/<id>.json      세션 이력. /resume 으로 다시 연다
+  ├─ sessions/<id>.json      세션 이력과 턴마다 실제로 한 일. /resume 으로 다시 연다
   ├─ memory/                 영구 메모리. 모든 에이전트의 시스템 프롬프트에 들어간다
   │    ├─ semantic.md        사실: 사용자·프로젝트에 대한 지속적인 사실과 선호
   │    ├─ episodic.md        경험: 실제로 한 일과 결과
   │    └─ procedural.md      규칙: 앞으로 지키라고 지시받은 작업 방식
+  ├─ checkpoints/            편집 턴 앞뒤의 스냅샷(koda 전용 git 저장소). 검증과 /undo 가 쓴다. 비밀값 파일은 넣지 않는다
   ├─ artifacts/<세션>/        잘린 도구 출력의 원문. 에이전트가 read_artifact 로 다시 읽는다
+  ├─ renders/                화면 도구가 만든 렌더와 파싱·비교 결과
   ├─ logs/mcp.log            stdio MCP 서버의 stderr
   └─ run/cmd-*.log           background 로 띄운 명령(개발 서버 등)의 출력
 ```
@@ -188,6 +192,7 @@ koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
 ```
 ~/.koda/
   ├─ .env        공통 설정과 키
+  ├─ AGENTS.md   모든 워크스페이스에 적용할 규칙 (직접 만든다)
   └─ mcps/       전역 MCP 서버 (koda mcp add 의 기본 저장 위치)
 ```
 
@@ -197,20 +202,21 @@ koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
 
 네 겹으로 막는다.
 
-1. **정적 차단** — `sudo`, 원격 스크립트 파이프 실행, 워크스페이스 밖이나 대량으로 지우는 `rm -rf`, `git reset --hard`·`git clean -f`, `chmod 777`, 디스크 파괴 명령은 어떤 모드에서도 실행되지 않는다. 자격증명(`.ssh`·`.aws`·키 파일)과 `.env` 접근, `git push --force`, `find -exec`, 워크스페이스 밖 경로로의 `cp`·`mv` 는 사람이 직접 승인해야 한다. `--yolo` 의 자동 승인으로는 실행되지 않는다
-2. **승인 게이트** — 읽기 도구를 뺀 모든 도구(쓰기·삭제·명령 실행·MCP)는 승인 대상이다. 기본값이 거부다
-3. **샌드박스** — 파일 도구는 워크스페이스 밖으로 나가지 못한다. bubblewrap 이 있으면 셸 명령도 OS 수준에서 격리한다
-4. **시크릿 가림** — 모든 도구 출력에서 API 키·토큰·개인키 패턴을 `[REDACTED]` 로 바꾼다
+1. **정적 차단.** 명령줄을 셸처럼 읽고 판정한다. `sudo`, 원격 스크립트 파이프 실행, 워크스페이스 밖이나 트리 전체·`.git` 을 지우는 `rm -rf`, `git reset --hard`·`git clean -f`, `chmod 777`, 디스크 파괴 명령은 어떤 모드에서도 실행되지 않는다. 자격증명(`.ssh`·`.aws`·키 파일)과 `.env` 접근, `git push --force`, `git checkout .`, `find -exec`, 워크스페이스 밖에 쓰거나 지우는 `cp`·`mv`·`rm` 과 `>` 등은 사람이 직접 승인해야 한다. `--yolo` 의 자동 승인으로는 실행되지 않는다. 스크립트나 `make` 가 실행된 뒤에 하는 일은 판정하지 못한다
+2. **승인 게이트.** 읽기 도구를 뺀 모든 도구(쓰기·삭제·명령 실행·MCP)는 승인 대상이다. 기본값이 거부다. 워크스페이스 안을 보기만 하는 명령은 묻지 않고, 승인할 때 파일 편집이나 `pytest` 같은 확인 명령을 이번 세션 동안 허용할 수 있다. 1번에서 사람이 승인해야 하는 명령은 매번 묻는다
+3. **샌드박스.** 파일 도구는 워크스페이스 밖으로 나가지 못한다. bubblewrap 이 있으면 셸 명령도 OS 수준에서 격리한다. macOS 에서는 읽기만 하는 명령만 `sandbox-exec` 로 쓰기를 막는다
+4. **시크릿 가림.** 모든 도구 출력과 verifier 가 읽는 diff 에서 API 키·토큰·개인키처럼 실제 자격증명 형식인 것을 `[REDACTED]` 로 바꾼다
 
-읽기 전용 조사 셸(`run_readonly_command`)은 승인 없이 돈다. 대신 1번의 두 등급을 모두 차단하고, bubblewrap 이 있으면 읽기 전용으로 격리한다. 사용자의 `PATH`·`HOME` 을 그대로 쓰므로 터미널에서 보이는 도구는 조사 셸에서도 보인다.
+읽기 전용 조사 셸(`run_readonly_command`)은 승인 없이 돈다. 대신 1번의 두 등급을 모두 차단하고, bubblewrap(Linux)이나 `sandbox-exec`(macOS)로 읽기 전용으로 격리한다. 사용자의 `PATH`·`HOME` 을 그대로 쓰므로 터미널에서 보이는 도구는 조사 셸에서도 보인다.
 
 ## 10. 확장하기
 
-- **MCP** — 웹 검색·최신 문서 조회 같은 외부 도구를 붙인다. `koda mcp add --url …` 한 줄이면 된다. → [mcp/](mcp/README.md)
-- **스킬** — `<workspace>/skills/<이름>/SKILL.md` 를 두면 에이전트가 목록을 보고 필요할 때 본문을 읽는다
-- **메모리** — 턴이 끝날 때마다 판정자 LLM 이 기억할 만한 것을 골라 저장한다. 직접 넣으려면 `/remember [semantic|episodic|procedural] <내용>` (유형을 빼면 semantic)
-- **에이전트** — `src/koda/agents/specs.py` 의 `AGENTS` 에 항목을 더하고 `src/koda/prompts/<이름>.md` 를 둔 뒤, 그 에이전트를 부르는 노드나 도구를 `src/koda/agents/graph.py` 에 붙인다
-- **provider** — [providers/ 의 "새 provider 추가"](providers/README.md#새-provider-추가)
+- **MCP.** 웹 검색·최신 문서 조회 같은 외부 도구를 붙인다. `koda mcp add --url …` 한 줄이면 된다. → [mcp/](mcp/README.md)
+- **프로젝트 규칙.** 저장소 루트나 워크스페이스에 `AGENTS.md`(없으면 `CLAUDE.md`)를 두면 에이전트와 verifier 가 요청과 함께 지킨다
+- **스킬.** `<workspace>/skills/<이름>/SKILL.md` 를 두면 에이전트가 목록을 보고 필요할 때 본문을 읽는다
+- **메모리.** 턴이 끝날 때마다 판정자 LLM 이 기억할 만한 것을 골라 저장한다. 직접 넣으려면 `/remember [semantic|episodic|procedural] <내용>` (유형을 빼면 semantic)
+- **에이전트.** `src/koda/agents/specs.py` 의 `AGENTS` 에 항목을 더하고 `src/koda/prompts/<이름>.md` 를 둔 뒤, 그 에이전트를 부르는 노드나 도구를 `src/koda/agents/graph.py` 에 붙인다
+- **provider.** [providers/ 의 "새 provider 추가"](providers/README.md#새-provider-추가)
 
 스킬 파일은 머리말에 `name`·`description` 을 적는다. 에이전트는 이 설명을 보고 스킬을 쓸지 정한다.
 
@@ -256,7 +262,8 @@ docker compose up -d        # 웹 UI: http://localhost:28900
 | `textual 미설치` 로 끝난다 | TUI extra 없이 설치했다 → `uv tool install --python 3.13 ".[tui]" --force` |
 | `uv run pytest` → `Failed to spawn: pytest` | `uv run python -m pytest` 로 부른다 |
 | TUI 테스트가 `No module named 'textual'` | `uv sync` 가 extra 를 지웠다 → `uv sync --extra tui` |
-| `OS 샌드박스(bubblewrap) 비활성` 경고 | bubblewrap 이 없어 정적 차단만 적용된다. Linux 는 `apt install bubblewrap`, macOS 는 해당 없다 |
+| `로컬 모델 서버가 응답하지 않습니다` | 서버가 꺼졌거나 주소가 다르다 → 서버를 켜거나 `LOCAL_OPENAI_BASE_URL` 을 고친다. 클라우드 모델로 넘어가게 하려면 `FALLBACK_ENABLED=true` |
+| `OS 샌드박스(bubblewrap) 비활성` 경고 | `run_command` 에 정적 차단과 승인만 적용된다. Linux 는 `apt install bubblewrap`, macOS 에는 bubblewrap 이 없으니 그대로 쓴다 |
 | 컨테이너 안에서 셸 명령이 모두 실패한다 | bwrap 은 있지만 네임스페이스를 만들 권한이 없다 → `BH_SANDBOX=off` 로 샌드박스를 끈다(정적 차단·승인 게이트는 그대로 적용) |
 | 설치가 `does not satisfy Python>=3.13` 으로 실패한다 | uv 의 기본 인터프리터가 3.12 이하다 → `uv tool install` 에 `--python 3.13` 을 붙인다(3절) |
 | MCP 도구가 안 보이거나 실패한다 | [mcp/ 의 문제 해결](mcp/README.md#문제-해결) |

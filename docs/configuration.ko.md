@@ -2,7 +2,7 @@
 
 [English](configuration.md) · **한국어** · [README](../README.ko.md) 로 돌아가기
 
-셸 환경변수 → 현재 디렉터리의 `.env` → `~/.koda/.env` 순으로 읽고, 앞의 것이 이긴다. 전체 항목은 [`.env.example`](../.env.example).
+셸 환경변수 → 현재 디렉터리의 `.env` → `~/.koda/.env` 순으로 읽고, 앞의 것이 이긴다. 비워 둔 값은 주지 않은 것으로 본다. 전체 항목은 [`.env.example`](../.env.example).
 
 ## provider
 
@@ -18,9 +18,15 @@
 
 ## 튜닝
 
-`REASONING_STYLE`, `REASONING_EFFORT`, `THINKING_BUDGET_READER`/`_EXPLORE`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `KODA_MCP_AUTO_APPROVE`, `LANGFUSE_*`.
+`REASONING_STYLE`, `REASONING_EFFORT`, `REASONING_CODER`, `THINKING_BUDGET_READER`/`_EXPLORE`/`_CODER`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `FALLBACK_ENABLED`, `KODA_MCP_AUTO_APPROVE`, `LANGFUSE_*`. 필요 없는 것은 빼거나 비워 둔다.
 
-- `CONTEXT_BUDGET_TOKENS`: [features.ko.md 의 컨텍스트 예산과 프롬프트 캐시](features.ko.md#컨텍스트-예산과-프롬프트-캐시).
+- `REASONING_CODER`(`auto`): coder 의 사고를 켤지 정한다. `on`, `off`, `auto` 중 하나이고, `auto` 는 로컬 모델이면 켜고 그 밖에는 끈다.
+- `THINKING_BUDGET_READER`(1024), `_EXPLORE`(512), `_CODER`(8192): 응답 하나에 쓰는 사고 토큰. answer·investigator 는 reader 의 값을 쓴다. 이 값을 읽는 서버에만 보낸다. llama.cpp 와 Splash 이고, `REASONING_STYLE=qwen` 이면 vLLM 을 뺀 모든 서버다.
+- `KODA_TEMPERATURE`(기본은 없음): 에이전트의 샘플링. 주지 않으면 로컬 서버는 자기 기본값을 쓰고 다른 provider 에는 0 을 보낸다. 라우팅·판정·제목은 언제나 0 이다. koda 는 작업 중인 프로젝트의 `.env` 도 읽고 그 프로젝트의 앱이 자기 `TEMPERATURE` 를 쓸 수 있어서, 이 값과 다음 값에는 koda 의 이름을 붙였다.
+- `KODA_MAX_OUTPUT_TOKENS`(32768): 사고까지 포함한 응답 하나의 상한. 프롬프트가 남긴 자리가 좁으면 koda 가 줄여 요청한다. 서버가 너무 크다고 거절하면 그 답에서 허용 한도를 읽어 다시 요청하고, 끝날 때까지 그 한도를 쓴다.
+- `FALLBACK_ENABLED`(기본은 없음): 먼저 쓰기로 한 쪽을 쓸 수 없을 때 반대쪽으로 넘어가도 되는지. 주지 않으면 클라우드 키가 없을 때 떠 있는 로컬 서버로는 넘어가지만, `PRIMARY=local` 이 클라우드 모델로 넘어가지는 않는다. `true` 는 양쪽 다 허용하고 `false` 는 둘 다 막는다.
+- `LOCAL_MODEL_NAME`: 서버에 없는 이름이고 서버가 띄운 모델이 하나뿐이면 koda 가 그 모델을 쓰고 화면에 알린다.
+- `CONTEXT_BUDGET_TOKENS`(122000): [features.ko.md 의 컨텍스트 예산과 프롬프트 캐시](features.ko.md#컨텍스트-예산과-프롬프트-캐시). 로컬 서버가 더 작은 창을 알려 주면 그 크기로 낮춘다.
 - `KODA_MCP_AUTO_APPROVE`: [safety.ko.md](safety.ko.md)(2계층)와 [mcp/](mcp/README.md).
 - `LANGFUSE_*`: [features.ko.md 의 추적](features.ko.md#추적-langfuse).
 

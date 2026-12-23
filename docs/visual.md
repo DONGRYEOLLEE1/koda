@@ -20,7 +20,7 @@ How the verifier reads this evidence: [architecture.md](architecture.md#how-an-e
 
 ## Tools
 
-All three are read-only tools with no approval gate, given to every agent like `analyze_image`; the planner gets `parse_screen` only. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
+All three are read-only tools with no approval gate, given to every agent like `analyze_image`. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False)`
 

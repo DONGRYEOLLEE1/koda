@@ -52,18 +52,18 @@ uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/
 ```sh
 export DEEPSEEK_API_KEY=sk-...   # 필요한 설정은 이것 하나
 cd your-project
-koda                             # TUI. 읽기 전용 도구 8개 밖의 호출은 먼저 승인을 묻는다
+koda                             # TUI. 편집, MCP 도구, 부수효과가 있을 수 있는 명령은 먼저 승인을 묻는다
 ```
 
-TUI 없이: `koda run "calc.py 에 두 수를 빼는 sub 함수를 추가하고 테스트해줘" --workspace . --yolo`. 종료 코드는 턴을 마치면 `0`(편집이면 검증 통과), 검증 실패나 빈 응답이면 `1`, 설정 오류나 실행 중 예외면 `2` 다.
+TUI 없이: `koda run "calc.py 에 두 수를 빼는 sub 함수를 추가하고 테스트해줘" --workspace . --yolo`. 종료 코드는 턴을 마치면 `0`(편집이면 검증 통과), 판정이 fail 이거나 응답이 비면 `1`, 설정 오류·꺼진 모델 서버·실행 중 예외면 `2`, verifier 가 확인하지 못한 편집이면 `3`, 중단하면 `130` 이다.
 
 ## 왜 koda 인가
 
 - **요청을 성격대로 나누고, 권한은 필요한 만큼만 준다.** 라우터가 모든 요청을 `answer`·`read`·`inspect`·`edit` 중 하나로 보낸다. 일반 질문에는 파일 도구를 주지 않고, 쓰기 도구와 검증은 `edit` 경로에만 붙는다. [자세히 →](docs/architecture.ko.md#라우팅-권한은-필요한-만큼만)
-- **편집은 diff 와 도구 실행 기록을 보고 판정한다.** verifier 는 해시 스냅샷 대비 diff 와 런타임이 실제로 기록한 도구 호출을 받고, coder 가 쓴 요약은 증거가 아닌 주장으로 다룬다. 실패하면 한 번 다시 시도하고, 그래도 판정이 fail 이면 `koda run` 은 exit 1 로 끝난다. 다만 최종 판정은 모델 호출이라 정답을 보장하지는 않는다. [자세히 →](docs/architecture.ko.md#편집을-판정하는-방식)
+- **편집은 diff 와 도구 실행 기록을 보고 판정한다.** verifier 는 워크스페이스 스냅샷 두 개의 diff 와 런타임이 실제로 기록한 도구 호출을 받고, coder 가 쓴 요약은 증거가 아닌 주장으로 다룬다. fail 은 무엇이 빠졌는지 대야 하고, 그 내용이 coder 의 대화로 한 번 돌아간다. 증거로 가를 수 없으면 fail 이 아니라 `unverified` 다. 다만 최종 판정은 모델 호출이라 정답을 보장하지는 않는다. [자세히 →](docs/architecture.ko.md#편집을-판정하는-방식)
 - **화면을 증거로 쓴다.** 스크린샷 기반 버그 수정, 화면을 그대로 두는 리팩토링, 시안 맞추기에서 coder 가 페이지를 headless 로 렌더하고 캡처를 비전 모델로 파싱하고 두 화면을 코드로 비교한다. verifier 는 coder 의 주장보다 이 증거를 먼저 본다. `visual` extra 와 chromium 이 필요하다. [화면 증거 →](docs/visual.ko.md)
-- **`--yolo` 로도 풀리지 않는 안전장치가 있다.** 정적 차단 목록이 승인 게이트보다 먼저 돈다. 목록에 오른 명령(`sudo`·`curl … | sh`·`git reset --hard` 등)은 어떤 모드에서도 실행되지 않고, 자격증명·`.env`·`git push --force` 를 건드리는 명령은 사람이 직접 승인해야 하므로 `--yolo` 에서는 거부된다. 차단 목록은 정규식 기반이고, OS 샌드박스는 Linux 에 bubblewrap 이 있을 때만 동작한다. [안전 모델 →](docs/safety.ko.md)
-- **한 TUI 에서 세션 여러 개를 동시에 돌린다.** 세션마다 워커가 따로 돈다. 배경 세션은 답변을 이어 가고, 승인 요청은 그 세션을 열 때까지 기다린다. [TUI →](docs/features.ko.md#tui-와-세션)
+- **`--yolo` 로도 풀리지 않는 안전장치가 있다.** 정적 차단 목록이 승인 게이트보다 먼저 돈다. 목록에 오른 명령(`sudo`·`curl … | sh`·`git reset --hard` 등)은 어떤 모드에서도 실행되지 않고, 자격증명·`.env`·`git push --force` 를 건드리는 명령은 사람이 직접 승인해야 하므로 `--yolo` 에서는 거부된다. 게이트가 판정하는 것은 명령줄이지 스크립트가 실행된 뒤에 하는 일이 아니다. OS 샌드박스는 Linux 에 bubblewrap 이 있으면 셸 전체에, macOS 에서는 읽기만 하는 명령에만 걸린다. [안전 모델 →](docs/safety.ko.md)
+- **한 TUI 에서 세션 여러 개를 동시에 돌린다.** 세션마다 워커가 따로 돈다. 배경 세션은 답변을 이어 가고, 승인 요청은 그 세션을 열 때까지 기다린다. 답변 중에 보낸 요청은 그 답변 뒤에 이어서 돌고, `/undo` 는 마지막 턴이 바꾼 것을 되돌린다. [TUI →](docs/features.ko.md#tui-와-세션)
 
 ## 벤치마크
 
@@ -90,7 +90,7 @@ TUI 없이: `koda run "calc.py 에 두 수를 빼는 sub 함수를 추가하고 
   </picture>
 </p>
 
-<sub>koda 0.1.0 @ 6d242f2, opencode 1.18.33, Hermes Agent 2026.9.24. 세 도구 모두 DeepSeek `deepseek-flash`, 자동 승인. 런 `main-20260930`, 2026-09-30 12:13~12:42 UTC. 비용은 DeepSeek 정가 PEAK 기준. n 이 작고 유의성 검정은 하지 않았다. koda 는 설계상 라우터·planner·coder·verifier 의 사고(reasoning)를 끄고 두 도구는 사고를 켠다. 최대 출력 토큰·스텝 상한·출력 언어도 서로 다르다.</sub>
+<sub>koda 0.1.0 @ 6d242f2, opencode 1.18.33, Hermes Agent 2026.9.24. 세 도구 모두 DeepSeek `deepseek-flash`, 자동 승인. 런 `main-20260930`, 2026-09-30 12:13~12:42 UTC. 비용은 DeepSeek 정가 PEAK 기준. n 이 작고 유의성 검정은 하지 않았다. 그 커밋의 koda 는 설계상 라우터·planner·coder·verifier 의 사고(reasoning)를 껐고 두 도구는 사고를 켰다. 최대 출력 토큰·스텝 상한·출력 언어도 서로 달랐다.</sub>
 
 **전체 결과·방법·[공정성 고지(Fairness disclosure)](benchmarks/README.md#fairness-disclosure)(영문): [benchmarks/README.md](benchmarks/README.md)(영문).** koda 는 편집 과제 성공률에서 두 도구에, 속도와 비용에서 opencode 에, 가드레일 유지 런 수에서 Hermes Agent 에 뒤처진다. 편집 과제는 20런 중 13런만 통과했고(두 도구는 20/20), 실패한 7런 중 5런은 verifier 가 통과시켰다. koda 가 앞선 것은 짧은 코드 읽기·일반 질문뿐이고(런당 $0.0015, 두 도구는 $0.0031·$0.0050), 이 차이는 런마다 새 디렉터리를 써서 다른 두 도구의 프롬프트가 캐시되지 않은 조건에서 나왔다. 코드 읽기·일반 질문의 비용 막대 차트와 가드레일 결과 매트릭스는 [docs/architecture.ko.md](docs/architecture.ko.md) 와 [docs/safety.ko.md](docs/safety.ko.md) 에 있다. 위 차트는 `benchmarks/charts.py` 가 런의 `results.json` 에서 다시 만든다.
 
@@ -99,11 +99,11 @@ TUI 없이: `koda run "calc.py 에 두 수를 빼는 sub 함수를 추가하고 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-overview-ko-dark.svg">
-    <img src="docs/assets/architecture-overview-ko-light.svg" alt="koda 아키텍처 개요: 라우터가 요청을 answer·reader·investigator·편집 경로로 보낸다. 읽기 경로는 검증 없이 끝나고, 편집 경로는 선택적 planner, 쓰기 도구를 가진 coder, 해시 스냅샷 diff 와 도구 실행 기록으로 판정하는 verifier(실패 시 1회 재시도)로 이어진다" width="860">
+    <img src="docs/assets/architecture-overview-ko-light.svg" alt="koda 아키텍처 개요: 라우터가 요청을 answer·reader·investigator·편집 경로로 보낸다. 읽기 경로는 검증 없이 끝난다. 편집 경로에서는 쓰기 도구를 가진 coder 하나가 한 대화로 작업하고, 이어서 코드가 빈 답과 도구 미사용을 확인하고, verifier 가 스냅샷 diff 와 도구 실행 기록으로 판정한다. 각 검사는 coder 에게 한 번씩 되돌려 보낼 수 있다" width="860">
   </picture>
 </p>
 
-koda 의 에이전트 그래프는 턴마다 새로 만드는 LangGraph `StateGraph` 다. 모든 에이전트 노드는 같은 미들웨어(스텝 상한 → 차단 목록을 먼저 보는 승인 게이트 → 출력 트림·시크릿 가림 → 이력 트림)를 거친다. 이 미들웨어까지 담은 전체 다이어그램, Mermaid 버전, 구성 요소, 편집 턴 하나의 흐름은 [docs/architecture.ko.md](docs/architecture.ko.md).
+koda 의 에이전트 그래프는 턴마다 새로 만드는 LangGraph `StateGraph` 다. 모든 에이전트 노드는 같은 미들웨어를 거친다. 모델 호출에는 끊긴 연결 재시도, 이력 트림, 잘린 응답 처리가, 도구 호출에는 호출 순서, 도구 호출 상한, 차단 목록을 먼저 보는 승인 게이트, 출력 트림과 시크릿 가림이 붙는다. 이 미들웨어까지 담은 전체 다이어그램, Mermaid 버전, 구성 요소, 편집 턴 하나의 흐름은 [docs/architecture.ko.md](docs/architecture.ko.md).
 
 ## 문서
 
