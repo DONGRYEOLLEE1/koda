@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 _NAME = re.compile(r"\$(\w+|[@*#!$-])|\$\{(\w+)\}|\$\{[^}]*\}")
 _REDIRECT = re.compile(r"&>>?|>>|>\||>&|<&|<>|<<<|<<-?|>|<")
 _HEREDOC_WORD = re.compile(r"[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([\w.-]+))")
-# White space to Python but part of a word to the shell, or characters that have no business in a command.
 _DESCRIPTOR = re.compile(r"[ \t]*(\d+|-)(?=[ \t\n;|&<>()]|$)")      # 2>&1. With anything else attached it is a file name
+# White space to Python but part of a word to the shell, or characters that have no business in a command.
 _ODD = re.compile(r"[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f]")
 
 
@@ -257,15 +257,15 @@ _RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
 _ASSIGNMENT = re.compile(r"(\w+)\+?=")
 
 
-def program(words: list[str]) -> tuple[list[str], set[str], bool]:
+def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
     """(the words of the program that really runs, variables set in front of it, whether xargs feeds it more arguments)"""
-    words, names, fed = list(words), set(), False
+    words, names, fed = list(words), {}, False
     while words:
         name = words[0].rsplit("/", 1)[-1]
         if words[0] in _RESERVED:
             words = words[1:]
         elif m := _ASSIGNMENT.match(words[0]):
-            names.add(m.group(1))
+            names[m.group(1)] = words[0][m.end():]
             words = words[1:]
         elif name in WRAPPERS:
             fed |= name == "xargs"

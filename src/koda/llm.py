@@ -112,7 +112,7 @@ _output_limits: dict[str, int] = {}     # model name -> what it writes at most p
 
 def output_limit(exc: BaseException, asked: int) -> int:
     """The largest reply the model allows, when that is why it refused the request. 0 for any other error."""
-    text = str(exc)
+    text = re.sub(r"\bcode\W{0,4}\d{3}\b", "", str(exc), flags=re.I)        # "Error code: 400" is no limit
     if getattr(exc, "status_code", None) not in (400, 422) or not re.search(r"max_(completion_|output_)?tokens", text):
         return 0
     return max((n for n in map(int, re.findall(r"\d{3,}", text)) if n < asked), default=0) or 4096

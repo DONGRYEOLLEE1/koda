@@ -203,7 +203,8 @@ class Checkpoints:
     def evidence(self, before, after, log=None) -> tuple[list[str], str]:
         """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones."""
         if isinstance(before, dict):
-            return diff_report(before, after, lambda path: log is None or log.changed_it(self.root / path))
+            changed, diff = diff_report(before, after, lambda path: log is None or log.changed_it(self.root / path))
+            return changed, redact(diff)[0]
         changed = self.own_changes(before, after, log)
         listed = [f"{mark} {path}" for mark, path in changed[:_MAX_LISTED]]
         if len(changed) > _MAX_LISTED:

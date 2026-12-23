@@ -19,6 +19,9 @@ _SECRETS = [
     (re.compile(r"(^|[\s;&|/'\"=(])\.env(?!\.(example|sample|template|dist)\b)(\.\w+)?\b"), "환경 비밀 파일 접근"),
 ]
 
+# Files that hold nothing but credentials. Not looked for in commands, where .key is often a field name.
+_SECRET_FILES = re.compile(r"(^|/)(\.envrc|\.netrc|\.pypirc|\.git-credentials|\.htpasswd|[^/]+\.(key|p12|pfx|jks|keystore))$")
+
 _ELEVATE = {"sudo", "su", "doas"}
 _FETCH = {"curl", "wget"}
 _INTERPRETER = re.compile(r"(python|ruby|perl|node|php)[\d.]*")
@@ -33,6 +36,8 @@ _WHOLE_TREE = {"*", "./*", ".*", "./.*", "$PWD", "$(pwd)", "`pwd`"}
 _WILDCARDS = set("*?.")
 _OWN_FOLDERS = {".git", ".koda"}
 _KNOWN_VARIABLES = {"HOME", "PWD", "TMPDIR"}
+_COMMAND_PLACES = re.compile(r"(?:\$\(|`)(pwd|mktemp)\b[^)`]*[)`]")     # $(pwd) and $(mktemp -d) say where they point
+_WORST_FIRST = ("outside", "protected", "unknown", "inside")
 
 
 def _flags(args: list[str]) -> str:
@@ -47,10 +52,10 @@ def _targets(args: list[str]) -> list[str]:
 class _Gate:
     """One command line. cwd follows its cd commands, because rm -rf build means something else after cd ~."""
 
-    def __init__(self, root: str | None, cwd: str = "", known: frozenset[str] = frozenset()):
+    def __init__(self, root: str | None, cwd: str = "", known: dict[str, tuple[str, ...] | None] | None = None):
         self.root = root
         self.cwd = cwd                  # "" is the workspace, otherwise the place as it was written
-        self.known = set(known)         # variables the line itself has set
+        self.known = dict(known or {})  # variables the line itself has set, with the values they can have. None: only the shell will know
         self.hits: list[Hit] = []
 
     def deny(self, why: str) -> None:
@@ -61,18 +66,43 @@ class _Gate:
 
     # --- where a path points ---
 
+    def values(self, text: str, depth: int = 0) -> list[str] | None:
+        """What a path that starts with a variable stands for, as far as the line itself says. None when only the shell will know."""
+        text = _COMMAND_PLACES.sub(lambda m: "$PWD" if m.group(1) == "pwd" else "$TMPDIR/new", text) if text.startswith(("$(", "`")) else text
+        if not text.startswith(("$", "`")):
+            return [text]
+        m = re.match(r"\$(\w+)(?=/|$)", text)
+        name = m.group(1) if m else ""
+        if name not in self.known or depth > 5:
+            return [text] if name in _KNOWN_VARIABLES else None
+        out: list[str] = []
+        for value in self.known[name] or (None,):
+            found = None if value is None else self.values(value + text[m.end():], depth + 1)
+            if found is None:
+                return None
+            out += found
+        return out
+
     def reach(self, target: str) -> str:
-        """"inside" the workspace, "outside" it, "protected" (the whole tree, .git, koda's own data) or "unknown" (starts with a variable nobody set)."""
+        """"inside" the workspace, "outside" it, "protected" (the whole tree, .git, koda's own data) or "unknown" (starts with something only the shell will know)."""
+        places = self.values(target)
+        if places is None:
+            return "unknown"
+        found = {self._place(p) for p in places}
+        return next((r for r in _WORST_FIRST if r in found), "inside")
+
+    def _place(self, target: str) -> str:
         if target in _DEVICES:
             return "inside"
         if target.rstrip("/") in _WHOLE_TREE and not self.cwd:
             return "protected"
         t = target.rstrip("/") or "/"
-        if m := re.match(r"\$(\w+)(/|$)", t):
-            if m.group(1) not in _KNOWN_VARIABLES | self.known:
-                return "unknown"
         if self.cwd and not t.startswith(("/", "~", "$")):
             t = f"{self.cwd.rstrip('/')}/{t}"
+        if t == "$TMPDIR":
+            return "outside"
+        if t.startswith(("$", "`")) and not re.match(r"\$(HOME|PWD|TMPDIR)(/|$)", t):       # after a cd to a place only the shell knows
+            return "unknown"
         if t.startswith(("~", "$HOME")):
             return "outside"
         if t.startswith("$PWD"):
@@ -95,6 +125,8 @@ class _Gate:
     def moved(self, args: list[str]) -> None:
         target = (_targets(args) or ["~"])[0]
         where = self.reach(target)
+        places = self.values(target)
+        target = places[0] if places and len(places) == 1 else target
         if where == "protected" and target in (".", "$PWD", "$(pwd)", "`pwd`", self.root):
             self.cwd = ""
         elif where == "inside" and not target.startswith(_TMP_DIRS) and not self.cwd.startswith(("/", "~", "$")):
@@ -108,7 +140,7 @@ class _Gate:
     def check(self, text: str) -> list[Hit]:
         line = read_line(text)
         for inner in line.nested:
-            self.hits += _Gate(self.root, self.cwd, frozenset(self.known)).check(inner)
+            self.hits += _Gate(self.root, self.cwd, self.known).check(inner)
         pipeline: list[Command] = []
         for command in line.commands:
             pipeline = [*pipeline, command] if command.piped else [command]
@@ -120,7 +152,7 @@ class _Gate:
 
     def program(self, words: list[str]) -> tuple[list[str], bool]:
         rest, names, fed = program(words)
-        self.known |= names
+        self.known.update({name: (value,) for name, value in names.items()})
         return rest, fed
 
     def command(self, words: list[str], before: list[Command], nested: list[str]) -> None:
@@ -138,9 +170,13 @@ class _Gate:
         elif name.startswith(("mkfs", "newfs")) or (name == "diskutil" and args and args[0].lower().startswith(("erase", "partition", "zero", "random"))):
             self.deny("디스크 파괴 명령")
         elif name in ("for", "select"):
-            self.known.update(args[:1])
-        elif name in ("read", "export", "local", "declare"):
-            self.known.update(re.split(r"\+?=", a)[0] for a in _targets(args))
+            if args:
+                self.known[args[0]] = tuple(args[2:]) or None       # for x in a b
+        elif name in ("read", "export", "local", "declare", "readonly", "typeset"):
+            for a in _targets(args):
+                variable, given, value = a.partition("=")
+                if given or name == "read" or variable not in self.known:
+                    self.known[variable] = (value,) if given else None
         elif name == "rm":
             self.remove(args, before if fed else None)
         elif rule:
@@ -158,7 +194,7 @@ class _Gate:
         elif (at := next((i for i, a in enumerate(args) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None)) is not None:
             script = args[at + 1] if at + 1 < len(args) else ""
         if script is not None:
-            self.hits += _Gate(self.root, self.cwd, frozenset(self.known)).check(script)
+            self.hits += _Gate(self.root, self.cwd, self.known).check(script)
         if (script is None and self.fetched(before)) or (any(re.match(r"\s*(curl|wget)\b", t) for t in nested) and any(a.startswith(("$(", "`", "<(")) for a in args)):
             self.deny("원격 스크립트 파이프 실행")
 
@@ -173,7 +209,7 @@ class _Gate:
         elif "outside" in reach:
             self.confirm("워크스페이스 밖 파일 삭제(rm)")
         elif recursive and "unknown" in reach:
-            self.confirm("값을 알 수 없는 변수로 시작하는 경로 삭제(rm)")
+            self.confirm("어디를 가리키는지 알 수 없는 경로 삭제(rm)")
         elif recursive and any(PurePosixPath(t).name == ".git" for t in _targets(args)):
             self.confirm("저장소 기록 삭제(.git)")
         elif source is not None and recursive and not any(c.words[:1] == ["find"] and self.only_caches(c.words[1:]) for c in source):
@@ -245,7 +281,7 @@ class _Gate:
 
 def names_secret(path: str) -> bool:
     """Whether a file name says that it holds credentials (.env, keys, ~/.ssh)."""
-    return any(pattern.search(f"/{path}") for pattern, _ in _SECRETS)
+    return bool(_SECRET_FILES.search(path)) or any(pattern.search(f"/{path}") for pattern, _ in _SECRETS)
 
 
 def check_command(command: str, root: str | os.PathLike | None = None) -> Hit | None:

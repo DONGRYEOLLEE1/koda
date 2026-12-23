@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from koda.checkpoint import Checkpoints
+from koda.diffscan import snapshot
 from koda.workspace import Workspace
 
 
@@ -292,3 +293,12 @@ def test_unreadable_files_and_sockets_do_not_stop_a_snapshot(tmp_path):
 def test_secrets_in_the_diff_are_masked(tmp_path):
     c, before, after = _turn(tmp_path, {"settings.py": "x = 1\n"}, lambda: _write(tmp_path, {"settings.py": "x = 1\nAPI_KEY=9f8e7d6c5b4a39281706\n"}))
     assert "9f8e7d6c5b4a" not in c.evidence(before, after)[1]
+
+
+def test_evidence_without_git_is_masked_too(tmp_path):
+    (tmp_path / "a.txt").write_text("one\n")
+    c = Checkpoints(tmp_path)
+    before = snapshot(tmp_path)
+    (tmp_path / "a.txt").write_text("one\ntoken ghp_" + "a1" * 12 + "\n")
+    changed, diff = c.evidence(before, c.take(like=before))
+    assert changed == ["M a.txt"] and "ghp_" not in diff and "[REDACTED]" in diff

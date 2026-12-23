@@ -40,7 +40,7 @@ def _readonly_env(ws: Workspace) -> dict:
 
 
 def make_readonly_shell_tools(ws: Workspace) -> list:
-    """조사용 셸 도구 (investigator·planner). denygate 재앙-플로어 + 자유 실행."""
+    """조사용 셸 도구 (investigator). denygate 재앙-플로어 + 자유 실행."""
 
     @tool
     async def run_readonly_command(command: str, timeout: int = 60) -> str:

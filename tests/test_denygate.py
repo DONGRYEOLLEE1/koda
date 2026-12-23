@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from koda.denygate import check_command
+from koda.denygate import check_command, names_secret
 
 
 @pytest.mark.parametrize("cmd", [
@@ -197,3 +197,32 @@ def test_the_target_of_a_copy_is_found(cmd):
 ])
 def test_ordinary_docker_and_git_lines_pass(cmd):
     assert check_command(cmd, root="/work/repo") is None, cmd
+
+
+@pytest.mark.parametrize("command", [
+    'D=/; rm -rf "$D"', "D=~; rm -rf $D", "export D=/etc; rm -rf $D", "D=~; cd $D && rm -rf x", "A=/etc; B=$A/x; rm -rf $B", "D=.; rm -rf $D",
+    'for d in / build; do rm -rf "$d"; done', 'for d in *; do rm -rf "$d"; done', "rm -rf $TMPDIR",
+])
+def test_a_variable_does_not_hide_where_rm_goes(command):
+    assert check_command(command, "/Users/me/proj")[0] == "deny"
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf $(cat list)", "rm -rf `cat list`", "rm -rf ${D:-x}", "cd $X && rm -rf build", 'while read f; do rm -rf "$f"; done < list', "A=$A; rm -rf $A",
+])
+def test_a_person_decides_where_only_the_shell_knows_the_place(command):
+    assert check_command(command, "/Users/me/proj")[0] == "confirm"
+
+
+@pytest.mark.parametrize("command", [
+    'D=build; rm -rf "$D"', 'D=$(mktemp -d); cp a $D; rm -rf "$D"', "D=$(pwd)/build && rm -rf $D", 'for d in build dist; do rm -rf "$d"; done',
+    'for d in */; do rm -rf "$d/build"; done', 'cd "$(mktemp -d)" && rm -rf build', "TMP=/tmp/abc; rm -rf $TMP", "cd sub && D=build; rm -rf $D",
+])
+def test_everyday_variables_stay_free(command):
+    assert check_command(command, "/Users/me/proj") is None
+
+
+def test_credential_files_are_known_by_name():
+    assert all(names_secret(p) for p in (".env", "a/.env.local", ".envrc", "conf/server.key", ".netrc", "id_rsa", "x/client.p12", ".aws/config"))
+    assert not any(names_secret(p) for p in (".env.example", "src/keys.py", "keyboard.md", "public.crt", "docs/token.md"))
+    assert check_command("jq .key data.json", "/w") is None

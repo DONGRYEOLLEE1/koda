@@ -22,7 +22,7 @@ def _warn_no_sandbox_once():
     global _no_sandbox_warned
     if not _no_sandbox_warned:
         _no_sandbox_warned = True
-        sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성 — 워크스페이스 밖 쓰기는 denygate 패턴 방어만 적용됨\n")
+        sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성 — 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
 
 
 def _bwrap_prefix(ws: Workspace) -> list[str]:

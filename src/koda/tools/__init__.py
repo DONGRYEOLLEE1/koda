@@ -46,7 +46,7 @@ def make_readonly_tools(ws: Workspace) -> list:
 
 
 def make_inspect_tools(ws: Workspace) -> list:
-    """읽기 전용 파일 도구 + read-only 셸 명령 (investigator·planner 에이전트용)."""
+    """읽기 전용 파일 도구 + read-only 셸 명령 (investigator 에이전트용)."""
     return make_filesystem_tools(ws) + make_readonly_shell_tools(ws)
 
 
