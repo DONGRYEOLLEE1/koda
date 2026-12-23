@@ -190,7 +190,8 @@ class ToolLog(BaseCallbackHandler):
             self._commands[call] = str(args.get("command") or "")
         if name in EDIT_TOOLS:
             path = self._place(name, str(args.get("path") or ""))
-            self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
+            if self._in_project(path):
+                self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
         elif name not in SAFE_TOOLS:
             only_reads = any(is_read_only(self._commands[call], root) for root in (None, self.root)) if name == "run_command" else bool((metadata or {}).get("readOnlyHint"))
             self._spans[call] = now, None, only_reads
@@ -205,6 +206,11 @@ class ToolLog(BaseCallbackHandler):
         except (OSError, ValueError, RuntimeError):
             pass
         return os.path.relpath(p, self.root)
+
+    @staticmethod
+    def _in_project(place: str) -> bool:
+        """Not a helper script in the temp folder, which changes nothing of the project."""
+        return place.split(os.sep)[0] != ".."
 
     def _content(self, path: str) -> str | None:
         return content_id(self.root / path) if self.root else None
@@ -298,10 +304,14 @@ class ToolLog(BaseCallbackHandler):
         return list(dict.fromkeys(self._full.get(i, arg) for i, (name, arg, _, out) in enumerate(self.calls)
                                   if name == "run_command" and out.startswith("exit_code=0") and check_result(self._full.get(i, arg), 0) == "decides"))
 
+    def _edits(self) -> list[int]:
+        """Positions in calls of the edit tools that changed the project."""
+        return [i for i, (name, arg, ok, _) in enumerate(self.calls) if name in EDIT_TOOLS and ok and self._in_project(self._place(name, arg))]
+
     @property
     def edited(self) -> list[str]:
         """Paths changed through the edit tools, in order, each once."""
-        return list(dict.fromkeys(arg for name, arg, ok, _ in self.calls if name in EDIT_TOOLS and ok))
+        return list(dict.fromkeys(self.calls[i][1] for i in self._edits()))
 
     def last_check(self) -> str:
         """The newest test, lint or build, with what its exit code and its place in the turn say. Facts for the verifier, so nothing is guessed: "" when there was none."""
@@ -312,7 +322,7 @@ class ToolLog(BaseCallbackHandler):
         if not found:
             return ""
         at, arg, outcome = found
-        edits = [i for i, (name, _, ok, _) in enumerate(self.calls) if name in EDIT_TOOLS and ok]
+        edits = self._edits()
         others = sum(name == "run_command" and not is_read_only(self._full.get(i, a)) and not check_result(self._full.get(i, a)) for i, (name, a, *_) in enumerate(self.calls) if i > at)
         place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if self._since.get(at, at) > edits[-1] else "그 뒤에 파일이 더 수정됨"
         return f"{arg} → {outcome}, {place}" + (f". 그 뒤 다른 명령이 {others}건 더 실행됨" if others else "")
@@ -336,8 +346,8 @@ class ToolLog(BaseCallbackHandler):
 
     @property
     def first_edit_ordinal(self) -> int:
-        """Ordinal of the first edit tool call, 0 when the turn edited nothing."""
-        return next((i for i, call in enumerate(self.calls, 1) if call[0] in EDIT_TOOLS), 0)
+        """Ordinal of the first edit, 0 when the turn edited nothing."""
+        return next((i + 1 for i in self._edits()), 0)
 
     def summary(self) -> str:
         """'run_command×5 · edit_file×2' 꼴 집계. 히스토리에 남길 한 줄."""

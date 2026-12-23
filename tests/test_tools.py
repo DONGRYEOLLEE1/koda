@@ -173,6 +173,32 @@ def test_editor_delete_and_sandbox(make_workspace):
         tools["write_file"].invoke({"path": "../evil.txt", "content": "x"})
 
 
+@pytest.fixture
+def temp(tmp_path_factory, monkeypatch):
+    """/tmp as the commands of a sandbox see it, which koda itself finds elsewhere."""
+    folder = tmp_path_factory.mktemp("temp")
+    monkeypatch.setattr("koda.tools.sandbox._temp_folders", lambda: [("/tmp", str(folder))])
+    return folder
+
+
+def test_helper_scripts_may_lie_in_the_temp_folder(make_workspace, temp):
+    # Commands can write there anyway. Refused, a model writes the whole script a second time, as a command.
+    ws = make_workspace({"check.py": "in the project"})
+    t = {x.name: x for x in [*make_filesystem_tools(ws), *make_editor_tools(ws)]}
+    assert t["write_file"].invoke({"path": "/tmp/new/check.py", "content": "one\n"}).startswith("생성함: /tmp/new/check.py")
+    assert t["edit_file"].invoke({"path": "/tmp/new/check.py", "old": "one", "new": "two"}).startswith("수정함")
+    assert "two" in t["read_file"].invoke({"path": "/tmp/new/check.py"}) and (temp / "new/check.py").read_text() == "two\n"
+    assert t["read_file"].invoke({"path": "/tmp/check.py"}) == "오류: 파일이 없음: /tmp/check.py"       # and not a word of the one in the project
+
+
+@pytest.mark.parametrize("path", ["/tmp", "/tmp/", "/tmp/../etc/passwd", "/tmp/link/x", "/etc/passwd", "/tmpfile", "../x", "/tmp/project/.koda/sessions/a.json", "/tmp/clone/.git/config"])
+def test_the_way_out_of_the_temp_folder_is_closed(temp, tmp_path, path):
+    (temp / "project").mkdir()
+    (temp / "link").symlink_to(tmp_path)
+    with pytest.raises((SandboxError, PermissionError)):
+        _editors(Workspace(temp / "project"))["write_file"].invoke({"path": path, "content": "x"})
+
+
 def test_atomic_write_preserves_exec_bit(make_workspace):
     # _atomic_write + copymode: 편집 후에도 실행 비트(chmod +x)가 보존돼야 한다
     import os as _os

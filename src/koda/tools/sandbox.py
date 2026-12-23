@@ -10,7 +10,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from ..workspace import Workspace
+from ..workspace import SandboxError, Workspace
 
 _no_sandbox_warned = False
 
@@ -48,6 +48,34 @@ def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
     return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", "--proc", "/proc", "--bind" if writable else "--ro-bind", _shared_tmp(), "/tmp",
             *(root if ws.root.is_relative_to("/tmp") else []),      # the new /tmp hides what was mounted there before
             *(arg for p in stores for arg in ("--bind", p, p)), "--die-with-parent", "--new-session", "--"]
+
+
+def _temp_folders() -> list[tuple[str, str]]:
+    """Every temp folder as a command names it, and where it is for koda itself."""
+    if _has_bwrap():
+        return [("/tmp", _shared_tmp())]
+    return [(name, place) for place in ("/tmp", tempfile.gettempdir()) for name in dict.fromkeys((place, os.path.realpath(place)))]
+
+
+def temp_file(path: str, root: Path) -> Path | None:
+    """What a command finds in the temp folder under this path, None for a path that leads elsewhere."""
+    for name, place in _temp_folders():
+        if path.startswith(name + "/"):
+            folder = Path(place).resolve()
+            found = (folder / path[len(name) + 1:].lstrip("/")).resolve()
+            if found != folder and found.is_relative_to(folder) and not found.is_relative_to(root):
+                return found
+    return None
+
+
+def find_file(ws: Workspace, path: str) -> Path:
+    """Where the file tools find a path: in the workspace, or in the temp folder. Commands can write there too, and a helper script is better kept out of the project."""
+    try:
+        return ws.resolve(path)
+    except SandboxError:
+        if found := temp_file(path, ws.root):
+            return found
+        raise
 
 
 def writable_places() -> str:

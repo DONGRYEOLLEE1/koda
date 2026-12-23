@@ -15,6 +15,7 @@ from ..artifacts import MASK, redact
 from ..textfile import STRAY_MARK, NotTextError, TextFormat, decode, encode, write_atomic
 from ..workspace import Workspace
 from .filesystem import CUT_MARK, MAX_LINE_CHARS, as_shown, not_found_help
+from .sandbox import find_file
 
 # 승인이 필요한 위험 도구 이름
 DANGEROUS_TOOLS = {
@@ -172,7 +173,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
 
     def _guarded(p: Path, path: str) -> Path:
         """.git holds the user's history, in the workspace and in every repository below it, and .koda the sessions and what /undo needs, so no tool writes there."""
-        parts = [part.lower() for part in p.relative_to(ws.root).parts]
+        parts = [part.lower() for part in (p.relative_to(ws.root) if p.is_relative_to(ws.root) else p).parts]
         if ".git" in parts:
             raise PermissionError(f"'{path}' 는 git 저장소 내부라 수정하지 않는다")
         if parts[:1] == [".koda"]:
@@ -181,7 +182,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
 
     def _target(path: str) -> Path:
         """Resolved path of something the model may change."""
-        return _guarded(ws.resolve(path), path)
+        return _guarded(find_file(ws, path), path)
 
     def _read(path: str) -> tuple[Path, str, TextFormat, str]:
         """(대상, 텍스트, 저장 형식, 오류). 오류가 있으면 그대로 모델에 돌려준다."""
@@ -207,7 +208,7 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
 
     @tool
     def write_file(path: str, content: str) -> str:
-        """파일을 생성하거나 전체를 content 로 덮어쓴다(원자적). path 는 루트 기준 상대경로.
+        """파일을 생성하거나 전체를 content 로 덮어쓴다(원자적). path 는 루트 기준 상대경로다. 확인용 임시 파일은 `/tmp/…` 에 쓴다.
 
         기존 파일의 인코딩·줄바꿈 형식은 유지된다. 일부만 바꿀 때는 edit_file 을 써라.
         """

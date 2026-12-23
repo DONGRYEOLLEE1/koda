@@ -66,7 +66,7 @@ def test_ordinals_count_every_call_in_completion_order():
     log.on_tool_error(RuntimeError("boom"), run_id="r2")
     _run(log, "write_file", {"path": "b.py"}, "wrote", "r3")
     assert [c[2] for c in log.calls] == [True, False, True]
-    assert log.first_edit_ordinal == 2
+    assert log.first_edit_ordinal == 3          # the one that failed changed nothing
     ev = log.evidence()
     assert ev.startswith("- #1 read_file(a.py)\n  → 성공: x")
     assert "- #2 edit_file(a.py)\n  → 실패: RuntimeError: boom" in ev
@@ -234,6 +234,17 @@ def test_edit_tools_are_seen_at_the_file_they_really_change(tmp_path):
     call("write_file", "real/a\0b.py", lambda: None, "오류: ValueError")        # a path no file system takes
     log.on_tool_start({"name": "write_file"}, "", run_id="cut", inputs={"path": "c.py"})
     assert log.sights["c.py"][0].left is None           # stopped halfway: nobody knows
+
+
+def test_helper_script_is_no_change_of_the_project(tmp_path, monkeypatch):
+    log, script = ToolLog(tmp_path), tmp_path.parent / "check.py"
+    _run(log, "write_file", {"path": "a.py"}, "생성함: a.py", "1")
+    _run(log, "run_command", {"command": "pytest -q"}, "exit_code=0\n3 passed", "2")
+    log.on_tool_start({"name": "write_file"}, "", run_id="3", inputs={"path": str(script)})
+    script.write_text("print(1)")
+    log.on_tool_end(f"생성함: {script}", run_id="3")
+    assert log.edited == ["a.py"] and not log.sights and "마지막 수정 이후에 실행됨" in log.last_check() and log.first_edit_ordinal == 1
+    assert str(script) in log.evidence()
 
 
 def test_summary_counts_tools():

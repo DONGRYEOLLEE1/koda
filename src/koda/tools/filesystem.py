@@ -4,6 +4,7 @@ from langchain_core.tools import tool
 
 from ..textfile import NotTextError, decode, printable
 from ..workspace import SandboxError, Workspace
+from .sandbox import find_file, temp_file
 
 _MAX_LINES = 400        # 범위 미지정 시 한 응답 최대 줄 수 (hard cap). 문자 수 상한은 agent/calls.py 의 Output 이 줄 단위로 집행한다
 MAX_LINE_CHARS = 2_000
@@ -43,6 +44,8 @@ def _page(text: str, path: str, offset: int = 1, limit: int | None = None) -> st
 
 def not_found_help(ws: Workspace, path: str) -> str:
     """파일 없음 오류 + 유사 파일 후보 + 복구 안내. 유일 후보면 내용까지 반환해 재탐색 스텝에서 빈 응답으로 죽는 것을 막는다."""
+    if temp_file(path, ws.root):
+        return f"오류: 파일이 없음: {path}"
     similar = ws.suggest_similar(path)
     if len(similar) == 1:
         try:
@@ -66,13 +69,13 @@ def make_filesystem_tools(ws: Workspace) -> list:
 
     @tool
     def read_file(path: str, offset: int = 1, limit: int | None = None) -> str:
-        """워크스페이스 내 텍스트 파일을 줄번호를 붙여 읽는다. path 는 루트 기준 상대경로.
+        """텍스트 파일을 줄번호를 붙여 읽는다. path 는 워크스페이스 루트 기준 상대경로거나 `/tmp/…`.
 
         큰 파일은 offset(1-기반 시작 줄)·limit(최대 줄 수)로 필요한 범위만 발췌하라. 한 번에 최대 400줄을
         돌려주며, 잘리면 끝에 총 줄 수와 이어 읽을 offset 을 알려 준다.
         """
         try:
-            data = ws.resolve(path).read_bytes()
+            data = find_file(ws, path).read_bytes()
         except SandboxError as e:
             return f"오류: {e}"
         except IsADirectoryError:

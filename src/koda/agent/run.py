@@ -40,6 +40,7 @@ from ..tools import make_all_tools, make_readonly_tools, with_own_names
 from ..tools.artifact import make_artifact_tools
 from ..tools.memory import make_memory_tool
 from ..tools.recall import make_recall_tool
+from ..tools.sandbox import find_file
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
@@ -188,7 +189,7 @@ class Agent:
                 return file.name in str(args.get("command"))
             path = str(args.get("path") or args.get("file_path") or "")
             try:
-                return (call["name"] == "read_file" or call["name"] in EDIT_TOOLS) and Path(path).name == file.name and self.ws.resolve(path) == file
+                return (call["name"] == "read_file" or call["name"] in EDIT_TOOLS) and Path(path).name == file.name and find_file(self.ws, path) == file
             except (OSError, ValueError, SandboxError):
                 return False
 
