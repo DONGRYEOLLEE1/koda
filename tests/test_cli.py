@@ -267,7 +267,11 @@ def test_run_takes_a_task_with_a_broken_character(cli, tmp_path):
     assert Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns[0]["task"] == "\ufffd 고쳐줘"
 
 
-def test_session_that_was_only_opened_is_not_written_back(cli, tmp_path):
+def test_session_that_was_only_opened_is_not_written_back(cli, monkeypatch, tmp_path):
+    async def compact(*a, **k):
+        return 0, 0             # small numbers, should they ever be taken for the number of turns
+
+    monkeypatch.setattr(C, "compact", compact)
     session = Session(tmp_path)
     session.add_turn("월요일", "답")
     session.save()
@@ -278,9 +282,7 @@ def test_session_that_was_only_opened_is_not_written_back(cli, tmp_path):
         other.save()
         return "/exit\n"
 
-    session.reviewed = 1
-    session.save()
-    assert cli(["chat", "--resume", session.id], [], stdin=Typed(meanwhile)) == 0
+    assert cli(["chat", "--resume", session.id], [], stdin=Typed("/compact\n", meanwhile)) == 0
     assert [t["task"] for t in Session.load(tmp_path, session.id).turns] == ["월요일", "화요일"]
 
 

@@ -59,12 +59,11 @@ class UndoDone(SessionMessage):
 
 
 class TurnDone(SessionMessage):
-    """턴 종료. result 는 run_task 반환 dict 그대로, turns 는 세션 누적 턴 수. stopped 는 답이 나온 뒤의 작업(메모리·압축)을 사용자가 끊었다는 뜻이다."""
+    """The turn has its answer. result is what run_task returned, turns how many the session has now."""
 
-    def __init__(self, result: dict, turns: int, stopped: bool = False) -> None:
+    def __init__(self, result: dict, turns: int) -> None:
         self.result = result
         self.turns = turns
-        self.stopped = stopped
         super().__init__()
 
 
@@ -85,21 +84,11 @@ class TurnFailed(SessionMessage):
         super().__init__()
 
 
-class SessionClosed(Message):
-    """세션 저장·메모리 추출 완료 — 앱 종료 신호."""
-
-    def __init__(self, session_id: str, saved: bool) -> None:
-        self.session_id = session_id
-        self.saved = saved
-        super().__init__()
-
-
 class CompactDone(SessionMessage):
-    """/compact 슬래시 커맨드 완료 — 압축 결과 안내."""
+    """/compact is over. note says how it went."""
 
-    def __init__(self, note: str, stopped: bool = False) -> None:
+    def __init__(self, note: str) -> None:
         self.note = note
-        self.stopped = stopped
         super().__init__()
 
 

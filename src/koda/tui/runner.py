@@ -6,7 +6,7 @@ import time
 
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
-from ..cli import _auto_approver
+from ..cli import Questions, _auto_approver
 from ..llm import explain
 from ..session_turn import SessionTurn
 from .model import (
@@ -38,15 +38,16 @@ async def _heartbeat(task: asyncio.Task, on_phase, interval: float = HEARTBEAT_S
         on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
 
 
-class ApprovalBridge:
+class ApprovalBridge(Questions):
     """Asks in the TUI. Called in a thread of the turn, where it waits for the answer from the UI. No answer in time is a no."""
 
     def __init__(self, post, timeout: float = APPROVAL_TIMEOUT_S):
+        super().__init__()
         self._post = post  # runner.post (thread-safe, 세션 표시를 붙인다)
         self._timeout = timeout
         self._resolve = None
 
-    def __call__(self, name, args, offers=()):
+    def ask(self, name, args, offers, stop):
         answered, box = threading.Event(), []
 
         def resolve(answer) -> None:
@@ -61,6 +62,7 @@ class ApprovalBridge:
         return box[0] if box else False
 
     def cancel(self) -> None:
+        super().cancel()
         if self._resolve:
             self._resolve(False)
 
@@ -79,6 +81,8 @@ class TuiTurnRunner:
         self._review: tuple | None = None       # (loop, task) of a running review
         self._run_task = run_task_fn or run_task
         self.queue: list[str] = []      # sent while a turn runs. The agent takes it at its next step; what comes too late starts the next turn
+        self._taking = threading.Lock()
+        self.unsaved = False            # whether a turn could not be written when it ended
         self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post, approval_timeout), ws.root)
 
     # 모델 설정과 MCP 도구는 세션이 아니라 앱의 것이다 — /model·/mcp 변경이 모든 세션에 같이 적용된다.
@@ -142,7 +146,8 @@ class TuiTurnRunner:
                     settings=self.settings,
                     **turn.inputs(),
                 ), lambda p: post(PhaseEvent(p)))
-                turn.finish(result)
+                if turn.finish(result):
+                    self.unsaved = False
         except asyncio.CancelledError:
             post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
             return
@@ -150,15 +155,16 @@ class TuiTurnRunner:
             if result is None:
                 post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
             else:                   # the work is done, so the request must not come back to be sent again
+                self.unsaved = True
                 post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
             return
-        post(TurnDone(result, turns=len(self.session.turns), stopped=bool(result.get("stopped"))))
+        post(TurnDone(result, turns=len(self.session.turns)))
 
-    @staticmethod
-    def _keep(turn: SessionTurn, why: str) -> str:
+    def _keep(self, turn: SessionTurn, why: str) -> str:
         try:
             return turn.interrupted(why)
-        except Exception:       # saving failed; the turn still has to end on the screen
+        except Exception:       # the turn still has to end on the screen
+            self.unsaved = True
             return turn.log.digest()
 
     def review(self) -> None:
@@ -170,7 +176,7 @@ class TuiTurnRunner:
         try:
             for scope, note in asyncio.run(main()):
                 self.post(MemorySaved(scope, note))
-            self.save_session()
+            self.session.save()
         except (asyncio.CancelledError, Exception):
             pass
         finally:
@@ -184,12 +190,17 @@ class TuiTurnRunner:
             except RuntimeError:
                 pass
 
-    def _taken(self) -> list[str]:
-        """What the user has sent since the last look. Called by the agent between two steps, in the thread of the turn."""
+    def take(self) -> list[str]:
+        """What waits goes to whoever asks first: the agent between two steps, or the prompt when the user has pressed Ctrl+C."""
         texts = []
-        while self.queue:
-            texts.append(self.queue.pop(0))
-        if texts:
+        with self._taking:
+            while self.queue:
+                texts.append(self.queue.pop(0))
+        return texts
+
+    def _taken(self) -> list[str]:
+        """What the user has sent since the last look. Called by the agent, in the thread of the turn."""
+        if texts := self.take():
             self.post(Delivered(texts))
         return texts
 
@@ -201,12 +212,14 @@ class TuiTurnRunner:
             return
         self.post(UndoDone(f"파일 {len(restored)}개를 되돌렸습니다."))
 
-    def save_session(self) -> bool:
-        """이력이 있으면 세션을 저장한다. 저장했으면 True."""
-        if not self.session.turns:
-            return False
-        self.session.save()
-        return True
+    def save_again(self) -> None:
+        """One more try when koda closes. Everything else was saved when it happened, and writing a session that was only open would take back what another window has added to it."""
+        if self.unsaved:
+            try:
+                self.session.save()
+                self.unsaved = False
+            except OSError:
+                pass
 
     def compact_now(self) -> None:
         """/compact: 최근 단계만 남기고 앞부분을 요약으로 바꾼다. 창이 차기 전에 사용자가 직접 부르는 길이다."""
@@ -215,7 +228,7 @@ class TuiTurnRunner:
             with asyncio.Runner() as runner:
                 before, after = self._run(runner, compact(self.session, self._ws, self.settings, self.mcp_tools), lambda p: None)
         except asyncio.CancelledError:
-            post(CompactDone("압축을 중단했습니다. 대화는 그대로입니다.", stopped=True))
+            post(CompactDone("압축을 중단했습니다. 대화는 그대로입니다."))
             return
         except Exception as e:
             post(CompactDone(f"압축 실패({type(e).__name__}): {e}"))

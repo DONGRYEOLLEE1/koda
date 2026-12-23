@@ -41,7 +41,6 @@ from .model import (
     PhaseEvent,
     ReasoningEnd,
     ReplyStart,
-    SessionClosed,
     TokenChunk,
     TurnCancelled,
     ToolEnd,
@@ -196,11 +195,14 @@ class KodaTui(App):
     #sp_list { height: 1fr; border: none; background: transparent; padding: 0; }
     #sp_list > .option-list--option { padding: 0 0 1 0; }
     #sp_hint { height: auto; color: $text-muted; }
-    ConfirmScreen { align: center middle; }
-    #confirm_dialog { width: 60%; max-width: 80; height: auto; border: thick $error; background: $surface; padding: 1 2; }
-    #confirm_body { color: $text-muted; margin: 1 0; }
-    #confirm_buttons { height: auto; align-horizontal: center; margin-top: 1; }
-    #confirm_buttons Button { margin: 0 2; }
+    Question { align: center middle; }
+    #question { width: 100%; max-width: 90; height: auto; max-height: 100%; border: thick $error; background: $surface; padding: 1 2; }
+    #question_title { dock: top; height: auto; padding-bottom: 1; }
+    #question VerticalScroll { height: auto; max-height: 100%; }
+    #question_body { color: $text-muted; }
+    #question_answers { dock: bottom; height: auto; padding-top: 1; }
+    #question_answers Horizontal { height: auto; align-horizontal: center; margin-top: 1; }
+    #question_answers Button { min-width: 8; margin: 0 1 0 0; }
     .conversation { width: 1fr; height: 1fr; padding: 0 1; }
     #prompt { height: auto; max-height: 10; }
     #path_picker { height: auto; max-height: 12; border: none; background: $panel; padding: 0 1; }
@@ -209,13 +211,6 @@ class KodaTui(App):
     .user-turn { color: $accent; text-style: bold; margin: 1 0 0 0; }
     .diff-block { margin: 0 0 1 0; padding: 0 0 0 2; }
     .turn-footer { color: $text-muted; margin: 0 0 1 0; }
-    ApprovalModal { align: center middle; }
-    #approval_dialog { width: 80%; max-width: 90; height: auto; max-height: 100%; border: thick $error;
-                       background: $surface; padding: 1 2; }
-    #approval_scroll { height: auto; max-height: 12; margin: 1 0; }
-    #approval_args { color: $text-muted; }
-    #approval_buttons { height: auto; align-horizontal: center; margin-top: 1; }
-    #approval_buttons Button { margin: 0 2; }
     SessionPicker { align: center middle; }
     #session_dialog { width: 90%; max-width: 110; height: auto; max-height: 80%; border: thick $primary;
                       background: $surface; padding: 1 2; }
@@ -273,7 +268,7 @@ class KodaTui(App):
         self._mode = "yolo" if auto_yes else "manual"   # 승인 모드 뱃지(statusline) — --yolo 자동 승인
         self._ctrl_c_at = 0.0                          # 마지막 Ctrl+C 시각(연타 판정)
         self._last_key: Key | None = None
-        self.last_key_at = self.key_before_at = 0.0    # 어느 입력칸에서든 마지막으로 친 키와 그 앞 키의 시각. 승인 창이 치던 글자를 답으로 받지 않게 한다
+        self.last_key_at = self.key_before_at = 0.0    # when the last key was pressed, wherever it went, and the one before it: letters of a text are no answer to a question that comes up meanwhile
         # MCP 는 화면이 뜬 뒤 백그라운드로 붙는다(None 이면 --no-mcp). 결과는 /mcp 화면과 상태줄에 보인다.
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
@@ -337,8 +332,7 @@ class KodaTui(App):
     async def on_event(self, event) -> None:
         if isinstance(event, Key) and event is not self._last_key:      # a key that nobody took bubbles up here a second time
             self._last_key = event
-            # Enter ends what was being typed, so a question may come up right after a request was sent.
-            self.key_before_at, self.last_key_at = self.last_key_at, 0.0 if event.key == "enter" else time.monotonic()
+            self.key_before_at, self.last_key_at = self.last_key_at, time.monotonic()
         await super().on_event(event)
 
     # --- 레이아웃 ---
@@ -376,7 +370,7 @@ class KodaTui(App):
         if self._notice:
             self.notify(self._notice, severity="warning", timeout=10)
         if self._mcp_dirs:
-            self.run_worker(partial(self._connect_all_mcp, self._mcp_dirs), thread=True, group="mcp")
+            self.run_worker(self._connect_all_mcp(), group="mcp")
 
     def get_system_commands(self, screen):
         # maximize 는 한 위젯으로 화면을 덮어 대화·입력·상태줄을 가린다. koda 는 이 넷이 한 화면에
@@ -627,22 +621,22 @@ class KodaTui(App):
         else:
             self.call_from_thread(self.notify, f"모델 전환: {name} · {base}", timeout=5)
 
-    # --- MCP: 백그라운드 연결 · /mcp 화면 ---
+    # --- MCP: connecting in the background and the /mcp screen. Workers on the app's own loop, because koda would have to wait for a thread when it closes ---
 
-    def _connect_all_mcp(self, dirs) -> None:
+    async def _connect_all_mcp(self) -> None:
         try:
-            servers = asyncio.run(connect_mcp(dirs, cwd=self._ws.root))
-        except Exception as e:  # 어댑터 미설치 등. 로컬 도구만으로 계속한다
-            self.call_from_thread(self.notify, f"MCP 사용 불가: {e}", severity="warning", timeout=6)
+            servers = await connect_mcp(self._mcp_dirs, cwd=self._ws.root)
+        except Exception as e:  # the adapter is not installed, for one. koda goes on with its own tools
+            self.notify(f"MCP 사용 불가: {e}", severity="warning", timeout=6)
             servers = []
         self.post_message(McpLoaded(servers))
 
-    def _reconnect_mcp(self, server) -> None:
-        asyncio.run(connect_server(server))
+    async def _reconnect_mcp(self, server) -> None:
+        await connect_server(server)
         self.post_message(McpLoaded(self._mcp))
 
-    def _disconnect_mcp(self, server) -> None:
-        asyncio.run(disconnect_server(server))
+    async def _disconnect_mcp(self, server) -> None:
+        await disconnect_server(server)
         self.post_message(McpLoaded(self._mcp))
 
     @on(McpLoaded)
@@ -666,84 +660,81 @@ class KodaTui(App):
         def reconnect(server) -> None:
             server.enabled = True
             self.notify(f"MCP '{server.name}' 재연결 중…", timeout=3)
-            self.run_worker(partial(self._reconnect_mcp, server), thread=True, group="mcp")
+            self.run_worker(self._reconnect_mcp(server), group="mcp")
 
         def toggle(server) -> None:
-            # 끄면 세션(stdio 면 서버 프로세스)까지 닫고, 켜면 다시 연다. 도구 목록은 즉시 반영된다.
+            # Off closes the session too, with the process of a stdio server. The list of tools changes at once.
             if server.enabled:
                 server.enabled = False
                 self._apply_mcp()
-                self.run_worker(partial(self._disconnect_mcp, server), thread=True, group="mcp")
+                self.run_worker(self._disconnect_mcp(server), group="mcp")
             else:
                 reconnect(server)
 
         def add() -> None:
             def added(text) -> None:
                 if text:
-                    self.run_worker(partial(self._add_mcp, text), thread=True, group="mcp")
+                    self.run_worker(self._add_mcp(text), group="mcp")
 
             self.push_screen(McpAddScreen(), added)
 
         def delete(server) -> None:
             def done(ok) -> None:
                 if ok:
-                    self.run_worker(partial(self._delete_mcp, server), thread=True, group="mcp")
+                    self.run_worker(self._delete_mcp(server), group="mcp")
 
             self.push_screen(ConfirmScreen("MCP 서버 삭제", f"'{server.name}' 설정 파일에서 이 서버를 지웁니다.", yes="삭제"), done)
 
         def persist(server) -> None:
-            self.run_worker(partial(self._persist_mcp, server), thread=True, group="mcp")
+            self.run_worker(self._persist_mcp(server), group="mcp")
 
         self.push_screen(McpScreen(self._mcp, list(self._mcp_dirs or []), self._mcp_connecting,
                                    toggle, reconnect, add, delete, persist))
 
-    # --- /mcp 화면의 추가·삭제·영구 토글 (worker thread: 파일 쓰기 + 재연결) ---
+    # --- what /mcp adds, deletes and switches for good: the settings file is written, then all servers are connected anew ---
 
-    def _reload_mcp(self, note: str) -> None:
-        self.call_from_thread(self.notify, note, timeout=4)
+    async def _reload_mcp(self, note: str) -> None:
+        self.notify(note, timeout=4)
         if self._mcp_dirs:
-            self._connect_all_mcp(self._mcp_dirs)
+            await self._connect_all_mcp()
 
-    def _add_mcp(self, text: str) -> None:
+    async def _add_mcp(self, text: str) -> None:
         from ..mcpcli import spec_from_text
 
         parsed = spec_from_text(text)
         if parsed is None:
-            self.call_from_thread(self.notify, "설정을 읽지 못했습니다. JSON 스니펫·URL·실행 명령 중 하나여야 합니다.",
-                                  severity="warning", timeout=6)
+            self.notify("설정을 읽지 못했습니다. JSON 스니펫·URL·실행 명령 중 하나여야 합니다.", severity="warning", timeout=6)
             return
         name, spec = parsed
         try:
             path = write_config(config_path(name, "user", self._ws.root), name, spec)
         except OSError as e:
-            self.call_from_thread(self.notify, f"저장 실패: {e}", severity="error", timeout=6)
+            self.notify(f"저장 실패: {e}", severity="error", timeout=6)
             return
-        self._reload_mcp(f"MCP '{name}' 추가됨 · {path}")
+        await self._reload_mcp(f"MCP '{name}' 추가됨 · {path}")
 
-    def _delete_mcp(self, server) -> None:
+    async def _delete_mcp(self, server) -> None:
         try:
             path = remove_config(server.name, self._ws.root)
         except OSError as e:
-            self.call_from_thread(self.notify, f"삭제 실패: {e}", severity="error", timeout=6)
+            self.notify(f"삭제 실패: {e}", severity="error", timeout=6)
             return
         if path is None:
-            self.call_from_thread(self.notify, f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
+            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
             return
-        self._reload_mcp(f"MCP '{server.name}' 삭제됨")
+        await self._reload_mcp(f"MCP '{server.name}' 삭제됨")
 
-    def _persist_mcp(self, server) -> None:
-        """d(세션 토글)와 달리 설정 파일에 켜짐/꺼짐을 남긴다. 다음 실행에도 유지된다."""
+    async def _persist_mcp(self, server) -> None:
+        """On or off in the settings file, for later runs too. d only switches this session."""
         path = find_config(server.name, self._ws.root)
         if path is None:
-            self.call_from_thread(self.notify, f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
+            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
             return
-        import json as _json
-
-        data = _json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         spec = dict(data["mcpServers"][server.name])
         spec["enabled"] = not server.enabled
         write_config(path, server.name, spec)
-        self._reload_mcp(f"MCP '{server.name}' {'켬' if spec['enabled'] else '끔'} (설정에 기록)")
+        await self._reload_mcp(f"MCP '{server.name}' {'켬' if spec['enabled'] else '끔'} (설정에 기록)")
 
     def _theme_color(self, name: str) -> str:
         """테마 색상 hex 조회. 라이트/다크 자동 적응."""
@@ -845,7 +836,7 @@ class KodaTui(App):
         self._active_id = run.session.id
         run.conv.display = True
         run.conv.anchor()
-        self._return_unsent(run)
+        self._put_back(run)
         self._refresh_statusline()
         self._sync_activity()
         self.refresh_panel()
@@ -915,8 +906,9 @@ class KodaTui(App):
 
     def on_unmount(self) -> None:
         self._activity_timer.stop()
-        for run in self._runs.values():     # an app that ends for any reason leaves no agent working without a screen
+        for run in self._runs.values():     # an app that ends for any reason leaves nothing working without a screen
             run.runner.cancel_turn()
+            run.runner.cancel_review()
 
     def _rollup(self, tools: Counter) -> str:
         """툴 호출 tally 를 'read×3 edit×2' 로 압축 (claude-statusbar frequency tally)."""
@@ -983,18 +975,17 @@ class KodaTui(App):
         line, run = event.value.strip(), self._active
         if not line or self._close_requested:
             return
-        name, _, arg = line.partition(" ")
-        if run.busy and name in _IDLE_ONLY:
-            self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning", timeout=4)
-            run.unsent = event.value
-            self._return_unsent(run)
-            return
-        if line.startswith("/"):          # 슬래시 커맨드 → 레지스트리 디스패치
+        name, *arg = line.split(maxsplit=1)
+        if line.startswith("/") and "/" not in name[1:]:        # a request can begin with a path: a file dropped on the terminal arrives as one
             entry = self._commands.get(name)
             if entry is None:
-                self.notify(f"알 수 없는 명령: {name} — /help 로 목록 확인", severity="warning", timeout=4)
+                self.notify(f"알 수 없는 명령: {name} (/help 로 목록 확인)", severity="warning", timeout=4)
+                self._put_back(run, event.value)
+            elif run.busy and name in _IDLE_ONLY:
+                self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning", timeout=4)
+                self._put_back(run, event.value)
             else:
-                await entry[1](arg.strip())
+                await entry[1]("".join(arg))
             return
         if run.busy:
             run.queue.append(line)
@@ -1008,19 +999,16 @@ class KodaTui(App):
 
     def _give_back(self, run: SessionRun, did: str) -> None:
         """A turn that was stopped or failed: what still waits goes back to the prompt instead of being sent into a changed situation. The request itself comes back too when nothing of it was done."""
-        texts = [*([] if did else [run.task]), *run.queue]
-        run.queue.clear()
-        run.unsent = "\n".join(filter(None, texts))
-        if run is self._active:
-            self._return_unsent(run)
+        self._put_back(run, *([] if did else [run.task]), *run.runner.take())
 
-    def _return_unsent(self, run: SessionRun) -> None:
-        if not run.unsent:
-            return
-        prompt = self.query_one("#prompt", PromptArea)
-        prompt.text = "\n".join(filter(None, [run.unsent, prompt.text]))
-        prompt.move_cursor(prompt.document.end)
-        run.unsent = ""
+    def _put_back(self, run: SessionRun, *texts: str) -> None:
+        """Text that was not sent returns to the prompt of its session, in front of what has been typed there since. A session that is not on the screen keeps it until it is."""
+        run.unsent = "\n".join(filter(None, [*texts, run.unsent]))
+        if run.unsent and run is self._active:
+            prompt = self.query_one("#prompt", PromptArea)
+            prompt.text = "\n".join(filter(None, [run.unsent, prompt.text]))
+            prompt.move_cursor(prompt.document.end)
+            run.unsent = ""
 
     # --- 슬래시 커맨드 핸들러 (레지스트리 self._commands 에서 디스패치) ---
 
@@ -1034,11 +1022,7 @@ class KodaTui(App):
         self.notify("\n".join(lines), title="사용 가능한 명령", timeout=12)
 
     async def _cmd_clear(self, arg: str) -> None:
-        # /clear: 새 세션을 열고 그쪽으로 전환한다. 이전 세션은 패널에 그대로 남아 오갈 수 있다.
-        try:
-            self._active.runner.save_session()
-        except Exception as e:
-            self.notify(f"이전 세션 저장 실패({type(e).__name__})", severity="warning", timeout=5)
+        # The session before stays open, and the panel leads back to it.
         run = await self._mount_run(Session(self._ws.root))
         await self._activate(run)
         self.notify(f"새 스레드 시작 · 세션 {run.session.id}", timeout=4)
@@ -1132,7 +1116,7 @@ class KodaTui(App):
         self.notify(f"사고 표시: {'켬' if self._thinking_visible else '끔'}", timeout=3)
 
     async def _cmd_exit(self, arg: str) -> None:
-        self._begin_close()
+        self.action_graceful_quit()
 
     async def _cmd_undo(self, arg: str) -> None:
         if any(r.busy for r in self._runs.values()):
@@ -1369,10 +1353,7 @@ class KodaTui(App):
         if run is not self._active:
             self.notify(f"'{run.session.title or run.session.id}' 세션 답변 완료", timeout=4)
         self._end_turn(run)
-        if msg.stopped:
-            self._give_back(run, "답변")
-        else:
-            await self._start_queued(run)
+        await self._start_queued(run)
         if not run.busy:
             self._review_when_quiet(run)
 
@@ -1408,10 +1389,7 @@ class KodaTui(App):
         run = self._run_of(msg)
         self._end_turn(run)
         self.notify(msg.note, title="문맥 압축", timeout=5)
-        if msg.stopped:
-            self._give_back(run, "압축")
-        else:
-            await self._start_queued(run)
+        await self._start_queued(run)
 
     @on(Delivered)
     async def _on_delivered(self, msg: Delivered) -> None:
@@ -1570,10 +1548,14 @@ class KodaTui(App):
     # --- 종료 ---
 
     def action_graceful_quit(self) -> None:
-        self._begin_close()
+        busy = [r.session.id for r in self._runs.values() if r.busy]
+        if busy:
+            self.notify(f"턴 실행 중입니다. 끝난 뒤에 종료할 수 있습니다 ({', '.join(busy)})", severity="warning")
+            return
+        self._leave()
 
     def action_ctrl_c(self) -> None:
-        # 선택이 있으면 복사. 아니면 1회: 보고 있는 세션의 답변 중단(대기 중이면 종료 예고), 2초 안에 2회: 종료.
+        # A selection is copied. Otherwise the first press stops the answer on the screen, or says how to leave when there is none, and a second one within two seconds leaves.
         if self._copy_selection():
             self.screen.clear_selection()
             return
@@ -1581,56 +1563,26 @@ class KodaTui(App):
         again = now - self._ctrl_c_at < _CTRL_C_WINDOW_S
         self._ctrl_c_at = now
         if again:
-            self._force_exit()
+            self._leave()
             return
         run = self._active
-        if run.busy and run.runner.cancel_turn():
-            if isinstance(self.screen, ApprovalModal):
-                self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
-                self.screen.dismiss(None)
-            run.label = "중단 중"
-            self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
-            return
+        if run.busy:
+            self._put_back(run, *run.runner.take())     # now, because the turn may have its answer already and would start what waits
+            if run.runner.cancel_turn():
+                if isinstance(self.screen, ApprovalModal):
+                    self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
+                    self.screen.dismiss(None)
+                run.label = "중단 중"
+                self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
+                return
         self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=2)
 
-    def _force_exit(self) -> None:
-        """Ctrl+C 연타. 진행 중인 턴은 모두 끊고 열린 세션을 저장한 뒤 바로 나간다."""
-        saved = False
-        for run in self._runs.values():
-            try:
-                run.runner.cancel_turn()
-                saved = run.runner.save_session() or saved
-            except Exception:
-                pass
-        self.exit(saved)
-
-    def _begin_close(self) -> None:
-        if self._close_requested:
-            return
-        busy = [r.session.id for r in self._runs.values() if r.busy]
-        if busy:
-            self.notify(f"턴 실행 중 — 완료 후 종료할 수 있습니다 ({', '.join(busy)})", severity="warning")
-            return
+    def _leave(self) -> None:
+        """Closes koda. on_unmount stops what is still running, and a turn that is stopped writes itself down."""
         self._close_requested = True
-        self.query_one("#prompt", PromptArea).disabled = True
-        self._refresh_statusline()
-        self._activity_on(self._active, "세션 저장")
-        self.run_worker(self._close_all_sessions, thread=True, exclusive=True, group="close")
-
-    def _close_all_sessions(self) -> None:
-        """/exit·Ctrl+Q: 열려 있는 세션을 모두 저장한다(worker thread)."""
-        saved = False
-        for run in list(self._runs.values()):
-            try:
-                saved = run.runner.save_session() or saved
-            except Exception as e:
-                # 저장 실패로 SessionClosed 가 누락되면 앱이 종료 못 한다 — 항상 post 로 이어간다
-                self.post_message(PhaseEvent(f"세션 저장 실패({type(e).__name__})"))
-        self.post_message(SessionClosed(self._active_id, saved))
-
-    @on(SessionClosed)
-    def _on_session_closed(self, msg: SessionClosed) -> None:
-        self.exit(msg.saved)
+        for run in self._runs.values():
+            run.runner.save_again()
+        self.exit(any(r.session.turns for r in self._runs.values()))
 
 
 def run_tui(args) -> int:
@@ -1670,9 +1622,9 @@ def run_tui(args) -> int:
     log = child_log_path(ws.root)
     before = log.stat().st_size if log.is_file() else 0
     app.run()
-    final = app.runner.session   # /clear 로 세션이 교체됐을 수 있으므로 최종 세션 기준
+    final = app.runner.session      # the one on the screen at the end, not the one koda started with
     if final.history:
-        _err(f"세션 저장됨: {final.id}  (재개: koda 실행 후 /resume {final.id})")
+        _err(f"세션을 저장하지 못했습니다: {final.id}" if app.runner.unsaved else f"세션 저장됨: {final.id}  (재개: koda 실행 후 /resume {final.id})")
     if log.is_file() and log.stat().st_size > before:
         _err(f"MCP 서버 로그: {log}")
     return 0

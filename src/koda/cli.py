@@ -394,6 +394,7 @@ def _cmd_chat(args) -> int:
         return 2
     if not args.resume:
         _err(f"새 세션: {session.id}")
+    opened_with = len(session.turns)
 
     # MCP 는 세션당 1회 로드 (툴 목록 안정 = 프롬프트 캐시 prefix 안정, 턴당 로드 지연 제거)
     mcp_tools: list = []
@@ -461,7 +462,7 @@ def _cmd_chat(args) -> int:
             code = 130
             break
 
-    if session.turns and interactive and len(session.turns) > session.reviewed:
+    if interactive and len(session.turns) > max(opened_with, session.reviewed):
         _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
         try:
             for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory), 30)):
