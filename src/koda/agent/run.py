@@ -22,6 +22,7 @@ from ..llm import (
     match_local_server,
     reply_limit,
     set_structured_method,
+    window_of,
 )
 from ..mcp import load_mcp_tools
 from ..memory import Memory
@@ -261,16 +262,17 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
     vision = build_vision_model(settings, fast, provider)
     base_url = settings.vision_base_url or (settings.local_base_url if provider == "local" else settings.openai_base_url)
     props_url = base_url.rstrip("/").removesuffix("/v1") + "/props"
-    skills, project, memory = load_skills(ws.root), load_project(ws.root, model_name), Memory(ws.root)
-    return Agent(
+    skills, project, memory = load_skills(ws.root), load_project(ws.root, model_name, settings.context_budget_tokens), Memory(ws.root)
+    agent = Agent(
         thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
         head=Head(session, skills, project, memory),
         extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings))],
         store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore),
-        skills=skills, window=settings.context_budget_tokens, mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
+        skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}")), jobs=session.jobs, sessions=session.path.parent, session_id=session.id,
-    ), {"model": model_name, "provider": provider}
+        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}")), jobs=session.jobs, sessions=session.path.parent, session_id=session.id)
+    agent.loop.local = provider == "local"
+    return agent, {"model": model_name, "provider": provider}
 
 
 async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, *, session: Session | None = None, settings=None, mcps_dir=None,
@@ -281,10 +283,10 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
     session = session or Session(ws.root)
     log = tool_log if tool_log is not None else ToolLog()
     tracer = get_tracer()
-    agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
-    title, stopped = session.title, False
-    first_words = " ".join(task.split())[:15] or "koda"
-    with tracer.turn(title or first_words, task, session_id=session.id) as span:
+    first_words, stopped = " ".join(task.split())[:15] or "koda", False
+    with session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
+        agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
+        title = session.title
         turn, stop = await agent.run(task)
         if not title and session.title_tries < _TITLE_TRIES:
             session.title_tries += 1

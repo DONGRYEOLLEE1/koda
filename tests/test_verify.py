@@ -90,7 +90,7 @@ def test_bare_fail_in_text_names_nothing():
     assert asyncio.run(_judge(TextOnly("FAIL\nREADME 예시가 없다"), "과제"))[0] == "fail"
 
 
-def test_question_to_the_user_is_not_a_false_claim():
+def test_nothing_done_fails_without_asking_a_model():
     import asyncio
 
     from koda.agent.toollog import ToolLog
@@ -99,6 +99,5 @@ def test_question_to_the_user_is_not_a_false_claim():
     def verdict(answer):
         return asyncio.run(verify_edit(None, "x", answer, ToolLog(), [], "", lambda p: None))[0]
 
-    assert verdict("어느 설정 파일을 고칠까요, config.toml 인가요 .env 인가요?") == "unverified"
     assert verdict("수정하고 테스트까지 완료했습니다. 더 도와드릴까요?") == "fail"
     assert verdict("파일을 고쳤습니다.") == "fail"

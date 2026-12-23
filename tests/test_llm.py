@@ -417,7 +417,7 @@ def test_errors_are_told_apart():
 
     from langchain_core.exceptions import ContextOverflowError
     assert L.is_overflow(E(400, "maximum context length is 4096")) and L.is_overflow(ContextOverflowError("x")) and not L.is_overflow(E(500, "context length"))
-    assert L.is_transient(E(429, "slow down")) and not L.is_transient(E(429, "insufficient_quota")) and not L.is_transient(E(404, "x"))
+    assert L.is_transient(E(429, "slow down")) and not L.is_transient(E(429, "insufficient_quota")) and L.is_transient(E(429, "Rate limit reached. Try again in 20s. Add a card at https://x/account/billing")) and not L.is_transient(E(404, "x"))
     assert L.output_limit(E(400, "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"), 32768) == 8192
     assert L.output_limit(E(400, "Error code: 400 - {'error': {'message': 'max_tokens is too large', 'code': 400}}"), 32768) == 4096        # the status is no limit
     assert L.output_limit(E(400, "max_tokens is not valid"), 32768) == 4096 and L.output_limit(E(400, "bad tool schema 123"), 32768) == 0

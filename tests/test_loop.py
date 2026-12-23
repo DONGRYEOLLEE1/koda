@@ -378,6 +378,24 @@ def test_window_that_counts_the_reply_too_is_met_on_the_second_try(ws):
     assert len(run.model.requests) <= 4
 
 
+def test_refusal_that_a_shorter_reply_settles_costs_no_history(ws):
+    run = Run(ws, [], window=32768)
+
+    def server(messages):
+        asked = run.model.options[-1].get("max_completion_tokens") or 32768
+        return Refused("This model's maximum context length is 32768 tokens") if asked > 12000 else calls(EDIT) if len(run.log.calls) < 1 else says("고쳤다")
+
+    run.model.steps = [server]
+    assert run()["answer"] == "고쳤다" and not [e for e in run.transcript.entries if e.kind in ("short", "record")]
+    assert run.agent.loop.context.window == 32768
+
+
+def test_no_further_work_is_asked_for_when_no_tool_may_run(ws):
+    run = Run(ws, [calls(EDIT), says("여기까지 했다")], verdicts=["fail"], max_calls=1)
+    r = run()
+    assert (r["answer"], r["verdict"], r["retries"]) == ("여기까지 했다", "fail", 0)
+
+
 def test_model_that_writes_less_per_reply_gets_what_it_can(ws, monkeypatch):
     import koda.llm as L
     monkeypatch.setattr(L, "_output_limits", {})

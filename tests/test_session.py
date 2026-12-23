@@ -125,3 +125,30 @@ def test_session_whose_first_turn_was_cut_off_can_be_opened(tmp_path):
     again = Session.load(tmp_path, "early")
     assert again.turns == [] and again.transcript.view()[0].content == "긴 일을 해줘"
     assert Session.delete(tmp_path, "early") and Session.list_ids(tmp_path) == []
+
+
+def test_two_windows_on_one_session(tmp_path):
+    import pytest
+
+    from koda.session import SessionBusy
+    one = Session(tmp_path, "s")
+    one.transcript.user("하나")
+    one.add_turn("하나", "답")
+    one.save()
+    two = Session.load(tmp_path, "s")
+    with one.working():
+        with pytest.raises(SessionBusy, match="다른 koda 창"):
+            with two.working():
+                pass
+        one.transcript.user("둘")
+        one.add_turn("둘", "답 2")
+        one.save()
+    with two.working():
+        assert [t["task"] for t in two.turns] == ["하나", "둘"] and len(two.transcript.entries) == 2      # nothing the other window did is lost
+        two.transcript.user("셋")
+    assert one.transcript.outdated and not two.transcript.outdated
+
+
+def test_koda_s_folder_stays_out_of_git(tmp_path):
+    Session(tmp_path, "s").transcript.user("하나")
+    assert (tmp_path / ".koda" / ".gitignore").read_text() == "*\n"

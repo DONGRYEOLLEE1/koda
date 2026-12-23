@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -13,7 +12,6 @@ from ..transcript import text_of
 VERDICTS = ("pass", "fail", "unverified")
 # Above this much change a second reader who sees only the diff is worth a call.
 _REVIEW_FILES, _REVIEW_CHARS = 2, 2000
-_CLAIM = re.compile(r"(했|됐|되었|하였|봤|쳤|꿨|렸)(습니다|다|어요)|완료")
 
 
 class Verdict(BaseModel):
@@ -68,8 +66,6 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
     if not log.calls and not changed:
         if log.refused:
             return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
-        if answer.rstrip().endswith("?") and not _CLAIM.search(answer):
-            return "unverified", "작업하기 전에 사용자에게 물었다. 실행된 것도 바뀐 것도 없다."
         return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
     vtask = load_prompt("verifier_task").format(
         task=task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")

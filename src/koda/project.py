@@ -10,6 +10,7 @@ from .config import koda_home
 
 RULE_FILES = ("AGENTS.md", "CLAUDE.md")     # the first one a directory has
 MAX_RULE_CHARS = 16_000
+_RULE_SHARE = 0.3           # characters of rules per token of the window: about a tenth of a small one
 
 
 @dataclass(frozen=True)
@@ -35,13 +36,13 @@ def _git_root(root: Path) -> Path | None:
     return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
 
 
-def _rules(root: Path, top: Path | None) -> str:
+def _rules(root: Path, top: Path | None, room: int = MAX_RULE_CHARS) -> str:
     """The user's global rules, then the repository's from its top down to the workspace, so the closest come last."""
     folders = [root]
     if top and top != root and top in root.parents:
         folders = [top, *reversed([p for p in root.parents if top in p.parents]), root]
     home = koda_home()
-    found, left = [], MAX_RULE_CHARS
+    found, left = [], room
     for folder in reversed(([home] if home else []) + folders):      # the closest file has the first claim on the space
         path = next((folder / name for name in RULE_FILES if (folder / name).is_file()), None)
         try:
@@ -57,7 +58,7 @@ def _rules(root: Path, top: Path | None) -> str:
     return "\n\n".join(reversed(found))
 
 
-def load_project(root: Path, model_name: str = "") -> Project:
+def load_project(root: Path, model_name: str = "", window: int = 0) -> Project:
     """Read once per turn. Only facts that stay the same during a turn belong here, because a changed system prompt makes the server read everything again."""
     top = _git_root(root)
     mac = platform.system() == "Darwin"
@@ -66,4 +67,4 @@ def load_project(root: Path, model_name: str = "") -> Project:
              "- git 저장소: " + (f"예 (루트 {top})" if top and top != root else "예" if top else "아니오")]
     if model_name:
         lines.append(f"- 모델: {model_name}")
-    return Project("\n".join(lines), _rules(root, top))
+    return Project("\n".join(lines), _rules(root, top, min(MAX_RULE_CHARS, int(window * _RULE_SHARE)) if window else MAX_RULE_CHARS))

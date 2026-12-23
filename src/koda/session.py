@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
@@ -12,6 +14,10 @@ from .transcript import Transcript
 
 KODA_DIR = ".koda"
 _DOUBT = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}
+
+
+class SessionBusy(RuntimeError):
+    """Another koda is at work in this session."""
 
 
 class Session:
@@ -35,6 +41,20 @@ class Session:
     @property
     def path(self) -> Path:
         return self.root / KODA_DIR / "sessions" / f"{self.id}.json"
+
+    @contextmanager
+    def working(self):
+        """Holds the session for one turn. Two windows can have the same one open: the second waits its turn with an error, and what the other has added meanwhile is read first."""
+        lock = self.path.with_suffix(".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock, "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요") from None
+            if self.transcript.outdated:
+                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id)).items() if k != "jobs"})
+            yield
 
     @property
     def history(self) -> list[dict]:
@@ -108,8 +128,8 @@ class Session:
         """저장된 세션 파일을 삭제한다. 있었으면 True."""
         path = cls(ws_root, session_id).path
         files = [p for p in (path, path.with_suffix(".jsonl")) if p.is_file()]
-        for p in files:
-            p.unlink()
+        for p in [*files, path.with_suffix(".lock")]:
+            p.unlink(missing_ok=True)
         return bool(files)
 
     @classmethod

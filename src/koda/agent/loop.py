@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import SystemMessage, ToolMessage
 
-from ..llm import is_overflow, is_transient, output_limit, remember_output_limit
+from ..llm import is_overflow, is_transient, output_limit, remember_output_limit, remember_window
 from ..notes import note
 from ..prompts import load_prompt
 from ..transcript import INTERRUPTED, Transcript, text_of
@@ -19,7 +19,8 @@ from .context import Context, count_tokens
 from .record import compose
 from .replies import receive, sort_out
 
-_WAITS_S = (2, 4, 8, 16)        # half a minute in all, enough for a server that restarts
+_WAITS_S = (2, 4, 8, 16)        # half a minute in all
+_LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _RECORD = 0.4                   # share of the window a record may take before the thoughts in it go
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
@@ -74,6 +75,7 @@ class Loop:
         self.on_token, self.on_phase = on_token, on_phase
         self.config = {"callbacks": list(callbacks)}
         self.inbox, self.facts, self._new_head = inbox, facts, new_head
+        self.local = False          # the model runs on the user's own server, which is worth waiting for
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
         tools = list(calls.tools.values())
@@ -113,7 +115,7 @@ class Loop:
                 best = stop
             for check in checks:
                 text = await check.run(stop)
-                if text and turn.objections.count(check.name) < check.times:
+                if text and turn.objections.count(check.name) < check.times and (check.name == "empty" or not self.calls.limits.over):
                     if check.name == "no_work":     # a claim without any work is nothing to fall back on
                         best = None
                     self.on_phase(check.phase or f"retry:{stop.empty_reason or check.name}")
@@ -197,15 +199,19 @@ class Loop:
         """The next reply of the model. A prompt that does not fit is made smaller."""
         if self.context.full:
             self.make_room()
-        refused = False
+        refused = 0
         while True:
             try:
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused))
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0))
             except Exception as e:
-                if is_overflow(e) and not refused:
-                    refused = True
-                    self.context.smaller()
-                    self.make_room()
+                if is_overflow(e) and refused < 2:
+                    refused += 1
+                    # Many servers add the reply they were asked for to the prompt, so a shorter reply may be all it takes.
+                    if refused == 2 or self.context.reply_limit(overflowed=True) == self.context.reply_limit():
+                        refused = 2
+                        self.context.smaller()
+                        remember_window(self.model, self.context.window)
+                        self.make_room()
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
                     remember_output_limit(self.model, limit)
                     self.context.cap_reply(limit)
@@ -216,7 +222,7 @@ class Loop:
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model = self._no_calls if answer_only else self._with_tools
         options = {"max_completion_tokens": tokens} if tokens else {}
-        for wait in (*_WAITS_S, None):
+        for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
                 return await receive(model.astream([self.system, *messages], self.config, **options), self.on_token, self.on_phase)
             except Exception as e:

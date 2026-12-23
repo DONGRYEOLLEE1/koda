@@ -95,6 +95,21 @@ def test_only_koda_s_own_tools_get_their_arguments_renamed():
     assert normalize_args(foreign) is foreign
 
 
+@pytest.mark.parametrize("given, runs", [
+    ({"command": "npm install", "cwd": "front end"}, {"command": "cd 'front end' && npm install"}),
+    ({"command": "ls", "workdir": "."}, {"command": "ls"}),
+    ({"cmd": "npm run dev", "run_in_background": True}, {"command": "npm run dev", "background": True}),
+    ({"command": "make", "timeout": 120000}, {"command": "make", "timeout": 120}),
+    ({"command": "make", "timeout": 600}, {"command": "make", "timeout": 600}),
+])
+def test_shell_arguments_of_other_harnesses(given, runs):
+    assert normalize_args(call("run_command", **given))["args"] == runs
+
+
+def test_folder_argument_does_not_hide_where_a_command_goes():
+    assert "정적 차단" in refused(Gate(yes, "/Users/me/proj"), normalize_args(call("run_command", command="rm -rf x", cwd="/etc")))
+
+
 # --- limits ---
 
 def result(text="same", name="t"):
@@ -131,6 +146,14 @@ def test_identical_call_with_identical_result():
         other.noted(call("t", x=1), result(str(i)))         # something new every time
 
 
+def test_same_blocks_with_new_ids_are_the_same_result():
+    limits = Limits(100)
+    for i in range(5):
+        assert limits.refusal(call("snapshot")) is None
+        limits.noted(call("snapshot"), ToolMessage([{"type": "text", "text": "loading", "id": f"lc_{i}"}], tool_call_id="c1"))
+    assert limits.refusal(call("snapshot"))
+
+
 # --- output ---
 
 def test_long_output_is_cut_with_a_way_back(tmp_path):
@@ -146,7 +169,15 @@ def test_list_of_blocks_is_cut_and_masked():
     out = Output(max_chars=140).fit(ToolMessage(blocks, tool_call_id="c", name="t")).content
     assert sum(len(b.get("text", "")) for b in out) < 260 and "절단" in out[-1]["text"] and "ghp_" not in str(out)
     kept = Output().fit(ToolMessage(blocks, tool_call_id="c", name="t")).content
-    assert kept[2] == {"type": "image", "url": "x"} and "[REDACTED]" in kept[1]["text"]
+    assert "[REDACTED]" in kept[1]["text"] and [b["type"] for b in kept] == ["text"] * 3 and "image" in kept[2]["text"]      # a text-only model refuses a request with a picture
+
+
+def test_output_that_cannot_be_stored_is_still_cut():
+    class Full:
+        def save(self, name, content):
+            raise OSError("read-only file system")
+
+    assert "절단" in Output(Full(), max_chars=100).fit(result("x" * 5000)).content
 
 
 def test_credentials_never_reach_the_model():

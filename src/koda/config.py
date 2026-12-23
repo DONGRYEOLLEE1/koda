@@ -203,7 +203,8 @@ class ModelSettings(BaseSettings):
             self.structured_method = prof.get("structured_method", "function_calling")
         if self.use_responses_api is None:
             self.use_responses_api = bool(prof.get("use_responses_api", False))
-        if provider == "deepseek" and self.deepseek_api_key:  # provider 별 키가 있으면 우선, 없으면 OPENAI_API_KEY 겸용
+        own_host = self.openai_base_url.rstrip("/").startswith(PROVIDER_PROFILES["deepseek"]["base_url"])
+        if provider == "deepseek" and self.deepseek_api_key and (own_host or not self.openai_api_key):     # a gateway with a key of its own must not get this one
             self.openai_api_key = self.deepseek_api_key
 
     @property

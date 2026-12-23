@@ -35,7 +35,9 @@ _ALIASES = {
     "new_text": "new", "new_string": "new", "newText": "new", "newString": "new",
     "file_path": "path", "filePath": "path", "filepath": "path", "filename": "path",
     "pattern": "query", "cmd": "command",
+    "run_in_background": "background", "is_background": "background", "timeout_ms": "timeout", "workdir": "cwd", "directory": "cwd", "working_directory": "cwd",
 }
+_LONGEST_S = 7200       # a time limit above this was meant in milliseconds
 
 
 def _rename(item: dict) -> dict:
@@ -55,6 +57,11 @@ def normalize_args(call: dict) -> dict:
     if call["name"] in SHELL_TOOLS and "argv" in args:      # one command only, so that what the gates read is what runs
         argv = args.pop("argv")
         args.setdefault("command", shlex.join(map(str, argv)) if isinstance(argv, list) else str(argv))
+    if call["name"] in SHELL_TOOLS and isinstance(args.get("command"), str):
+        if isinstance(folder := args.pop("cwd", None), str) and folder.strip() not in ("", "."):
+            args["command"] = f"cd {shlex.quote(folder)} && {args['command']}"
+        if isinstance(limit := args.get("timeout"), (int, float)) and limit > _LONGEST_S:
+            args["timeout"] = int(limit / 1000)
     edits = args.get("edits")
     if isinstance(edits, str):
         try:
@@ -183,7 +190,7 @@ class Limits:
 
     def noted(self, call: dict, result: ToolMessage) -> ToolMessage:
         """Adds what the model should know about its own calls: a repeated identical result, or a limit that comes near."""
-        key = self._key(call), str(result.content)
+        key = self._key(call), text_of(result.content)      # blocks of MCP tools come with a new id every time
         self._same = self._same + 1 if key == self._last else 1
         self._insisted, self._last = 0, key
         if isinstance(result.content, str):
@@ -198,6 +205,7 @@ class Limits:
 # --- output ---
 
 _SEARCH_TOOLS = ("web_search", "crawl", "scrape", "deep_research")      # tools of servers that return whole pages
+_MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _NUMBERED = re.compile(r"^\s*(\d+)\| ", re.M)
 _PAGE_TOTAL = re.compile(r"\n…\(총 (\d+)줄 중 [^\n]*$")
 
@@ -229,9 +237,12 @@ class Output:
         return self._search_max if any(k in name.lower() for k in _SEARCH_TOOLS) else self._max
 
     def _note(self, name: str, content: str, cap: int) -> str:
-        if self._store is None:
+        try:
+            ref = self._store.save(name or "tool", content) if self._store else None
+        except OSError:
+            ref = None
+        if ref is None:
             return f"\n…(도구 출력 {len(content)}자 중 {cap}자로 절단)"
-        ref = self._store.save(name or "tool", content)
         return (f"\n…(도구 출력 {len(content)}자 중 {cap}자로 절단 — 전체는 "
                 f"read_artifact('{ref['id']}', start_line, end_line) 로 조회, 총 {ref['lines']}줄)")
 
@@ -250,8 +261,10 @@ class Output:
             content = redact(printable(content))[0]
             result.content = self._cut(name, content, cap) if len(content) > cap else content
             return result
-        # MCP tools return a list of blocks.
-        blocks = [{**b, "text": redact(b["text"])[0]} if isinstance(b, dict) and b.get("text") else b for b in content]
+        # MCP tools return a list of blocks. Most models here take text only and refuse a request with a picture in it, so a picture is only named.
+        blocks = [{**b, "text": redact(printable(b["text"]))[0]} if isinstance(b, dict) and b.get("text") else b for b in content]
+        blocks = [{"type": "text", "text": f"({b['type']}: 도구가 돌려준 그림이나 파일은 여기 싣지 못한다. 글로 된 결과를 주는 도구를 쓰거나, 파일로 저장해 analyze_image 로 보라)"}
+                  if isinstance(b, dict) and b.get("type") in _MEDIA else b for b in blocks]
         full = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("text"))
         out, used = [], 0
         for block in blocks:

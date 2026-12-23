@@ -122,6 +122,17 @@ def remember_output_limit(model, limit: int) -> None:
     _output_limits[getattr(model, "model_name", "")] = limit
 
 
+_windows: dict[str, int] = {}           # model name -> context window, learnt when a server refused a prompt that should have fitted
+
+
+def remember_window(model, tokens: int) -> None:
+    _windows[getattr(model, "model_name", "")] = tokens
+
+
+def window_of(settings: ModelSettings, model_name: str) -> int:
+    return min(settings.context_budget_tokens, _windows.get(model_name, settings.context_budget_tokens))
+
+
 def reply_limit(settings: ModelSettings, model_name: str) -> int:
     return min(settings.koda_max_output_tokens, _output_limits.get(model_name, settings.koda_max_output_tokens))
 
@@ -129,8 +140,8 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = getattr(exc, "status_code", None)
-    if re.search(r"insufficient_quota|insufficient balance|billing", str(exc), re.I):
-        return False        # waiting does not fill an account
+    if status == 402 or re.search(r"insufficient_quota|insufficient balance|exceeded your current quota", str(exc), re.I):
+        return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page too
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
     return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))
