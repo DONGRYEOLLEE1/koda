@@ -81,7 +81,7 @@ def test_a_session_gets_its_title_once_and_every_turn_a_trace(run):
 
 def test_stray_words_are_corrected_in_what_is_stored_not_in_the_conversation(run, monkeypatch):
     async def judge(model, schema, messages, config=None):
-        return schema(spots=["원인을 찾았다."]) if "spots" in schema.model_fields else None
+        return schema(spots=[{"n": 1, "meaning": "", "fixed": "원인을 찾았다."}]) if "spots" in schema.model_fields else None
 
     monkeypatch.setattr("koda.agent.recall.astructured", judge)
     session = Session(run.root)
@@ -94,14 +94,14 @@ def test_stray_words_are_corrected_in_what_is_stored_not_in_the_conversation(run
 
 def test_what_was_said_on_the_way_is_corrected_too(run, monkeypatch):
     async def judge(model, schema, messages, config=None):
-        return schema(spots=["이제 파일을"]) if "spots" in schema.model_fields else None
+        return schema(spots=[{"n": 1, "meaning": "", "fixed": "이제 파일을"}]) if "spots" in schema.model_fields else None
 
     monkeypatch.setattr("koda.agent.recall.astructured", judge)
     r = run(calls(("read_file", {"path": "a.py"}), text="좋다.\n现在 파일을 읽는다."), says("다 읽었다"), task="읽어줘")
     assert r["final"] == "다 읽었다" and r["corrected"] == {}         # the word behind the spot came along and would stand there twice
 
     async def judge_right(model, schema, messages, config=None):
-        return schema(spots=["이제"]) if "spots" in schema.model_fields else None
+        return schema(spots=[{"n": 1, "meaning": "", "fixed": "이제"}]) if "spots" in schema.model_fields else None
 
     monkeypatch.setattr("koda.agent.recall.astructured", judge_right)
     r = run(calls(("read_file", {"path": "a.py"}), text="좋다.\n现在 파일을 읽는다."), says("다 읽었다"), task="읽어줘")
