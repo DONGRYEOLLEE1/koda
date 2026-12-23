@@ -143,19 +143,38 @@ class TuiTurnRunner:
                 if turn.finish(result):
                     self.unsaved = False
         except asyncio.CancelledError:
-            post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
+            left = self._unanswered(task)
+            post(TurnCancelled(self._keep(turn, "사용자가 중단함"), left))
             return
         except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
-            post(TurnFailed(str(e), ""))
+            post(TurnFailed(str(e), "", [task]))
             return
         except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
             if result is None:
-                post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
+                left = self._unanswered(task)
+                post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}"), left))
             else:                   # the work is done, so the request must not come back to be sent again
                 self.unsaved = True
                 post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
             return
         post(TurnDone(result, turns=len(self.session.turns)))
+
+    def _unanswered(self, task: str) -> list[str]:
+        """What the user has asked for since the agent's last answer, when the turn breaks off. The transcript knows: words sent during the work stand in it too, and so does whether an answer came before or after them."""
+        entries, start = self.session.transcript.entries, self.session.transcript.unfinished
+        if start < 0 or entries[start].data["text"] != task:       # it broke off before the agent had the request
+            return [task]
+
+        def note(i: int) -> str:
+            return entries[i].data["note"] if 0 <= i < len(entries) and entries[i].kind == "note" else ""
+
+        asked: list[str] = []
+        for i, e in enumerate(entries[start:], start):
+            if e.kind == "user":
+                asked.append(e.data["text"])
+            elif e.kind == "ai" and not e.data["calls"] and note(i - 1) != "jot" and note(i + 1) not in ("cut", "no_work", "job"):      # no memo, and nothing that was cut short or that koda has taken back
+                asked = []
+        return asked
 
     def _keep(self, turn: SessionTurn, why: str) -> str:
         try:

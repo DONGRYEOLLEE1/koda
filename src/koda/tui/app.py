@@ -133,7 +133,6 @@ class SessionRun:
         self.busy = False
         self.failed = False       # 마지막 턴이 실패했는지 (패널의 ✕ 표시)
         self.approval: ApprovalRequest | None = None   # 대기 중인 승인 요청 — 이 세션으로 전환할 때 모달을 띄운다
-        self.task = ""                   # 진행 중인 요청
         self.unsent = ""                 # 보고 있지 않은 세션의 입력창 글. 처리하지 못해 돌려줄 요청도 여기 쌓였다가 그 세션을 열 때 나온다
         self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
         self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
@@ -1054,9 +1053,9 @@ class KodaTui(App):
         if run.queue and not run.busy and not self._close_requested:
             await self._start_turn(run, run.queue.pop(0))
 
-    def _give_back(self, run: SessionRun, did: str) -> None:
-        """A turn that was stopped or failed: what still waits goes back to the prompt instead of being sent into a changed situation. The request itself comes back too when nothing of it was done."""
-        self._put_back(run, *([] if did else [run.task]), *run.runner.take())
+    def _give_back(self, run: SessionRun, left) -> None:
+        """A turn that was stopped or failed: what has no answer yet and what still waits go back to the prompt, instead of being sent into a changed situation."""
+        self._put_back(run, *left, *run.runner.take())
 
     def _put_back(self, run: SessionRun, *texts: str) -> None:
         """Text that was not sent returns to the prompt of its session, in front of what has been typed there since. A session that is not on the screen keeps it until it is."""
@@ -1208,7 +1207,7 @@ class KodaTui(App):
         def done(ok) -> None:
             if not ok:
                 return
-            run.busy, run.task = True, ""       # a request sent meanwhile waits, or it would read files that are about to change
+            run.busy = True     # a request sent meanwhile waits, or it would read files that are about to change
             self._activity_on(run, "수정 되돌리는 중")
             self.run_worker(partial(run.runner.undo, undo), thread=True, group=f"turn-{run.session.id}")
 
@@ -1225,7 +1224,6 @@ class KodaTui(App):
         # The agent writes a memo first, so this can take as long as a reply. _on_submit has checked that nothing runs.
         run = self._active
         run.busy = True
-        run.task = ""
         self._refresh_statusline()
         self._activity_on(run, "문맥 압축")
         self.run_worker(run.runner.compact_now, thread=True, exclusive=True, group=f"turn-{run.session.id}")
@@ -1235,7 +1233,6 @@ class KodaTui(App):
             other.runner.cancel_review()        # 로컬 서버는 한 번에 한 요청을 가장 빨리 처리한다
         run.busy = True
         run.failed = False
-        run.task = task
         run.draft = run.prose_text = ""
         run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
         run.prose_stream = None
@@ -1429,7 +1426,7 @@ class KodaTui(App):
         await run.conv.mount(Static(Text(f"⏹ 중단됨 · {kept}", style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
         run.conv.anchor()
         self._end_turn(run)
-        self._give_back(run, msg.did)
+        self._give_back(run, msg.unanswered)
 
     @on(TurnFailed)
     async def _on_turn_failed(self, msg: TurnFailed) -> None:
@@ -1442,7 +1439,7 @@ class KodaTui(App):
         run.conv.anchor()
         self.notify(f"턴 실패: {msg.error}", severity="error", timeout=8)
         self._end_turn(run)
-        self._give_back(run, msg.did)
+        self._give_back(run, msg.unanswered)
 
     @on(CompactDone)
     async def _on_compact_done(self, msg: CompactDone) -> None:

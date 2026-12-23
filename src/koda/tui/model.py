@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable, Sequence
 
 from textual.message import Message
 
@@ -60,19 +60,21 @@ class TurnDone(SessionMessage):
 
 
 class TurnCancelled(SessionMessage):
-    """사용자가 Ctrl+C 로 턴을 중단함. did 는 그때까지 실제로 실행된 것의 기록이고, 비어 있으면 히스토리에 남긴 것도 없다."""
+    """사용자가 Ctrl+C 로 턴을 중단함. did 는 그때까지 실제로 실행된 것의 기록이고, 비어 있으면 히스토리에 남긴 것도 없다. unanswered: what the user has asked for since the last answer."""
 
-    def __init__(self, did: str = "") -> None:
+    def __init__(self, did: str = "", unanswered: Sequence[str] = ()) -> None:
         self.did = did
+        self.unanswered = unanswered
         super().__init__()
 
 
 class TurnFailed(SessionMessage):
-    """턴 실행 예외 (chat 의 '턴 실패: ...' 와 동등). did 는 TurnCancelled 와 같다."""
+    """턴 실행 예외 (chat 의 '턴 실패: ...' 와 동등). did 와 unanswered 는 TurnCancelled 와 같다."""
 
-    def __init__(self, error: str, did: str = "") -> None:
+    def __init__(self, error: str, did: str = "", unanswered: Sequence[str] = ()) -> None:
         self.error = error
         self.did = did
+        self.unanswered = unanswered
         super().__init__()
 
 

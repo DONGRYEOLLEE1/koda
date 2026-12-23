@@ -2115,8 +2115,8 @@ def test_waiting_requests_return_to_the_prompt_when_the_turn_does_not_end_well(t
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("did, left", [(False, "하나\n쓰던 글"), (True, "쓰던 글")])
-def test_failed_turn_in_the_background_keeps_the_text_of_its_prompt(tmp_path, did, left):
+@pytest.mark.parametrize("did", [False, True])
+def test_failed_turn_in_the_background_keeps_the_text_of_its_prompt(tmp_path, did):
     go_on, seen = {}, []
 
     def end(task, kw):
@@ -2137,7 +2137,59 @@ def test_failed_turn_in_the_background_keeps_the_text_of_its_prompt(tmp_path, di
             await pilot.pause()
             assert prompt.text == ""
             await app._switch_to(a)
-            assert prompt.text == left
+            assert prompt.text == "하나\n쓰던 글"             # no answer has come, whether a tool has run or not
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("steps, left", [
+    (["answer", "gone"], "둘"),                          # 하나 has its answer, 둘 has none
+    (["answer", "read", "gone"], "둘"),                  # also when the work on it had begun
+    (["answer", "read", "wait"], "둘"),                  # and when the user stopped it
+    (["read", "gone"], "하나\n둘"),                      # 둘 came in the middle of 하나
+    (["read", "answer", "wait"], ""),                    # one answer to both, and the judge at work when the user stopped it
+    (["claim", "gone"], "하나"),                         # an answer koda has rejected is none
+])
+def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
+    from harness import Run, calls, says
+    (tmp_path / "a.py").write_text("x = 1\n")
+    state = {}
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        def play(step):
+            def reply(messages):
+                while not state.get("sent"):            # the second request is there before the first reply is
+                    time.sleep(0.01)
+                if step == "wait":
+                    state["waiting"] = True
+                    time.sleep(1.5)
+                return {"read": calls(("read_file", {"path": "a.py"})), "gone": RuntimeError("server gone")}.get(step) or says("답")
+            return reply
+
+        run = Run(ws.root, [play(s) for s in steps], work="claim" in steps, transcript=kw["session"].transcript, log=kw["tool_log"], inbox=kw["inbox"], task=task)
+        if steps == ["read", "answer", "wait"]:
+            async def judge(stop):
+                state["waiting"] = True
+                await asyncio.sleep(30)
+            run.agent._verified = judge
+        run.agent.loop.on_token = on_token
+        out = await run.go()
+        return _result(final=out["answer"])
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: app.runner._turn_task is not None)
+            if "claim" not in steps:
+                await _submit(pilot, "둘")
+                assert await _wait(pilot, lambda: app._active.queue == ["둘"])
+            state["sent"] = True
+            if "wait" in steps:
+                assert await _wait(pilot, lambda: state.get("waiting"))
+                await pilot.press("ctrl+c")
+            assert await _wait(pilot, _turn_done(app)) and not app._active.queue
+            await pilot.pause()
+            assert app.query_one("#prompt").text == left
     asyncio.run(go())
 
 
@@ -2177,7 +2229,7 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
             await pilot.press("ctrl+c")
             assert await _wait(pilot, lambda: not app._active.busy)
             assert any("수정한 파일: a.py" in f for f in _footers(app))
-            assert app.query_one("#prompt").text == ""
+            assert app.query_one("#prompt").text == "하나"
             await _submit(pilot, "둘")
             assert await _wait(pilot, lambda: len(app._active.session.turns) == 2)
             assert given[0] == [] and "수정한 파일: a.py" in given[1][-1]
