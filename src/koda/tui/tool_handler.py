@@ -5,6 +5,7 @@ import re
 from langchain_core.callbacks import BaseCallbackHandler
 
 from ..notes import ASIDE
+from ..transcript import text_of
 from .model import DIFF_TOOLS, ReasoningEnd, ReplyStart, ToolEnd, ToolStart, UsageUpdate
 
 _OUTPUT_LIMIT = 2000  # 툴 output 표시 상한 (긴 파일 내용·셸 출력 절단)
@@ -138,4 +139,4 @@ class ToolActivityHandler(BaseCallbackHandler):
 def _to_text(output) -> str:
     """ToolMessage 나 원시 반환값에서 표시 텍스트를 뽑는다."""
     content = getattr(output, "content", output)
-    return content if isinstance(content, str) else str(content)
+    return content if isinstance(content, str) else text_of(content) or str(content)       # tools of servers give a list of blocks

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from harness import Run, calls, says
+from langchain_core.messages import AIMessage
 
 from koda.checkpoint import Checkpoints
 from koda.config import store_of
@@ -251,6 +252,16 @@ def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):
     session.transcript.user("덧붙임")
     cut_off = Session.load(session.root, session.id)            # koda was killed in the next one
     assert cut_off.turns[-1]["task"].startswith("셋째") and cut_off.turns[-1]["task"].endswith("덧붙임")
+
+
+def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
+    t, turn = session.transcript, SessionTurn(session, "a.py 가 뭐야?")
+    t.user("a.py 가 뭐야?")
+    t.ai(AIMessage("설정이다"))
+    t.user("README 도 고쳐줘")
+    assert turn.interrupted("오류로 끝남")
+    stored = Session.load(session.root, session.id).turns[-1]
+    assert stored["answer"].startswith("설정이다") and "덧붙인 요청의 답은 없다" in stored["answer"] and stored["task"].endswith("README 도 고쳐줘")
 
 
 def test_name_given_during_a_turn_stays(session):

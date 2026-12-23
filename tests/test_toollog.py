@@ -26,6 +26,13 @@ def _screen_block(log: ToolLog) -> list[str]:
     return ev[ev.index("[화면 증거]"):].splitlines()
 
 
+def test_result_of_a_server_s_tool_is_its_words():
+    log = ToolLog()
+    log.on_tool_start({"name": "lookup"}, "", run_id=1, inputs={"q": "x"})
+    log.on_tool_end(SimpleNamespace(content=[{"type": "text", "text": "세 건 찾음"}, {"type": "image", "data": "x"}]), run_id=1)
+    assert log.calls[0][3] == "세 건 찾음"
+
+
 def test_brief_reads_target_name_and_before_after():
     assert _brief("parse_screen", {"path": "shots/bug.png", "focus": ""}) == "shots/bug.png"
     assert _brief("render_page", {"target": "site/index.html", "name": "before"}) == "site/index.html → before"

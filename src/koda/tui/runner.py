@@ -127,6 +127,15 @@ class TuiTurnRunner:
             self._turn_loop = self._turn_task = None
 
     def run_turn(self, task: str) -> None:
+        try:
+            with self.session.working():        # until it is stored. In between another window would take it for one that was cut off
+                self._play(task)
+        except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
+            self.post(TurnFailed(str(e), "", [task]))
+        except OSError as e:
+            self.post(TurnFailed(f"세션을 저장할 곳에 쓸 수 없습니다: {e}", "", [task]))
+
+    def _play(self, task: str) -> None:
         post = self.post
         turn = SessionTurn(self.session, task)
         result = None
@@ -149,9 +158,6 @@ class TuiTurnRunner:
         except asyncio.CancelledError:
             left = self._unanswered(task)
             post(TurnCancelled(self._keep(turn, "사용자가 중단함"), left))
-            return
-        except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
-            post(TurnFailed(str(e), "", [task]))
             return
         except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
             if result is None:

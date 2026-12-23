@@ -319,6 +319,17 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
 
 def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool, bool | None]:
     """A turn from its request to the session, with the answer on the screen: (result, whether the user stopped it, whether it was saved). The result is None when it broke off; what it had written and done until then is kept all the same. The last is None when there was nothing to save."""
+    try:
+        with turn.session.working():        # until it is stored. In between another window would take it for one that was cut off
+            return _play(turn, ws, approver, ask, failed, **mcp)
+    except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
+        _err(f"\n{e}")
+    except OSError as e:
+        _err(f"\n{failed}: 세션을 저장할 곳에 쓸 수 없습니다: {e}")
+    return None, False, None
+
+
+def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool, bool | None]:
     saved = None
     try:
         with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
@@ -329,9 +340,6 @@ def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, fail
             ))
             with _undisturbed():
                 renderer.finalize(result["final"], result.get("written"))
-    except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
-        _err(f"\n{e}")
-        return None, False, None
     except (Exception, KeyboardInterrupt) as e:
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():

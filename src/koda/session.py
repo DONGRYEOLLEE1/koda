@@ -28,6 +28,7 @@ def _files(ws_root: str | Path) -> list[Path]:
 
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
+_DAMAGED = (OSError, ValueError, AttributeError, TypeError, KeyError)       # what reading a session file can raise that is not one: [], null, half a file
 _DOUBT = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}
 
 
@@ -242,7 +243,7 @@ class Session:
             return ""
         try:
             s = cls.load(ws_root, session_id)
-        except (OSError, ValueError):
+        except _DAMAGED:
             return ""
         if s._busy():
             return ""
@@ -263,13 +264,12 @@ class Session:
         for p in files.values():
             try:
                 data = json.loads(p.read_text(encoding="utf-8")) if p.suffix == ".json" else _first_turn_cut_off(p)
-                mtime = p.stat().st_mtime
-            except (OSError, ValueError):
+                mtime, turns = p.stat().st_mtime, data.get("turns") or []
+                answered = data.get("updated_at") or (mtime if turns else 0.0)   # 구버전 파일은 mtime 으로 대신한다
+                out.append({"id": p.stem, "title": data.get("title", ""), "turns": len(turns),
+                            "first_task": (turns[0].get("task") if turns else "") or "",
+                            "branch": data.get("branch", ""),
+                            "answered": answered, "updated": answered or data.get("created_at") or mtime})
+            except _DAMAGED:
                 continue
-            turns = data.get("turns") or []
-            answered = data.get("updated_at") or (mtime if turns else 0.0)   # 구버전 파일은 mtime 으로 대신한다
-            out.append({"id": p.stem, "title": data.get("title", ""), "turns": len(turns),
-                        "first_task": (turns[0].get("task") if turns else "") or "",
-                        "branch": data.get("branch", ""),
-                        "answered": answered, "updated": answered or data.get("created_at") or mtime})
         return sorted(out, key=lambda s: s["updated"], reverse=True)

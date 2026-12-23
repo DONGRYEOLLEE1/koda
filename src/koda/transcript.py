@@ -214,6 +214,13 @@ class Transcript:
         last = next((e for e in reversed(self.entries) if e.kind in MESSAGES), None)
         return text_of(last.data["content"]).strip() if last and last.n > self.unfinished >= 0 and last.kind == "ai" and not last.data["calls"] else ""
 
+    @property
+    def answered(self) -> str:
+        """The answer to the first part of that request, when the user then added something."""
+        parts = [text_of(e.data["content"]).strip() for e, after in zip(self.entries[self.unfinished:], self.entries[self.unfinished + 1:])
+                 if e.kind == "ai" and not e.data["calls"] and after.kind == "user"] if self.unfinished >= 0 else []
+        return "\n\n".join(filter(None, parts))
+
     def mend(self) -> None:
         """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""
         if self.unfinished < 0:

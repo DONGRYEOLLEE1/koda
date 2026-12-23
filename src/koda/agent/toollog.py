@@ -16,6 +16,7 @@ from ..files import content_id, fold, trail
 from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import SAFE_TOOLS
+from ..transcript import text_of
 
 _ARG_LIMIT = 200      # 명령 한 줄이 잘리면 검증자가 '확인 명령이 없다'고 오판한다
 _OUT_LIMIT = 160      # 도구 출력 요약 한 건
@@ -67,7 +68,7 @@ def _brief(name: str, args) -> str:
 
 def _text(output) -> str:
     content = getattr(output, "content", output)
-    text = content if isinstance(content, str) else str(content)
+    text = content if isinstance(content, str) else text_of(content) or str(content)        # tools of servers give a list of blocks
     return redact(printable(text))[0]
 
 

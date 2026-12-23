@@ -43,15 +43,15 @@ class SessionTurn:
         did, log = self.log.digest(), self.session.transcript
         if log.unfinished < 0 and not did:      # it failed before the agent had it. A note would speak of the request before
             return ""
-        self.asked = log.asked
-        if answer := log.answer:        # it stands on the screen already, only the check of it was stopped
+        self.asked, first = log.asked, log.answered
+        if answer := "\n\n".join(filter(None, [first, log.answer])) if log.answer else "":        # it stands on the screen already, only the check of it was stopped
             log.note("stopped", f"(koda: 바로 앞 답은 나왔지만 확인하는 도중에 멈췄다({why}). 검증되지 않은 것으로 다뤄라.)")
             self._store(answer, "unverified" if self.log.checkpoint is not None else None)
             return did or "답변"
         log.note("stopped", f"(koda: 앞 요청은 답이 나오기 전에 멈췄다({why}). " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
-        if did:
-            self._store(f"({why}. 답은 없다.)", None)
-        return did
+        if did or first:
+            self._store(f"{first}\n\n({why}. 덧붙인 요청의 답은 없다.)" if first else f"({why}. 답은 없다.)", None)
+        return did or first and "답변"
 
     def _store(self, answer: str, verdict: str | None) -> None:
         self.session.add_turn(self.asked or self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())

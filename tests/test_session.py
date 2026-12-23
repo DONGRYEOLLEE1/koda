@@ -5,7 +5,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from koda.artifacts import ArtifactStore
 from koda.config import store_of
-from koda.session import Session
+from koda.session import Session, SessionBusy
 
 
 def test_save_load_roundtrip(tmp_path):
@@ -285,3 +285,26 @@ def test_one_folder_has_one_place_however_it_is_written(tmp_path):
     if not (tmp_path / "repo").exists():
         pytest.skip("this file system tells upper and lower case apart")
     assert store_of(tmp_path / "repo") == store_of(folder)
+
+
+@pytest.mark.parametrize("content", ["[]", "null", '{"turns": [1]}', '{"turns": 3}', "{", ""])
+def test_file_that_is_no_session_stops_nothing(tmp_path, content):
+    good = Session(tmp_path, "good")
+    good.add_turn("질문", "답")
+    good.save()
+    (good.path.parent / "bad.json").write_text(content)
+    assert "good" in [s["id"] for s in Session.summaries(tmp_path)] and Session.unfinished(tmp_path) == ""
+
+
+def test_turn_holds_its_session_until_it_is_stored(tmp_path):
+    a = Session(tmp_path, "s")
+    with a.working():
+        with a.working():           # run_task takes it again
+            a.transcript.user("질문")
+        with pytest.raises(SessionBusy), Session.load(tmp_path, "s").working():
+            pass
+        a.add_turn("질문", "답")
+        a.save()
+        a.transcript.end()
+    with Session.load(tmp_path, "s").working():
+        pass
