@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -472,3 +474,14 @@ def test_window_that_finds_the_session_taken_leaves_it_alone(tmp_path, monkeypat
         before = at_work.transcript.path.read_bytes()
         assert C.main(["run", "나도 하나", "--resume", "s", "--no-mcp"]) == 2
     assert at_work.transcript.path.read_bytes() == before and "다른 koda 창에서 작업 중" in capsys.readouterr().err
+
+
+def test_requests_behind_a_broken_one_are_named_while_the_pipe_is_open(monkeypatch):
+    ours, theirs = os.pipe()
+    with open(ours, encoding="utf-8") as pipe, open(theirs, "w", encoding="utf-8") as writer:
+        writer.write("만들어줘\n적용해줘\n배포해줘\n알려")
+        writer.flush()
+        monkeypatch.setattr(sys, "stdin", pipe)
+        assert pipe.readline() == "만들어줘\n"        # Python has taken the others out of the pipe with it
+        start = time.monotonic()
+        assert C._never_read()[:2] == ["적용해줘", "배포해줘"] and time.monotonic() - start < 2

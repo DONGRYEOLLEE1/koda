@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import select
 import signal
 import sys
@@ -468,16 +469,21 @@ def _undo(session, arg: str = "") -> None:
 
 def _never_read() -> list[str]:
     """The requests of a batch that koda will not run any more, as far as they are there: whoever writes them may go on for hours."""
-    lines = []
-    while True:
-        try:
-            if not select.select([sys.stdin], [], [], 0.1)[0]:
-                break
-        except (OSError, ValueError, TypeError):        # no file behind it, so nothing to wait for
-            pass
-        if not (line := sys.stdin.readline()):
-            break
-        lines.append(line.strip())
+    lines, fd = [], None
+    try:
+        fd = sys.stdin.fileno()
+        select.select([fd], [], [], 0.1)
+        os.set_blocking(fd, False)      # Python may hold lines the pipe does not have any more, so readline has to be asked, and must not wait
+    except (OSError, ValueError, TypeError, AttributeError):        # no file behind it, so nothing to wait for
+        pass
+    try:
+        while line := sys.stdin.readline():
+            lines.append(line.strip())
+    except (OSError, ValueError, TypeError):        # nothing more for now
+        pass
+    finally:
+        if fd is not None:
+            os.set_blocking(fd, True)
     return list(filter(None, lines))
 
 

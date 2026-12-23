@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -121,25 +122,18 @@ def _spec_from_args(args) -> tuple[str, dict] | None:
 
 def _probe(name: str, spec: dict, workspace: str, timeout: float) -> tuple[bool, str]:
     """저장 전에 실제로 붙여 본다. (성공 여부, 설명)."""
-    tmp = Path(workspace) / ".koda" / "mcp-probe"
-    tmp.mkdir(parents=True, exist_ok=True)
-    probe = tmp / "probe.json"
-    probe.write_text(json.dumps({"mcpServers": {name: spec}}, ensure_ascii=False), encoding="utf-8")
     try:
-        server = mcp_servers([tmp], cwd=workspace)[0]
-        if server.error:
-            return False, server.error
-        asyncio.run(connect_server(server, timeout))
-        return (not server.error), (server.error or f"도구 {len(server.tools)}개")
+        with tempfile.TemporaryDirectory(prefix="koda-mcp-") as folder:
+            (Path(folder) / "probe.json").write_text(json.dumps({"mcpServers": {name: spec}}, ensure_ascii=False), encoding="utf-8")
+            server = mcp_servers([Path(folder)], cwd=workspace)[0]
+            if server.error:
+                return False, server.error
+            asyncio.run(connect_server(server, timeout))
+            return (not server.error), (server.error or f"도구 {len(server.tools)}개")
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
     finally:
         close_mcp()
-        probe.unlink(missing_ok=True)
-        try:
-            tmp.rmdir()
-        except OSError:
-            pass
 
 
 def cmd_add(args) -> int:

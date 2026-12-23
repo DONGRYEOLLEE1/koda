@@ -1505,6 +1505,9 @@ class KodaTui(App):
         run = self._run_of(msg)
         run.failed = True   # 패널에 ✕ 로 남는다. 다음 턴을 시작하면 지워진다
         await self._close_prose(run)
+        for w in run.turn_widgets:
+            if isinstance(w, ProcessGroup):
+                w.summarize()
         err_color = f"bold {self._theme_color('error')}"
         did = f"\n그때까지 한 일: {msg.did}" if msg.did else ""
         await run.conv.mount(Static(Text(f"턴 실패: {msg.error}{did}", style=err_color), classes="turn-footer"))
