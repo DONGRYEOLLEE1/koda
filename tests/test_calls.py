@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 
 from koda.agent.calls import Calls, Gate, Limits, Output, normalize_args
 from koda.agent.toollog import ToolLog
@@ -124,6 +124,20 @@ def test_the_new_text_has_another_name_in_two_tools():
     assert normalize_args(call("patch_file", path="a", start_line=1, new="b"))["args"] == {"path": "a", "start_line": 1, "replacement": "b"}
     assert normalize_args(call("patch_file", path="a", replacement="b", new="c"))["args"] == {"path": "a", "replacement": "b", "new": "c"}
     assert normalize_args(call("write_file", path="a", text="b"))["args"] == {"path": "a", "content": "b"}
+
+
+def test_odd_arguments_end_one_call_and_not_the_turn():
+    @tool
+    def wait(seconds: int, timeout: int = 5) -> str:
+        """waits"""
+        return "waited"
+
+    # A server may describe its arguments as {"type": "object"} and no more.
+    loose = StructuredTool(name="loose", description="x", args_schema={"type": "object"}, func=lambda **kw: "got it", coroutine=None)
+    calls = Calls([wait, loose], Gate(lambda n, a: True), Limits(9), Output())
+    said = []
+    asyncio.run(calls.run([call("run_command", command="ls", timeout="infinity"), call("wait", seconds="nan"), call("loose", q="x")], lambda m: said.append(m.content)))
+    assert "없다" in said[0] and "인자가 맞지 않아" in said[1] and said[2] == "got it"
 
 
 def test_error_names_the_argument_that_is_not_there(tmp_path):

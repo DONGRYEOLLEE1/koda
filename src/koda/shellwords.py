@@ -321,6 +321,10 @@ def keywords(words: list[str]) -> list[str]:
     return list(itertools.takewhile(_KEYWORDS.__contains__, words))
 
 
+def _to_shell(line: str) -> list[str]:
+    return [Word("sh"), Word("-c"), Word(line)]
+
+
 def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
     """(the words of the program that really runs, variables set in front of it, whether xargs feeds it more arguments)"""
     words, names, fed = list(words), {}, False
@@ -335,12 +339,17 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
             fed |= name == "xargs"
             words, first = words[1:], {"timeout": 1, "gtimeout": 1, "script": 1}.get(name, 0)        # a time, a file
             while words and words[0].startswith("-"):
-                if name == "env" and words[0].startswith(("-S", "--split-string")) or name == "script" and words[0] == "-c":     # the command stands in one word
-                    rest = words[0].partition("=")[2] or words[0][2:] * (not words[0].startswith("--"))
+                option = words[0]
+                if name == "script" and (option.startswith("--command") or re.fullmatch(r"-[a-zA-Z]*c", option)):
+                    return _to_shell(option.partition("=")[2] or "".join(words[1:2])), names, fed
+                if name == "env" and (option.startswith("--split-string") or re.match(r"-[a-zA-Z0-9]*S", option)):        # the command stands in one word
+                    rest = option.partition("=")[2] if option.startswith("--") else option.partition("S")[2]
                     words, first = [*map(Word, rest.split()), *words[1:]] if rest else [*map(Word, " ".join(words[1:2]).split()), *words[2:]], 0
                     break
-                words = words[2 if words[0] in WRAPPERS[name] else 1:]
-            words = [*map(Word, " ".join(words).split())] if name == "watch" else words[first:]       # watch hands all of it to a shell
+                words = words[2 if option in WRAPPERS[name] else 1:]
+            if name == "watch" and words:
+                return _to_shell(" ".join(words)), names, fed
+            words = words[first:]
         else:
             break
     return words, names, fed

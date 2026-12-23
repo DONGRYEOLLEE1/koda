@@ -42,7 +42,7 @@ _PRINT_LINES = re.compile(r"(\d+(,(\d+|\$))?p;?\s*)+")
 _TEXT_ONLY = {"basename", "dirname", "echo", "printf", "tr"}
 _PATTERN_FIRST = {"egrep", "fgrep", "grep", "rg"}
 _SEPARATOR = {"column": "-s", "cut": "-d", "paste": "-d", "sort": "-t"}
-_VERSION_COMMAND = {"cargo", "docker", "go", "npm"}       # for the others "version" is a file or a target of the project
+_VERSION_COMMAND = {"cargo", "go", "npm"}       # for the others "version" is a file or a target of the project, and docker asks its server
 _VERSIONED = {"python", "python3", "node", "npm", "pnpm", "yarn", "bun", "uv", "pip", "pip3", "cargo", "rustc", "go", "java", "ruff", "pytest", "git", "make", "docker"}
 
 # Tools that check or build the project. Allowing one for a session covers its later calls with other arguments.
@@ -185,7 +185,7 @@ def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
     if name == "jq":        # its filters can print koda's own environment
         return not any(re.search(r"\benv\b|\$ENV", a) or re.fullmatch(r"-[a-zA-Z]*[fL].*|--from-file", a) for a in args)
     if name == "ps":        # e and -E show the environment of every process
-        return not any(a == "-E" or not a.startswith("-") and re.fullmatch(r"[a-zA-Z]*e[a-zA-Z]*", a) for a in args)
+        return not any(re.fullmatch(r"-[a-zA-Z]*E[a-zA-Z]*|[a-zA-Z]*e[a-zA-Z]*", a) for a in args)
     if name == "find":
         return not any(a.glob or a.startswith(_WRITING_OPTIONS["find"]) for a in args)
     if name in _WRITING_OPTIONS:

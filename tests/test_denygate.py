@@ -392,6 +392,7 @@ def test_a_line_nobody_can_read_to_the_end_needs_a_person():
 
 @pytest.mark.parametrize("command", [
     "env -S 'sudo id'", "env --split-string='sudo id'", "env -S'sudo id' x", "ionice -c 3 sudo id", "script -q /dev/null sudo id", "script -c 'sudo id' log", "coproc sudo id", "watch sudo id", "watch -n 2 'sudo id'", "busybox sudo id",
+    "script -qc 'sudo id' /dev/null", "script -qec 'sudo id' /dev/null", "script --command='sudo id' x", "script -c 'date; sudo id' x", "watch -n5 'date; sudo id'", "env -iS 'sudo id'", "watch 'bash -c \"sudo id\"'",
 ])
 def test_wrappers_do_not_hide_the_program(command):
     assert check_command(command) and check_command(command)[0] == "deny"

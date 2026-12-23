@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 import unicodedata
+from pathlib import Path
 
 import pytest
 
@@ -325,6 +326,17 @@ def test_bwrap_prefix_shape_when_available(monkeypatch, tmp_path):
     assert "--ro-bind" in prefix                       # 루트 read-only
     ws_idx = prefix.index("--bind")
     assert prefix[ws_idx + 1] == str(tmp_path)          # 워크스페이스만 쓰기 바인드
+
+
+def test_workspace_below_tmp_has_its_place_in_the_tmp_of_the_sandbox(tmp_path, monkeypatch):
+    # bwrap would have to make the folder itself, and cannot where that /tmp is read-only.
+    from types import SimpleNamespace
+
+    from koda.tools import sandbox
+    monkeypatch.setattr(sandbox, "_has_bwrap", lambda: True)
+    monkeypatch.setattr(sandbox, "_shared_tmp", lambda: str(tmp_path))
+    prefix = sandbox._bwrap_prefix(SimpleNamespace(root=Path("/tmp/clone/koda")), writable=False)
+    assert (tmp_path / "clone/koda").is_dir() and prefix.index("/tmp") < prefix.index("/tmp/clone/koda", prefix.index("/tmp"))
 
 
 def test_run_command_reports_failure_through_pipe(make_workspace):

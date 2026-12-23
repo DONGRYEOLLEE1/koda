@@ -44,6 +44,8 @@ def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
         _warn_no_sandbox_once()     # the user should know whether there is a real boundary
         return []
     root = ["--bind" if writable else "--ro-bind", str(ws.root), str(ws.root)]
+    if ws.root.is_relative_to("/tmp"):      # bwrap cannot make this folder itself where /tmp is read-only
+        (Path(_shared_tmp()) / ws.root.relative_to("/tmp")).mkdir(parents=True, exist_ok=True)
     stores = [str(p) for name in _STORES if (p := Path.home() / name).is_dir()] if writable else []
     return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", "--proc", "/proc", "--bind" if writable else "--ro-bind", _shared_tmp(), "/tmp",
             *(root if ws.root.is_relative_to("/tmp") else []),      # the new /tmp hides what was mounted there before

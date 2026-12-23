@@ -270,7 +270,7 @@ def test_commands_that_check_nothing(command):
     assert check_result(command, 0) == ""
 
 
-@pytest.mark.parametrize("command, reads", [("ps aux", True), ("ps -ef | grep vite", True), ("ps eww", False), ("ps axe", False), ("ps -E", False), ("jq -r .x a.json", True), ("jq -n -f p.jq", False), ("cd src || exit 1\nls", True), ("exit $X", False)])
+@pytest.mark.parametrize("command, reads", [("ps aux", True), ("ps -ef | grep vite", True), ("ps eww", False), ("ps axe", False), ("ps -E", False), ("ps -wwE -p 1", False), ("ps -axEww -o pid,command", False), ("docker version", False), ("docker --version", True), ("jq -r .x a.json", True), ("jq -n -f p.jq", False), ("cd src || exit 1\nls", True), ("exit $X", False)])
 def test_what_shows_the_environment_of_others_is_asked_about(tmp_path, command, reads):
     (tmp_path / "src").mkdir()
     assert is_read_only(command, tmp_path) is reads

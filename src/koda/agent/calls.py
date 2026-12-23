@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shlex
@@ -59,9 +60,10 @@ def _rename(item: dict, tool: str = "") -> dict:
 def _number(value) -> float | None:
     """Also one that was written as a string."""
     try:
-        return None if isinstance(value, bool) else float(value)
-    except (TypeError, ValueError):
+        number = None if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if number is not None and math.isfinite(number) else None
 
 
 def _limit(args: dict) -> None:
@@ -347,7 +349,11 @@ _HARMLESS = {"description", "explanation", "reason", "justification"}      # oth
 
 
 def _unknown(tool, args: dict) -> list[str]:
-    return [a for a in args if a not in tool.args and a not in _HARMLESS]
+    try:
+        known = tool.args
+    except KeyError:        # the tool of a server that says nothing about its arguments
+        return []
+    return [a for a in args if a not in known and a not in _HARMLESS]
 
 
 def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
@@ -391,7 +397,7 @@ class Calls:
         """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones, so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
         group: list[dict] = []
         self.output.together = max(1, len(calls))
-        for call in [*(normalize_args(c, self.gate.root) for c in calls), None]:
+        for call in [*map(self._normal, calls), None]:
             if call is not None and not _alone(call["name"]):
                 group.append(call)
                 continue
@@ -399,6 +405,12 @@ class Calls:
             group = []
             if call is not None:
                 done(await self.one(call))
+
+    def _normal(self, call: dict) -> dict:
+        try:
+            return normalize_args(call, self.gate.root)
+        except Exception:       # arguments nobody has thought of. The tool says what is wrong with them
+            return call
 
     async def _side_by_side(self, calls: list[dict], done) -> None:
         if len(calls) < 2:
@@ -417,7 +429,10 @@ class Calls:
                     done(t.result())
 
     async def one(self, call: dict) -> ToolMessage:
-        return self.limits.refusal(call) or self.limits.noted(call, await self._result(call))
+        try:
+            return self.limits.refusal(call) or self.limits.noted(call, await self._result(call))
+        except Exception as e:
+            return tool_error(call, f"오류: {type(e).__name__}: {e}")
 
     async def _result(self, call: dict) -> ToolMessage:
         tool = self.tools.get(call["name"])
