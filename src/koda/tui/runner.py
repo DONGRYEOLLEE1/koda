@@ -101,7 +101,8 @@ class TuiTurnRunner:
     def post(self, msg) -> None:
         """worker → UI 메시지. 어느 세션의 이벤트인지 표시해 동시 실행에서도 화면이 섞이지 않게 한다."""
         msg.session_id = self.session.id
-        self._app.post_message(msg)
+        if self._app.is_running:        # while koda closes there is no place left where it could be shown
+            self._app.post_message(msg)
 
     # --- 아래 메서드들은 worker thread 진입점: run_worker(..., thread=True) 로만 호출 ---
 
