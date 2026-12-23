@@ -52,6 +52,6 @@ def make_inspect_tools(ws: Workspace) -> list:
     return make_filesystem_tools(ws) + make_readonly_shell_tools(ws)
 
 
-def make_all_tools(ws: Workspace, jobs=None) -> list:
+def make_all_tools(ws: Workspace, jobs=None, last_look=None) -> list:
     """읽기 + 셸 + 편집 도구 전체."""
-    return make_filesystem_tools(ws) + make_shell_tools(ws, jobs) + make_editor_tools(ws)
+    return make_filesystem_tools(ws) + make_shell_tools(ws, jobs) + make_editor_tools(ws, last_look)

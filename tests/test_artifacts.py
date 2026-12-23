@@ -7,6 +7,13 @@ from koda.artifacts import MASK, ArtifactStore, excerpt, redact
 from koda.config import store_of
 
 
+def test_numbers_go_on_behind_a_thousand(tmp_path):
+    store = ArtifactStore(tmp_path, "s")
+    store._seq = 998
+    ids = [store.save("run", f"출력 {i}")["id"] for i in range(3)]
+    assert ArtifactStore(tmp_path, "s").save("run", "다음 턴")["id"] == "1002-run" and ids[-1] == "1001-run"
+
+
 def test_save_and_read_range(tmp_path):
     store = ArtifactStore(tmp_path, "run1")
     content = "\n".join(f"line{i}" for i in range(1, 51))

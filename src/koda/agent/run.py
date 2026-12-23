@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from langchain_core.messages import ToolMessage
@@ -43,12 +44,12 @@ from ..tools.skill import make_skill_tools
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
-from ..workspace import Workspace
+from ..workspace import SandboxError, Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
 from .recall import make_title
 from .loop import Check, Loop, Stop, Turn
-from .toollog import ToolLog
+from .toollog import EDIT_TOOLS, ToolLog, is_error
 from .verify import lacks_grounds, verify_edit
 
 MAX_CALLS = 400             # stops a run that got lost, it does not plan the work
@@ -132,7 +133,7 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=None, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self._brief = brief_model
@@ -145,7 +146,7 @@ class Agent:
         transcript = transcript if transcript is not None else Transcript()
         self._explored = 0
         self._work_wanted = False
-        tools = [*make_all_tools(ws, self.jobs), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
+        tools = [*make_all_tools(ws, self.jobs, self._last_look), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
                                tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None)
 
@@ -175,6 +176,26 @@ class Agent:
             stop = await loop.run(Turn(question), [Check("empty", _answered)])
             return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
         return explore
+
+    def _last_look(self, file: Path) -> float | None:
+        """When the agent last read this file, wrote it or ran a command that names it. None when it never has. From the log, so it is known after a restart too."""
+        def names(call: dict) -> bool:
+            args = call["args"] if isinstance(call["args"], dict) else {}
+            if call["name"] == "run_command":
+                return file.name in str(args.get("command"))
+            path = str(args.get("path") or args.get("file_path") or "")
+            try:
+                return (call["name"] == "read_file" or call["name"] in EDIT_TOOLS) and Path(path).name == file.name and self.ws.resolve(path) == file
+            except (OSError, ValueError, SandboxError):
+                return False
+
+        at, looks = None, set()
+        for e in self.loop.transcript.entries:
+            if e.kind == "ai":
+                looks = {c["id"] for c in e.data["calls"] if names(c)}
+            elif e.kind == "tool" and e.data["call"] in looks and not is_error(text_of(e.data["content"])):
+                at = e.at
+        return at
 
     def _running(self) -> str:
         """For a record: what goes on in the background."""
@@ -313,7 +334,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}")), jobs=session.jobs, sessions=session.path.parent, session_id=session.id)
+        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 

@@ -115,9 +115,9 @@ def test_verifier_that_breaks_decides_nothing(ws):
 
 def test_cut_write_is_not_run(ws):
     whole = "<html>" + "a" * 3000
-    run = Run(ws, [calls(("write_file", {"path": "a.py", "content": whole}), finish="length"), calls(("write_file", {"path": "a.py", "content": "part 1"})), says("나눠 썼다")])
+    run = Run(ws, [calls(("write_file", {"path": "new.py", "content": whole}), finish="length"), calls(("write_file", {"path": "new.py", "content": "part 1"})), says("나눠 썼다")])
     assert run()["answer"] == "나눠 썼다"
-    assert (ws / "a.py").read_text() == "part 1"
+    assert (ws / "new.py").read_text() == "part 1"
     second = run.model.requests[1]
     assert "출력 한도에서 잘려" in second[-1].text and len(str(second[-2].tool_calls)) < 1000     # the cut text does not fill the context
 
@@ -835,3 +835,28 @@ def test_server_that_died_at_once_is_noticed(ws, quick):
     r = run()
     assert r["answer"] == "포트가 이미 쓰이고 있다" and "address already in use" in run.texts()[-1] and "kill" not in run.texts()[-1]
     assert "exit_code=1" in run.model.judged[0]
+
+
+# --- files the agent has not seen ---
+
+def test_file_is_not_overwritten_unseen(ws):
+    (ws / "CHANGES.txt").write_text("사용자가 쓴 줄\n")
+    write = ("write_file", {"path": "CHANGES.txt", "content": "새 줄\n"})
+    run = Run(ws, [calls(write), calls(("run_command", {"command": "cat CHANGES.txt"})), calls(write), says("썼다")])
+    run()
+    results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
+    assert "본 적이 없다" in results[0] and results[2].startswith("덮어씀") and (ws / "CHANGES.txt").read_text() == "새 줄\n"
+
+
+def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(ws):
+    def user_edits(messages):
+        os.utime(ws / "b.py", (time.time() + 5, time.time() + 5))
+        return calls(("write_file", {"path": "b.py", "content": "3"}))
+
+    first = Run(ws, [calls(("write_file", {"path": "b.py", "content": "1"})), calls(("write_file", {"path": "b.py", "content": "2"})), user_edits, says("끝")])
+    first()
+    results = [m.text for m in first.model.requests[-1] if m.type == "tool"]
+    assert results[1].startswith("덮어씀") and "마지막으로 본 뒤에 바뀌었다" in results[2] and (ws / "b.py").read_text() == "2"
+    later = Run(ws, [calls(("write_file", {"path": "b.py", "content": "4"})), says("끝")], transcript=first.transcript)         # known in the next turn too
+    later()
+    assert "마지막으로 본 뒤에 바뀌었다" in [m.text for m in later.model.requests[-1] if m.type == "tool"][-1]

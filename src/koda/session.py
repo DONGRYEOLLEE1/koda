@@ -70,6 +70,7 @@ class Session:
         self.branch = ""                # 이 세션이 작업한 git 브랜치 (턴마다 갱신, 저장소가 아니면 빈 값)
         self.base_commit = ""           # 세션 시작 시점의 HEAD. 이 세션이 만든 변경의 기준점이다
         self._stamp = 0                 # of the .json as this process last read or wrote it
+        self._held = False              # this process is at work in the session
 
     @contextmanager
     def working(self):
@@ -79,9 +80,13 @@ class Session:
             if not _taken(f):
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
             if self.transcript.outdated:
-                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k != "jobs"})
+                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "_held")})
             self.transcript.mend()
-            yield
+            self._held = True
+            try:
+                yield
+            finally:
+                self._held = False
 
     @property
     def history(self) -> list[dict]:
@@ -120,11 +125,12 @@ class Session:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.is_file() and self.path.stat().st_mtime_ns != self._stamp:
             self._take_over()
+        elsewhere = not self._held and self._busy()         # what stands here for the turn of the other window is not to be kept
         data = json.dumps(
             {"id": self.id, "title": self.title, "title_tries": self.title_tries,
              "title_manual": self.title_manual, "created_at": self.created_at,
              "updated_at": self.updated_at, "branch": self.branch, "base_commit": self.base_commit, "reviewed": self.reviewed,
-             "turns": self.turns},
+             "turns": [t for t in self.turns if not (elsewhere and "cut_off" in t)]},
             ensure_ascii=False, indent=1,
         )
         tmp = self.path.with_suffix(".tmp")
@@ -164,6 +170,11 @@ class Session:
         s._show_cut_off(held)
         return s
 
+    @classmethod
+    def files(cls, ws_root: str | Path) -> list[Path]:
+        """The stored sessions of a folder, each once: one of an older koda that has gone on lies in both places."""
+        return list({p.stem: p for p in reversed(_files(ws_root)) if p.suffix == ".json"}.values())
+
     @property
     def _lock(self) -> Path:
         return self.path.with_suffix(".lock")
@@ -180,10 +191,9 @@ class Session:
         start = self.transcript.unfinished
         if start < 0 or any(t.get("cut_off") == start for t in self.turns):
             return
-        request = self.transcript.entries[start]
         steps = [c["name"] for e in self.transcript.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
         answer = "(다른 koda 창에서 작업 중이다.)" if not held and self._busy() else f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
-        self.turns.append({"task": request.data["text"], "answer": answer, "verdict": None, "record": "", "worked": [], "cut_off": start,
+        self.turns.append({"task": self.transcript.asked, "answer": answer, "verdict": None, "record": "", "worked": [], "cut_off": start,
                            "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if any(name not in SAFE_TOOLS for name in steps) else None})
         self.updated_at = self.transcript.entries[-1].at or self.updated_at
 

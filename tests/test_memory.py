@@ -6,6 +6,7 @@ from datetime import date, timedelta
 import pytest
 
 from koda.config import store_of
+import koda.memory as M
 from koda.memory import LIMITS, Memory, parse_remember, project_of
 
 
@@ -105,3 +106,36 @@ def test_parse_remember():
     assert parse_remember("user 답변은 표로") == ("user", "답변은 표로")
     assert parse_remember("함수명은 snake_case") == ("project", "함수명은 snake_case")
     assert parse_remember("user") == ("project", "user")
+
+
+def test_memory_that_was_larger_before_takes_a_correction(memory, monkeypatch):
+    for i in range(12):
+        memory.remember(f"{i}번 사실 " + "가" * 150)
+    monkeypatch.setitem(M.LIMITS, "project", 1000)      # the older koda allowed more
+    with pytest.raises(ValueError, match="가득"):
+        memory.remember("새 사실")
+    assert memory.remember("고친 사실", replaces="3번 사실") and len(memory.items("project")) == 12
+    with pytest.raises(ValueError, match="가득"):
+        memory.remember("4번 사실 " + "나" * 190, replaces="4번 사실")
+
+
+def test_replacing_one_by_another_that_is_there_removes_it(memory):
+    memory.remember("테스트는 pytest -q 로 돌린다")
+    memory.remember("테스트는 make check 로 돌린다")
+    assert memory.remember("테스트는 make check 로 돌린다", replaces="pytest -q") and memory.items("project") == ["테스트는 make check 로 돌린다"]
+
+
+def test_lines_written_by_hand_are_kept(memory, tmp_path):
+    memory.remember("하나")
+    path = memory._files["project"]
+    path.write_text(path.read_text() + "손으로 쓴 줄\n* 별표로 쓴 줄\n\n")
+    memory.remember("둘")
+    assert memory.items("project") == ["하나", "손으로 쓴 줄", "별표로 쓴 줄", "둘"]
+
+
+def test_projects_in_a_home_folder_that_is_a_repository_are_kept_apart(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text("*\n")
+    for name in ("shop", "bank"):
+        (tmp_path / "work" / name).mkdir(parents=True)
+    assert M.project_of(tmp_path / "work/shop") == tmp_path / "work/shop" != M.project_of(tmp_path / "work/bank")

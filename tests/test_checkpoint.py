@@ -15,6 +15,7 @@ from koda.agent.toollog import ToolLog
 from koda.checkpoint import TOO_SLOW, Checkpoints
 from koda.config import store_of
 from koda.files import project_files
+from koda.session import Session
 from koda.workspace import Workspace
 
 NOT_KEPT = " (비밀값 파일이거나 아주 크거나 git 이 무시하는 폴더에 있어 내용은 기록하지 않음)"
@@ -471,6 +472,22 @@ def test_log_that_does_not_know_the_folder_still_claims_its_edits(tmp_path):
     turn = Turn(tmp_path, ToolLog()).edit("a.py", "2\n").delete("old", lambda: ((tmp_path / "old/x.py").unlink(), (tmp_path / "old").rmdir()))
     turn.somebody(lambda: _write(tmp_path, {"b.py": "2\n"})).end()
     assert turn.told == ["M a.py", "D old/x.py"] and turn.undo() == (["a.py", "old/x.py"], ["b.py"])
+
+
+def test_store_is_not_emptied_under_another_session(tmp_path, monkeypatch):
+    _repo(tmp_path, {"a.py": "1\n"})
+    one, two = Session(tmp_path, "one"), Session(tmp_path, "two")
+    with one.working():
+        turn = Turn(tmp_path).edit("a.py", "2\n")
+        monkeypatch.setattr(checkpoint, "_MAX_STORE_KB", 0)
+        with two.working():
+            Checkpoints(tmp_path).take()
+        assert turn.end().told == ["M a.py"] and turn.undo() == (["a.py"], [])
+    with two.working():
+        before = store_of(tmp_path) / "checkpoints" / "old"
+        before.touch()
+        Checkpoints(tmp_path).take()
+        assert not before.exists()          # nobody else needs it
 
 
 def test_edits_of_another_session_are_not_claimed(tmp_path):

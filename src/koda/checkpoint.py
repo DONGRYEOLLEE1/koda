@@ -9,6 +9,7 @@ Without git the in-memory snapshot of diffscan still gives the verifier its diff
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import re
 import shutil
@@ -151,12 +152,23 @@ class Checkpoints:
             if not may_empty:
                 return
             counts = dict(line.split(": ") for line in self._git("count-objects", "-v").decode().splitlines() if ": " in line)
-            if int(counts.get("size", 0)) < _MAX_STORE_KB:
+            if int(counts.get("size", 0)) < _MAX_STORE_KB or self._others_at_work():
                 self._adopt_index()
                 return
             shutil.rmtree(self.dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._git("init", "-q")
+
+    def _others_at_work(self) -> bool:
+        """Whether another session has a turn under way in this folder. What it needs for its verifier and for /undo lies in the same store."""
+        taken = 0
+        for lock in (self.dir.parent / "sessions").glob("*.lock"):
+            with open(lock) as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError:
+                    taken += 1
+        return taken > 1        # one of them is held for the turn that asks
 
     def _adopt_index(self) -> None:
         """Start from the index an earlier koda left, which knows the unchanged files, and drop those of processes that are gone."""

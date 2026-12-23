@@ -60,7 +60,7 @@ class ArtifactStore:
     def __init__(self, ws_root: Path, run_id: str):
         self.dir = store_of(ws_root) / "artifacts" / run_id
         # 같은 세션의 다음 턴이 같은 디렉터리를 이어 쓴다 — 기존 최대 번호+1 로 이어 충돌 방지.
-        nums = [int(p.name[:3]) for p in self.dir.glob("*.txt") if p.name[:3].isdigit()] \
+        nums = [int(n) for p in self.dir.glob("*.txt") if (n := p.name.partition("-")[0]).isdecimal()] \
             if self.dir.is_dir() else []
         self._seq = max(nums, default=0)
         self._saved: dict[tuple[str, str], dict] = {}

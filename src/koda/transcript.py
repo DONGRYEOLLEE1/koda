@@ -23,6 +23,7 @@ def hide(folder: Path) -> None:
 
 
 MESSAGES = ("user", "note", "ai", "tool")
+ADDED = "\n\n(작업 중에 덧붙인 요청) "
 _HALF = re.compile("[\ud800-\udfff]")
 KEEP_THOUGHT = 300          # characters left of old thinking: its end, where the decision is
 INTERRUPTED = "오류: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라."
@@ -184,6 +185,18 @@ class Transcript:
             if e.kind == "user":        # the first one after the last end; those behind it were sent during the work
                 found = e.n
         return found
+
+    @property
+    def asked(self) -> str:
+        """The last request that has not come to an end, with what the user added during the work. "" when there is none."""
+        start = self.unfinished
+        return ADDED.join(e.data["text"] for e in self.entries[start:] if e.kind == "user") if start >= 0 else ""
+
+    @property
+    def answer(self) -> str:
+        """The answer to that request, when it is the last thing in the conversation: only its check was missing."""
+        last = next((e for e in reversed(self.entries) if e.kind in MESSAGES), None)
+        return text_of(last.data["content"]).strip() if last and last.n > self.unfinished >= 0 and last.kind == "ai" and not last.data["calls"] else ""
 
     def mend(self) -> None:
         """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""

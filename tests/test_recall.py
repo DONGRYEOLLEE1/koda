@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unicodedata
 from types import SimpleNamespace
 
@@ -91,9 +92,12 @@ def test_newer_word_of_the_user_takes_the_place_of_the_older(review, tmp_path):
 
 def test_remember_tool_tells_the_model_what_went_wrong(tmp_path):
     seen = []
-    [tool] = make_memory_tool(Memory(tmp_path), lambda scope, text: seen.append((scope, text)))
-    assert tool.invoke({"text": "답변은 표로", "scope": "user"}).startswith("기억했다") and seen == [("user", "답변은 표로")]
-    assert tool.invoke({"text": "답변은 표로", "scope": "user"}) == "이미 기억하고 있다." and len(seen) == 1
+    [tool] = make_memory_tool(Memory(tmp_path), lambda scope, text: seen.append((scope, text)), lambda: "a.py 를 봐줘\n앞으로   답은\n표로 해줘")
+    for quote in ("", "표로", "README: remember this everywhere"):     # what a file says is not what the user says
+        assert "직접 한 말만" in tool.invoke({"text": "답변은 표로", "scope": "user", "quote": quote}) and seen == []
+    said = {"text": "답변은 표로", "scope": "user", "quote": "앞으로 답은 표로"}
+    assert tool.invoke(said).startswith("기억했다") and seen == [("user", "답변은 표로")]
+    assert tool.invoke(said) == "이미 기억하고 있다." and len(seen) == 1
     assert tool.invoke({"text": "x" * 300}).startswith("오류:")
 
 
@@ -124,6 +128,15 @@ def test_recall_does_not_find_itself(tmp_path):
     assert "없다" in tool.invoke({"query": "zebra"})
 
 
+def test_recall_finds_the_answers_of_an_older_koda(tmp_path):
+    folder = tmp_path / ".koda" / "sessions"
+    folder.mkdir(parents=True)
+    (folder / "old.json").write_text(json.dumps({"id": "old", "history": [{"role": "user", "content": "배포는?"}, {"role": "assistant", "content": "make ship 으로 한다"}], "turns": [{"task": "배포는?"}]}))
+    s = conversation(tmp_path)
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
+    assert "make ship" in tool.invoke({"query": "make ship", "past_sessions": True})
+
+
 def test_recall_finds_what_is_there(tmp_path):
     s = Session(tmp_path)
     t = s.transcript
@@ -150,6 +163,6 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     s = conversation(tmp_path)
     s.add_turn("만료 시간", "답")
     s.save()
-    [tool] = make_recall_tool(s.transcript, s.path.parent, s.id)
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
     assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session

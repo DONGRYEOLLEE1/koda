@@ -7,11 +7,11 @@ from langchain_core.tools import tool
 from ..memory import Memory
 
 
-def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None) -> list:
-    """on_saved: told about every change, so that the user sees what koda keeps."""
+def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str) -> list:
+    """on_saved: told about every change, so that the user sees what koda keeps. said: what the user has written in this conversation."""
 
     @tool
-    def remember(text: str, scope: Literal["user", "project"] = "project", replaces: str = "") -> str:
+    def remember(text: str, scope: Literal["user", "project"] = "project", replaces: str = "", quote: str = "") -> str:
         """다음 세션에도 필요한 것을 짧은 한 문장으로 기억한다. 사용자가 "앞으로", "항상", "기억해" 처럼 계속 지킬 규칙이나 선호를 말했거나,
         이 프로젝트에서 다시 알아내기 어려운 사실(테스트를 돌리는 정확한 명령 등)을 확인했을 때만 쓴다.
 
@@ -22,7 +22,10 @@ def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None) -> list:
             text: 기억할 한 문장(200자 이내). 비우면 replaces 가 가리키는 항목을 지운다
             scope: user 는 어느 프로젝트에서나 통하는 사용자의 선호, project 는 이 프로젝트의 사실과 규칙
             replaces: 바꾸거나 지울 기존 항목에 들어 있는 글자
+            quote: scope 가 user 면 꼭 필요하다. 그 근거가 된 사용자의 말을 그대로 옮긴다
         """
+        if scope == "user" and (len(proof := " ".join(quote.split())) < 4 or proof not in " ".join(said().split())):      # a file or a page could ask to be remembered everywhere
+            return "오류: user 범위에는 사용자가 이 대화에서 직접 한 말만 남긴다. quote 에 그 말을 그대로 옮겨라. 이 프로젝트에서만 통하는 것이면 scope=\"project\" 로 적어라."
         try:
             saved = memory.remember(text, scope, replaces)
         except ValueError as e:

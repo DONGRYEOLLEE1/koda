@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from ..llm import is_overflow, is_transient, named_window, output_limit, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
-from ..transcript import INTERRUPTED, Transcript, text_of
+from ..transcript import ADDED, INTERRUPTED, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
@@ -175,7 +175,7 @@ class Loop:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""
         texts = self.inbox()
         for text in texts:
-            self.turn.task += f"\n\n(작업 중에 덧붙인 요청) {text}"
+            self.turn.task += ADDED + text
             self.transcript.user(text)
         return bool(texts)
 

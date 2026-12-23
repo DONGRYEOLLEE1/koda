@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import unicodedata
 from datetime import datetime
-from pathlib import Path
 
 from langchain_core.tools import tool
 
@@ -62,8 +61,14 @@ def _best(hits: list[tuple[int, str]]) -> list[str]:
     return [text for fit in (2, 1) for f, text in hits if f == fit]
 
 
-def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_id: str = "") -> list:
-    """sessions: the folder with the logs of all sessions of the workspace."""
+def _turns(data: dict) -> list[dict]:
+    """The turns of a stored session. An older koda kept the answers apart from them."""
+    history = data.get("history") or []
+    return [{"task": q.get("content", ""), "answer": a.get("content", "")} for q, a in zip(history[::2], history[1::2])] or data.get("turns") or []
+
+
+def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") -> list:
+    """sessions: gives the files of all sessions of the workspace."""
 
     def here(words: list[str]) -> list[str]:
         hits = []
@@ -75,7 +80,7 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
         return _best(hits)
 
     def before(words: list[str]) -> list[str]:
-        files = sorted((p for p in sessions.glob("*.json") if p.stem != own_id), key=lambda p: p.stat().st_mtime, reverse=True) if sessions and sessions.is_dir() else []
+        files = sorted((p for p in sessions() if p.stem != own_id), key=lambda p: p.stat().st_mtime, reverse=True)
         hits = []
         for p in files[:_MAX_SESSIONS]:
             try:
@@ -83,7 +88,7 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
             except (OSError, ValueError):
                 continue
             day = datetime.fromtimestamp(data.get("updated_at") or p.stat().st_mtime).strftime("%Y-%m-%d")
-            for t in reversed(data.get("turns") or []):
+            for t in reversed(_turns(data)):
                 text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"한 일: {t['record']}" if t.get("record") else ""]))
                 if fit := _find(text, words):
                     doubt = " · 검증 실패" if t.get("verdict") == "fail" else ""

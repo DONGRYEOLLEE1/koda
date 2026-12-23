@@ -86,7 +86,7 @@ def _outcome(text: str, name: str = "") -> str:
     return prefix + _cut(" / ".join(lines[:3]), _OUT_LIMIT)
 
 
-def _is_error(text: str) -> bool:
+def is_error(text: str) -> bool:
     return text.lstrip().startswith(_FAILED)
 
 
@@ -246,7 +246,7 @@ class ToolLog(BaseCallbackHandler):
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         text = _text(output)
-        self._done(run_id, not _is_error(text))
+        self._done(run_id, not is_error(text))
         if entry := self._pending.pop(str(run_id), None):
             command = self._commands.pop(str(run_id), entry[1])
             if self.job_done(text):
@@ -254,7 +254,7 @@ class ToolLog(BaseCallbackHandler):
             if m := _JOB_STARTED.match(text):
                 self._started[int(m.group(1))] = len(self.calls)
             self._full[len(self.calls)] = command
-            self._record(entry, not _is_error(text), _outcome(text, entry[0]), text)
+            self._record(entry, not is_error(text), _outcome(text, entry[0]), text)
 
     def job_done(self, report: str) -> bool:
         """Takes the end of a command that was started earlier for the result of that command. False when the text is something else."""
@@ -263,7 +263,7 @@ class ToolLog(BaseCallbackHandler):
             return False
         command, text = json.loads(m.group(3)), m.group(1) + report[m.end():]
         self._full[len(self.calls)], self._since[len(self.calls)] = command, self._started.get(int(m.group(2)), -1)
-        self._record(("run_command", _cut(" ".join(command.split()), _ARG_LIMIT)), not _is_error(text), _outcome(text, "run_command"), text)
+        self._record(("run_command", _cut(" ".join(command.split()), _ARG_LIMIT)), not is_error(text), _outcome(text, "run_command"), text)
         return True
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:

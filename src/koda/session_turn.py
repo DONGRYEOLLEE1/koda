@@ -13,6 +13,7 @@ class SessionTurn:
     def __init__(self, session: Session, task: str):
         self.session = session
         self.task = task
+        self.asked = ""                         # the request with what the user added meanwhile
         self.log = ToolLog(session.root)        # filled while the turn runs, so it is still there when the turn is cancelled or fails
 
     def inputs(self) -> dict:
@@ -22,9 +23,9 @@ class SessionTurn:
     def finish(self, result: dict) -> bool:
         """Store a turn that ran to its end. False when it did nothing and said nothing."""
         s = self.session
-        if result.get("title"):
+        if result.get("title") and not s.title_manual:      # a name given with /rename during the turn stays
             s.title = result["title"]
-        answer = result["final"]
+        answer, self.asked = result["final"], result.get("task") or ""
         if result.get("empty_final"):
             if not result.get("tool_calls"):
                 s.transcript.end()
@@ -37,14 +38,21 @@ class SessionTurn:
 
     def interrupted(self, why: str) -> str:
         """Store what a cancelled or failed turn did until then and return it. "" when it did nothing."""
-        did = self.log.digest()
-        self.session.transcript.note("stopped", f"(koda: 앞 요청은 답이 나오기 전에 멈췄다({why}). " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
+        did, log = self.log.digest(), self.session.transcript
+        if log.unfinished < 0 and not did:      # it failed before the agent had it. A note would speak of the request before
+            return ""
+        self.asked = log.asked
+        if answer := log.answer:        # it stands on the screen already, only the check of it was stopped
+            log.note("stopped", f"(koda: 바로 앞 답은 나왔지만 확인하는 도중에 멈췄다({why}). 검증되지 않은 것으로 다뤄라.)")
+            self._store(answer, "unverified" if self.log.checkpoint is not None else None)
+            return did or "답변"
+        log.note("stopped", f"(koda: 앞 요청은 답이 나오기 전에 멈췄다({why}). " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
         if did:
             self._store(f"({why}. 답은 없다.)", None)
         return did
 
     def _store(self, answer: str, verdict: str | None) -> None:
-        self.session.add_turn(self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())
+        self.session.add_turn(self.asked or self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())
         self.session.save()
         self.session.transcript.end()
 
