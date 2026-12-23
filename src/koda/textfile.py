@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,8 @@ from uuid import uuid4
 
 # latin-1 maps every byte, so a file in an unknown encoding still survives the round trip.
 _ENCODINGS = ("utf-8", "cp949", "latin-1")
+_BOMS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
+_STRAY = re.compile("[\udc80-\udcff]")      # a byte that is no UTF-8, as Python's surrogateescape keeps it
 
 
 class NotTextError(ValueError):
@@ -19,8 +22,9 @@ class NotTextError(ValueError):
 @dataclass(frozen=True)
 class TextFormat:
     encoding: str = "utf-8"
-    bom: bool = False
+    bom: bytes = b""
     crlf: bool = False
+    stray: bool = False         # UTF-8 with a few bytes that are not. They come back as they were
 
 
 def _round_trips(text: str, encoding: str, raw: bytes) -> bool:
@@ -30,29 +34,48 @@ def _round_trips(text: str, encoding: str, raw: bytes) -> bool:
         return False
 
 
+def _mostly_utf8(raw: bytes) -> str | None:
+    """One stray byte must not turn a whole UTF-8 file into another encoding, where every Korean word is mojibake."""
+    text = raw.decode("utf-8", "surrogateescape")
+    stray = len(_STRAY.findall(text))
+    return text if sum(ord(ch) > 127 for ch in text) - stray > stray else None
+
+
+def printable(text: str) -> str:
+    """Stray bytes shown as the replacement character. As they are they cannot be sent anywhere."""
+    return _STRAY.sub("\ufffd", text)
+
+
 def decode(data: bytes) -> tuple[str, TextFormat]:
     """The text with LF line endings, and the format needed to write it back byte for byte. Mixed line endings are left alone."""
-    if b"\x00" in data[:8192]:
+    bom, encoding = next(((mark, name) for mark, name in _BOMS if data.startswith(mark)), (b"", ""))
+    if not encoding.startswith("utf-16") and b"\x00" in data[:8192]:
         raise NotTextError("바이너리/비텍스트 파일로 보인다")
-    bom = data.startswith(codecs.BOM_UTF8)
-    raw = data[len(codecs.BOM_UTF8):] if bom else data
-    text, encoding = "", "utf-8"
-    for encoding in _ENCODINGS:
+    raw, text, stray = data[len(bom):], None, False
+    if encoding.startswith("utf-16"):
         try:
             text = raw.decode(encoding)
         except UnicodeDecodeError:
-            continue
-        if encoding == "utf-8" or _round_trips(text, encoding, raw):
-            break
-    crlf = "\r\n" in text and text.count("\n") == text.count("\r\n")
-    return (text.replace("\r\n", "\n") if crlf else text), TextFormat(encoding, bom, crlf)
+            raise NotTextError("깨진 UTF-16 파일이다") from None
+    else:
+        for encoding in _ENCODINGS:
+            try:
+                text = raw.decode(encoding)
+            except UnicodeDecodeError:
+                if encoding == "utf-8" and (text := _mostly_utf8(raw)) is not None:
+                    stray = True
+                    break
+                continue
+            if encoding == "utf-8" or _round_trips(text, encoding, raw):
+                break
+    crlf = "\r\n" in text and "\r\r\n" not in text and text.count("\n") == text.count("\r\n")
+    return (text.replace("\r\n", "\n") if crlf else text), TextFormat(encoding, bom, crlf, stray)
 
 
 def encode(text: str, fmt: TextFormat) -> bytes:
     if fmt.crlf:
         text = text.replace("\r\n", "\n").replace("\n", "\r\n")
-    data = text.encode(fmt.encoding)
-    return codecs.BOM_UTF8 + data if fmt.bom else data
+    return fmt.bom + text.encode(fmt.encoding, "surrogateescape" if fmt.stray else "strict")
 
 
 def write_atomic(target: Path, data: bytes) -> None:

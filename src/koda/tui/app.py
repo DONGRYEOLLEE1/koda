@@ -12,7 +12,7 @@ from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import MouseDown
+from textual.events import Key, MouseDown
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
@@ -39,6 +39,7 @@ from .model import (
     MemorySaved,
     PhaseEvent,
     ReasoningEnd,
+    ReplyStart,
     SessionClosed,
     TokenChunk,
     TurnCancelled,
@@ -143,6 +144,9 @@ class SessionRun:
         self.queue: list[str] = []       # 답변 중에 들어온 요청. 턴이 끝나면 차례로 시작한다
         self.unsent = ""                 # 보고 있지 않은 세션의 입력창 글. 처리하지 못해 돌려줄 요청도 여기 쌓였다가 그 세션을 열 때 나온다
         self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
+        self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
+        self.reply_at = self.reply_draft_at = 0
+        self.prose_text = ""             # 열려 있는 산문 세그먼트의 원문
         self.prose_stream = None
         self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
         self.turn_widgets: list = []     # 이번 턴 mount 위젯(질의 Static 제외) — retry 폐기용
@@ -267,6 +271,8 @@ class KodaTui(App):
         self._model_name = model_name
         self._mode = "yolo" if auto_yes else "manual"   # 승인 모드 뱃지(statusline) — --yolo 자동 승인
         self._ctrl_c_at = 0.0                          # 마지막 Ctrl+C 시각(연타 판정)
+        self._last_key: Key | None = None
+        self.last_key_at = self.key_before_at = 0.0    # 어느 입력칸에서든 마지막으로 친 키와 그 앞 키의 시각. 승인 창이 치던 글자를 답으로 받지 않게 한다
         # MCP 는 화면이 뜬 뒤 백그라운드로 붙는다(None 이면 --no-mcp). 결과는 /mcp 화면과 상태줄에 보인다.
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
@@ -285,7 +291,7 @@ class KodaTui(App):
         self._commands: dict[str, tuple[str, object]] = {
             "/help": ("사용 가능한 명령 목록", self._cmd_help),
             "/compact": ("대화 이력을 요약으로 압축", self._cmd_compact),
-            "/undo": ("마지막 턴이 바꾼 파일 되돌리기 (한 번 더 쓰면 그 앞 턴)", self._cmd_undo),
+            "/undo": ("마지막 턴이 바꾼 파일 되돌리기 (한 번 더 쓰면 그 앞 턴, /undo skip 은 그 턴을 건너뛰기)", self._cmd_undo),
             "/clear": ("새 스레드 시작(대화 맥락 초기화)", self._cmd_clear),
             "/resume": ("저장된 세션 열기: /resume [session-id] (인자 없으면 목록에서 선택)", self._cmd_resume),
             "/rename": ("세션 이름 바꾸기: /rename <이름> (인자 없으면 현재 이름 표시)", self._cmd_rename),
@@ -326,6 +332,13 @@ class KodaTui(App):
     def _run_of(self, msg) -> SessionRun:
         """메시지를 낸 세션의 실행 단위. 표시가 없거나(직접 post) 이미 닫힌 세션이면 활성 세션으로 본다."""
         return self._runs.get(getattr(msg, "session_id", "") or "", self._active)
+
+    async def on_event(self, event) -> None:
+        if isinstance(event, Key) and event is not self._last_key:      # a key that nobody took bubbles up here a second time
+            self._last_key = event
+            # Enter ends what was being typed, so a question may come up right after a request was sent.
+            self.key_before_at, self.last_key_at = self.last_key_at, 0.0 if event.key == "enter" else time.monotonic()
+        await super().on_event(event)
 
     # --- 레이아웃 ---
 
@@ -1129,17 +1142,23 @@ class KodaTui(App):
         if undo.turn is None:
             self.notify("되돌릴 수정이 없습니다.", timeout=4)
             return
+        if arg == "skip":
+            undo.skip()
+            self.notify("그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다.", timeout=5)
+            return
         try:
             todo, skipped = await asyncio.to_thread(undo.plan)
         except OSError as e:
-            self.notify(f"되돌릴 수 없습니다: {e}", severity="error", timeout=6)
+            todo, skipped = [], [str(e)]
+        if not todo:
+            self.notify(f"되돌릴 수 없는 턴입니다: {', '.join(skipped[:10])}\n이 턴을 건너뛰려면 /undo skip", severity="warning", timeout=10)
             return
         said = {"A": "삭제", "M": "이전 내용으로", "D": "복구"}
         lines = [f"요청: {' '.join(undo.turn['task'].split())[:80]}", "", *(f"{path} ({said[mark]})" for mark, path in todo[:20])]
         if len(todo) > 20:
             lines.append(f"외 {len(todo) - 20}개")
         if skipped:
-            lines.append(f"그 뒤에 또 바뀌어 그대로 두는 파일: {', '.join(skipped[:10])}")
+            lines.append(f"그대로 두는 파일 (이 턴이 바꾼 것이 아니거나, 그 뒤에 또 바뀌었거나, 기록이 없음): {', '.join(skipped[:10])}" + (f" 외 {len(skipped) - 10}개" if len(skipped) > 10 else ""))
 
         run = self._active
 
@@ -1172,7 +1191,8 @@ class KodaTui(App):
         run.busy = True
         run.failed = False
         run.task = task
-        run.draft = ""
+        run.draft = run.prose_text = ""
+        run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
         run.prose_stream = None
         run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
         run.cur_group = run.prose_group = run.cur_explore = None
@@ -1218,7 +1238,13 @@ class KodaTui(App):
         run.think_tok = 0  # 본문 생성 시작 → reasoning 카운터 해제
         if run.prose_stream is None:
             await self._open_prose(run)   # lazy — 턴 시작·툴 직후 첫 토큰에 새 산문 세그먼트
+        run.prose_text += msg.text
         await run.prose_stream.write(msg.text)
+
+    @on(ReplyStart)
+    def _on_reply_start(self, msg: ReplyStart) -> None:
+        run = self._run_of(msg)
+        run.reply_md, run.reply_at, run.reply_draft_at = run.prose_md, len(run.prose_text) if run.prose_md else 0, len(run.draft)
 
     async def _open_prose(self, run: SessionRun) -> None:
         """새 산문 세그먼트(Markdown)를 mount 하고 스트림을 연다. 첫 토큰에 lazy 호출."""
@@ -1226,6 +1252,9 @@ class KodaTui(App):
         await run.conv.mount(md)
         run.turn_widgets.append(md)
         run.prose_md = md
+        run.prose_text = ""
+        if run.reply_md is None:
+            run.reply_md, run.reply_at = md, 0
         run.prose_stream = Markdown.get_stream(md)
         # 본문이 시작되면 스텝 구간이 끊긴다. 이 단락 도중 도착하는 사고는 단락 앞 그룹(prose_group)에 들어간다.
         run.prose_group = run.cur_group
@@ -1278,11 +1307,17 @@ class KodaTui(App):
         run.label = phase
 
     async def _drop_prose(self, run: SessionRun) -> None:
-        """The text of a reply that does not count (a cut connection, a claim without any work) goes away. The steps stay on screen, because the tools did run and the same conversation goes on."""
+        """The text of the reply that does not count (a cut connection, a claim without any work) goes away, and nothing else: an earlier part of the answer stays, and so do the steps, because the tools did run."""
         await self._close_prose(run)
-        if run.turn_widgets and isinstance(run.turn_widgets[-1], Markdown):
-            await run.turn_widgets.pop().remove()
-        run.draft = ""
+        md, run.reply_md = run.reply_md, None
+        run.draft = run.draft[:run.reply_draft_at]
+        if md is None or md not in run.turn_widgets:
+            return
+        if run.reply_at:
+            await md.update(run.prose_text[:run.reply_at])
+        else:
+            run.turn_widgets.remove(md)
+            await md.remove()
 
     @on(TurnDone)
     async def _on_turn_done(self, msg: TurnDone) -> None:
@@ -1325,7 +1360,10 @@ class KodaTui(App):
         if run is not self._active:
             self.notify(f"'{run.session.title or run.session.id}' 세션 답변 완료", timeout=4)
         self._end_turn(run)
-        await self._start_queued(run)
+        if msg.stopped:
+            self._give_back(run, "답변")
+        else:
+            await self._start_queued(run)
 
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
@@ -1360,7 +1398,10 @@ class KodaTui(App):
         run.ctx_used = 0   # 히스토리가 줄었으니 점유 최대값도 다시 센다
         self._end_turn(run)
         self.notify(msg.note, title="문맥 압축", timeout=5)
-        await self._start_queued(run)
+        if msg.stopped:
+            self._give_back(run, "압축")
+        else:
+            await self._start_queued(run)
 
     # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
 
@@ -1476,7 +1517,7 @@ class KodaTui(App):
         # 라벨은 툴 롤업과 무관하게 항상 노출되므로 승인 대기를 라벨로 띄운다(detail 은 롤업에
         # 가려 안 보임). 모달 종료 시 직전 라벨로 복원한다.
         prev_label, run.label = (run.label if run.label != "승인 대기" else "이어서 진행"), "승인 대기"
-        wait = self.query_one("#prompt", PromptArea).typed_at + _TYPING_PAUSE_S - time.monotonic()
+        wait = self.last_key_at + _TYPING_PAUSE_S - time.monotonic()
         if wait > 0:
             self.set_timer(wait, partial(self._show_approval, run))
             return
@@ -1485,7 +1526,8 @@ class KodaTui(App):
             if run.approval is msg:
                 run.approval = None
             run.label = prev_label
-            msg.resolve(answer or False)
+            if answer is not None:      # None: the turn was stopped. That is no refusal, and the turn's own end frees the question
+                msg.resolve(answer)
 
         # modal 닫힘(ESC)·거부·승인 결과가 resolve 로 worker 의 threading.Event 를 깨운다
         self.push_screen(ApprovalModal(msg.tool, msg.args, msg.offers, msg), resolve)
@@ -1524,7 +1566,8 @@ class KodaTui(App):
         run = self._active
         if run.busy and run.runner.cancel_turn():
             if isinstance(self.screen, ApprovalModal):
-                self.screen.dismiss(False)   # 승인 대기로 막힌 루프를 풀어야 취소가 처리된다
+                self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
+                self.screen.dismiss(None)
             run.label = "중단 중"
             self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
             return
@@ -1534,8 +1577,8 @@ class KodaTui(App):
         """Ctrl+C 연타. 진행 중인 턴은 모두 끊고 열린 세션을 저장한 뒤 바로 나간다."""
         saved = False
         for run in self._runs.values():
-            run.runner.cancel_turn()
             try:
+                run.runner.cancel_turn()
                 saved = run.runner.save_session() or saved
             except Exception:
                 pass

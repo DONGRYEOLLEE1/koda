@@ -42,19 +42,19 @@ def _rules(root: Path, top: Path | None) -> str:
         folders = [top, *reversed([p for p in root.parents if top in p.parents]), root]
     home = koda_home()
     found, left = [], MAX_RULE_CHARS
-    for folder in ([home] if home else []) + folders:
+    for folder in reversed(([home] if home else []) + folders):      # the closest file has the first claim on the space
         path = next((folder / name for name in RULE_FILES if (folder / name).is_file()), None)
-        if path is None or left <= 0:
-            continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            text = path.read_text(encoding="utf-8", errors="replace").strip() if path else ""
         except OSError:
             continue
-        if text:
-            cut = "\n…(규칙 파일이 길어 여기서 잘랐다. 나머지는 read_file 로 읽어라)" if len(text) > left else ""
-            found.append(f"### {path}\n\n{text[:left]}{cut}")
-            left -= len(text)
-    return "\n\n".join(found)
+        if not text:
+            continue
+        if len(text) > left:
+            text = f"{text[:left]}\n…(규칙 파일이 길어 {len(text)}자 중 앞 {left}자만 실었다. 필요하면 셸에서 `cat` 으로 나머지를 읽어라)"
+        found.append(f"### {path}\n\n{text}")
+        left = max(0, left - len(text))
+    return "\n\n".join(reversed(found))
 
 
 def load_project(root: Path, model_name: str = "") -> Project:

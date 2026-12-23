@@ -1963,9 +1963,14 @@ def test_typing_does_not_answer_an_approval(tmp_path, monkeypatch):
             await pilot.press("y")
             assert not isinstance(app.screen, ApprovalModal) and app.query_one("#prompt").text == "say"
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await pilot.press("y", "a", "s", "enter")               # right after it came up: still meant for the prompt
+            for key in ("y", "a", "s", "n", "enter"):               # typed on without looking: still meant for the prompt
+                await pilot.press(key)
+                await asyncio.sleep(0.25)
+            await asyncio.sleep(0.5)
+            await pilot.press("g", "s", "a", "y", "enter")          # a pause, then the next word
             assert isinstance(app.screen, ApprovalModal) and record == []
             assert await _wait(pilot, lambda: app.screen.armed)
+            await asyncio.sleep(0.8)
             await pilot.press("y")
             assert await _wait(pilot, _turn_done(app))
             assert record == [True] and not app.runner.approver.grants.scopes
@@ -2067,7 +2072,7 @@ def test_unanswered_approval_goes_away_with_its_question(tmp_path):
             await _submit(pilot, "지워줘")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
             assert await _wait(pilot, lambda: not isinstance(app.screen, ApprovalModal) and app._active.busy)
-            assert record == [False] and app._active.approval is None
+            assert await _wait(pilot, lambda: record == [False]) and app._active.approval is None
             assert await _wait(pilot, _turn_done(app))
     asyncio.run(go())
 
@@ -2102,7 +2107,7 @@ def test_request_sent_while_files_are_put_back_waits(tmp_path, monkeypatch):
     monkeypatch.setattr(Undo, "plan", lambda self: ([("M", "a.py")], []))
     monkeypatch.setattr(Undo, "run", slow_run)
     session = Session(tmp_path)
-    session.add_turn("고쳐줘", "고쳤다", "edit", "pass", undo=["x", "y", ["a.py"]])
+    session.add_turn("고쳐줘", "고쳤다", "edit", "pass", undo={"before": "x", "after": "y", "paths": ["a.py"], "unrecorded": []})
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         seen.append((task, release.get("go")))
@@ -2119,4 +2124,82 @@ def test_request_sent_while_files_are_put_back_waits(tmp_path, monkeypatch):
             assert await _wait(pilot, lambda: app._active.queue == ["이어서"]) and seen == []
             release["go"] = True
             assert await _wait(pilot, lambda: seen == [("이어서", True)])
+    asyncio.run(go())
+
+
+# --- 재시도: 버린 답만 지운다 ---
+
+def test_retry_takes_back_exactly_one_reply(tmp_path):
+    from koda.tui.model import ReplyStart
+
+    def shown(app):
+        return [m._markdown if hasattr(m, "_markdown") else "" for m in app.conv.query("Markdown")]
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 30)) as pilot:
+            run = app._active
+            for m in (ReplyStart(), TokenChunk("앞부분입니다. "), ReplyStart(), TokenChunk("끊긴 뒷부분")):
+                app.post_message(m)
+            assert await _wait(pilot, lambda: run.draft.endswith("끊긴 뒷부분"))
+            app.post_message(PhaseEvent("retry:RemoteProtocolError"))
+            assert await _wait(pilot, lambda: run.draft == "앞부분입니다. ")
+            await pilot.pause()
+            assert shown(app) == ["앞부분입니다. "]                    # an earlier reply of the same answer stays
+            # a claim without work, whose thinking arrives after its text
+            for m in (ReplyStart(), ToolStart("t", "read_file", "읽기", ("읽음", "a.py")), ToolEnd("t", "ok"), ReplyStart(), TokenChunk("a.py 를 고쳤습니다"), ReasoningEnd("r", "생각")):
+                app.post_message(m)
+            assert await _wait(pilot, lambda: bool(app.query(ReasoningStep)))
+            app.post_message(PhaseEvent("retry:도구 미사용"))
+            assert await _wait(pilot, lambda: "고쳤습니다" not in "".join(shown(app)))
+            assert len(app.query(ProcessGroup)) >= 1
+    asyncio.run(go())
+
+
+def test_ctrl_c_at_a_question_is_no_refusal(tmp_path):
+    from harness import Run, calls, says
+    logs = []
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        logs.append(kw["tool_log"])
+        run = Run(ws.root, [calls(("delete_path", {"path": "a"})), says("끝")], approver=approver, log=kw["tool_log"])
+        await run.go()
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "지워줘")
+            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
+            await pilot.press("ctrl+c")
+            assert await _wait(pilot, lambda: not app._active.busy, 5)
+            assert not logs[0].declined and logs[0].digest() == ""
+            assert not isinstance(app.screen, ApprovalModal) and app.query_one("#prompt").text == "지워줘"
+    asyncio.run(go())
+
+
+def test_stop_after_the_answer_hands_waiting_requests_back(tmp_path, monkeypatch):
+    seen = []
+
+    async def slow(memory, task, answer, settings=None):
+        await asyncio.sleep(30)
+        return []
+
+    monkeypatch.setattr(turn_mod, "remember_from_turn", slow)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        seen.append(task)
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: len(app._active.session.turns) == 1)
+            await _submit(pilot, "둘")
+            assert await _wait(pilot, lambda: app._active.queue == ["둘"] and app.runner._turn_task is not None)
+            await pilot.press("ctrl+c")
+            assert await _wait(pilot, lambda: not app._active.busy, 5)
+            await pilot.pause()
+            assert seen == ["하나"] and app.query_one("#prompt").text == "둘"
     asyncio.run(go())

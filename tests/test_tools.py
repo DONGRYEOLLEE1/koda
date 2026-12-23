@@ -381,13 +381,16 @@ def test_new_file_gets_the_usual_mode(make_workspace):
 
 
 def test_mask_is_never_written_into_a_file(make_workspace):
-    ws = make_workspace({"env.sample": "KEY=real-value-1234\nport = 1\n"})
+    secret = "API_KEY=9f8e7d6c5b4a39281706\nport = 1\n"
+    ws = make_workspace({"env.sample": secret, "log.py": "x = 1\n"})
     t = _editors(ws)
     for name, args in (("edit_file", {"old": "port = 1", "new": "KEY=[REDACTED]"}), ("write_file", {"content": "KEY=[REDACTED]\n"}),
                        ("patch_file", {"start_line": 1, "end_line": 1, "replacement": "KEY=[REDACTED]"}),
                        ("multi_edit", {"edits": [{"old": "port = 1", "new": "[REDACTED]"}]})):
         assert t[name].invoke({"path": "env.sample", **args}).startswith("실패"), name
-    assert (ws.root / "env.sample").read_text() == "KEY=real-value-1234\nport = 1\n"
+    assert (ws.root / "env.sample").read_text() == secret
+    # Where koda hid nothing the word is the user's own: a log filter may print it.
+    assert t["edit_file"].invoke({"path": "log.py", "old": "x = 1", "new": 'print("[REDACTED]")'}).startswith("수정함")
 
 
 def test_git_directory_and_root_cannot_be_changed(make_workspace):
@@ -445,3 +448,89 @@ def test_long_read_ends_with_the_real_length_and_next_offset(make_workspace):
         assert "총 1500줄" in out
         offset = int(out.rsplit("offset=", 1)[1].split(")")[0].split()[0])
     assert seen == list(range(1, 1501))                    # nothing skipped, nothing read twice
+
+
+# --- links, repositories inside the workspace, long lines ---
+
+def test_deleting_a_link_leaves_what_it_points_to(make_workspace):
+    ws = make_workspace({"releases/42/app.py": "x", "real.txt": "x"})
+    (ws.root / "current").symlink_to("releases/42")
+    (ws.root / "alias.txt").symlink_to("real.txt")
+    t = _editors(ws)
+    for name in ("current", "alias.txt"):
+        assert "링크" in t["delete_path"].invoke({"path": name})
+        assert not (ws.root / name).is_symlink()
+    assert (ws.root / "releases/42/app.py").exists() and (ws.root / "real.txt").exists()
+    assert t["delete_path"].invoke({"path": "releases/42/app.py"}).startswith("삭제함")
+
+
+@pytest.mark.parametrize("path", ["sub/.git/config", ".GIT/config", "sub/.git"])
+def test_no_repository_can_be_changed(make_workspace, path):
+    ws = make_workspace({"sub/.git/config": "[core]\n", ".git/config": "[core]\n"})
+    t = _editors(ws)
+    for name, args in (("write_file", {"content": "x"}), ("delete_path", {})):
+        with pytest.raises(PermissionError):
+            t[name].invoke({"path": path, **args})
+
+
+def test_search_does_not_follow_a_link_out_of_the_workspace(tmp_path):
+    from koda.workspace import Workspace
+    (tmp_path / "outside.txt").write_text("needle\n")
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws/notes.txt").symlink_to("../outside.txt")
+    (tmp_path / "ws/a.txt").write_text("needle\n")
+    assert Workspace(tmp_path / "ws").search_text("needle") == ["a.txt:1:needle"]
+
+
+def test_match_in_a_very_long_line_is_shown(make_workspace):
+    ws = make_workspace({"c.json": "{" + '"k": 1, ' * 900 + '"session_timeout": 37}' + " " * 400})
+    hit = ws.search_text("session_timeout")[0]
+    assert '"session_timeout": 37' in hit and len(hit) < 340
+    read = make_filesystem_tools(ws)[0].invoke({"path": "c.json"})
+    assert "cut -c" in read and "자다" in read
+
+
+def test_list_says_when_files_lie_deeper(make_workspace):
+    ws = make_workspace({"src/a/b/c/d/x.py": "1"})
+    assert "더 아래에 1개" in make_filesystem_tools(ws)[2].invoke({"path": "src"})
+
+
+# --- text that is nearly UTF-8, UTF-16, odd line ends ---
+
+def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
+    raw = "# 저작권 ".encode() + b"\xa9" + " 우리 회사\ndef 로그인():\n    return 1\n".encode()
+    ws = make_workspace({})
+    (ws.root / "auth.py").write_bytes(raw)
+    assert ws.search_text("로그인") == ["auth.py:2:def 로그인():"]
+    out = _editors(ws)["edit_file"].invoke({"path": "auth.py", "old": "return 1", "new": "return 2  # 고침"})
+    assert out.startswith("수정함") and (ws.root / "auth.py").read_bytes() == raw.replace(b"return 1", "return 2  # 고침".encode())
+    for other in ("안녕하세요 반갑습니다\n".encode("cp949"), "caf\xe9 25\xb0C\n".encode("latin-1")):
+        (ws.root / "o.txt").write_bytes(other)
+        _editors(ws)["patch_file"].invoke({"path": "o.txt", "start_line": 2, "end_line": 1, "replacement": "x"})
+        assert (ws.root / "o.txt").read_bytes() == other + b"x\n"
+
+
+def test_stray_bytes_never_reach_a_request():
+    from langchain_core.messages import ToolMessage
+
+    from koda.middleware import ToolOutputTrimMiddleware
+    out = ToolOutputTrimMiddleware()._trim(ToolMessage("a\udca9b", tool_call_id="1", name="read_file"))
+    assert out.content == "a\ufffdb" and out.content.encode()
+
+
+@pytest.mark.parametrize("raw", ["﻿시간 = 1\r\n둘\r\n".encode("utf-16-le"), b"a,1\r\r\nb,2\r\r\n", b"one\r\ntwo\nthree\r\n"])
+def test_unusual_files_keep_their_bytes(make_workspace, raw):
+    ws = make_workspace({})
+    (ws.root / "f.csv").write_bytes(raw)
+    from koda.textfile import decode, encode
+    text, fmt = decode(raw)
+    assert encode(text, fmt) == raw
+    _editors(ws)["patch_file"].invoke({"path": "f.csv", "start_line": len(text.splitlines()) + 1, "end_line": len(text.splitlines()), "replacement": "끝"})
+    assert (ws.root / "f.csv").read_bytes().startswith(raw)
+
+
+def test_edit_across_mixed_line_ends(make_workspace):
+    ws = make_workspace({})
+    (ws.root / "m.txt").write_bytes(b"one\r\ntwo\r\nthree\nfour\r\n")
+    assert _editors(ws)["edit_file"].invoke({"path": "m.txt", "old": "one\ntwo", "new": "1\n2"}).startswith("수정함")
+    assert (ws.root / "m.txt").read_bytes() == b"1\r\n2\r\nthree\nfour\r\n"

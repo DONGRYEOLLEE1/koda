@@ -107,17 +107,28 @@ class TuiTurnRunner:
         loop, task = self._turn_loop, self._turn_task
         if loop is None or task is None:
             return False
-        loop.call_soon_threadsafe(task.cancel)
+        try:
+            loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:        # the turn ended this very moment
+            return False
         return True
+
+    def _run(self, runner: asyncio.Runner, coroutine, on_phase):
+        """Run a step of the turn so that cancel_turn can end it."""
+        self._turn_loop = runner.get_loop()
+        self._turn_task = self._turn_loop.create_task(coroutine)
+        try:
+            return runner.run(_heartbeat(self._turn_task, on_phase))
+        finally:
+            self._turn_loop = self._turn_task = None
 
     def run_turn(self, task: str) -> None:
         post = self.post
         turn = SessionTurn(self.session, task)
-        result = None
+        result, stopped = None, False
         try:
             with asyncio.Runner() as runner:
-                self._turn_loop = runner.get_loop()
-                self._turn_task = self._turn_loop.create_task(self._run_task(
+                result = self._run(runner, self._run_task(
                     task, self._ws, self.approver,
                     lambda t: post(TokenChunk(t)),
                     lambda p: post(PhaseEvent(p)),
@@ -127,27 +138,24 @@ class TuiTurnRunner:
                     extra_callbacks=[ToolActivityHandler(post)],
                     settings=self.settings,
                     **turn.inputs(),
-                ))
-                result = runner.run(_heartbeat(self._turn_task, lambda p: post(PhaseEvent(p))))
+                ), lambda p: post(PhaseEvent(p)))
                 if turn.finish(result) and not result.get("empty_final"):
                     # Cancellable like the turn itself: leaving koda must not wait for this model call.
-                    self._turn_task = self._turn_loop.create_task(turn.afterwards(
+                    self._run(runner, turn.afterwards(
                         self.memory, result, self.settings, self._app._ctx_budget,
-                        lambda kind, note: post(MemorySaved(kind, note)), lambda text: post(PhaseEvent(text))))
-                    runner.run(_heartbeat(self._turn_task, lambda p: None))
+                        lambda kind, note: post(MemorySaved(kind, note)), lambda text: post(PhaseEvent(text))), lambda p: None)
         except asyncio.CancelledError:
             if result is None:
                 post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
                 return
+            stopped = True          # the answer is stored, only the work after it ended early
         except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
             if result is None:
                 post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
             else:                   # the work is done, so the request must not come back to be sent again
                 post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
             return
-        finally:
-            self._turn_loop = self._turn_task = None
-        post(TurnDone(result, turns=len(self.session.turns)))
+        post(TurnDone(result, turns=len(self.session.turns), stopped=stopped))
 
     @staticmethod
     def _keep(turn: SessionTurn, why: str) -> str:
@@ -178,15 +186,18 @@ class TuiTurnRunner:
         if not old:
             post(CompactDone("압축할 오래된 이력이 없습니다 (최근 대화만 있음)."))
             return
+        before = len(self.session.history)
         try:
-            before = len(self.session.history)
-            summary, new_title = asyncio.run(summarize_history(old, self.settings))
+            with asyncio.Runner() as runner:
+                summary, new_title = self._run(runner, summarize_history(old, self.settings), lambda p: None)
             self.session.apply_compaction(summary)
             if new_title and not self.session.title_manual:
                 self.session.title = new_title
             self.session.save()
-            after = len(self.session.history)
-            post(CompactDone(f"문맥 압축 완료 — 이전 메시지 {len(old)}개를 요약으로 치환 "
-                             f"(히스토리 {before}→{after})."))
+        except asyncio.CancelledError:
+            post(CompactDone("압축을 중단했습니다. 이력은 그대로입니다.", stopped=True))
+            return
         except Exception as e:
             post(CompactDone(f"압축 실패({type(e).__name__}): {e}"))
+            return
+        post(CompactDone(f"문맥 압축 완료 — 이전 메시지 {len(old)}개를 요약으로 치환 (히스토리 {before}→{len(self.session.history)})."))

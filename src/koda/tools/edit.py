@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import difflib
 import json
+import re
 import shutil
 import tomllib
 import warnings
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from langchain.tools import tool
 
-from ..artifacts import MASK
+from ..artifacts import MASK, redact
 from ..textfile import NotTextError, TextFormat, decode, encode, write_atomic
 from ..workspace import Workspace
 
@@ -113,8 +114,8 @@ def _patch_success(path: str, text: str, new_text: str, start: int, end: int, re
 
 def _mask_error(path: str, before: str, after: str) -> str:
     """Refuse to write the mask koda puts over secrets in tool output: the file would lose the real value."""
-    if after.count(MASK) <= before.count(MASK):
-        return ""
+    if after.count(MASK) <= before.count(MASK) or not redact(before)[1]:
+        return ""       # koda hid nothing in this file, so these are the user's own words
     return (f"실패: {path} 에 {MASK} 를 쓰려고 했다. 이것은 koda 가 비밀값을 가린 표시이지 파일의 실제 내용이 아니다. "
             f"그 줄은 건드리지 말고, 값이 필요 없는 더 좁은 범위만 수정하라.")
 
@@ -143,15 +144,26 @@ def _broke_syntax(path: str, before: str, after: str) -> str:
     return f"\n(koda: 이 수정으로 {path} 가 파싱되지 않는다. {error}. 이어서 고쳐라)"
 
 
+def _same_but_line_ends(text: str, old: str) -> str:
+    """What old is in a file that mixes CRLF and LF. "" unless exactly one place fits."""
+    if "\r\n" not in text or "\n" not in old:
+        return ""
+    found = re.findall(re.escape(old).replace("\\\n", "\n").replace("\n", "\r?\n"), text)
+    return found[0] if len(found) == 1 else ""
+
+
 def make_editor_tools(ws: Workspace) -> list:
     """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험)."""
 
-    def _target(path: str) -> Path:
-        """Resolved path of something the model may change. .git holds the user's history, so no tool writes there."""
-        p = ws.resolve(path)
-        if p != ws.root and p.relative_to(ws.root).parts[0] == ".git":
+    def _guarded(p: Path, path: str) -> Path:
+        """.git holds the user's history, in the workspace and in every repository below it, so no tool writes there."""
+        if any(part.lower() == ".git" for part in p.relative_to(ws.root).parts):
             raise PermissionError(f"'{path}' 는 git 저장소 내부라 수정하지 않는다")
         return p
+
+    def _target(path: str) -> Path:
+        """Resolved path of something the model may change."""
+        return _guarded(ws.resolve(path), path)
 
     def _read(path: str) -> tuple[Path, str, TextFormat, str]:
         """(대상, 텍스트, 저장 형식, 오류). 오류가 있으면 그대로 모델에 돌려준다."""
@@ -209,6 +221,8 @@ def make_editor_tools(ws: Workspace) -> list:
         if old == new:
             return f"실패: old 와 new 가 같다. {path} 는 바뀌지 않았다."
         count = text.count(old)
+        if count == 0 and (really := _same_but_line_ends(text, old)):
+            old, new, count = really, new.replace("\r\n", "\n").replace("\n", "\r\n" if "\r\n" in really else "\n"), 1
         if count == 0:
             if len(new) >= 20 and new in text:
                 return f"실패: old 는 없고 new 가 이미 {path} 에 있다. 이 수정은 앞에서 적용된 것으로 보인다 (무변경)."
@@ -291,10 +305,15 @@ def make_editor_tools(ws: Workspace) -> list:
 
     @tool
     def delete_path(path: str) -> str:
-        """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음). 워크스페이스 루트와 .git 은 지울 수 없다."""
-        p = _target(path)
+        """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음). 링크는 링크만 지운다. 워크스페이스 루트와 .git 은 지울 수 없다."""
+        named = ws.root / path
+        # Only the folder it lies in is resolved. Resolving the name itself would delete what a link points to and leave the link.
+        p = _target(path) if named.name in ("", "..") or named == ws.root else _guarded(ws.resolve(str(named.parent)) / named.name, path)
         if p == ws.root:
             raise PermissionError("워크스페이스 루트는 지울 수 없다")
+        if p.is_symlink():
+            p.unlink()
+            return f"링크를 지움: {path} (가리키던 대상은 그대로다)"
         if not p.exists():
             return f"없음: {path}"
         if p.is_dir():

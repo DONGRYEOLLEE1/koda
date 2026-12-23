@@ -20,7 +20,11 @@ def cli(monkeypatch, tmp_path):
     """Runs a koda command with a stand-in for the agent. cli(argv, stdin, steps) -> exit code"""
     given = []
 
-    def go(argv, steps, stdin=""):
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    def go(argv, steps, stdin="", terminal=False):
         steps = iter(steps)
 
         async def run_task(task, ws, approver, on_token, on_phase, **kw):
@@ -35,7 +39,7 @@ def cli(monkeypatch, tmp_path):
         monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
         monkeypatch.setattr(C, "load_model_settings", lambda: SimpleNamespace(context_budget_tokens=28000, primary="local", local_base_url="http://x"))
         monkeypatch.setattr("koda.session_turn.remember_from_turn", nothing)
-        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+        monkeypatch.setattr(sys, "stdin", (Terminal if terminal else io.StringIO)(stdin))
         return C.main([*argv, "--workspace", str(tmp_path), "--no-mcp"])
 
     go.given = given
@@ -65,7 +69,7 @@ def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
         kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
         raise KeyboardInterrupt
 
-    assert cli(["chat"], [stopped, _result("이어서 했다")], stdin="하나\n둘\n/undo\n/exit\n") == 0
+    assert cli(["chat"], [stopped, _result("이어서 했다")], stdin="하나\n둘\n/undo\n/exit\n", terminal=True) == 0
     assert [t for t, _ in cli.given] == ["하나", "둘"]
     assert cli.given[1][1]["record"] == "수정한 파일: a.py"
     saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
@@ -180,3 +184,20 @@ def test_chat_goes_on_after_ctrl_c_in_the_memory_step(cli, monkeypatch, tmp_path
     assert cli(["chat"], [first, second], stdin="하나\n둘\n") == 0
     saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
     assert [t["task"] for t in saved.turns] == ["하나", "둘"]
+
+
+def test_batch_ends_when_it_is_stopped(cli):
+    def stopped(kw):
+        raise KeyboardInterrupt
+
+    assert cli(["chat"], [_result("답"), stopped, _result("답")], stdin="하나\n둘\n셋\n") == 130
+    assert [t for t, _ in cli.given] == ["하나", "둘"]
+
+
+def test_text_that_does_not_count_is_marked_in_plain_output(capsys):
+    r = C.MarkdownStreamRenderer(use_rich=False)
+    r.on_token("절반만 온 답")
+    r.on_phase("retry:RemoteProtocolError")
+    r.on_token("온전한 답")
+    out = capsys.readouterr().out
+    assert out.index("절반만") < out.index("버리고 다시") < out.index("온전한 답")

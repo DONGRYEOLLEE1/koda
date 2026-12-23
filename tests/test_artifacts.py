@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 from koda import artifacts
-from koda.artifacts import ArtifactStore, excerpt, redact
+from koda.artifacts import MASK, ArtifactStore, excerpt, redact
 
 
 def test_save_and_read_range(tmp_path):
@@ -97,3 +99,23 @@ def test_excerpt_short_passthrough_and_long_ref():
     out = excerpt(long, ref, head=5, tail=3)
     assert "l0" in out and "l199" in out and "read_artifact('001-t'" in out
     assert len(out.splitlines()) == 5 + 3 + 1
+
+
+@pytest.mark.parametrize("line", ["1| API_KEY=9f8e7d6c5b4a39281706", ".env:3:TOKEN=9f8e7d6c5b4a39281706", "+PASSWORD=Sup3rS3cret!pw", "export API_KEY=9f8e7d6c5b4a39281706", "2| SECRET_KEY=k3j4h5k3j4h5k3j4h5k3",
+                                  "  password: Sup3rS3cretPw", "db_password: 'a8f5f167f44f49'", '"client_secret": "a8f5f167f44f4964e6c998dee827110c"'])
+def test_common_credential_lines_are_masked(line):
+    assert MASK in redact(line)[0]
+
+
+@pytest.mark.parametrize("line", ["TOKEN_LIMIT=8192", "SECRET_BACKEND=/run/vault", "password: string", "password: Optional[str] = None", "token: str", "secretName: app-tls-v1", "token: ${{ secrets.TOKEN }}",
+                                  "max_tokens: 4096", "password: changeme", "api_key: os.environ['API_KEY']"])
+def test_ordinary_lines_are_not_masked(line):
+    assert redact(line)[0] == line
+
+
+def test_long_lines_do_not_take_quadratic_time():
+    import time
+    t0 = time.monotonic()
+    for text in ("deadbeef" * 60000, "a" * 400000, "key " * 60000, "x:" * 100000, "http://" * 40000, "password: " * 20000):
+        redact(text)
+    assert time.monotonic() - t0 < 5

@@ -46,18 +46,22 @@ class SessionTurn:
         self.session.add_turn(self.task, answer, route, verdict, record=self.log.digest(), undo=self._checkpoints())
         self.session.save()
 
-    def _checkpoints(self) -> list | None:
-        """[before, after, files this turn changed], or None when there is nothing to take back."""
-        before = self.log.checkpoint
+    def _checkpoints(self) -> dict | None:
+        """What /undo needs, or None when the turn changed nothing. {"why": ...} when it did but there is no way back: /undo has to say so instead of taking back an older turn."""
+        before, log = self.log.checkpoint, self.log
         if not isinstance(before, str):
-            return None
+            return {"why": "스냅샷을 만들지 못한 턴이라 기록이 없다"} if log.edited or log.commands_that_write() else None
         try:
             checkpoints = Checkpoints(self.session.root)
             after = checkpoints.take(like=before)
-            mine = [path for _, path in checkpoints.own_changes(before, after, self.log)]
-        except OSError:
+            mine = [path for _, path in checkpoints.own_changes(before, after, log)]
+            unrecorded = checkpoints.unrecorded(after, log)
+            checkpoints.keep(before, mine)
+        except OSError as e:
+            return {"why": str(e)}
+        if not mine and not unrecorded:
             return None
-        return [before, after, mine] if mine else None
+        return {"before": before, "after": after, "paths": mine, "unrecorded": unrecorded}
 
     async def afterwards(self, memory, result: dict, settings, budget: int, on_memory, on_status) -> None:
         """Memory and the size of the history, once the answer is stored. A failure here must not make a finished turn look failed."""
@@ -82,21 +86,40 @@ class SessionTurn:
         s.save()
 
 
+_NAMED = 30        # files listed by name in a record: it becomes part of the next request
+
+
 class Undo:
-    """The newest turn whose edits have not been taken back. Each use goes one turn further."""
+    """The newest turn that changed something and has not been taken back. Each use goes one turn further, never past a turn that could not be undone: skip() does that."""
 
     def __init__(self, session: Session):
         self.session = session
         self.turn = next((t for t in reversed(session.turns) if t.get("undo") and not t.get("undone")), None)
 
+    @property
+    def _entry(self) -> dict:
+        return self.turn["undo"]
+
     def plan(self) -> tuple[list[tuple[str, str]], list[str]]:
-        return Checkpoints(self.session.root).plan(*self.turn["undo"])
+        """([(mark, path)] to put back, paths left alone). OSError when this turn has no way back."""
+        if why := self._entry.get("why"):
+            raise OSError(why)
+        todo, skipped = Checkpoints(self.session.root).plan(self._entry["before"], self._entry["after"], self._entry["paths"])
+        return todo, [*skipped, *self._entry["unrecorded"]]
 
     def run(self) -> tuple[list[str], list[str]]:
-        restored, skipped = Checkpoints(self.session.root).undo(*self.turn["undo"])
-        self.turn["undone"] = True
+        if why := self._entry.get("why"):
+            raise OSError(why)
+        restored, skipped = Checkpoints(self.session.root).undo(self._entry["before"], self._entry["after"], self._entry["paths"])
         if restored:        # the next turn would otherwise count on edits that are gone
+            self.turn["undone"] = True
+            names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
             last = self.session.turns[-1]
-            last["record"] = " · ".join(filter(None, [last.get("record"), "그 뒤 사용자가 /undo 로 되돌린 파일: " + ", ".join(restored)]))
+            last["record"] = " · ".join(filter(None, [last.get("record"), f"그 뒤 사용자가 /undo 로 되돌린 파일: {names}"]))
+            self.session.save()
+        return restored, [*skipped, *self._entry["unrecorded"]]
+
+    def skip(self) -> None:
+        """Leave this turn as it is, so that the next /undo looks at the one before it."""
+        self.turn["undone"] = True
         self.session.save()
-        return restored, skipped

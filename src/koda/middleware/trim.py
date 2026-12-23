@@ -6,6 +6,7 @@ from langchain.agents.middleware import AgentMiddleware
 
 from ..artifacts import redact
 from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
+from ..textfile import printable
 from ..tools.filesystem import paging_note
 
 # 오픈웹 벌크 검색/크롤류는 한 번에 수천~수만 자를 뱉어 턴 누적의 주범이라 더 낮은 상한을 적용한다.
@@ -70,7 +71,7 @@ class ToolOutputTrimMiddleware(AgentMiddleware):
         tool_name = getattr(result, "name", "") or ""
         cap = self._cap_for(tool_name)
         if isinstance(content, str):
-            content, _ = redact(content)  # secret 마스킹. 접근 경로(cat/find/read)와 무관하게 적용
+            content, _ = redact(printable(content))  # secret 마스킹. 접근 경로(cat/find/read)와 무관하게 적용
             result.content = self._cut(tool_name, content, cap) if len(content) > cap else content
         elif isinstance(content, list):  # MCP 도구는 content block 리스트
             full = "\n".join(redact(b["text"])[0] for b in content

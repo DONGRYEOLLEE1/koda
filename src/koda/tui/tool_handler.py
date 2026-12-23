@@ -4,7 +4,7 @@ import re
 
 from langchain_core.callbacks import BaseCallbackHandler
 
-from .model import DIFF_TOOLS, ReasoningEnd, ToolEnd, ToolStart, UsageUpdate
+from .model import DIFF_TOOLS, ReasoningEnd, ReplyStart, ToolEnd, ToolStart, UsageUpdate
 
 _OUTPUT_LIMIT = 2000  # 툴 output 표시 상한 (긴 파일 내용·셸 출력 절단)
 _REASONING_LIMIT = 6000  # 사고 내용 표시 상한. 어려운 문제는 8k 자를 넘기도 한다
@@ -109,6 +109,9 @@ class ToolActivityHandler(BaseCallbackHandler):
         name = self._names.pop(str(run_id), "")
         limit = _EDIT_OUTPUT_LIMIT if name in DIFF_TOOLS else _OUTPUT_LIMIT
         self._post(ToolEnd(str(run_id), _trim(_redact(_to_text(output)), limit), ok=True, name=name))
+
+    def on_chat_model_start(self, serialized, messages, *, run_id=None, **kwargs) -> None:
+        self._post(ReplyStart())
 
     def on_llm_end(self, response, *, run_id=None, **kwargs) -> None:
         # 스트리밍이어도 여기엔 청크가 합쳐진 메시지가 온다. reasoning_content 는 서버가 본문과 따로 주는 사고 내용.

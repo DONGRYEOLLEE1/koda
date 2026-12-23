@@ -68,6 +68,7 @@ class MarkdownStreamRenderer:
 
     def __init__(self, use_rich: bool):
         self._buffer = ""
+        self._buffer_shown = False
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
         self._last_flush = 0.0     # 시간 기반 쓰로틀
@@ -101,6 +102,7 @@ class MarkdownStreamRenderer:
 
     def on_token(self, text: str):
         self._buffer += text
+        self._buffer_shown = True
         if not self._live:
             sys.stdout.write(text)
             sys.stdout.flush()
@@ -134,9 +136,10 @@ class MarkdownStreamRenderer:
             self._console.print(label, style="dim italic")
             self._render()
         else:
-            if phase.startswith("retry:"):      # what was printed cannot be taken back, but the new text starts on its own line
-                sys.stdout.write("\n")
+            if phase.startswith("retry:") and self._buffer_shown:       # what was printed cannot be taken back, so say that it does not count
+                sys.stdout.write("\n[koda: 위의 답은 버리고 다시 씁니다]\n")
                 sys.stdout.flush()
+                self._buffer_shown = False
             prefix = "\n\n" if phase in _PHASE else "  "
             sys.stderr.write(f"{prefix}{label}\n")
             sys.stderr.flush()
@@ -201,12 +204,10 @@ class TerminalAsk:
 
     def _read(self) -> str:
         """One line. Waits in short steps, so that a cancelled question does not swallow the next line the user types."""
-        try:
+        if sys.stdin.isatty():      # from a pipe Python reads ahead, and the next answer would wait in its buffer unseen
             while not select.select([sys.stdin], [], [], 0.2)[0]:
                 if self._stopped.is_set():
                     return ""
-        except (OSError, ValueError):
-            pass        # not a real file (tests, some wrappers): just read
         return sys.stdin.readline()
 
 
@@ -315,19 +316,27 @@ def _deny_approver(name, args) -> bool:
     return False
 
 
-def _undo(session) -> None:
+def _undo(session, arg: str = "") -> None:
     undo = Undo(session)
     if undo.turn is None:
         _err("되돌릴 수정이 없습니다.")
         return
+    task = " ".join(undo.turn["task"].split())[:40]
+    if arg == "skip":
+        undo.skip()
+        _err(f"이 턴은 그대로 둡니다 ({task}). 다시 /undo 하면 그 앞 턴을 되돌립니다.")
+        return
     try:
         restored, skipped = undo.run()
     except OSError as e:
-        _err(f"되돌리지 못했습니다: {e}")
-        return
-    _err(f"되돌림 ({' '.join(undo.turn['task'].split())[:40]}): {', '.join(restored) or '없음'}")
+        restored, skipped = [], []
+        _err(f"되돌릴 수 없는 턴입니다 ({task}): {e}")
+    if restored:
+        _err(f"되돌림 ({task}): {', '.join(restored)}")
     if skipped:
-        _err(f"그 뒤에 또 바뀌어 그대로 둔 파일: {', '.join(skipped)}")
+        _err(f"그대로 둔 파일 (이 턴이 바꾼 것이 아니거나, 그 뒤에 또 바뀌었거나, 기록이 없음): {', '.join(skipped[:20])}")
+    if not restored:
+        _err("되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip")
 
 
 def _cmd_chat(args) -> int:
@@ -367,6 +376,7 @@ def _cmd_chat(args) -> int:
     if interactive:
         _err("명령: /undo /remember [semantic|episodic|procedural] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)")
 
+    code = 0
     while True:
         if interactive:
             sys.stderr.write("\n» ")
@@ -388,8 +398,8 @@ def _cmd_chat(args) -> int:
             _err(memory.read() or "(비어 있음)")
             continue
 
-        if line == "/undo":
-            _undo(session)
+        if line == "/undo" or line.startswith("/undo "):
+            _undo(session, line[len("/undo"):].strip())
             continue
 
         turn = SessionTurn(session, line)
@@ -406,6 +416,10 @@ def _cmd_chat(args) -> int:
                     _err("\n중단됨" if stopped else f"턴 실패: {explain(e, load_model_settings())}")
                     if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
                         _err(f"그때까지 한 일: {did}")
+                if stopped and not interactive:     # the rest of a batch was written for a run that went well
+                    _err("남은 요청은 실행하지 않습니다.")
+                    code = 130
+                    break
                 continue
             renderer.finalize(result["final"])
         verdict = result.get("verdict")
@@ -424,7 +438,7 @@ def _cmd_chat(args) -> int:
     if session.history:
         session.save()
         _err(f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
-    return 0
+    return code
 
 
 def _cmd_tui(args) -> int:

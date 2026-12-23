@@ -142,7 +142,7 @@ def test_workspace_that_an_outer_repository_ignores(tmp_path):
 def test_credentials_are_never_copied(tmp_path, monkeypatch, git):
     _write(tmp_path, {".env": "TOKEN=first-secret\n", "keys/server.pem": "first-secret\n", "a.py": "1\n"})
     if not git:
-        monkeypatch.setattr(Checkpoints, "_ready", lambda self: (_ for _ in ()).throw(OSError("no git")))
+        monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
     c = Checkpoints(tmp_path)
     before = c.take()
     _write(tmp_path, {".env": "TOKEN=second-secret\n", "keys/server.pem": "second-secret\n", "a.py": "2\n"})
@@ -151,3 +151,144 @@ def test_credentials_are_never_copied(tmp_path, monkeypatch, git):
     if git:
         stored = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch"], cwd=tmp_path, env={**os.environ, "GIT_DIR": str(c.dir)}, capture_output=True).stdout
         assert b"secret" not in stored and b"2\n" in stored
+
+
+# --- a path that is missing from a snapshot is not a missing file ---
+
+def _turn(tmp_path, before_files, change, git=True):
+    _write(tmp_path, before_files)
+    if git:
+        _git(tmp_path, "init", "-q")
+    c = Checkpoints(tmp_path)
+    before = c.take()
+    change()
+    return c, before, c.take(before)
+
+
+def test_files_that_only_come_into_view_are_not_new(tmp_path):
+    c, before, after = _turn(tmp_path, {".gitignore": "data/\nnotes.local.md\n", "data/big.csv": "1\n", "notes.local.md": "mine\n"}, lambda: _write(tmp_path, {".gitignore": ""}))
+    assert c.changes(before, after) == [("M", ".gitignore")]
+    c.undo(before, after)
+    assert (tmp_path / "data/big.csv").exists() and (tmp_path / "notes.local.md").exists()
+
+
+def test_files_that_leave_the_view_are_not_deleted(tmp_path):
+    c, before, after = _turn(tmp_path, {".gitignore": "", "docs/todo.md": "old\n"}, lambda: _write(tmp_path, {".gitignore": "docs/\n"}))
+    assert c.changes(before, after) == [("M", ".gitignore")]
+    _write(tmp_path, {"docs/todo.md": "written since\n"})
+    c.undo(before, after)
+    assert (tmp_path / "docs/todo.md").read_text() == "written since\n"
+
+
+def test_file_ignored_after_the_turn_keeps_what_was_written_since(tmp_path):
+    c, before, after = _turn(tmp_path, {".gitignore": "", "docs/todo.md": "old\n"}, lambda: _write(tmp_path, {"docs/todo.md": "by the turn\n"}))
+    _write(tmp_path, {".gitignore": "docs/\n", "docs/todo.md": "by the user\n"})
+    assert c.undo(before, after) == ([], ["docs/todo.md"]) and (tmp_path / "docs/todo.md").read_text() == "by the user\n"
+
+
+def test_size_limit_and_git_init_do_not_look_like_changes_of_files(tmp_path, monkeypatch):
+    monkeypatch.setattr("koda.checkpoint._MAX_FILE_BYTES", 1000)
+    c, before, after = _turn(tmp_path, {"table.csv": "x" * 5000, "small.db": "y" * 900, "dist/app.js": "1\n", ".vscode/s.json": "{}"},
+                             lambda: (_write(tmp_path, {"table.csv": "x" * 10, "small.db": "y" * 2000}), _git(tmp_path, "init", "-q")), git=False)
+    assert c.changes(before, after) == []
+    c.undo(before, after)
+    assert (tmp_path / "table.csv").stat().st_size == 10 and (tmp_path / "small.db").stat().st_size == 2000 and (tmp_path / "dist/app.js").exists()
+
+
+# --- putting back, whatever happened to the path ---
+
+def test_undo_when_names_and_kinds_changed(tmp_path):
+    def change():
+        (tmp_path / "src/Button.tsx").rename(tmp_path / "src/button.tsx")       # one file on a file system that ignores case
+        (tmp_path / "tool").unlink()
+        _write(tmp_path, {"tool/main.sh": "x\n"})
+        (tmp_path / "link").unlink()
+        _write(tmp_path, {"link/own.txt": "x\n"})
+        (tmp_path / "locked").unlink()
+        _write(tmp_path, {"locked": "2\n", ":memory:": "2\n"})
+        (tmp_path / "locked").chmod(0o444)
+        (tmp_path / "private").unlink()
+
+    _write(tmp_path, {"real/a": "1\n", "private": "p\n"})
+    (tmp_path / "link").symlink_to("real")
+    (tmp_path / "private").chmod(0o600)
+    c, before, after = _turn(tmp_path, {"src/Button.tsx": "x\n", "tool": "t\n", "locked": "1\n", ":memory:": "1\n"}, change)
+    restored, skipped = c.undo(before, after)
+    assert skipped == []
+    assert sorted(os.listdir(tmp_path / "src")) == ["Button.tsx"] and (tmp_path / "tool").read_text() == "t\n"
+    assert os.readlink(tmp_path / "link") == "real" and (tmp_path / "locked").read_text() == "1\n" and (tmp_path / ":memory:").read_text() == "1\n"
+    assert (tmp_path / "private").stat().st_mode & 0o777 == 0o600
+
+
+def test_one_path_that_cannot_go_back_does_not_stop_the_others(tmp_path, monkeypatch):
+    c, before, after = _turn(tmp_path, {"a": "1\n", "b": "1\n", "c": "1\n"}, lambda: _write(tmp_path, {"a": "2\n", "b": "2\n", "c": "2\n"}))
+    real = Checkpoints._write_back
+
+    def one_fails(self, snap, path, target):
+        if path == "b":
+            raise PermissionError(path)
+        real(self, snap, path, target)
+
+    monkeypatch.setattr(Checkpoints, "_write_back", one_fails)
+    assert c.undo(before, after) == (["a", "c"], ["b"])
+
+
+# --- odd workspaces ---
+
+def test_submodule_that_is_not_checked_out(tmp_path):
+    lib, top = tmp_path / "lib", tmp_path / "top"
+    _write(lib, {"x.py": "1\n"})
+    _git(lib, "init", "-q"); _git(lib, "add", "-A"); _git(lib, "commit", "-qm", "x")
+    _write(top, {"a.py": "1\n"})
+    _git(top, "init", "-q"); _git(top, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "vendor/lib"); _git(top, "add", "a.py"); _git(top, "commit", "-qm", "x")
+    _git(tmp_path, "clone", "-q", str(top), "clone")
+    from koda.files import project_files
+    assert set(project_files(tmp_path / "clone")) == {".gitmodules", "a.py"}
+
+
+def test_installed_packages_do_not_flood_the_list(tmp_path):
+    from koda.files import project_files
+    _git(tmp_path, "init", "-q")
+    _write(tmp_path, {"src/a.js": "1\n", "node_modules/x/i.js": "1\n", "web/node_modules/y/i.js": "1\n", "build/kept.txt": "tracked\n"})
+    _git(tmp_path, "add", "-f", "build/kept.txt")
+    assert set(project_files(tmp_path)) == {"src/a.js", "build/kept.txt"}
+
+
+def test_long_list_of_changes_is_cut_for_the_verifier(tmp_path):
+    c, before, after = _turn(tmp_path, {"a": "1\n"}, lambda: _write(tmp_path, {f"gen/{i:03d}.txt": "x\n" for i in range(200)}))
+    changed, diff = c.evidence(before, after)
+    assert len(changed) == 61 and "140개" in changed[-1]
+
+
+def test_store_recovers_from_a_stale_lock_and_a_new_repository(tmp_path):
+    _write(tmp_path, {"a": "1\n"})
+    _git(tmp_path, "init", "-q"); _git(tmp_path, "add", "-A"); _git(tmp_path, "commit", "-qm", "x")
+    c = Checkpoints(tmp_path)
+    assert isinstance(c.take(), str)
+    (c.dir / f"index-{os.getpid()}.lock").touch()
+    assert isinstance(c.take(), str)
+    import shutil
+    shutil.rmtree(tmp_path / ".git")            # the user starts the repository anew: borrowed objects are gone
+    _git(tmp_path, "init", "-q")
+    assert isinstance(Checkpoints(tmp_path).take(), str)
+
+
+def test_unreadable_files_and_sockets_do_not_stop_a_snapshot(tmp_path):
+    import socket
+    _write(tmp_path, {"a": "1\n", "locked": "1\n"})
+    (tmp_path / "locked").chmod(0)
+    os.mkfifo(tmp_path / "pipe")
+    try:
+        c = Checkpoints(tmp_path)
+        before = c.take()
+        assert isinstance(before, str)
+        _write(tmp_path, {"a": "2\n"})
+        assert c.changes(before, c.take(before)) == [("M", "a")]
+    finally:
+        (tmp_path / "locked").chmod(0o644)
+    del socket
+
+
+def test_secrets_in_the_diff_are_masked(tmp_path):
+    c, before, after = _turn(tmp_path, {"settings.py": "x = 1\n"}, lambda: _write(tmp_path, {"settings.py": "x = 1\nAPI_KEY=9f8e7d6c5b4a39281706\n"}))
+    assert "9f8e7d6c5b4a" not in c.evidence(before, after)[1]

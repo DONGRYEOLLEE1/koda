@@ -13,8 +13,9 @@ _MAX_HITS = 200         # search_text 반환 히트 하드 상한 (인자로도 
 def _format_numbered(lines: list[str], start: int) -> str:
     """1-기반 줄번호를 붙여 렌더한다. start = 첫 줄의 실제 줄번호."""
     width = len(str(start + len(lines) - 1)) if lines else 1
-    return "\n".join(f"{start + i:>{width}}| {ln if len(ln) <= _MAX_LINE_CHARS else ln[:_MAX_LINE_CHARS] + '…(긴 줄 생략)'}"
-                     for i, ln in enumerate(lines))
+    def shown(ln: str) -> str:
+        return ln if len(ln) <= _MAX_LINE_CHARS else f"{ln[:_MAX_LINE_CHARS]}…(긴 줄 생략: 이 줄은 {len(ln)}자다. 셸의 `cut -c{_MAX_LINE_CHARS + 1}-` 나 search_text 로 나머지를 볼 수 있다)"
+    return "\n".join(f"{start + i:>{width}}| {shown(ln)}" for i, ln in enumerate(lines))
 
 
 def paging_note(first: int, last: int, total: int) -> str:
@@ -113,6 +114,9 @@ def make_filesystem_tools(ws: Workspace) -> list:
         except SandboxError as e:
             return f"오류: {e}"
         if not files:
+            deeper = ws.list_files(path)
+            if deeper:
+                return f"(깊이 {max_depth} 안에는 파일이 없다. 더 아래에 {len(deeper)}개가 있다. 예: {', '.join(deeper[:5])})"
             return f"(비어 있거나 없는 경로: {path})"
         total = len(files)
         body = "\n".join(files[:max_entries])

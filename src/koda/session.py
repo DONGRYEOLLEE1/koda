@@ -38,8 +38,8 @@ class Session:
     def path(self) -> Path:
         return self.root / KODA_DIR / "sessions" / f"{self.id}.json"
 
-    def add_turn(self, task: str, answer: str, route: str, verdict: str | None, summary: str = "", record: str = "", undo: list | None = None) -> None:
-        """턴 결과를 히스토리에 추가한다. 최종 답변 텍스트만 저장(reasoning/도구 원본 없음). 통과하지 못한 검증은 답변에 표시해 다음 턴이 사실로 오해하지 않게 한다. record 는 koda 가 본 실제 실행 기록, undo 는 턴 앞뒤의 체크포인트."""
+    def add_turn(self, task: str, answer: str, route: str, verdict: str | None, summary: str = "", record: str = "", undo: dict | None = None) -> None:
+        """턴 결과를 히스토리에 추가한다. 최종 답변 텍스트만 저장(reasoning/도구 원본 없음). 통과하지 못한 검증은 답변에 표시해 다음 턴이 사실로 오해하지 않게 한다. record 는 koda 가 본 실제 실행 기록, undo 는 되돌리기에 필요한 것(session_turn.SessionTurn._checkpoints)."""
         self.history.append({"role": "user", "content": task})
         doubt = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}.get(verdict or "")
         self.history.append({"role": "assistant", "content": f"{answer}\n\n(koda 검증: {doubt})" if doubt else answer})

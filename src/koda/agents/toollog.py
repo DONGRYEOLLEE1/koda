@@ -176,6 +176,10 @@ class ToolLog(BaseCallbackHandler):
     def declined(self) -> bool:
         return any(why == DECLINED for _, _, why in self.refused)
 
+    def commands_that_write(self) -> list[str]:
+        """Shell commands of the turn that may have changed files."""
+        return [arg for i, (name, arg, *_) in enumerate(self.calls) if name == "run_command" and not is_read_only(self._full.get(i, arg))]
+
     @property
     def edited(self) -> list[str]:
         """Paths changed through the edit tools, in order, each once."""

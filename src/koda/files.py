@@ -1,8 +1,10 @@
+"""Which files belong to a project, and which were left out of that answer."""
 from __future__ import annotations
 
 import os
 import stat
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # 순회에서 제외할 무거운/무관한 디렉토리. .koda 는 koda 산출물(세션·메모리·artifact)이라 노출하지 않는다.
@@ -16,11 +18,15 @@ def is_ignored_dir(name: str) -> bool:
     return name in IGNORE_DIRS or name.endswith(".egg-info")
 
 
-def _git_names(folder: Path) -> list[str] | None:
-    """Tracked files and new files that no ignore rule covers, relative to folder. None outside a repository."""
+@dataclass
+class Listing:
+    files: dict[str, os.stat_result] = field(default_factory=dict)      # by path relative to the folder
+    left_out: set[str] = field(default_factory=set)                     # what is there but not in files; a folder ends with "/"
+
+
+def _ask_git(folder: Path, *args: str) -> list[str] | None:
     try:
-        r = subprocess.run(["git", "-C", str(folder), "ls-files", "-co", "--exclude-standard", "-z"],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+        r = subprocess.run(["git", "-C", str(folder), "ls-files", *args, "-z"], capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return [n.decode("utf-8", "surrogateescape") for n in r.stdout.split(b"\0") if n] if r.returncode == 0 else None
@@ -34,35 +40,45 @@ def _git_ignores(folder: Path) -> bool:
         return False
 
 
-def ignored_files(folder: Path) -> dict[str, int]:
-    """{path: size} of files the repository ignores one by one, such as config.local.json. What lies in an ignored folder (dependencies, build output) is not listed."""
-    try:
-        r = subprocess.run(["git", "-C", str(folder), "ls-files", "-oi", "--exclude-standard", "--directory", "--no-empty-directory", "-z"],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    out = {}
-    for name in (n.decode("utf-8", "surrogateescape") for n in r.stdout.split(b"\0") if n and not n.endswith(b"/")):
+def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
+    """False when git has no answer: no repository here, or a submodule that is not checked out, for which git answers "./"."""
+    tracked = _ask_git(folder, "-c")
+    if tracked is None or "./" in tracked:
+        return False
+    names = dict.fromkeys(tracked)
+    for name in _ask_git(folder, "-o", "--exclude-standard") or []:
+        # Installed packages count as the project's files only when the project tracks them, with an ignore rule or without.
+        parts = name.split("/")
+        at = next((i for i, part in enumerate(parts[:-1]) if is_ignored_dir(part)), None)
+        if at is None:
+            names[name] = None
+        else:
+            out.left_out.add(prefix + "/".join(parts[:at + 1]) + "/")
+    out.left_out |= {prefix + name for name in _ask_git(folder, "-oi", "--exclude-standard", "--directory", "--no-empty-directory") or []}
+    links: dict[str, bool] = {}
+    for name in names:
+        path = folder / name
+        parent = os.path.dirname(name.rstrip("/"))
+        if parent and links.setdefault(parent, any(os.path.islink(folder / p) for p in _parents(parent))):
+            continue            # a folder became a link: what lies behind it is not the tracked file
         try:
-            out[name] = os.lstat(Path(folder) / name).st_size
-        except OSError:
+            st = os.lstat(path)
+        except OSError:         # tracked but deleted on disk
             continue
-    return out
+        if stat.S_ISDIR(st.st_mode):    # a submodule or another repository inside this one
+            _collect(path, prefix + name.rstrip("/") + "/", out, True)
+        else:
+            out.files[prefix + name] = st
+    return True
 
 
-def _collect(folder: Path, prefix: str, out: dict[str, int], ask_git: bool) -> None:
-    names = _git_names(folder) if ask_git else None
-    if names is not None:
-        for name in names:
-            path = folder / name
-            try:
-                st = os.lstat(path)
-            except OSError:         # tracked but deleted on disk
-                continue
-            if stat.S_ISDIR(st.st_mode):    # a submodule or another repository inside this one
-                _collect(path, prefix + name.rstrip("/") + "/", out, True)
-            else:
-                out[prefix + name] = st.st_size
+def _parents(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:i + 1]) for i in range(len(parts))]
+
+
+def _collect(folder: Path, prefix: str, out: Listing, ask_git: bool) -> None:
+    if ask_git and _with_git(folder, prefix, out):
         return
     try:
         entries = list(os.scandir(folder))
@@ -70,17 +86,24 @@ def _collect(folder: Path, prefix: str, out: dict[str, int], ask_git: bool) -> N
         return
     for e in entries:
         if e.is_dir(follow_symlinks=False):
-            if not is_ignored_dir(e.name):
+            if is_ignored_dir(e.name):
+                out.left_out.add(f"{prefix}{e.name}/")
+            else:
                 _collect(Path(e.path), f"{prefix}{e.name}/", out, os.path.lexists(os.path.join(e.path, ".git")))
         else:
             try:
-                out[prefix + e.name] = e.stat(follow_symlinks=False).st_size
+                out.files[prefix + e.name] = e.stat(follow_symlinks=False)
             except OSError:
                 continue
 
 
-def project_files(folder: Path) -> dict[str, int]:
-    """{path relative to folder: size} of the project's own files. Every repository, also one inside another folder, applies its own ignore rules."""
-    out: dict[str, int] = {}
-    _collect(Path(folder), "", out, not _git_ignores(Path(folder)))
-    return {name: size for name, size in sorted(out.items()) if not name.startswith(".koda/")}
+def list_project(folder: Path) -> Listing:
+    """The project's own files. Every repository, also one inside another folder, applies its own ignore rules."""
+    folder, out = Path(folder), Listing()
+    _collect(folder, "", out, not _git_ignores(folder))
+    out.files = {name: st for name, st in sorted(out.files.items()) if not name.startswith(".koda/")}
+    return out
+
+
+def project_files(folder: Path) -> dict[str, os.stat_result]:
+    return list_project(folder).files

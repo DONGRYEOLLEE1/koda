@@ -44,7 +44,6 @@ class PromptArea(TextArea):
             super().__init__()
 
     picker_open = False   # 앱이 후보 목록을 띄우는 동안 True. 이때 방향키·Tab·Enter·Esc 는 목록으로 간다
-    typed_at = 0.0        # 마지막으로 글자를 친 시각. 제출하면 0. 치는 도중에 승인 창을 띄우지 않기 위해 본다
 
     def slash_token(self) -> tuple[str, tuple[int, int]] | None:
         """첫 줄이 `/` 로 시작하고 커서가 그 첫 단어 안에 있으면 (입력 중인 명령, 시작 위치)."""
@@ -71,7 +70,6 @@ class PromptArea(TextArea):
         self.replace(text, start, self.cursor_location)
 
     async def _on_key(self, event) -> None:
-        self.typed_at = time.monotonic()
         if self.picker_open and event.key in self._PICKER_KEYS:
             event.stop()
             event.prevent_default()
@@ -81,7 +79,6 @@ class PromptArea(TextArea):
         if event.key == "enter":
             event.stop()
             event.prevent_default()
-            self.typed_at = 0.0
             text = self.text
             self.clear()        # here and not in the app: keys of the next request can already be waiting
             self.post_message(self.Submitted(text))
@@ -254,12 +251,12 @@ class ProcessGroup(Collapsible):
 class ApprovalModal(ModalScreen[object]):
     """위험 도구 승인. True(이번 한 번), approvals.Scope(이번 세션 동안), False(거부, ESC 도 같다)로 닫힌다.
 
-    입력창에 글을 치는 도중에 뜰 수 있으므로, 뜬 직후의 키는 승인으로 받지 않는다. 마우스 클릭은 바로 받는다.
+    입력창에 글을 치는 도중에 뜰 수 있으므로, 이어서 친 글자는 답으로 받지 않는다. 손을 QUIET_S 만큼 멈춘 뒤에 누른 키만 답이다. 마우스 클릭은 바로 받는다.
     """
 
-    AUTO_FOCUS = ""         # Enter 가 바로 승인 버튼을 누르지 않게 한다. 포커스는 ARM_S 뒤에 준다
-    ARM_S = 0.5
-    BINDINGS = [("escape", "deny", "거부"), ("n", "deny", "거부"), ("y", "once", "이번 한 번"),
+    AUTO_FOCUS = ""         # 치던 글 끝의 Enter 가 승인 버튼을 누르지 않게, 버튼에 포커스를 주지 않는다
+    QUIET_S = 0.7
+    BINDINGS = [("escape", "deny", "거부"), ("n", "letter_deny", "거부"), ("y", "once", "이번 한 번"),
                 ("a", "session(0)", "세션 동안"), ("s", "session(1)", "세션 동안(넓게)")]
 
     def __init__(self, tool: str, args: object, offers=(), request=None) -> None:
@@ -268,14 +265,17 @@ class ApprovalModal(ModalScreen[object]):
         self.tool = tool
         self._args = args
         self._offers = list(offers)
-        self.armed = False
+        self._opened_at = time.monotonic()
 
-    def on_mount(self) -> None:
-        self.set_timer(self.ARM_S, self._arm)
+    @property
+    def armed(self) -> bool:
+        """Whether a key pressed now would be an answer and not the next letter of something else."""
+        return time.monotonic() - max(self._opened_at, getattr(self.app, "last_key_at", 0.0)) >= self.QUIET_S
 
-    def _arm(self) -> None:
-        self.armed = True
-        self.query_one("#approve", Button).focus()
+    @property
+    def _meant(self) -> bool:
+        """The same for the key that is being handled: it counts when the one before it is long enough ago."""
+        return time.monotonic() - max(self._opened_at, getattr(self.app, "key_before_at", 0.0)) >= self.QUIET_S
 
     def compose(self) -> ComposeResult:
         with Vertical(id="approval_dialog"):
@@ -298,15 +298,19 @@ class ApprovalModal(ModalScreen[object]):
             self.dismiss(pressed == "approve")
 
     def action_once(self) -> None:
-        if self.armed:
+        if self._meant:
             self.dismiss(True)
 
     def action_session(self, i: int) -> None:
-        if self.armed and i < len(self._offers):
+        if self._meant and i < len(self._offers):
             self.dismiss(self._offers[i])
 
     def action_deny(self) -> None:
         self.dismiss(False)
+
+    def action_letter_deny(self) -> None:
+        if self._meant:
+            self.dismiss(False)
 
 
 _STATUS = {"connecting": ("⋯", "dim", "연결 중"), "ok": ("✔", "green", "연결됨"),

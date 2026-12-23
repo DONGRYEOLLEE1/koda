@@ -3,6 +3,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import stat
 from pathlib import Path
 
 from .files import is_ignored_dir, project_files
@@ -16,6 +17,15 @@ class SandboxError(Exception):
     pass
 
 
+def _around(line: str, at: int) -> str:
+    """The line, or the part of a very long one that holds the match."""
+    if len(line) <= _HIT_CHARS:
+        return line.strip()
+    start = max(0, min(at - _HIT_CHARS // 3, len(line) - _HIT_CHARS))
+    end = start + _HIT_CHARS
+    return ("…" if start else "") + line[start:end].strip() + ("…" if end < len(line) else "")
+
+
 class Workspace:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
@@ -25,7 +35,7 @@ class Workspace:
         if p != self.root and self.root not in p.parents:
             raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
         parts = p.relative_to(self.root).parts if p != self.root else ()
-        if parts and parts[0] == ".koda":  # koda 내부 저장소(세션·메모리·artifact) 비노출
+        if parts and parts[0].lower() == ".koda":  # koda 내부 저장소(세션·메모리·artifact) 비노출
             raise SandboxError("'.koda' 는 koda 내부 저장소다 — artifact 는 read_artifact 로 조회하라")
         return p
 
@@ -60,10 +70,10 @@ class Workspace:
         if not base.exists():
             raise FileNotFoundError(rel)
         if base.is_file():
-            files = {str(base.relative_to(self.root)): base.stat().st_size}
+            files = {str(base.relative_to(self.root)): base.stat()}
         else:
             prefix = "" if base == self.root else str(base.relative_to(self.root)) + "/"
-            files = {prefix + name: size for name, size in project_files(base).items()}
+            files = {prefix + name: st for name, st in project_files(base).items()}
         fold = query == query.lower()
         needle = query.lower() if fold else query
         try:
@@ -71,9 +81,11 @@ class Workspace:
         except re.error:
             pattern = None
         hits: list[str] = []
-        for f, size in files.items():
-            if size > _SEARCH_MAX_BYTES or f.startswith(".koda/"):
+        for f, st in files.items():
+            if st.st_size > _SEARCH_MAX_BYTES or f.startswith(".koda/"):
                 continue
+            if stat.S_ISLNK(st.st_mode) and not (self.root / f).resolve().is_relative_to(self.root):
+                continue        # read_file refuses it too
             if glob and not (fnmatch.fnmatch(f, glob) or fnmatch.fnmatch(os.path.basename(f), glob)):
                 continue
             try:
@@ -81,7 +93,11 @@ class Workspace:
             except (OSError, NotTextError):
                 continue
             for i, line in enumerate(text.splitlines(), 1):
-                if needle in (line.lower() if fold else line) or (pattern and pattern.search(line)):
-                    line = line.strip()
-                    hits.append(f"{f}:{i}:{line[:_HIT_CHARS]}{'…' if len(line) > _HIT_CHARS else ''}")
+                at = (line.lower() if fold else line).find(needle)
+                if at < 0:
+                    found = pattern.search(line) if pattern else None
+                    if not found:
+                        continue
+                    at = found.start()
+                hits.append(f"{f}:{i}:{_around(line, at)}")
         return hits

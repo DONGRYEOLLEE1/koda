@@ -59,11 +59,12 @@ class UndoDone(SessionMessage):
 
 
 class TurnDone(SessionMessage):
-    """턴 종료. result 는 run_task 반환 dict 그대로, turns 는 세션 누적 턴 수."""
+    """턴 종료. result 는 run_task 반환 dict 그대로, turns 는 세션 누적 턴 수. stopped 는 답이 나온 뒤의 작업(메모리·압축)을 사용자가 끊었다는 뜻이다."""
 
-    def __init__(self, result: dict, turns: int) -> None:
+    def __init__(self, result: dict, turns: int, stopped: bool = False) -> None:
         self.result = result
         self.turns = turns
+        self.stopped = stopped
         super().__init__()
 
 
@@ -96,8 +97,9 @@ class SessionClosed(Message):
 class CompactDone(SessionMessage):
     """/compact 슬래시 커맨드 완료 — 압축 결과 안내."""
 
-    def __init__(self, note: str) -> None:
+    def __init__(self, note: str, stopped: bool = False) -> None:
         self.note = note
+        self.stopped = stopped
         super().__init__()
 
 
@@ -121,6 +123,10 @@ class ToolEnd(SessionMessage):
         self.ok = ok
         self.name = name
         super().__init__()
+
+
+class ReplyStart(SessionMessage):
+    """A model call begins. What it prints until the next one is one reply, and a retry takes back exactly that."""
 
 
 class ReasoningEnd(SessionMessage):
