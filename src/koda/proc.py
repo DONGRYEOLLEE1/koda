@@ -60,15 +60,38 @@ def _decode(data: bytes) -> str:
     return "\n".join(out).strip("\n")
 
 
-async def _stop(proc) -> None:
-    """SIGTERM, a short grace period, then SIGKILL for the whole group."""
+def _groups_below(pid: int) -> set[int]:
+    """Process groups of pid and of everything it started. `timeout 600 pytest` moves into a group of its own, so a signal to the shell's group alone would miss it."""
     try:
-        if _signal(proc.pid, signal.SIGTERM):
-            end = time.monotonic() + _GRACE_S
-            while proc.returncode is None and time.monotonic() < end:
-                await asyncio.sleep(0.02)
+        rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=2).stdout.split("\n")
+    except (OSError, subprocess.SubprocessError):
+        return {pid}
+    children: dict[int, list[tuple[int, int]]] = {}
+    for row in rows:
+        try:
+            child, parent, group = map(int, row.split())
+        except ValueError:
+            continue
+        children.setdefault(parent, []).append((child, group))
+    groups, todo = {pid}, [pid]
+    while todo:
+        for child, group in children.pop(todo.pop(), []):
+            groups.add(group)
+            todo.append(child)
+    return groups - {os.getpgrp(), 0, 1}
+
+
+async def _stop(proc) -> None:
+    """SIGTERM, a short grace period, then SIGKILL for the command and everything it started."""
+    groups = _groups_below(proc.pid)
+    try:
+        alive = [g for g in groups if _signal(g, signal.SIGTERM)]
+        end = time.monotonic() + _GRACE_S
+        while any(_signal(g, 0) for g in alive) and time.monotonic() < end:
+            await asyncio.sleep(0.02)
     finally:
-        _signal(proc.pid, signal.SIGKILL)
+        for group in groups:
+            _signal(group, signal.SIGKILL)
 
 
 async def run(argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
@@ -94,8 +117,10 @@ async def run(argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         left = proc.pid if not reason and _signal(proc.pid, 0) else 0
         if left:
             _left_running.add(left)
+        cut = not reason and os.fstat(out.fileno()).st_size > MAX_OUTPUT_BYTES      # a fast command can be done before the first look
         out.seek(0)
-        return Result(None if reason else proc.returncode, _decode(out.read(MAX_OUTPUT_BYTES)), reason, left)
+        text = _decode(out.read(MAX_OUTPUT_BYTES))
+        return Result(None if reason else proc.returncode, f"{text}\n(koda: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 뒷부분은 버렸다)" if cut else text, reason, left)
 
 
 def start_background(argv: list[str], cwd: Path, env: dict, log_dir: Path) -> tuple[int, Path]:

@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from koda.checkpoint import Checkpoints
+from koda.workspace import Workspace
 
 
 def _git(cwd, *args):
@@ -97,3 +98,56 @@ def test_without_git_the_verifier_still_gets_a_diff(tmp_path, monkeypatch):
     assert changed == ["M a.py"] and "+x = 2" in diff
     with pytest.raises(OSError):
         c.undo(before, before)
+
+
+# --- files git ignores, and secrets ---
+
+class _Log:
+    """What a turn's tool log answers: these paths were edited, and nobody else was at work."""
+
+    def __init__(self, *edited):
+        self.edited = list(edited)
+
+    def changed_it(self, path):
+        return True
+
+
+def test_ignored_file_that_was_edited_is_seen_and_undone(tmp_path):
+    _write(tmp_path, {".gitignore": "*.local.json\n*.log\nout/\n", "config.local.json": '{"port": 8080}\n', "app.log": "1\n", "out/x.txt": "1\n"})
+    _git(tmp_path, "init", "-q")
+    c = Checkpoints(tmp_path)
+    before = c.take()
+    _write(tmp_path, {"config.local.json": '{"port": 9090}\n', "app.log": "1\n2\n", "out/x.txt": "2\n"})
+    after = c.take(before)
+    log = _Log("./config.local.json")
+    changed, diff = c.evidence(before, after, log)
+    assert changed == ["M config.local.json"] and "9090" in diff       # not the log a test run writes, nor build output
+    assert [p for _, p in c.own_changes(before, after, log)] == ["config.local.json"]
+    c.undo(before, after, ["config.local.json"])
+    assert "8080" in (tmp_path / "config.local.json").read_text() and (tmp_path / "app.log").read_text() == "1\n2\n"
+
+
+def test_workspace_that_an_outer_repository_ignores(tmp_path):
+    # A home folder kept in git with "*" in .gitignore, or a listed playground/
+    _git(tmp_path, "init", "-q")
+    _write(tmp_path, {".gitignore": "*\n", "play/a.py": "x = 1\n", "play/node_modules/x.js": "1"})
+    c = Checkpoints(tmp_path / "play")
+    before = c.take()
+    _write(tmp_path, {"play/a.py": "x = 2\n"})
+    assert c.evidence(before, c.take(before))[0] == ["M a.py"]
+    assert Workspace(tmp_path / "play").search_text("x = 2") == ["a.py:1:x = 2"]
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_credentials_are_never_copied(tmp_path, monkeypatch, git):
+    _write(tmp_path, {".env": "TOKEN=first-secret\n", "keys/server.pem": "first-secret\n", "a.py": "1\n"})
+    if not git:
+        monkeypatch.setattr(Checkpoints, "_ready", lambda self: (_ for _ in ()).throw(OSError("no git")))
+    c = Checkpoints(tmp_path)
+    before = c.take()
+    _write(tmp_path, {".env": "TOKEN=second-secret\n", "keys/server.pem": "second-secret\n", "a.py": "2\n"})
+    changed, diff = c.evidence(before, c.take(before), _Log(".env", "a.py"))
+    assert any(".env" in line for line in changed) and "M a.py" in changed and "secret" not in diff.replace("content not shown", "")
+    if git:
+        stored = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch"], cwd=tmp_path, env={**os.environ, "GIT_DIR": str(c.dir)}, capture_output=True).stdout
+        assert b"secret" not in stored and b"2\n" in stored

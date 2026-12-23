@@ -12,11 +12,13 @@ import threading
 from collections import defaultdict
 from pathlib import Path
 
+from .denygate import names_secret
 from .diffscan import diff_report, fair_share, snapshot
-from .files import project_files
+from .files import ignored_files, project_files
 
 _TIMEOUT_S = 30
 _MAX_FILE_BYTES = 10 * 1024 * 1024      # datasets and model weights are left out
+_MAX_IGNORED_BYTES, _MAX_IGNORED = 1024 * 1024, 2000    # files git ignores one by one: only small ones, and not when there are masses of them
 _MAX_STORE_KB = 1024 * 1024
 _NOISE = (".pyc", ".DS_Store")
 _locks: dict[str, threading.Lock] = defaultdict(threading.Lock)     # several sessions can edit one workspace
@@ -26,6 +28,7 @@ class Checkpoints:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.dir = self.root / ".koda" / "checkpoints"
+        self.ignored: set[str] = set()      # files in the last snapshot that the project's own git ignores
         self._lock = _locks[str(self.root)]
         self._borrowed = self._project_objects()
 
@@ -78,7 +81,11 @@ class Checkpoints:
         try:
             with self._lock:
                 self._ready()
-                files = {n for n, size in project_files(self.root).items() if size <= _MAX_FILE_BYTES and not n.endswith(_NOISE)}
+                ignored = {n for n, size in ignored_files(self.root).items() if size <= _MAX_IGNORED_BYTES and not n.startswith(".koda/")}
+                files = {n for n, size in project_files(self.root).items() if size <= _MAX_FILE_BYTES}
+                self.ignored = ignored - files if len(ignored) <= _MAX_IGNORED else set()
+                # Credentials are never copied: neither into .koda nor, through the diff, to a model.
+                files = {n for n in files | self.ignored if not n.endswith(_NOISE) and not names_secret(n)}
                 known = {n.decode("utf-8", "surrogateescape") for n in self._git("ls-files", "-z").split(b"\0") if n}
                 gone = known - files
                 if gone:
@@ -99,16 +106,27 @@ class Checkpoints:
         fields = self._git("diff-tree", "-r", "-z", "--no-renames", "--name-status", before, after).decode("utf-8", "surrogateescape").split("\0")
         return [("M" if mark == "T" else mark, path) for mark, path in zip(fields[0::2], fields[1::2]) if path]
 
-    def evidence(self, before, after, own=lambda path: True) -> tuple[list[str], str]:
-        """(changed files, diff) for the verifier, limited to the files that own() claims. A long diff gives every file a share instead of showing only the first ones."""
+    def own_changes(self, before: str, after: str, log) -> list[tuple[str, str]]:
+        """The changes that are this turn's work, by its tool log. Of the files git ignores only those it edited: a test run rewrites logs and databases on the way."""
+        edited = {self._inside(path) for path in log.edited} if log else set()
+        return [(mark, path) for mark, path in self.changes(before, after)
+                if log is None or (log.changed_it(self.root / path) and (path not in self.ignored or path in edited))]
+
+    def _inside(self, path: str) -> str:
+        return os.path.relpath(self.root / path, self.root)
+
+    def evidence(self, before, after, log=None) -> tuple[list[str], str]:
+        """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones."""
         if isinstance(before, dict):
-            return diff_report(before, after)
-        changed = [(mark, path) for mark, path in self.changes(before, after) if own(self.root / path)]
+            return diff_report(before, after, lambda path: log is None or log.changed_it(self.root / path))
+        changed = self.own_changes(before, after, log)
+        unseen = sorted({self._inside(p) for p in log.edited} - {path for _, path in changed}) if log else []
+        unseen = [f"M {path} (비밀값을 담거나 너무 큰 파일이라 내용은 기록하지 않음)" for path in unseen if (self.root / path).is_file() and (names_secret(path) or (self.root / path).stat().st_size > _MAX_IGNORED_BYTES)]
         if not changed:
-            return [], ""
+            return unseen, ""
         text = self._git("--literal-pathspecs", "diff-tree", "-r", "-p", "--no-renames", "--no-color", "--no-ext-diff", "-U3", before, after,
                          "--", *([path for _, path in changed] if len(changed) <= 200 else [])).decode("utf-8", "replace")
-        return [f"{mark} {path}" for mark, path in changed], fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()])
+        return [f"{mark} {path}" for mark, path in changed] + unseen, fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()])
 
     # --- undo ---
 

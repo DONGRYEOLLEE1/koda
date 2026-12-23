@@ -4,6 +4,8 @@ import difflib
 import hashlib
 from pathlib import Path
 
+from .denygate import names_secret
+
 EXCLUDE_DIRS = {".git", ".venv", ".koda", "node_modules", "__pycache__"}
 KEEP_TEXT_BYTES = 256 * 1024  # 이하 텍스트 파일만 원문 보관 (diff 생성용)
 MAX_DIFF_LINES_PER_FILE = 200
@@ -12,7 +14,7 @@ _MIN_SHARE_CHARS = 1500
 
 
 def snapshot(root: Path) -> dict:
-    """{상대경로: {"sha", "size", "text"}} — 메모리 내 스냅샷. text 는 대용량/바이너리면 None."""
+    """{상대경로: {"sha", "size", "text"}} — 메모리 내 스냅샷. text 는 대용량/바이너리이거나 비밀값을 담는 파일이면 None."""
     snap: dict = {}
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.is_symlink():
@@ -25,7 +27,7 @@ def snapshot(root: Path) -> dict:
         except OSError:
             continue
         text = None
-        if len(data) <= KEEP_TEXT_BYTES:
+        if len(data) <= KEEP_TEXT_BYTES and not names_secret(str(rel)):
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
@@ -44,11 +46,11 @@ def fair_share(chunks: list[str], limit: int = 0) -> str:
     return text if len(text) <= limit else text[:limit] + "\n... (전체 diff 상한 절단)"
 
 
-def diff_report(before: dict, after: dict) -> tuple[list[str], str]:
-    """(변경 목록, unified diff). 신규(A)·삭제(D) 파일도 보관 원문 기준으로 diff 를 만든다 — git diff 가 untracked 를 못 보는 구멍을 막는다."""
+def diff_report(before: dict, after: dict, own=lambda rel: True) -> tuple[list[str], str]:
+    """(변경 목록, unified diff). 신규(A)·삭제(D) 파일도 보관 원문 기준으로 diff 를 만든다 — git diff 가 untracked 를 못 보는 구멍을 막는다. own 이 거짓인 파일은 이 턴의 변경이 아니라 뺀다."""
     changed: list[str] = []
     chunks: list[str] = []
-    for rel in sorted(set(before) | set(after)):
+    for rel in sorted(filter(own, set(before) | set(after))):
         b, a = before.get(rel), after.get(rel)
         if b and a and b["sha"] == a["sha"]:
             continue
@@ -57,7 +59,8 @@ def diff_report(before: dict, after: dict) -> tuple[list[str], str]:
         binary = (b is not None and b["text"] is None) or (a is not None and a["text"] is None)
         if binary:
             size = (a or b)["size"]  # type: ignore[index]
-            chunks.append(f"--- {rel}: binary/large changed ({mark}, {size} bytes)\n")
+            kind = "holds credentials, content not shown" if names_secret(rel) else "binary/large"
+            chunks.append(f"--- {rel}: {kind} changed ({mark}, {size} bytes)\n")
             continue
         old = b["text"] if b else ""
         new = a["text"] if a else ""

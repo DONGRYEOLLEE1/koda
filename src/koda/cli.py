@@ -168,10 +168,23 @@ class TerminalAsk:
         self._stopped.clear()
         scopes = dict(zip("as", offers))
         choices = ["y 이번 한 번", *(f"{key} 이번 세션 동안 {scope.label} 허용" for key, scope in scopes.items()), "Enter 거부"]
+        self._forget_typed()
         sys.stderr.write(f"\n[승인 필요] {name}\n{preview(name, args)}\n  {' · '.join(choices)}: ")
         sys.stderr.flush()
         answer = self._read().strip().lower()
         return True if answer in ("y", "yes") else scopes.get(answer, False)
+
+    @staticmethod
+    def _forget_typed() -> None:
+        """What was typed before the question appeared does not answer it."""
+        try:
+            import termios
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except (ImportError, OSError, ValueError, TypeError):
+            pass        # not a terminal: a script answers its questions in advance
+        except Exception as e:
+            if type(e).__name__ != "error":     # termios.error, when stdin is no terminal
+                raise
 
     def _read(self) -> str:
         """One line. Waits in short steps, so that a cancelled question does not swallow the next line the user types."""

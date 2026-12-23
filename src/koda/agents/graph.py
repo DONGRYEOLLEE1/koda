@@ -168,7 +168,7 @@ def _build_graph(model, fast_model, ws: Workspace, approver, on_token, on_phase,
         async def verified(turn: Turn, result) -> str:
             on_phase("verify")
             try:
-                changed, diff = await asyncio.to_thread(lambda: checkpoints.evidence(before, checkpoints.take(like=before), tool_log.changed_it))
+                changed, diff = await asyncio.to_thread(lambda: checkpoints.evidence(before, checkpoints.take(like=before), tool_log))
             except OSError as e:
                 turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
                 return ""

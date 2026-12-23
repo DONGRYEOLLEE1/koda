@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import shutil
 import asyncio
 import os
 import sys
@@ -8,7 +10,8 @@ import time
 import pytest
 
 from koda import proc
-from koda.tools.readonly_shell import _seatbelt_works, make_readonly_shell_tools
+from koda.tools.readonly_shell import make_readonly_shell_tools
+from koda.tools.sandbox import _seatbelt_works
 from koda.tools.shell import make_shell_tools, shell_argv
 
 
@@ -92,3 +95,21 @@ def test_readonly_shell_cannot_write_on_macos(make_workspace):
     assert (ws.root / "keep.txt").read_text() == "data" and not (ws.root / "new.txt").exists()
     assert "Operation not permitted" in out and out.rstrip().endswith("data")
     assert "exit_code=0" in run.invoke({"command": "cat keep.txt > /dev/null && sort keep.txt | head -1"})
+
+
+@pytest.mark.skipif(not shutil.which("perl"), reason="needs perl to start a group of its own")
+def test_a_program_in_a_group_of_its_own_is_stopped_too(tmp_path):
+    # What GNU timeout does: `timeout 600 pytest | tail` would otherwise go on after koda gave up on it.
+    script = tmp_path / "own_group.pl"
+    script.write_text("setpgrp(0, 0); $SIG{TERM} = sub { open(F, '>', $ARGV[0]); close F; exit }; sleep 43 for 1..9;")
+    t0 = time.monotonic()
+    result = asyncio.run(proc.run(["bash", "-c", f"perl {script} {tmp_path}/asked | cat"], tmp_path, dict(os.environ), 1))
+    assert result.reason == "timeout" and time.monotonic() - t0 < 4
+    assert (tmp_path / "asked").exists()                    # it was asked before it was killed
+    assert not subprocess.run(["pgrep", "-f", "own_grou[p].pl"], capture_output=True).stdout
+
+
+def test_output_that_is_dropped_is_mentioned(tmp_path, monkeypatch):
+    monkeypatch.setattr(proc, "MAX_OUTPUT_BYTES", 1024 * 1024)
+    result = asyncio.run(proc.run(["bash", "-c", "head -c 3000000 /dev/zero | tr '\\0' x"], tmp_path, dict(os.environ), 20))
+    assert "버렸다" in result.output or result.reason == "output"

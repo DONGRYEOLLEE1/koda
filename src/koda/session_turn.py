@@ -54,7 +54,7 @@ class SessionTurn:
         try:
             checkpoints = Checkpoints(self.session.root)
             after = checkpoints.take(like=before)
-            mine = [path for _, path in checkpoints.changes(before, after) if self.log.changed_it(checkpoints.root / path)]
+            mine = [path for _, path in checkpoints.own_changes(before, after, self.log)]
         except OSError:
             return None
         return [before, after, mine] if mine else None

@@ -243,6 +243,11 @@ class _Gate:
             self.confirm("저장소 기록이나 워크스페이스 전체 옮기기(mv)")
 
 
+def names_secret(path: str) -> bool:
+    """Whether a file name says that it holds credentials (.env, keys, ~/.ssh)."""
+    return any(pattern.search(f"/{path}") for pattern, _ in _SECRETS)
+
+
 def check_command(command: str, root: str | os.PathLike | None = None) -> Hit | None:
     """셸 명령을 검사해 ("deny"|"confirm", 사유) 또는 통과 시 None 을 반환한다. root 를 주면 그 안의 절대경로는 워크스페이스 안으로 본다."""
     hits = _Gate(str(root) if root is not None else None).check(command)

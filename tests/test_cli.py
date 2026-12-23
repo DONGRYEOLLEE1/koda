@@ -94,3 +94,28 @@ def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
 def test_retry_says_what_went_wrong():
     assert "연결 오류(RemoteProtocolError)" in C._format_phase("retry:RemoteProtocolError")
     assert "빈 응답" in C._format_phase("retry:no_content") and "도구를 쓰지 않고" in C._format_phase("retry:도구 미사용")
+
+
+def test_input_typed_before_a_question_does_not_answer_it():
+    import os
+    import pty
+    import threading
+    import time
+
+    master, slave = pty.openpty()
+    got = []
+    with os.fdopen(slave, "r") as terminal:
+        old, sys.stdin = sys.stdin, terminal
+        try:
+            os.write(master, b"y\n")                 # left over from an earlier question
+            time.sleep(0.1)
+            t = threading.Thread(target=lambda: got.append(C.TerminalAsk()("run_command", {"command": "touch x"}, [])))
+            t.start()
+            time.sleep(0.5)
+            assert got == []                        # it still waits for an answer
+            os.write(master, b"\n")
+            t.join(5)
+        finally:
+            sys.stdin = old
+    os.close(master)
+    assert got == [False]
