@@ -782,7 +782,7 @@ def test_result_of_a_job_counts_as_the_check_it_was(ws):
     assert "[마지막 확인 명령]" in run.model.judged[0] and "마지막 수정 이후에 실행됨" in run.model.judged[0]
 
 
-SERVER = ("run_command", {"command": "python3 -c \"import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(35.51)\"", "timeout": 1})
+SERVER = ("run_command", {"command": "python3 -c \"import socket, time; s = socket.create_server(('127.0.0.1', 0)); print('Server running on port', s.getsockname()[1]); time.sleep(35.51)\"", "timeout": 1})
 
 
 @pytest.fixture
@@ -803,6 +803,13 @@ def test_a_server_holds_up_no_answer(ws, quick):
     start = time.monotonic()
     later = Run(ws, [says("4")], work=False, transcript=run.transcript, jobs=quick)
     assert later()["answer"] == "4" and later.notes() == [] and time.monotonic() - start < 0.8
+
+
+def test_a_script_with_a_port_open_is_waited_for(ws, quick):
+    # As one that drives a browser or runs a notebook has it.
+    script = "import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(1.8); print('3 of 40 failed'); raise SystemExit(1)"
+    run = Run(ws, [calls(("run_command", {"command": f'python3 -c "{script}"', "timeout": 1})), says("돌려 두었다"), says("3건이 실패했다")], jobs=quick)
+    assert run()["answer"] == "3건이 실패했다" and "3 of 40 failed" in run.texts()[-1]
 
 
 def test_a_command_that_stands_still_is_waited_for_once(ws, quick):

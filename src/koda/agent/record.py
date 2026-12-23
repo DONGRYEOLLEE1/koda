@@ -15,7 +15,7 @@ from .toollog import EDIT_TOOLS, SHELL_TOOLS
 _ARG, _OUTCOME, _WHY = 160, 120, 140
 _REPEATED = 6000            # characters up to which the running request stands at the end once more, while there is room
 _EXIT = re.compile(r"^exit_code=-?\d+")
-_KEPT_NOTES = ("verify", "no_work", "job", "doubt", "stopped", "undone")     # what koda told the agent and still matters
+_KEPT_NOTES = ("verify", "no_work", "job", "over", "doubt", "stopped", "undone")     # what koda told the agent and still matters
 
 
 def _flat(text: str, limit: int) -> str:

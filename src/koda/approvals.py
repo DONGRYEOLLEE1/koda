@@ -8,6 +8,7 @@ import threading
 import glob
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +39,7 @@ _GIT_READERS = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tr
 _GIT_WRITING = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
 _GIT_LISTS = {"branch": {"-a", "-r", "-v", "-vv", "--list", "--show-current"}, "remote": {"-v"}, "tag": {"-l", "--list"}, "stash": {"list"}}
 _PRINT_LINES = re.compile(r"(\d+(,(\d+|\$))?p;?\s*)+")
+_FILE_PRINTERS = {"bat", "cat", "head", "less", "more", "nl", "sed", "tail"}
 # Arguments that are text, whatever files there are: all of them, the first one, the one behind an option.
 _TEXT_ONLY = {"basename", "dirname", "echo", "printf", "tr"}
 _PATTERN_FIRST = {"egrep", "fgrep", "grep", "rg"}
@@ -65,6 +67,8 @@ _WATCHES = re.compile(r"(?i)--watch(-?all)?(=(?!false).*)?")
 _RUNS_NOTHING = {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--fixtures", "--init", "--listTests", "--markers", "--print-config", "--showConfig"}
 _CANNOT_FAIL = {"cd", "echo", "export", "printf", "set", "source", ".", ":", "true"}       # or the check behind them does not run
 _FILTERS = {"cat", "cut", "nl", "sed", "sort", "tail", "tr", "uniq", "wc"}      # nor can these behind a pipe. head can end the check early, grep fails when it finds nothing, tee when the folder is missing
+# What is over at once wherever it stands, and the words that only hold a loop or a branch together.
+_OVER_AT_ONCE = _READERS | _WRITING_OPTIONS.keys() | _FILTERS | _CANNOT_FAIL | {"[", "[[", "awk", "case", "chmod", "cp", "done", "esac", "exit", "fi", "for", "git", "kill", "ln", "mkdir", "mv", "rm", "rsync", "tar", "tee", "touch", "zip"}
 
 
 _SECRET_KEY = re.compile(r"(?i)token|secret|key|password|authorization|credential")
@@ -199,25 +203,28 @@ def _folder(cwd: Path, target: str) -> Path:
     return Path(os.path.normpath(cwd / target))
 
 
+def with_folders(commands: list[Command], root: Path | None) -> Iterator[tuple[Command, set[Path]]]:
+    """Each command of a line with the folders it can run in."""
+    walk = Walk({root})
+    for c in commands:
+        here = walk.enter(c)
+        yield c, here
+        if c.words[0] == "cd" and root is not None and len(c.words) == 2:
+            walk.leave(c, {_folder(cwd, c.words[1]) for cwd in here}, {cwd for cwd in here if not _folder(cwd, c.words[1]).is_dir()})
+        else:
+            walk.leave(c, here, here)
+
+
 def _more_than_reads(command: str, root) -> list[list[Word]] | None:
     """The commands of a line that can do more than print. None when the words alone do not say what will run, or when there are none."""
     commands = simple_commands(command)
     if not commands:
         return None
     root = Path(root).resolve() if root is not None else None
-    walk, out = Walk({root}), []
     try:
-        for c in commands:
-            here = walk.enter(c)
-            if not all(_reads_only(c.words, root, cwd) for cwd in here):
-                out.append(c.words)
-            if c.words[0] == "cd" and root is not None and len(c.words) == 2:
-                walk.leave(c, {_folder(cwd, c.words[1]) for cwd in here}, {cwd for cwd in here if not _folder(cwd, c.words[1]).is_dir()})
-            else:
-                walk.leave(c, here, here)
+        return [c.words for c, here in with_folders(commands, root) if not all(_reads_only(c.words, root, cwd) for cwd in here)]
     except (OSError, ValueError):       # not a usable file name
         return None
-    return out
 
 
 def is_read_only(command: str, root=None) -> bool:
@@ -284,12 +291,37 @@ def check_result(command: str, code: int | None = None) -> str:
     return "decides" if code == 0 or not any(can_fail[last:]) else "unclear"
 
 
-def ends_with_check(command: str) -> bool:
-    """Whether a line is over when the test run, linter or build in it is. What runs behind one can be a server."""
+def only_looks(command: str, root) -> bool:
+    """Whether a line does nothing but print, test, lint and build. A file somebody works on is not changed by that."""
+    parts = None if check_command(command, root) else _more_than_reads(command, root)
+    return parts is not None and all((words := program(w)[0]) and _is_check(words) for w in parts)
+
+
+def prints_files(command: Command) -> bool:
+    """Whether the output of a command is the content of the files it is given."""
+    name, args = command.words[0], command.words[1:]
+    return name in _FILE_PRINTERS and not (name == "sed" and _has_option(args, ("-i", "--in-place")))
+
+
+def _last_first(command: str) -> Iterator[list[Word]]:
+    """The programs a line starts, the last one first, each with its arguments. What only reads on behind a pipe is left out."""
     for c in reversed(read_line(command).commands):
         words = program(c.words)[0]
-        if not c.piped and not (words and words[0] in _CANNOT_FAIL):
-            return ends_with_check(c.nested[-1]) if c.nested and not words else bool(words) and _is_check(words)
+        if c.piped and not (words and _is_check(words)):
+            continue
+        if words:
+            yield words
+        else:       # a group, or X=$(...)
+            for text in reversed(c.nested):
+                yield from _last_first(text)
+
+
+def ends_with_check(command: str) -> bool:
+    """Whether a line is over when the test run, linter or build in it is. What runs behind one can be a server, unless it is known to be over at once."""
+    for words in _last_first(command):
+        name = words[0].rsplit("/", 1)[-1]
+        if name not in _OVER_AT_ONCE or name == "tail" and _has_option(words[1:], ("-f", "-F", "--follow")):
+            return _is_check(words)
     return False
 
 

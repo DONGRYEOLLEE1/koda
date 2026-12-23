@@ -316,7 +316,7 @@ def test_http_server_that_refuses_a_call_is_not_gone(tmp_path, monkeypatch):
     M.close_mcp()
 
 
-@pytest.mark.parametrize("answers", ["garbled", "never", "after a line of its log"])
+@pytest.mark.parametrize("answers", ["with half an emoji", "garbled", "never", "after a line of its log"])
 def test_a_call_whose_answer_is_lost_ends(tmp_path, monkeypatch, answers):
     import asyncio
     import sys
@@ -331,8 +331,9 @@ for line in sys.stdin:
               "tools/list": lambda: {"tools": [{"name": "fetch", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]}}.get(m.get("method"))
     if result:
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result()}), flush=True)
-    elif m.get("method") == "tools/call" and sys.argv[1] == "garbled":
-        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": chr(0xd83d)}]}}), flush=True)        # half an emoji
+    elif m.get("method") == "tools/call" and sys.argv[1] in ("garbled", "with half an emoji"):
+        line = json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": "page" + chr(0xd83d)}]}})       # what slice() in JavaScript leaves
+        print(line[:len(line) // 2] if sys.argv[1] == "garbled" else line, flush=True)
     elif m.get("method") == "tools/call" and sys.argv[1] != "never":
         print("fetching ...", flush=True)
         time.sleep(1)
@@ -343,8 +344,8 @@ for line in sys.stdin:
 
     async def go():
         [server] = await M.connect_mcp(tmp_path / "mcps", cwd=tmp_path)
-        if "log" in answers:
-            assert (await server.tools[0].ainvoke({}))[0]["text"] == "page"
+        if "log" in answers or "half" in answers:
+            assert (await server.tools[0].ainvoke({}))[0]["text"] == "page" + "\ufffd" * ("half" in answers)
             return
         with pytest.raises(Exception, match="(?i)timed out"):
             await server.tools[0].ainvoke({})

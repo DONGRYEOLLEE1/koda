@@ -14,6 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from .config import _env_files, koda_home, store_of
+from .transcript import _sendable
 
 # 설정 값의 ${VAR} 는 .env·환경변수로 치환한다. API 키를 JSON 에 평문으로 두지 않기 위한 것.
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -470,13 +471,25 @@ async def _serve(server: McpServer, ready: asyncio.Future, stop: asyncio.Event, 
     """세션을 열고 stop 까지 붙든다. anyio cancel scope 는 연 태스크에서 닫아야 하므로 열기와 닫기가 한 태스크에 있다."""
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools as adapter_tools
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage
 
-    limits = {"read_timeout_seconds": _ANSWER_S, **(server.conn.get("session_kwargs") or {})}
+    opened = []
+
+    async def unreadable(message) -> None:
+        """The library drops an answer in which a text was cut in the middle of an emoji, as slice() in JavaScript does it, and its call would wait until the time is over. Any other line that is no message, such as a log on stdout, stays dropped."""
+        try:
+            await opened[0]._handle_response(SessionMessage(JSONRPCMessage.model_validate(_sendable(json.loads(message.errors()[0]["input"])))))
+        except Exception:
+            pass
+
+    limits = {"read_timeout_seconds": _ANSWER_S, "message_handler": unreadable, **(server.conn.get("session_kwargs") or {})}
     if isinstance(seconds := limits["read_timeout_seconds"], (int, float)):     # all that a settings file can say
         limits["read_timeout_seconds"] = timedelta(seconds=seconds)
     server._cause = None
     try:
         async with MultiServerMCPClient({server.name: {**server.conn, "session_kwargs": limits}}).session(server.name) as session:
+            opened.append(session)
             ready.set_result((session, await asyncio.wait_for(adapter_tools(session, server_name=server.name), timeout)))
             await stop.wait()
     except BaseException as e:

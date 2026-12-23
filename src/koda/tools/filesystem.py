@@ -29,6 +29,11 @@ def paging_note(first: int, last: int, total: int) -> str:
     return f"\n…(총 {total}줄 중 {first}–{last} 표시. 더 보려면 offset={last + 1} 로 재호출)"
 
 
+def _last(total: int, offset: int, limit: int | None) -> int:
+    """The last line of a page."""
+    return min(total, max(1, offset) - 1 + min(_MAX_LINES, _MAX_LINES if limit is None else max(1, limit)))
+
+
 def _page(text: str, path: str, offset: int = 1, limit: int | None = None) -> str:
     lines = text.splitlines()
     total = len(lines)
@@ -37,8 +42,7 @@ def _page(text: str, path: str, offset: int = 1, limit: int | None = None) -> st
     start = max(1, offset)
     if start > total:
         return f"오류: offset {offset} 이 파일 총 {total}줄을 넘는다."
-    end = total if limit is None else min(total, start - 1 + max(1, limit))
-    end = min(end, start - 1 + _MAX_LINES)
+    end = _last(total, start, limit)
     body = _format_numbered(lines[start - 1:end], start)
     return body + paging_note(start, end, total) if end < total else body
 
@@ -89,7 +93,8 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             text, fmt = decode(data)
         except NotTextError:
             return "오류: 바이너리/비텍스트 파일로 보인다. 이 도구로 읽지 마라(텍스트 파일만)."
-        if seen:
+        total = len(text.splitlines())
+        if seen and max(1, offset) <= total == _last(total, offset, limit):       # whoever has read the first page only would put it in place of the whole file
             seen.note(file, content)
         # Without this a model that knows the file is in CP949 looks at its bytes and patches them with a script.
         kept = f"(koda: 이 파일의 형식은 {fmt} 이다. edit_file 같은 파일 도구로 고치면 그대로 유지되니 바이트를 직접 다루지 않아도 된다)\n" if str(fmt) else ""

@@ -224,8 +224,8 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
             existed = True
             if seen and p.stat().st_size and not (current := seen.current(p)):
                 if current is None:
-                    return f"실패: {path} 는 이미 있는 파일인데 네가 그 내용을 본 기록이 없다 (무변경). 먼저 read_file 로 보고, 그래도 전체를 바꿀 것이면 다시 write_file 하라."
-                return f"실패: {path} 는 네가 마지막으로 본 뒤에 바뀌었다 (무변경). 사용자나 다른 프로그램이 고쳤을 수 있으니 read_file 로 다시 보고, 그 변경을 살려서 써라."
+                    return f"실패: {path} 는 이미 있는 파일인데 네가 그 내용을 끝까지 본 기록이 없다 (무변경). 먼저 read_file 로 마지막 줄까지 보고(길면 offset 으로 이어서), 그래도 전체를 바꿀 것이면 다시 write_file 하라."
+                return f"실패: {path} 는 네가 마지막으로 본 뒤에 바뀌었다 (무변경). 사용자나 다른 프로그램이 고쳤을 수 있으니 read_file 로 마지막 줄까지 다시 보고, 그 변경을 살려서 써라."
             try:
                 before, fmt = decode(p.read_bytes())
             except NotTextError:

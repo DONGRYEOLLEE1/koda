@@ -115,6 +115,12 @@ def test_what_a_slow_command_writes_behind_its_call_is_the_turns_work(session):
     assert "A late.txt" in run.model.judged[0] and Undo(session).run() == (["late.txt"], [])
 
 
+def test_what_a_command_in_the_background_has_written_is_the_turns_work_too(session):
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    run = play(session, "만들어줘", [calls(("run_command", {"command": "sleep 0.5; echo made > gen.txt", "background": True})), calls(("job", {"action": "wait", "id": 1})), says("했다")])
+    assert "A gen.txt" in run.model.judged[0] and Undo(session).run() == (["gen.txt"], [])       # and not the turn before
+
+
 def test_undo_says_where_the_replaced_files_are(session):
     play(session, "2 로", [calls(edit("x = 1", "x = 2"), ("write_file", {"path": "b.py", "content": "y\n"})), says("했다")])
     undo = Undo(session)

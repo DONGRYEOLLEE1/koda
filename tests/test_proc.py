@@ -282,20 +282,41 @@ def test_wrong_number_names_the_jobs_there_are(shell):
 
 def test_stopping_the_turn_ends_slow_commands_but_no_servers(shell):
     use, jobs, _ = shell
-    use(("run_command", {"command": "sleep 38.32", "timeout": 1}), ("run_command", {"command": "sleep 39.33", "background": True}))
+    use(("run_command", {"command": "sleep 38.32", "timeout": 1}), ("run_command", {"command": "sleep 39.33", "background": True}), ("run_command", {"command": "sleep 39.34", "timeout": 1}))
+    jobs.all()[-1].given_up = True          # in a turn before, whose answer says that it goes on
     asyncio.run(jobs.stop_slow())
-    assert not _alive("38.32") and _alive("39.33") and len(jobs.running()) == 1
+    assert not _alive("38.32") and _alive("39.33") and _alive("39.34") and len(jobs.running()) == 2
 
 
-LISTENS = "import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(%s)"
+PORT = "import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(%s)"
+LISTENS = PORT.replace("time.sleep", "print('listening on port', s.getsockname()[1]); time.sleep")
 
 
 def test_a_server_that_was_not_announced_is_no_slow_command(shell):
-    # What a program prints tells nothing: a script that writes to a server names its address too.
+    # It takes connections and says where. A script that writes to a server names an address too, and one that drives a browser has a port open.
     use, jobs, _ = shell
-    use(("run_command", {"command": f'python3 -c "{LISTENS % 38.52}" | cat', "timeout": 1}), ("run_command", {"command": "echo posting to http://localhost:9200; sleep 38.53", "timeout": 1}))
+    use(("run_command", {"command": f'python3 -c "{LISTENS % 38.52}" | cat', "timeout": 1}), ("run_command", {"command": "echo posting to http://localhost:9200; sleep 38.53", "timeout": 1}),
+        ("run_command", {"command": f'python3 -c "{PORT % 38.54}"', "timeout": 1}))
     asyncio.run(jobs.stop_slow())
-    assert ["create_server" in j.text for j in jobs.running()] == [True] and not _alive("38.53")
+    assert ["38.52" in j.text for j in jobs.running()] == [True] and not _alive("38.53")
+
+
+def test_a_server_in_a_container_is_one_too(shell, monkeypatch):
+    # The daemon has the port of `docker compose up`, not the command.
+    use, jobs, _ = shell
+    use(("run_command", {"command": "echo 'web-1 | listening on http://localhost:3000'; sleep 38.55; true", "timeout": 1}), ("run_command", {"command": "echo pulling; sleep 38.56; true", "timeout": 1}))
+    real = proc._processes
+    monkeypatch.setattr(proc, "_processes", lambda: ((*row[:4], row[4].replace("sleep", "docker")) for row in real()))
+    assert [j.runs_on() for j in jobs.all()] == [True, False]
+
+
+def test_processes_of_linux_without_ps(tmp_path, monkeypatch):
+    for pid, stat in {70: "70 (bash) S 1 70 70 0 -1 4194560 9 0 0 0 0 0 0 0 20 0 1 0 5 1 1", 77: "77 (node (vite) 1) R 70 76 70 0 -1 4194560 9 9 0 0 250 50 7 7 20 0 11 0 6 1 1", 90: "90 (sshd) S 1 90 90 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 5 1 1"}.items():
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(stat)
+    (tmp_path / "78").mkdir()               # it has just ended
+    monkeypatch.setattr(proc, "_PROC", tmp_path)
+    assert proc._family(70) == {70: (70, 0.0, "bash"), 77: (76, 300 / os.sysconf("SC_CLK_TCK"), "node (vite) 1")}
 
 
 def test_listening_sockets_of_linux(tmp_path, monkeypatch):
@@ -308,14 +329,14 @@ def test_listening_sockets_of_linux(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "_family", lambda *pids: {76: (76, 0.0), 77: (76, 0.0)})
     assert not proc._listens(76)            # it only talks to a server
     (tmp_path / "77/fd/4").symlink_to("socket:[4711]")
-    assert proc._listens(76)
+    assert proc._listens(76) == {"8080"}
 
 
 @pytest.mark.parametrize("command, background, wanted, runs_on", [
     ("sleep 37.71", False, True, False), ("sleep 37.72", True, False, True),
     ("make build && sleep 37.73", True, False, True),                        # a build, and then a server
     ("sleep 37.74; make test", True, True, False), ("sleep 37.77; pytest -q | tee log", True, True, False), ("npm run test:watch; sleep 37.78", True, False, True),
-    (f'python3 -c "{LISTENS % 37.75}"', False, True, True), (f'python3 -c "{LISTENS % 37.76}"; make test', False, True, False),
+    (f'python3 -c "{LISTENS % 37.75}"', False, True, True), (f'python3 -c "{LISTENS % 37.76}"; make test', False, True, False), (f'python3 -c "{PORT % 37.79}"', False, True, False),
 ])
 def test_whose_result_an_answer_waits_for(shell, command, background, wanted, runs_on):
     use, jobs, _ = shell
@@ -326,6 +347,20 @@ def test_whose_result_an_answer_waits_for(shell, command, background, wanted, ru
     assert not job.wanted and [end for _, end in jobs.busy()] == [None] * wanted       # in the turn that waited for it, it still counts
     jobs.let_go()
     assert all(end for _, end in jobs.busy())
+
+
+def test_what_was_meant_to_run_on_is_work_when_the_agent_has_read_how_it_ended(shell):
+    use, jobs, _ = shell
+    background = lambda command: ("run_command", {"command": command, "background": True})
+    use(background("sleep 0.3"), ("job", {"action": "wait"}))
+    [(start, end)] = jobs.busy()
+    assert 0.2 < end - start < 3
+    use(background("trap 'exit 0' TERM; while true; do sleep 0.1; done"), 0.3, ("job", {"action": "stop"}), background("sleep 0.2"), 0.5)
+    assert len(jobs.busy()) == 1        # a server that was told to stop, and one that ended without a word
+    use(background("sleep 0.6"))
+    jobs.let_go()                       # the next turn begins
+    use(("job", {"action": "wait", "id": 4}))
+    assert len(jobs.busy()) == 1
 
 
 @pytest.mark.parametrize("command, comes_back_after", [

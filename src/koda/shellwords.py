@@ -305,9 +305,10 @@ class _Reader:
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 # Words in front of the program that runs, with their options that take a value.
-WRAPPERS = {"env": {"-u", "-C", "-S"}, "nohup": set(), "nice": {"-n"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": set(), "stdbuf": {"-i", "-o", "-e"},
-            "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"},
-            "ionice": {"-c", "-n"}, "coproc": set(), "unbuffer": set(), "busybox": set(), "watch": {"-n", "--interval"}, "script": {"-t", "-T"}}
+WRAPPERS = {"env": {"-u", "-C", "-P", "-S", "--unset", "--chdir"}, "nohup": set(), "nice": {"-n", "--adjustment"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": {"-f", "-o", "--format", "--output"},
+            "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}, "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k", "--signal", "--kill-after"},
+            "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-S", "-a", "-J", "-R", "--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-procs", "--process-slot-var"},
+            "ionice": {"-c", "-n", "--class", "--classdata"}, "coproc": set(), "unbuffer": set(), "busybox": set(), "watch": {"-n", "-q", "--interval", "--equexit"}, "script": {"-t", "-T"}}
 _RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!"}
 _BLOCKS = {"if", "for", "while", "until", "select", "case"}
 _BLOCK_ENDS = {"fi", "done", "esac"}
@@ -323,6 +324,12 @@ def keywords(words: list[str]) -> list[str]:
 
 _IN_ONE_WORD = {"env": re.compile(r"-[i0v]*S|--split-string=?"), "script": re.compile(r"-[aefq]*c|--command=?")}
 _NEVER = re.compile(r"(?!)")
+
+
+def _value_follows(option: str, valued: set[str]) -> bool:
+    """Whether the next word is the value of this option: -n 50, --max-args 50 and -0n 50, where only the last letter takes one. In -n50 and -IDIR the value stands in the same word."""
+    letters = "".join(o[1] for o in valued if len(o) == 2)
+    return option in valued or bool(letters) and re.fullmatch(f"-[^-{letters}]+[{letters}]", option) is not None
 
 
 def _to_shell(line: str) -> list[str]:
@@ -350,7 +357,7 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
                     words, first = [*map(Word, text.split()), *words], 0
                     break
                 first = first if words[0].startswith("-") else 0        # script takes options behind its file too
-                words = words[2 if words[0] in WRAPPERS[name] else 1:]
+                words = words[2 if _value_follows(words[0], WRAPPERS[name]) else 1:]
             if name == "watch" and words:
                 return _to_shell(" ".join(words)), names, fed
             words = words[first:]

@@ -1,6 +1,8 @@
 """write_file takes away a whole file, so the agent has to know what is in it."""
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from koda.seen import Seen
@@ -22,7 +24,8 @@ def user(tmp_path, text="one\nthe line of the user\n"):
     (tmp_path / "app.py").write_text(text)
 
 
-@pytest.mark.parametrize("command", ["python3 -m py_compile app.py", "ls app.py", "wc -l app.py", "echo app.py", "grep -c one app.py", "true"])
+@pytest.mark.parametrize("command", ["python3 -m py_compile app.py", "ls app.py", "wc -l app.py", "echo app.py", "grep -c one app.py", "true",
+                                     "cat app.py | wc -l", "cat app.py | grep -c one", "head -5 app.py | python3 -c 'input()'", "sed -i.bak s/one/1/ app.py", "sed -ni.bak p app.py", "sed --in-place=.bak s/one/1/ app.py"])
 def test_a_command_that_only_names_a_file_shows_nothing_of_it(play, tmp_path, command):
     play("read_file", path="app.py")
     user(tmp_path)
@@ -30,7 +33,7 @@ def test_a_command_that_only_names_a_file_shows_nothing_of_it(play, tmp_path, co
     assert "바뀌었다" in play("write_file", path="app.py", content="new") and "the user" in (tmp_path / "app.py").read_text()
 
 
-@pytest.mark.parametrize("command", ["cat app.py", "cd . && head -50 ./app.py | nl", "sed -n '1,20p' app.py"])
+@pytest.mark.parametrize("command", ["cat app.py", "cd . && head -50 ./app.py | nl", "sed -n '1,20p' app.py", "cat app.py 2>/dev/null | head -40", "ls && cat app.py; ls | wc -l"])
 def test_a_file_that_a_command_prints_is_seen(play, tmp_path, command):
     assert "본 기록이 없다" in play("write_file", path="app.py", content="new")
     play("run_command", command=command)
@@ -48,6 +51,34 @@ def test_a_change_of_the_user_does_not_become_known_by_a_command_on_top_of_it(pl
     user(tmp_path)
     play("run_command", command="python3 -c \"open('app.py', 'a').write('two')\"")
     assert "바뀌었다" in play("write_file", path="app.py", content="new")
+
+
+@pytest.mark.parametrize("command", ["python3 -m unittest slow.py", "cat app.py && python3 -m unittest slow.py app.py", "python3 -m unittest slow.py 2>&1 | tail -3; ls app.py"])
+def test_what_the_user_saves_during_a_test_run_is_not_the_agent_s(play, tmp_path, command):
+    (tmp_path / "slow.py").write_text("import time; time.sleep(1)\n")
+    play("read_file", path="app.py")
+    saved = threading.Timer(0.5, user, (tmp_path,))
+    saved.start()
+    play("run_command", command=command + " app.py" * ("app.py" not in command))
+    saved.join()
+    assert "바뀌었다" in play("write_file", path="app.py", content="new") and "the user" in (tmp_path / "app.py").read_text()
+
+
+def test_a_file_of_the_same_name_in_another_folder_is_another_file(play, tmp_path):
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web/app.py").write_text("web\n")
+    play("run_command", command="cd web && cat app.py")
+    assert "본 기록이 없다" in play("write_file", path="app.py", content="new") and play("write_file", path="web/app.py", content="new").startswith("덮어씀")
+
+
+def test_the_first_page_of_a_long_file_is_not_the_file(play, tmp_path):
+    (tmp_path / "app.py").write_text("line\n" * 900)
+    for page in ({}, {"offset": 401}, {"limit": 5}, {"offset": 5000}):
+        play("read_file", path="app.py", **page)
+        assert "끝까지 본 기록이 없다" in play("write_file", path="app.py", content="new")
+    play("read_file", path="app.py", offset=801)
+    play("read_file", path="app.py", limit=5)           # a second look at a part takes nothing back
+    assert play("write_file", path="app.py", content="new").startswith("덮어씀")
 
 
 def test_an_edit_of_a_part_does_not_make_the_rest_known(play, tmp_path):

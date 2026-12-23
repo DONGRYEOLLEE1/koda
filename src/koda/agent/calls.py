@@ -22,6 +22,7 @@ from ..tools import OWN_TOOLS, SAFE_TOOLS
 from ..tools.edit import MARKS
 from ..tools.filesystem import CUT_MARK, paging_note
 from ..tools.sandbox import can_seal
+from ..transcript import _sendable
 
 SHELL_TOOLS = ("run_command", "run_readonly_command")
 
@@ -373,6 +374,8 @@ def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
 
 def _wrong(tool, args: dict) -> str:
     """Why the tool cannot take these arguments, or ""."""
+    if _sendable(args) is not args:         # no file, command or server can take it, and what is cleaned of it would say something else
+        return "오류: 인자에 짝이 없는 서로게이트(글자의 반쪽)가 있어 실행하지 않았다. \\ud83d 라는 표기 자체를 적으려던 것이면 JSON 안에서는 역슬래시를 두 번 써라(\\\\ud83d). 이모지는 글자 그대로 적으면 된다."
     if isinstance(tool.args_schema, type):      # tools of servers bring a JSON schema, and the server checks
         try:
             tool.args_schema.model_validate(args)

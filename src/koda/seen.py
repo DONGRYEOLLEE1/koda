@@ -3,15 +3,41 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
+from itertools import takewhile
 from pathlib import Path
 
-from .approvals import simple_commands
+from .approvals import only_looks, prints_files, simple_commands, with_folders
 from .files import content_id
 
-_PRINTS = {"bat", "cat", "head", "less", "more", "nl", "sed", "tail"}      # the content of the files they are given
 _WORD = re.compile(r"[^\s'\"`;|&<>()=,]+")
 _CD = re.compile(r"\bcd\s+(['\"]?)([^\s'\";&|]+)\1")
 _MAX_WORDS = 500
+
+
+def _files(words: Iterable[str], places: Iterable[Path]) -> set[Path]:
+    """The files these words name in one of the folders."""
+    found = set()
+    for word in list(dict.fromkeys(words))[:_MAX_WORDS]:
+        for place in places:
+            try:
+                if (place / word).is_file():
+                    found.add((place / word).resolve())
+            except (OSError, ValueError, RuntimeError):
+                pass
+    return found
+
+
+def _printed(command: str, root: Path) -> set[Path]:
+    """The files whose content a line has shown, each looked for in the folder its command ran in. What only another program got to read was not shown."""
+    found = set()
+    try:
+        commands = simple_commands(command) or []
+        for i, (c, here) in enumerate(with_folders(commands, root)):
+            if all(map(prints_files, [c, *takewhile(lambda reader: reader.piped, commands[i + 1:])])):
+                found |= _files(c.words[1:], here)
+    except (OSError, ValueError, OverflowError, RecursionError):        # no line anybody can follow
+        pass
+    return found
 
 
 class Seen:
@@ -30,26 +56,14 @@ class Seen:
         return None if known is None else known == content_id(file)
 
     def watch(self, command: str, root: Path) -> Callable[[], None]:
-        """For a command that is about to run. What this returns is called when it has ended: then the files that it has printed or made are known, and one that it has changed stays known, because the agent did that itself."""
-        places = [root, *(root / folder for _, folder in _CD.findall(command))]
-
-        def files(words: Iterable[str]) -> set[Path]:
-            found = set()
-            for word in list(dict.fromkeys(words))[:_MAX_WORDS]:
-                for place in places:
-                    try:
-                        if (place / word).is_file():
-                            found.add((place / word).resolve())
-                    except (OSError, ValueError, RuntimeError):
-                        pass
-            return found
-
-        there = files(_WORD.findall(command))
-        known = {f for f in there if self.current(f)}
+        """For a command that is about to run. What this returns is called when it has ended: then the files that it has printed or made are known, and one that it has changed stays known, because the agent did that itself. A line that only looks has changed none, so what changed meanwhile was somebody else."""
+        words, places = _WORD.findall(command), [root, *(root / folder for _, folder in _CD.findall(command))]
+        before = {f: content_id(f) for f in _files(words, places)}
+        known, looks = {f for f, content in before.items() if self._ids.get(f) == content}, only_looks(command, root)
 
         def ended() -> None:
-            printed = files(w for c in simple_commands(command) or [] if c.words[0] in _PRINTS for w in c.words[1:])
-            for f in files(_WORD.findall(command)):
-                if f in printed or f in known or f not in there:
-                    self.note(f)
+            printed = _printed(command, root)
+            for f in _files(words, places) | printed:
+                if f in printed or f in known or f not in before:
+                    self.note(f, before.get(f, "") if looks else "")
         return ended

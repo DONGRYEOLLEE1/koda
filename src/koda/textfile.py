@@ -12,7 +12,7 @@ from uuid import uuid4
 # latin-1 maps every byte, so a file in an unknown encoding still survives the round trip.
 _ENCODINGS = ("utf-8", "cp949", "latin-1")
 _BOMS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
-_STRAY = re.compile("[\udc80-\udcff]")      # a byte that is no UTF-8, as Python's surrogateescape keeps it
+_STRAY = re.compile("[\ud800-\udfff]")      # a byte that is no UTF-8, as Python's surrogateescape keeps it, or half of a pair out of some JSON
 STRAY_MARK = "\ufffd"                       # and how it is shown
 
 
@@ -48,7 +48,7 @@ def _mostly_utf8(raw: bytes) -> str | None:
 
 
 def printable(text: str) -> str:
-    """Stray bytes shown as the replacement character. As they are they cannot be sent anywhere."""
+    """Stray bytes and halves of a character shown as the replacement character. As they are they cannot be sent anywhere."""
     return _STRAY.sub(STRAY_MARK, text)
 
 

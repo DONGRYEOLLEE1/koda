@@ -149,6 +149,17 @@ def test_odd_arguments_end_one_call_and_not_the_turn():
     assert "없다" in said[0] and "인자가 맞지 않아" in said[1] and said[2] == "got it"
 
 
+def test_half_a_character_is_not_run_but_explained(tmp_path):
+    # {"query": "[\\ud800-\\udbff]"} with one backslash each. No request could carry it back, and in place of it nothing would be found, or something else written.
+    from koda.tools import make_all_tools
+    ran = StructuredTool(name="type_text", description="x", args_schema={"type": "object", "properties": {"text": {"type": "string"}}}, func=lambda text: text, coroutine=None)
+    calls = Calls([*make_all_tools(Workspace(tmp_path)), ran], Gate(lambda n, a: True), Limits(9), Output())
+    said = []
+    wanted = [call("search_text", query="[\ud800-\udbff]"), call("run_command", command="echo '\ud83d' > a.js"), call("write_file", path="a.js", content="\ud83d"), call("multi_edit", path="b", edits=[{"old": "\udc00", "new": "x"}]), call("type_text", text="\ud83d"), call("type_text", text="\U0001f680")]
+    asyncio.run(calls.run(wanted, lambda m: said.append(m)))
+    assert all(m.status == "error" and r"(\\ud83d)" in m.content and m.content.encode() for m in said[:5]) and said[5].content == "\U0001f680" and not (tmp_path / "a.js").exists()
+
+
 def test_error_names_the_argument_that_is_not_there(tmp_path):
     from koda.tools.edit import make_editor_tools
     calls = Calls(make_editor_tools(Workspace(tmp_path)), Gate(None), Limits(9), Output())
@@ -399,6 +410,17 @@ def test_finished_reads_count_when_the_turn_is_cancelled():
 
     asyncio.run(main())
     assert [m.content for m in done] == ["fast"]
+
+
+def test_half_a_character_in_a_result_can_be_sent():
+    @tool
+    def page() -> str:
+        """a text that a program has cut"""
+        return "launch \ud83d"
+
+    calls, log = runner(page)
+    [said] = play(calls, call("page", "1"))
+    assert said.content == "launch \ufffd" and log.evidence().encode()
 
 
 def test_result_that_is_not_text():

@@ -11,7 +11,7 @@ from ..artifacts import redact
 from ..transcript import Transcript, text_of
 
 NOTE = "koda 의 안내"
-_FINDINGS = ("job", "verify", "doubt")      # notes that hold a result, such as that of a test run koda has waited for
+_FINDINGS = ("job", "over", "verify", "doubt")      # notes that hold a result, such as that of a test run koda has waited for
 _HITS, _AROUND = 8, 160
 _MAX_SESSIONS = 200
 

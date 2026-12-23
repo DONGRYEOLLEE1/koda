@@ -154,6 +154,8 @@ def test_recall_finds_what_is_there(tmp_path):
     assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command 결과")
     assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출")
     assert "나머지 절반" in tool.invoke({"step": n}) and tool.invoke({"query": "나머지 절반"}).startswith(f"[{n}]")
+    over = t.note("over", "(koda: 뒤에서 돌던 작업이 그 사이 끝났다. exit_code=2 error TS2339)").n
+    assert tool.invoke({"query": "TS2339"}).startswith(f"[{over}]")
     limit = t.note("limit", "(koda: 호출 상한에 닿았다)").n
     assert "상한" in tool.invoke({"step": limit}) and "없다" in tool.invoke({"query": "호출 상한"})       # what koda says is not what was found out
 

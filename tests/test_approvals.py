@@ -271,7 +271,10 @@ def test_commands_that_check_nothing(command):
 
 
 @pytest.mark.parametrize("command, ends", [("make test", True), ("pytest -q | tee log", True), ("pytest; echo done", True), ("(cd a && npm test)", True), ("npx playwright test", True), ("make build && ./server", False),
-                                           ("tsc --watch", False), ("npm run test:watch", False), ("npm run start:test", False), ("npm run dev", False), ("ls", False)])
+                                           ("tsc --watch", False), ("npm run test:watch", False), ("npm run start:test", False), ("npm run dev", False), ("ls", False),
+                                           ("npm test > t.log 2>&1; tail -40 t.log", True), ("npm run build && cp -r dist ../static", True), ("pytest; rc=$?; exit $rc", True), ("for i in 1 2; do pytest; done", True), ("if pytest; then echo ok; fi", True),
+                                           ("make test; (cd out; ls)", True), ("npm run build; [ -d dist ] && ls dist", True), ("yes | npm run build", True), ("ls | xargs pytest", True), ("X=$(pytest); echo $X", True),
+                                           ("npm run build; tail -f log", False), ("npm run build && if true; then npm start; fi", False), ("npm run build | npx serve; ./server", False), ("make build && (cd dist && python3 -m http.server)", False)])
 def test_whether_a_line_is_over_with_its_check(command, ends):
     assert ends_with_check(command) is ends
 

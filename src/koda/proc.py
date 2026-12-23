@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +25,11 @@ _READ_BYTES = 2 * 1024 * 1024         # as much of it as anybody reads: the newe
 _LOG_BYTES, _LOG_LOOK_S = 64 * 1024 * 1024, 2       # a program in the background may print for days
 MAX_JOBS = 16
 _LOOK_S = 2                             # between two looks at a command that nobody stands and waits for
-_STILL_S, _STILL_SERVER_S = 60, 4       # how long it may stand still, and how long when it was meant to run on or takes connections
+_STILL_S, _STILL_SERVER_S = 60, 4       # how long it may stand still, and how long when it was meant to run on or is a server that is up
+_ENDS_BYTES = 65536                     # of its output, at the beginning and at the end, where a server says that it is up
+_ADDRESS = re.compile(r"(?i)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|\b(?:listening|serving|ready) (?:on|at)\b")
+_AT_PORT = r"(?i)(?:https?://\S{,80}:|\b(?:available|listening|ready|running|serving|started)\b.{,80}?(?<!\d)){port}(?!\d)"
+_ELSEWHERE = {"docker", "docker-compose", "podman", "ssh"}      # what they start takes its connections in another process, or on another machine
 _IDLE = 0.05                            # share of a processor under which it only waits
 _POLL_S = 0.1
 _GRACE_S = 0.5
@@ -76,66 +81,81 @@ def _seconds(clock: str) -> float:
     return total + 86400 * int(days or 0)
 
 
-def _family(*pids: int) -> dict[int, tuple[int, float]]:
-    """These processes and everything they started: {pid: (process group, processor time in seconds)}."""
+_PROC = Path("/proc")
+
+
+def _processes() -> Iterator[tuple[int, int, int, float, str]]:
+    """(number, parent, process group, processor time in seconds, name) of all there are. Linux says so itself: a small image has no ps, or one that does not know these columns."""
+    if _PROC.is_dir():
+        for folder in _PROC.glob("[0-9]*"):
+            try:
+                about, _, rest = (folder / "stat").read_text(errors="replace").rpartition(")")      # the name can hold blanks and brackets
+                values = rest.split()
+                yield int(folder.name), int(values[1]), int(values[2]), (int(values[11]) + int(values[12])) / os.sysconf("SC_CLK_TCK"), about.partition("(")[2]
+            except (OSError, ValueError, IndexError):       # it has just ended
+                pass
+        return
     try:
-        rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,time="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=2).stdout.split("\n")
+        rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,time=,ucomm="], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=2).stdout.split("\n")
     except (OSError, subprocess.SubprocessError):
-        rows = []
-    known, children = {}, {}
+        return
     for row in rows:
         try:
-            pid, parent, group, spent = row.split()
-            known[int(pid)] = int(group), _seconds(spent)
+            pid, parent, group, spent, name = row.split(None, 4)
+            yield int(pid), int(parent), int(group), _seconds(spent), name.strip()
         except ValueError:
-            continue
-        children.setdefault(int(parent), []).append(int(pid))
+            pass
+
+
+def _family(*pids: int) -> dict[int, tuple[int, float, str]]:
+    """These processes and everything they started: {pid: (process group, processor time in seconds, name)}."""
+    known, children = {}, {}
+    for pid, parent, *rest in _processes():
+        known[pid] = tuple(rest)
+        children.setdefault(parent, []).append(pid)
     family, todo = {}, list(pids)
     while todo:
         pid = todo.pop()
-        family[pid] = known.get(pid, (pid, 0.0))
+        family[pid] = known.get(pid, (pid, 0.0, ""))
         todo += children.pop(pid, [])
     return family
 
 
-_PROC = Path("/proc")
-
-
-def _sockets_with_an_ear() -> set[str]:
-    """Linux: the sockets that take connections, as the open files of a process name them."""
-    found = set()
+def _open_sockets() -> dict[str, str]:
+    """Linux: {a socket that takes connections, as the open files of a process name it: its port}."""
+    found = {}
     for table in ("tcp", "tcp6"):
         try:
             rows = [row.split() for row in (_PROC / "net" / table).read_text().splitlines()[1:]]
         except OSError:
             continue
-        found |= {f"socket:[{row[9]}]" for row in rows if len(row) > 9 and row[3] == "0A"}
+        found |= {f"socket:[{row[9]}]": str(int(row[1].rpartition(":")[2], 16)) for row in rows if len(row) > 9 and row[3] == "0A"}
     return found
 
 
-def _listens(*pids: int) -> bool:
-    """Whether one of these processes, or of those they started, takes connections."""
+def _listens(*pids: int) -> set[str]:
+    """The ports at which these processes, and those they started, take connections."""
     family = _family(*pids)
     if _PROC.is_dir():
-        ears = _sockets_with_an_ear()
+        ports = _open_sockets()
 
         def files(pid: int):
             try:
                 yield from (os.readlink(f) for f in (_PROC / str(pid) / "fd").iterdir())
             except OSError:         # it has just ended
                 pass
-        return any(f in ears for pid in family for f in files(pid))
+        return {ports[f] for pid in family for f in files(pid) if f in ports}
     try:
-        found = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-t", "-p", ",".join(map(str, family))],
-                               capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
-        return bool(found.stdout.strip())
+        found = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", ",".join(map(str, family))],
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
+        return {line.rpartition(":")[2] for line in found.stdout.split("\n") if line.startswith("n")}
     except (OSError, subprocess.SubprocessError):
-        return False
+        return set()
 
 
 def _groups_below(*pids: int) -> set[int]:
     """Process groups of these processes and of everything they started. `timeout 600 pytest` moves into a group of its own, so a signal to the shell's group alone would miss it."""
-    return ({group for group, _ in _family(*pids).values()} | set(pids)) - {os.getpgrp(), 0, 1} if pids else set()
+    return ({group for group, *_ in _family(*pids).values()} | set(pids)) - {os.getpgrp(), 0, 1} if pids else set()
 
 
 def _reap() -> None:
@@ -243,7 +263,14 @@ class Command:
 
     def _signs(self) -> tuple[int, frozenset, float]:
         family = _family(self.pid)
-        return self._size(), frozenset(family), sum(spent for _, spent in family.values())
+        return self._size(), frozenset(family), sum(spent for _, spent, _ in family.values())
+
+    def serves(self) -> bool:
+        """Whether it is a server that is up: it takes connections, and its output says where. One of the two says little: a script that drives a browser has a port open as well, and one that writes to a server names its address."""
+        said = "\n".join(_decode(os.pread(self._out.fileno(), _ENDS_BYTES, at)) for at in sorted({0, max(0, self._size() - _ENDS_BYTES)}))
+        if any(re.search(_AT_PORT.replace("{port}", port), said) for port in _listens(self.pid)):
+            return True
+        return bool(_ADDRESS.search(said)) and any(name in _ELSEWHERE for *_, name in _family(self.pid).values())
 
     async def settled(self, seconds: float, heard=lambda: False, patience=lambda: _STILL_S) -> None:
         """Waits as long as that makes sense: until the command ends, only stands there, as a server does or a test that hangs, or heard() says that there is something else to do. patience: how long it may stand there."""
@@ -318,8 +345,8 @@ class Job:
         return not self.given_up and (not self.background or ends_with_check(self.text))
 
     def runs_on(self) -> bool:
-        """Whether it may go on with nobody waiting for it: it was meant to, or it is a server that is up. The system is asked for that, because what a program prints only sounds like it. Not a test run or a build, whose ports are nobody's to visit."""
-        return not ends_with_check(self.text) and (self.background or _listens(self.command.pid))
+        """Whether it may go on with nobody waiting for it: it was meant to, or it is a server that is up. Not a test run or a build, whose ports are nobody's to visit."""
+        return not ends_with_check(self.text) and (self.background or self.command.serves())
 
     def patience(self) -> float:
         """How long it may stand still until the waiting for it ends."""
@@ -350,15 +377,14 @@ class Jobs:
     def __init__(self) -> None:
         self._jobs: dict[int, Job] = {}
         self._last = 0
-        self._slow: list[Job] = []          # commands whose work goes on behind their call, also those that are done with
+        self._kept: list[Job] = []          # all there ever were, also those that are done with
         self._watcher: threading.Thread | None = None
 
     def _keep(self, text: str, command: Command, background: bool) -> Job:
         self._last += 1
         self._jobs[self._last] = job = Job(self._last, text, command, background)
         self._watch()
-        if job.wanted:
-            self._slow.append(job)
+        self._kept.append(job)
         return job
 
     def _watch(self) -> None:
@@ -377,13 +403,14 @@ class Jobs:
             self._watcher.start()
 
     def busy(self) -> list[tuple[float, float | None]]:
-        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
-        return [(j.command.started, j.let_go or (None if j.command.running else j.command.ended)) for j in self._slow]
+        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs. Of what was meant to run on only that counts whose end the agent has heard of in the same turn, for then it was none."""
+        return [(j.command.started, j.let_go or (None if j.command.running else j.command.ended)) for j in self._kept
+                if not j.background or ends_with_check(j.text) or not j.let_go and j.id not in self._jobs]
 
     def let_go(self) -> None:
         """What nobody waits for any more is like a server from now on, whatever it was started as."""
-        for job in self._slow:
-            if job.given_up and not job.let_go:
+        for job in self._kept:
+            if job.command.running and not job.wanted and not job.let_go:
                 job.let_go = time.time()
 
     def all(self) -> list[Job]:
@@ -435,11 +462,12 @@ class Jobs:
 
     async def stop(self, job: Job) -> None:
         await job.command.stop()
+        job.let_go = job.let_go or time.time()
 
     async def stop_slow(self) -> None:
-        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and the next answer does not wait for it."""
+        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and so does what koda has given up waiting for, because the user was told that it does. The next answer does not wait for them."""
         for job in self.running():
-            if job.background or await asyncio.to_thread(job.runs_on):
+            if job.background or job.given_up or await asyncio.to_thread(job.runs_on):
                 job.given_up = True
             else:
                 await job.command.stop()

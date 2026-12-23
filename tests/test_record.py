@@ -232,6 +232,18 @@ def test_work_is_known_to_be_unfinished_whatever_came_in_between():
         assert compose(t, cut, now, fits=fits(5000)).count("limit=30") == 200
 
 
+def test_how_a_job_ended_between_two_requests_is_on_record():
+    t = Transcript()
+    t.user("빌드해줘")
+    t.ai(AIMessage("돌려 두었다"))
+    t.end()
+    t.note("over", "(koda: 뒤에서 돌던 작업이 그 사이 끝났다. exit_code=2 error TS2339)")
+    t.user("다른 일")
+    t.ai(AIMessage("했다"))
+    t.end()
+    assert all("TS2339" in "".join(flat(lines(t.entries, detail))) for detail in range(18))        # however little room there is
+
+
 def test_a_paste_that_was_too_long_does_not_come_back():
     t = session_of(3)
     broken_off(t, "이 로그를 봐줘 " + "2026-12-24 ERROR reset by peer\n" * 5000, memos=False)

@@ -394,6 +394,7 @@ def test_a_line_nobody_can_read_to_the_end_needs_a_person():
     "env -S 'sudo id'", "env --split-string='sudo id'", "env -S'sudo id' x", "ionice -c 3 sudo id", "script -q /dev/null sudo id", "script -c 'sudo id' log", "coproc sudo id", "watch sudo id", "watch -n 2 'sudo id'", "busybox sudo id",
     "script -qc 'sudo id' /dev/null", "script -qec 'sudo id' /dev/null", "script --command='sudo id' x", "script -c 'date; sudo id' x", "watch -n5 'date; sudo id'", "env -iS 'sudo id'", "watch 'bash -c \"sudo id\"'",
     "script -q /dev/null -c 'sudo id'", "script -c'exec sudo id' x", "env -S'FOO=1 sudo id'",
+    "env -iu X sudo id", "env -uCC sudo id", "env --unset X sudo id", "watch -tn 5 'sudo id'", "timeout -vk 5 10 sudo id", "exec -ca x sudo id", "nice --adjustment 5 sudo id", "stdbuf -oL sudo id", "xargs -0n 50 sudo id", "xargs -0I {} sudo id", "xargs -IDIR sudo id", "xargs -0n50 sudo id", "xargs --max-args 50 sudo id",
 ])
 def test_wrappers_do_not_hide_the_program(command):
     assert check_command(command) and check_command(command)[0] == "deny"
