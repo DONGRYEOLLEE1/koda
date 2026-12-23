@@ -7,6 +7,7 @@ import time
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
+from ..gitinfo import git_ref
 from ..llm import explain
 from ..session import SessionBusy
 from ..session_turn import SessionTurn
@@ -140,6 +141,7 @@ class TuiTurnRunner:
                     settings=self.settings,
                     **turn.inputs(),
                 ), lambda p: post(PhaseEvent(p)))
+                self.session.branch = git_ref(self._ws.root)[0]         # the work may have changed it, and so may the user
                 if turn.finish(result):
                     self.unsaved = False
         except asyncio.CancelledError:
@@ -178,6 +180,7 @@ class TuiTurnRunner:
 
     def _keep(self, turn: SessionTurn, why: str) -> str:
         try:
+            self.session.branch = git_ref(self._ws.root)[0]
             return turn.interrupted(why)
         except Exception:       # the turn still has to end on the screen
             self.unsaved = True

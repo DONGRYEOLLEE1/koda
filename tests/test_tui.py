@@ -1326,6 +1326,133 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
     asyncio.run(go())
 
 
+def test_bar_and_gauge_follow_a_long_turn(tmp_path):
+    """What the agent does is played step by step, the way its callbacks and phases report it."""
+    from langchain_core.messages import AIMessage
+
+    from koda.config import ModelSettings
+    state = {"step": 0}
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        transcript, handler = kw["session"].transcript, kw["extra_callbacks"][0]
+
+        async def look(n):
+            while state["step"] < n:
+                await asyncio.sleep(0.01)
+
+        def reply(used):
+            handler.on_chat_model_start({}, [[]], run_id="m")
+            transcript.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": str(used)}], usage_metadata={"input_tokens": used, "output_tokens": 0, "total_tokens": used}))
+
+        transcript.user(task)
+        for n, used in enumerate((20_000, 60_000), 1):
+            reply(used)
+            await look(n)
+        on_phase("context:오래된 도구 결과를 줄임")
+        transcript.add("short", limits={})
+        await look(3)
+        reply(30_000)
+        await look(4)
+        on_phase("think:7")
+        on_phase("tool:run_command")
+        handler.on_tool_start({"name": "run_command"}, "", run_id="t", inputs={"command": "sleep 60"})
+        await look(5)
+        for _ in range(2):              # every try begins like a reply, and none gets a word out of the server
+            on_phase("retry:APIConnectionError")
+            handler.on_chat_model_start({}, [[]], run_id="m")
+        await look(6)
+        on_token("답")
+        await look(7)
+        return _result(final="답")
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), None, auto_yes=True, run_task_fn=fake,
+                      settings=ModelSettings(_env_file=None, openai_api_key="k", context_budget_tokens=100_000))
+        async with app.run_test(size=(120, 30)) as pilot:
+            def shows(bar="", gauge=""):
+                return lambda: bar in _static_text(app.query_one("#activity")) and _static_text(app.query_one("#statusline")).endswith(gauge)
+
+            await _submit(pilot, "로그를 다 읽어줘")
+            for n, seen in enumerate((shows("작업 중", " 20%"), shows("작업 중", " 60%"), shows("오래된 도구 결과를 줄임"), shows("작업 중", " 30%")), 1):
+                assert await _wait(pilot, seen), n
+                state["step"] = n
+            assert await _wait(pilot, lambda: bool(app.query(StepLine)))
+            assert await _wait(pilot, shows("run_command")) and "생각 중" not in _static_text(app.query_one("#activity"))       # the thinking is over, the command runs
+            state["step"] = 5
+            assert await _wait(pilot, shows("모델 서버를 기다리는 중"))
+            await asyncio.sleep(0.3)
+            assert shows("모델 서버를 기다리는 중")() and sum("연결 오류" in n.message for n in app._notifications) == 1
+            state["step"] = 6
+            assert await _wait(pilot, shows("작업 중"))
+            state["step"] = 7
+            assert await _wait(pilot, _turn_done(app))
+    asyncio.run(go())
+
+
+def test_window_of_the_served_model_ends_with_that_model(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import koda.config
+    import koda.tui.app as A
+    from koda.config import ModelSettings
+    from test_wire import Server
+    server, given = Server([]), []        # it says that its model m has a window of 100,000 tokens
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", openai_model="deepseek-v4-flash", deepseek_api_key="dk", context_budget_tokens=122_000)
+    monkeypatch.setattr(koda.config, "load_model_settings", lambda *a: settings)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        given.append(kw["settings"].context_budget_tokens)
+        return _result(final="답")
+
+    def run(app):
+        async def go():
+            app.runner._run_task = fake
+            async with app.run_test(size=(120, 30)) as pilot:
+                assert app._ctx_budget == 100_000                   # the gauge measures against what the agent finds out for itself
+                await _submit(pilot, "/model deepseek-v4-flash provider=deepseek")
+                assert await _wait(pilot, lambda: app._ctx_budget == 122_000 and _said(app, "모델 전환"))
+                await _submit(pilot, "하나")
+                assert await _wait(pilot, _turn_done(app)) and given == [122_000]
+                await _submit(pilot, "/model m provider=local")
+                assert await _wait(pilot, lambda: app._ctx_budget == 100_000)
+                app._window = 0                                     # as if the server had been started after koda
+                await _submit(pilot, "둘")
+                assert await _wait(pilot, lambda: len(given) == 2 and app._ctx_budget == 100_000)
+                app.runner.session.turns.clear()
+        asyncio.run(go())
+
+    monkeypatch.setattr(A.KodaTui, "run", run)
+    try:
+        assert A.run_tui(SimpleNamespace(workspace=str(tmp_path), resume=None, go_on=False, no_mcp=True, mcps_dir=None, yolo=True)) == 0
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+
+
+def test_branch_follows_the_work(tmp_path):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "x")
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        git("switch", "-c", "feature/login")
+        return _result(final="브랜치를 만들었습니다")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            assert "⎇ main" in _static_text(app.query_one("#statusline"))
+            await _submit(pilot, "브랜치를 만들어줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert "⎇ feature/login" in _static_text(app.query_one("#statusline")) and "⎇ feature/login" in _panel_row(app, 0)
+            assert Session.load(tmp_path, app.runner.session.id).branch == "feature/login"
+    asyncio.run(go())
+
+
 def test_baseline_includes_tool_schemas_and_refreshes_with_mcp(tmp_path):
     """고정 몫에 도구 스키마가 들어가고, MCP 도구가 붙으면 다시 잰다."""
     from types import SimpleNamespace
@@ -1720,6 +1847,7 @@ def test_panel_time_is_last_answer_and_order_stable_on_switch(tmp_path):
 
 def test_background_approval_waits_until_session_is_opened(tmp_path):
     """배경 세션의 승인 요청은 보고 있는 화면을 가로채지 않고, 그 세션을 열 때 모달로 묻는다."""
+    from koda.agent.calls import in_thread
     go_on = {"go": False}
     record = []
 
@@ -1727,7 +1855,7 @@ def test_background_approval_waits_until_session_is_opened(tmp_path):
         on_token("시작")
         while not go_on["go"]:
             await asyncio.sleep(0.02)
-        ok = approver("run_command", {"command": "pytest -q"})
+        ok = await in_thread(approver, "run_command", {"command": "pytest -q"})
         record.append(ok)
         return _result(final=f"approved={ok}")
 
@@ -1743,7 +1871,9 @@ def test_background_approval_waits_until_session_is_opened(tmp_path):
             assert await _wait(pilot, lambda: app._runs[a].approval is not None)
             assert not isinstance(app.screen, ApprovalModal)          # 보고 있던 화면을 가로채지 않는다
             assert app._runs[a].state == "approval"                   # 패널은 승인 대기로 보인다
+            assert await _wait(pilot, lambda: _static_text(app.query_one("#statusline")).startswith("◐ 다른 세션 승인 대기"))       # a narrow window has no panel, and the question waits for ever
             await _panel_open(pilot, a)
+            assert "다른 세션" not in _static_text(app.query_one("#statusline"))
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
             await _click(pilot, "#approve")
             assert await _wait(pilot, _turn_done(app))
@@ -1977,6 +2107,7 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
     import json
 
     import koda.tui.app as A
+    from koda.config import ModelSettings
     from koda.mcp import mcp_servers
     folder = home / ".koda" / "mcps"
     folder.mkdir(parents=True)
@@ -1996,12 +2127,16 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
     def read_only(*a, **k):
         raise PermissionError(13, "Permission denied")
 
+    def no_address(settings):
+        raise ValueError("Invalid IDNA hostname")
+
+    monkeypatch.setattr(A, "select_provider", no_address)
     monkeypatch.setattr(A, "connect_mcp", slow_connect)
     monkeypatch.setattr(A, "write_config", read_only)
     monkeypatch.setattr(Memory, "remember", read_only)
 
     async def go():
-        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), [folder], auto_yes=True, run_task_fn=_held(go_on, seen))
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), [folder], auto_yes=True, run_task_fn=_held(go_on, seen), settings=ModelSettings(_env_file=None, openai_api_key="k"))
         async with app.run_test(size=(120, 35)) as pilot:
             at_work = app._active
             await _submit(pilot, "긴 일")
@@ -2020,6 +2155,8 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
             await pilot.press("escape")
             await _submit(pilot, "/remember 테스트는 make check")
             assert await _wait(pilot, lambda: _said(app, "Permission denied") and app.query_one("#prompt").text.startswith("/remember"))
+            await _submit(pilot, "/model m provider=local base_url=http://xn--")
+            assert await _wait(pilot, lambda: _said(app, "Invalid IDNA hostname"))
             for theme in app.available_themes:                      # /theme lists them all
                 app.theme = theme
                 app._tick_activity()

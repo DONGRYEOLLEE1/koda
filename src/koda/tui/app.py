@@ -18,10 +18,10 @@ from textual.theme import Theme
 from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from ..cli import _err, open_session, retry_text
+from ..cli import _err, open_session, retry_text, server_lost
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
-from ..llm import match_local_server, select_provider
+from ..llm import match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
@@ -89,6 +89,8 @@ _CTX_COLORS = ("text-primary", "text-secondary", "text-accent", "text-success", 
 _PHASE_TUI = {
     "verify": ("결과 검증", "success"),
 }
+# What the activity bar says of a turn when no step has a name of its own.
+_WORKING, _AWAY, _STOPPING = "작업 중", "모델 서버를 기다리는 중", "중단 중"
 
 # koda 브랜드 다크 테마 (toad 참조: 다크 네이비 배경 · 보라 accent · 민트 그린 성공 · 골드 · 로즈).
 # 색은 Textual 시맨틱 토큰으로만 참조한다(_theme_color) — /theme 로 내장 테마 교체 가능.
@@ -246,9 +248,10 @@ class KodaTui(App):
     """
 
     def __init__(self, ws, session, memory, mcp_dirs: list | None, auto_yes: bool,
-                 run_task_fn=None, model_name: str = "", settings=None, notice: str = ""):
+                 run_task_fn=None, model_name: str = "", settings=None, notice: str = "", window: int = 0):
         super().__init__()
         self._notice = notice          # 화면이 뜨자마자 알릴 것 (꺼져 있는 로컬 서버 등)
+        self._window = window          # of the model in use, as its server says. The settings keep what is configured, because the next model can have more
         self._ws = ws
         self._memory = memory
         self._settings = settings      # /model 이 교체한다. 모든 세션이 공유(runner.settings 로 접근)
@@ -270,6 +273,7 @@ class KodaTui(App):
         self._mcp_left: list = []             # servers that a change in /mcp has replaced while a turn was at work
         self._mcp_connecting = bool(mcp_dirs)
         self._mcp_lock = asyncio.Lock()       # changes in a row come one after the other, or each would start servers the other knows nothing of
+        self._gauged = -1                     # what the server had counted when the gauge was drawn
         self._baseline: list | None = None    # 고정 몫(시스템·도구·스킬·메모리)의 범주별 토큰 추정 (MCP 변경 시 무효화)
         self._path_index: list[str] = []      # @경로 후보용 워크스페이스 색인 (3초마다 갱신)
         self._path_index_at = 0.0
@@ -388,7 +392,11 @@ class KodaTui(App):
 
     @property
     def _ctx_budget(self) -> int:
-        return int(getattr(self._settings, "context_budget_tokens", DEFAULT_CONTEXT_BUDGET) or DEFAULT_CONTEXT_BUDGET)
+        """The window the agent works with, which finds it out by itself at every turn."""
+        if self._settings is None:
+            return DEFAULT_CONTEXT_BUDGET
+        known = window_of(self._settings, self._model_name) or DEFAULT_CONTEXT_BUDGET
+        return min(known, self._window or known)
 
     @staticmethod
     def _k(n: int) -> str:
@@ -449,14 +457,19 @@ class KodaTui(App):
     def _statusline_text(self) -> Text:
         """모델 · 승인 모드 · 브랜치 · MCP · 컨텍스트 게이지. 진행 상태는 바로 위 활동바가 말하므로 문구로 중복하지 않는다."""
         run = self._active
+        waiting = sum(r.approval is not None for r in self._runs.values() if r is not run)
         t = Text()
+        if waiting:     # it waits for as long as it takes, and a narrow window has no panel. The branch and the servers make room for it
+            t.append(f"◐ 다른 세션 승인 대기{f' {waiting}' if waiting > 1 else ''} ^B", style=f"bold {self._theme_color('warning')}")
+            t.append(" · ", style="dim")
         t.append(self._model_name or "모델 미정", style="bold")
         t.append(f" · {self._mode}", style="dim")
-        if branch := run.session.branch:
+        if (branch := run.session.branch) and not waiting:
             t.append(f" · ⎇ {branch}", style="dim")
-        if self._mcp_dirs:
+        if self._mcp_dirs and not waiting:
             t.append(f" · {self._mcp_text()}", style="dim")
         # 게이지는 프롬프트에 실제로 실리는 전부(시스템·메모리·스킬·도구 스키마·히스토리·도구 출력)를 모델 예산과 견준다.
+        self._gauged = run.session.transcript.counted
         used, budget = self._ctx_tokens(run), self._ctx_budget
         ratio = min(1.0, used / budget) if budget else 0.0
         color = self._theme_color("success") if ratio < 0.5 else self._theme_color("warning") if ratio < 0.8 else self._theme_color("error")
@@ -488,8 +501,8 @@ class KodaTui(App):
         st = self._settings
         if st is None:
             return "", self._model_name, ""
-        if st.primary == "local":
-            return "local", st.local_model, st.local_base_url
+        if st.primary == "local" and self._model_name != st.openai_model:       # the name of the cloud model means that koda has fallen back on it
+            return "local", self._model_name or st.local_model, st.local_base_url
         return st.provider_name, st.openai_model, st.openai_base_url
 
     def _section_text(self, sections: list, footer: str = "") -> Text:
@@ -611,18 +624,36 @@ class KodaTui(App):
             self.notify(f"전환 실패: {e}", severity="error", timeout=6)
             return
         self._settings = new
-        self._model_name = new.local_model if new.primary == "local" else new.openai_model
+        self._model_name, self._window = new.local_model if new.primary == "local" else new.openai_model, 0
         self._refresh_statusline()
         self.run_worker(partial(self._check_model, new), thread=True, group="model")
 
-    def _check_model(self, settings) -> None:
-        provider, reason = select_provider(settings)
-        name = settings.local_model if provider == "local" else settings.openai_model
-        base = settings.local_base_url if provider == "local" else settings.openai_base_url
-        if provider != settings.primary:
+    def _check_model(self, settings, switched: bool = True) -> None:
+        """In a thread: the model and the window that the server in use really has. switched: the user waits for a word about it. Otherwise a turn is over, and a local server may have been started or changed since the last look."""
+        said = ""
+        try:
+            provider, reason = select_provider(settings) if switched else ("local", "")
+            if provider == "local":
+                fitted, served, said = match_local_server(settings)
+                name, base, window = fitted.local_model, settings.local_base_url, fitted.context_budget_tokens
+                if not switched and not served.id:
+                    return          # it is away, so what is known of it stays
+            else:
+                name, base, window = settings.openai_model, settings.openai_base_url, 0
+        except Exception as e:      # an address that is none, for one
+            if switched:
+                self.call_from_thread(self.notify, f"모델 서버를 확인하지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
+            return
+        self.call_from_thread(self._model_is, settings, name, window)
+        if switched and provider != settings.primary:
             self.call_from_thread(self.notify, f"전환한 서버가 응답하지 않아 폴백 사용: {name} · {base} ({reason})", severity="warning", timeout=8)
-        else:
-            self.call_from_thread(self.notify, f"모델 전환: {name} · {base}", timeout=5)
+        elif switched:
+            self.call_from_thread(self.notify, f"모델 전환: {name} · {base}" + (f"\n{said}" if said else ""), severity="warning" if said else "information", timeout=8 if said else 5)
+
+    def _model_is(self, settings, name: str, window: int) -> None:
+        if settings is self._settings:      # not after yet another /model
+            self._model_name, self._window = name, window
+            self._refresh_statusline()
 
     # --- MCP: connecting in the background and the /mcp screen. Workers on the app's own loop, because koda would have to wait for a thread when it closes ---
 
@@ -899,6 +930,13 @@ class KodaTui(App):
 
     # --- 활동바: 스피너 + 단계 + 경과 초 (+ reasoning 토큰) ---
 
+    @staticmethod
+    def _goes_on(run: SessionRun) -> None:
+        """The model writes or a tool begins, so what the bar said of the time before is over."""
+        run.think_tok = 0
+        if run.label != _STOPPING:
+            run.label = _WORKING
+
     def _activity_on(self, run: SessionRun, label: str) -> None:
         run.turn_t0 = time.monotonic()
         run.think_tok = 0
@@ -941,7 +979,7 @@ class KodaTui(App):
             t = Text()
             accent = self._theme_color("accent")
             t.append(self._spin() + " ", style=f"bold {accent}")
-            t.append(run.label or "작업 중", style="bold")
+            t.append("승인 대기" if run.approval is not None else run.label or _WORKING, style="bold")
             rollup = self._rollup(run.tools).lstrip(" ·").strip()
             if rollup:                                   # 턴 툴 롤업 우선 (read×3 edit×2)
                 t.append(f" · {rollup}", style="dim")
@@ -953,6 +991,8 @@ class KodaTui(App):
             if run.queue:
                 t.append(f" · 대기 중인 요청 {len(run.queue)}건", style="bold")
             self.query_one("#activity", Static).update(t)
+        if self._active.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
+            self._refresh_statusline()
         # 패널의 세션별 상태(스피너·승인 대기)도 같은 주기로 갱신한다.
         self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._states(), self._spin())
 
@@ -1244,7 +1284,7 @@ class KodaTui(App):
         await run.conv.mount(Static(f"» {task}", classes="user-turn", markup=False))
         run.conv.anchor()
         self._refresh_statusline()
-        self._activity_on(run, "작업 중")
+        self._activity_on(run, _WORKING)
         # 세션별 group — 다른 세션의 턴을 취소하지 않고 나란히 돈다.
         self.run_worker(partial(run.runner.run_turn, task), thread=True,
                         exclusive=True, group=f"turn-{run.session.id}")
@@ -1272,6 +1312,8 @@ class KodaTui(App):
         self.refresh_panel()   # 턴 끝의 제목·마지막 답변 시각·상태를 패널에 반영
         if self._mcp_left:
             self._mcp_work(self._close_left)
+        if self._settings is not None and self._settings.primary == "local":
+            self.run_worker(partial(self._check_model, self._settings, False), thread=True, group="model")
 
     # --- worker 메시지 핸들러 ---
 
@@ -1279,7 +1321,7 @@ class KodaTui(App):
     async def _on_token(self, msg: TokenChunk) -> None:
         run = self._run_of(msg)
         run.draft += msg.text
-        run.think_tok = 0  # 본문 생성 시작 → reasoning 카운터 해제
+        self._goes_on(run)  # 본문 생성 시작 → reasoning 카운터 해제
         if run.prose_stream is None:
             await self._open_prose(run)   # lazy — 턴 시작·툴 직후 첫 토큰에 새 산문 세그먼트
         run.prose_text += msg.text
@@ -1289,6 +1331,8 @@ class KodaTui(App):
     def _on_reply_start(self, msg: ReplyStart) -> None:
         run = self._run_of(msg)
         run.reply_md, run.reply_at, run.reply_draft_at = run.prose_md, len(run.prose_text) if run.prose_md else 0, len(run.draft)
+        if run.label != _AWAY:      # the next try at a server that is away begins like any reply. The first word from it ends the wait
+            self._goes_on(run)
 
     async def _open_prose(self, run: SessionRun) -> None:
         """새 산문 세그먼트(Markdown)를 mount 하고 스트림을 연다. 첫 토큰에 lazy 호출."""
@@ -1322,17 +1366,22 @@ class KodaTui(App):
         phase = msg.phase
         if phase.startswith("think:"):
             n = phase[6:]
+            self._goes_on(run)
             run.think_tok = int(n) if n.isdigit() else 0  # 활동바 전용
             return
         if phase.startswith("heartbeat:"):
             return  # 활동바 경과 초가 대체 — 로그·표시 불필요
         if phase.startswith("retry:"):
             await self._drop_prose(run)
-            run.label = "이어서 진행"
-            self.notify(retry_text(phase[6:]), severity="warning", timeout=4)
+            before, run.label = run.label, _AWAY if server_lost(phase[6:]) else "이어서 진행"
+            if (before, run.label) != (_AWAY, _AWAY):       # the bar goes on saying it
+                self.notify(retry_text(phase[6:]), severity="information" if phase == "retry:job" else "warning", timeout=4)
             return
         if phase.startswith("model:"):
             self.notify(phase[6:], severity="warning", timeout=8)
+            return
+        if phase == "edit":
+            self.notify("검증에서 걸린 것이 있어 이어서 고칩니다.", timeout=4)
             return
         if phase in _PHASE_TUI:
             label, _theme = _PHASE_TUI[phase]
@@ -1341,6 +1390,7 @@ class KodaTui(App):
             return
         if phase.startswith("tool:"):
             name = phase[5:]
+            self._goes_on(run)
             run.detail = name
             run.tools[name] += 1  # 활동바 롤업 tally
             return
@@ -1479,6 +1529,7 @@ class KodaTui(App):
     async def _on_tool_start(self, msg: ToolStart) -> None:
         # 툴 진입 → 현재 산문 세그먼트를 닫아 다음 토큰이 새 세그먼트를 열게 한다(시간순 인터리브).
         run = self._run_of(msg)
+        self._goes_on(run)
         group = await self._group(run)
         # mount(await) 전에 매핑에 넣는다. 그 사이 턴이 끝나면 _end_turn 의 미완 스텝 정리가 이 스텝을 놓친다.
         if msg.target is None:
@@ -1551,7 +1602,8 @@ class KodaTui(App):
         if run is self._active:
             self._show_approval(run)
         else:
-            # 배경 세션의 승인은 그 세션을 열 때 묻는다 — 보고 있던 대화 위로 모달이 튀어나오지 않게 한다.
+            # 배경 세션의 승인은 그 세션을 열 때 묻는다 — 보고 있던 대화 위로 모달이 튀어나오지 않게 한다. The status line says so until then.
+            self._refresh_statusline()
             self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.",
                         severity="warning", timeout=8)
 
@@ -1562,9 +1614,6 @@ class KodaTui(App):
         if run is not self._active:         # the user moved on while the question waited for a pause in typing
             self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.", severity="warning", timeout=8)
             return
-        # 라벨은 툴 롤업과 무관하게 항상 노출되므로 승인 대기를 라벨로 띄운다(detail 은 롤업에
-        # 가려 안 보임). 모달 종료 시 직전 라벨로 복원한다.
-        prev_label, run.label = (run.label if run.label != "승인 대기" else "이어서 진행"), "승인 대기"
         wait = self.last_key_at + _TYPING_PAUSE_S - time.monotonic()
         if wait > 0:
             self.set_timer(wait, partial(self._show_approval, run))
@@ -1573,7 +1622,6 @@ class KodaTui(App):
         def resolve(answer) -> None:
             if run.approval is msg:
                 run.approval = None
-            run.label = prev_label
             if answer is not None:      # None: the turn was stopped. That is no refusal, and the turn's own end frees the question
                 msg.resolve(answer)
 
@@ -1622,7 +1670,7 @@ class KodaTui(App):
                 if isinstance(self.screen, ApprovalModal):
                     self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
                     self.screen.dismiss(None)
-                run.label = "중단 중"
+                run.label = _STOPPING
                 self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
                 return
         self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=2)
@@ -1648,14 +1696,14 @@ def run_tui(args) -> int:
     dirs = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
 
     # 설정은 앱이 들고 다닌다(/model 이 교체). statusline 모델명은 PRIMARY 가 아니라 실제로 선택된 provider 기준.
-    settings, model_name, notice = None, "", ""
+    settings, model_name, notice, window = None, "", "", 0
     try:
         from ..config import load_model_settings
         settings = load_model_settings()
         provider, _ = select_provider(settings)
         if provider == "local":
-            settings, _, notice = match_local_server(settings)
-            model_name = settings.local_model
+            fitted, _, notice = match_local_server(settings)        # for the screen. The agent looks for itself, and what is configured has to outlive a /model
+            model_name, window = fitted.local_model, fitted.context_budget_tokens
         else:
             model_name = settings.openai_model
     except Exception:
@@ -1663,7 +1711,7 @@ def run_tui(args) -> int:
 
     if left:
         notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록에서 열면 이어서 할 수 있습니다.".strip()
-    app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice)
+    app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice, window=window)
     # Textual 은 stderr 에 화면을 그린다. fd 2 는 건드리지 않고, stdio MCP 서버의 로그만 파일로 간다(mcp._patch_stdio_errlog).
     log = child_log_path(ws.root)
     before = log.stat().st_size if log.is_file() else 0
