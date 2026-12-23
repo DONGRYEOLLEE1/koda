@@ -123,7 +123,7 @@ def _probe(name: str, spec: dict, workspace: str, timeout: float) -> tuple[bool,
     """저장 전에 실제로 붙여 본다. (성공 여부, 설명)."""
     tmp = Path(workspace) / ".koda" / "mcp-probe"
     tmp.mkdir(parents=True, exist_ok=True)
-    probe = tmp / f"{name}.json"
+    probe = tmp / "probe.json"
     probe.write_text(json.dumps({"mcpServers": {name: spec}}, ensure_ascii=False), encoding="utf-8")
     try:
         server = mcp_servers([tmp], cwd=workspace)[0]

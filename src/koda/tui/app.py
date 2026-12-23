@@ -268,6 +268,7 @@ class KodaTui(App):
         # MCP 는 화면이 뜬 뒤 백그라운드로 붙는다(None 이면 --no-mcp). 결과는 /mcp 화면과 상태줄에 보인다.
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
+        self._mcp_left: list = []             # servers that a change in /mcp has replaced while a turn was at work
         self._mcp_connecting = bool(mcp_dirs)
         self._mcp_lock = asyncio.Lock()       # changes in a row come one after the other, or each would start servers the other knows nothing of
         self._baseline: list | None = None    # 고정 몫(시스템·도구·스킬·메모리)의 범주별 토큰 추정 (MCP 변경 시 무효화)
@@ -315,6 +316,11 @@ class KodaTui(App):
     def conv(self) -> VerticalScroll:
         """활성 세션의 대화 컨테이너."""
         return self._active.conv
+
+    @property
+    def _at_work(self) -> bool:
+        """Whether a turn runs in any session."""
+        return any(r.busy for r in self._runs.values())
 
     def _new_run(self, session) -> SessionRun:
         run = SessionRun(self, self._ws, session, self._memory, self._auto_yes, self._run_task_fn)
@@ -368,7 +374,7 @@ class KodaTui(App):
         if self._notice:
             self.notify(self._notice, severity="warning", timeout=10)
         if self._mcp_dirs:
-            self.run_worker(self._connect_all_mcp(), group="mcp")
+            self._mcp_work(self._connect_all_mcp)
 
     def get_system_commands(self, screen):
         # maximize 는 한 위젯으로 화면을 덮어 대화·입력·상태줄을 가린다. koda 는 이 넷이 한 화면에
@@ -633,11 +639,24 @@ class KodaTui(App):
 
     async def _connect_all_mcp(self) -> None:
         async with self._mcp_lock:
+            before = self._mcp
             try:
-                self._mcp = await connect_mcp(self._mcp_dirs, cwd=self._ws.root, before=self._mcp)
+                self._mcp = await connect_mcp(self._mcp_dirs, cwd=self._ws.root, before=before, in_use=self._at_work)
             except Exception as e:  # the adapter is not installed, for one. koda goes on with its own tools
                 self.notify(f"MCP 사용 불가: {e}", severity="warning", timeout=6)
+            self._mcp_left += [s for s in before if s not in self._mcp or not s.enabled]
             self.post_message(McpLoaded(self._mcp))
+        await self._close_left()
+
+    async def _close_left(self) -> None:
+        """A turn keeps the tools it began with, so what /mcp has replaced or switched off for good ends when none is at work."""
+        if self._at_work:
+            return
+        left, self._mcp_left = self._mcp_left, []
+        for server in left:
+            if server not in self._mcp:         # one that is still in the list may have been switched on again
+                server.enabled = False
+        await asyncio.gather(*(disconnect_server(s) for s in left))
 
     async def _reconnect_mcp(self, server) -> None:
         await connect_server(server)
@@ -894,7 +913,7 @@ class KodaTui(App):
         """활동바 표시와 타이머를 활성 세션·전체 실행 상태에 맞춘다. 배경 세션이 돌면 타이머는 계속 돈다(패널 스피너)."""
         self.query_one("#activity", Static).display = self._active.busy
         self.query_one("#prompt", PromptArea).placeholder = _BUSY_HINT if self._active.busy else _HINT
-        if any(r.busy for r in self._runs.values()):
+        if self._at_work:
             self._activity_timer.resume()
         else:
             self._activity_timer.pause()
@@ -1125,7 +1144,7 @@ class KodaTui(App):
             run.review_timer.stop()
 
         def start() -> None:
-            if self._close_requested or run.session.id not in self._runs or any(r.busy for r in self._runs.values()) or len(run.session.turns) <= run.session.reviewed:
+            if self._close_requested or run.session.id not in self._runs or self._at_work or len(run.session.turns) <= run.session.reviewed:
                 return
             self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{run.session.id}")
 
@@ -1157,7 +1176,7 @@ class KodaTui(App):
         self.action_graceful_quit()
 
     async def _cmd_undo(self, arg: str) -> None:
-        if any(r.busy for r in self._runs.values()):
+        if self._at_work:
             self.notify("답변 중인 세션이 있습니다. 끝난 뒤에 되돌리세요.", severity="warning", timeout=4)
             return
         undo = Undo(self._active.session)
@@ -1254,6 +1273,8 @@ class KodaTui(App):
             self.query_one("#prompt", PromptArea).focus()
         self._sync_activity()
         self.refresh_panel()   # 턴 끝의 제목·마지막 답변 시각·상태를 패널에 반영
+        if self._mcp_left:
+            self._mcp_work(self._close_left)
 
     # --- worker 메시지 핸들러 ---
 

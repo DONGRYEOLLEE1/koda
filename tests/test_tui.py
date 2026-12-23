@@ -1166,7 +1166,7 @@ def test_mcp_connects_in_background_and_panel_toggles(tmp_path, monkeypatch):
     import koda.tui.app as A
     from koda.mcp import McpServer
 
-    async def fake_connect(dirs, timeout=20.0, cwd=None, before=()):
+    async def fake_connect(dirs, timeout=20.0, cwd=None, **kw):
         return [McpServer("ctx", "프로젝트", {"url": "http://c", "transport": "streamable_http"},
                           tools=[SimpleNamespace(name="query-docs", description="문서 조회")]),
                 McpServer("bad", "전역", {"url": "http://b", "transport": "streamable_http"}, error="TimeoutError: 20s")]
@@ -1843,7 +1843,7 @@ def test_mcp_screen_add_delete_and_persist(tmp_path, monkeypatch):
 
     reloaded = []
 
-    async def fake_connect(dirs, timeout=20.0, cwd=None, before=()):
+    async def fake_connect(dirs, timeout=20.0, cwd=None, **kw):
         reloaded.append(True)
         from koda.mcp import mcp_servers
         return mcp_servers(dirs, cwd)
@@ -1889,7 +1889,7 @@ def test_mcp_add_rejects_garbage(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     g = tmp_path / "home" / ".koda" / "mcps"; g.mkdir(parents=True)
 
-    async def fake_connect(dirs, timeout=20.0, cwd=None, before=()):
+    async def fake_connect(dirs, timeout=20.0, cwd=None, **kw):
         return []
 
     monkeypatch.setattr(A, "connect_mcp", fake_connect)
@@ -1988,7 +1988,7 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
     (saved.path.parent / "broken.json").write_text("")
     go_on, seen, connect = {}, [], {}
 
-    async def slow_connect(dirs, timeout=20.0, cwd=None, before=()):
+    async def slow_connect(dirs, timeout=20.0, cwd=None, **kw):
         while not connect.get("go"):
             await asyncio.sleep(0.02)
         return mcp_servers(dirs, cwd)
@@ -2031,6 +2031,46 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
             go_on["go"] = True
             assert await _wait(pilot, lambda: not at_work.busy) and [t["task"] for t in at_work.session.turns] == ["긴 일"]
     asyncio.run(go())
+
+
+def test_a_turn_keeps_the_servers_it_began_with(tmp_path, monkeypatch, home):
+    import json
+
+    import koda.mcp as M
+    from test_mcp import _fake_adapters
+    log, given, said, changed = [], [], [], {}
+    _fake_adapters(monkeypatch, log)
+    folder = home / ".koda" / "mcps"
+    folder.mkdir(parents=True)
+    for name in ("db", "web"):
+        (folder / f"{name}.json").write_text(json.dumps({"mcpServers": {name: {"url": f"http://{name}"}}}))
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        given.append([t.name for t in kw["mcp_tools"]])
+        while not changed:
+            await asyncio.sleep(0.02)
+        said.append(await kw["mcp_tools"][0].ainvoke({"text": "x"}))
+        return _result(final="답")
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), [folder], auto_yes=True, run_task_fn=fake)
+        async with app.run_test(size=(120, 35)) as pilot:
+            assert await _wait(pilot, lambda: len(app._mcp_tools) == 2)
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: bool(given))
+            await _submit(pilot, "/mcp")
+            assert await _wait(pilot, lambda: type(app.screen).__name__ == "McpScreen")
+            await pilot.press("A")                      # db off for good
+            assert await _wait(pilot, lambda: [s.enabled for s in app._mcp] == [False, True])
+            await pilot.press("escape")
+            changed["now"] = True
+            assert await _wait(pilot, _turn_done(app)) and said == ["db:x"]
+            assert await _wait(pilot, lambda: [e[1] for e in log if e[0] == "exit"] == ["db"])          # nobody needs it any more
+            await _submit(pilot, "둘")
+            assert await _wait(pilot, lambda: len(said) == 2) and given[1] == ["web_echo"]
+            assert [e[1] for e in log if e[0] == "enter"] == ["db", "web"]                              # nothing was started anew
+    asyncio.run(go())
+    M.close_mcp()
 
 
 def test_requests_typed_during_an_answer_run_in_order(tmp_path):

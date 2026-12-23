@@ -302,8 +302,10 @@ def test_reload_touches_only_what_has_changed(tmp_path, monkeypatch):
     assert sessions("enter") == ["a", "b", "c", "d"] and sessions("exit") == ["b", "c"]
     assert asyncio.run(tool.ainvoke({"text": "x"})) == "a:x"
     _write(tmp_path, "a.json", {"mcpServers": {"a": {"url": "http://a", "enabled": False}}})        # A: off for good
-    servers = asyncio.run(M.connect_mcp(tmp_path, before=servers))
-    assert not servers[0].enabled and sessions("exit") == ["a", "b", "c"] and [s.name for s in M._host.servers] == ["d"]
+    servers = asyncio.run(M.connect_mcp(tmp_path, before=servers, in_use=True))
+    assert not servers[0].enabled and sessions("exit") == ["b", "c"] and asyncio.run(tool.ainvoke({"text": "y"})) == "a:y"
+    servers = asyncio.run(M.connect_mcp(tmp_path, before=[a, *servers]))
+    assert sessions("exit") == ["a", "b", "c"] and [s.name for s in M._host.servers] == ["d"] and sessions("enter") == ["a", "b", "c", "d"]
     M.close_mcp()
 
 
@@ -488,6 +490,32 @@ def test_broken_config_file_is_surfaced_not_swallowed(tmp_path):
     assert servers["good"].error == ""              # 정상 파일은 영향받지 않는다
     assert "형식 오류" in servers["bad.json"].error   # 서버명을 알 수 없으니 고칠 파일을 가리킨다
     assert servers["bad.json"].active_tools == []
+
+
+def test_one_odd_entry_leaves_the_others_alone(tmp_path, monkeypatch):
+    import asyncio
+
+    import koda.mcp as M
+    from koda.mcp import config_path, find_config, remove_config, write_config
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    folder = tmp_path / "home" / ".koda" / "mcps"
+    folder.mkdir(parents=True)
+    _write(folder, "odd.json", {"mcpServers": {"tilted": {"command": "npx -y my-mcp --title Lee's"}, "beside": {"url": "http://beside"}, "text": "https://x"}})
+    _write(folder, "list.json", {"mcpServers": [{"name": "listed", "command": "npx"}]})
+    _write(folder, "top.json", [1])
+    _write(folder, "path.json", {"mcpServers": {"path": {"command": "/Users/Lee's tools/server", "args": ["--x"]}}})
+    name = "io.github.acme/tickets"
+    write_config(config_path(name, "user", tmp_path), name, {"url": "http://tickets"})           # a name as registries give it
+    log, said = [], []
+    _fake_adapters(monkeypatch, log)
+    tools = asyncio.run(M.load_mcp_tools(folder, on_log=said.append))
+    M.close_mcp()
+    assert {t.name for t in tools} == {"beside_echo", "path_echo", f"{name}_echo"}
+    servers = {s.name: s for s in mcp_servers(folder)}
+    assert "odd.json" in servers["tilted"].error and "No closing quotation" in servers["tilted"].error and any("'tilted'" in m and "odd.json" in m for m in said)
+    assert all(servers[n].error.startswith("형식 오류") for n in ("tilted", "text", "list.json", "top.json"))
+    assert servers["path"].conn["command"] == "/Users/Lee's tools/server"
+    assert find_config(name, tmp_path) and remove_config(name, tmp_path) and find_config("tilted", tmp_path)
 
 
 def test_config_without_mcp_servers_key_is_reported(tmp_path):

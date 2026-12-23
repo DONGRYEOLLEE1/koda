@@ -106,9 +106,9 @@ def _normalize(spec: dict) -> dict:
             spec["transport"] = "streamable_http"
         elif "command" in spec:
             spec["transport"] = "stdio"
-    if spec.get("transport") == "stdio" and isinstance(spec.get("command"), str):
+    if spec.get("transport") == "stdio" and isinstance(spec.get("command"), str) and not spec.get("args"):
         parts = shlex.split(spec["command"])
-        if not spec.get("args") and len(parts) > 1:
+        if len(parts) > 1:
             spec["command"], spec["args"] = parts[0], parts[1:]
         spec.setdefault("args", [])
     return spec
@@ -139,7 +139,7 @@ def load_mcp_configs(dirs) -> dict:
 
 
 def _read_dir(d: Path) -> tuple[dict, dict]:
-    """(서버 설정, 읽지 못한 파일). 깨진 파일을 조용히 버리면 쉼표 하나에 서버가 사라져도 아무 표시가 없다(#78)."""
+    """(서버 설정, 읽지 못한 파일이나 서버와 그 이유). 깨진 파일을 조용히 버리면 쉼표 하나에 서버가 사라져도 아무 표시가 없다(#78). One odd entry leaves the others alone."""
     if not d.is_dir():
         return {}, {}
     values = _env_values()
@@ -159,19 +159,24 @@ def _read_dir(d: Path) -> tuple[dict, dict]:
         if not isinstance(data, dict) or not (data.get("mcpServers") or {}):
             broken[f.name] = "형식 오류: mcpServers 항목이 없다"
             continue
-        for name, spec in ((data or {}).get("mcpServers") or {}).items():
-            if not isinstance(spec, dict):
-                continue  # 잘못된 스펙(문자열 등)은 건너뛴다. 다른 서버 로드에 영향 없음
-            # 같은 이름이면 뒤(프로젝트)가 키 단위로 덮는다. enabled 한 줄만 둔 오버라이드가 url·command 를 잃지 않게 한다.
-            conns[name] = _normalize({**conns.get(name, {}), **_expand(spec, values)})
+        if not isinstance(data["mcpServers"], dict):
+            broken[f.name] = '형식 오류: mcpServers 는 {"서버 이름": {…}} 꼴이어야 한다'
+            continue
+        for name, spec in data["mcpServers"].items():
+            broken.pop(name, None)
+            try:
+                # 같은 이름이면 뒤(프로젝트)가 키 단위로 덮는다. enabled 한 줄만 둔 오버라이드가 url·command 를 잃지 않게 한다.
+                conns[name] = _normalize({**conns.get(name, {}), **_expand(spec, values)})
+            except (TypeError, ValueError) as e:        # not an object, or a command with a quote that is not closed
+                broken[name] = f"형식 오류: {f.name} 의 이 서버 설정을 읽지 못했다({e})"
     return conns, broken
 
 
 def config_path(name: str, scope: str = "user", workspace: str | Path = ".", mcps_dir: str | None = None) -> Path:
-    """서버 설정 파일 경로. 파일명은 서버명으로 고정해 목록과 파일이 어긋나지 않게 한다."""
+    """서버 설정 파일 경로. 파일명은 서버명으로 고정해 목록과 파일이 어긋나지 않게 한다. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
     dirs = mcp_dirs(workspace, mcps_dir)
     base = dirs[0] if scope == "user" and len(dirs) > 1 else dirs[-1]
-    return base / f"{name}.json"
+    return base / f"{re.sub(r'[^\w.@-]+', '-', name)}.json"
 
 
 def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
@@ -182,7 +187,7 @@ def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = N
                 data = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if name in ((data or {}).get("mcpServers") or {}):
+            if isinstance(data, dict) and name in (data.get("mcpServers") or {}):
                 return f
     return None
 
@@ -267,12 +272,16 @@ def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
         source = "전역" if g and d.resolve() == g.resolve() else "프로젝트"
         conns, bad = _read_dir(d)
         for name, spec in conns.items():
-            merged[name] = _normalize({**merged.get(name, {}), **spec})
+            try:
+                merged[name] = _normalize({**merged.get(name, {}), **spec})
+            except ValueError as e:
+                bad[name] = f"형식 오류: {source} 설정과 합친 명령을 읽지 못했다({e})"
             if spec.get("url") or spec.get("command"):
                 sources[name] = source      # 정의(url·command)를 준 곳이 출처다. enabled 만 덮은 파일은 출처가 아니다
+                broken.pop(name, None)
             sources.setdefault(name, source)
         # 읽지 못한 파일은 파일명 그대로 항목에 올린다 — 서버명을 알 수 없으니 고칠 파일을 가리킨다.
-        # 서버명과 겹치지 않도록 확장자를 포함한 파일명을 쓴다.
+        # 서버명과 겹치지 않도록 확장자를 포함한 파일명을 쓴다. A server that cannot be read stands under its own name, in place of one that a folder before has defined: what the user wants of it is unknown.
         for fname, why in bad.items():
             broken[fname] = (source, why)
     servers: dict[str, McpServer] = {}
@@ -285,8 +294,8 @@ def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
         missing = _unresolved(conn)
         error = f"환경변수 미설정: {', '.join(missing)}" if missing else ""
         servers[name] = McpServer(name, sources[name], conn, error=error, enabled=enabled, saved=enabled)
-    for fname, (source, why) in broken.items():
-        servers.setdefault(fname, McpServer(fname, source, {}, error=why))
+    for name, (source, why) in broken.items():
+        servers[name] = McpServer(name, source, {}, error=why)
     return list(servers.values())
 
 
@@ -522,14 +531,14 @@ def close_mcp() -> None:
     _host.close_all()
 
 
-async def connect_mcp(dirs, timeout: float = _CONNECT_S, cwd: str | Path | None = None, before=()) -> list[McpServer]:
-    """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list. before: the servers of the last call. Those with the same settings go on as they are, because a turn may be at work with them, and the others are closed."""
+async def connect_mcp(dirs, timeout: float = _CONNECT_S, cwd: str | Path | None = None, before=(), in_use: bool = False) -> list[McpServer]:
+    """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list. before: the servers of the last call. Those with the same settings go on as they are, and the others are closed. in_use: not yet, because a turn is at work and may hold their tools; whoever calls closes them later."""
     async def connect() -> list[McpServer]:
         have, servers = {s.name: s for s in before}, []
         for new in mcp_servers(dirs, cwd):
             old = have.get(new.name)
             servers.append(old if old and not new.error and (old.conn, old.saved) == (new.conn, new.saved) else new)
-        await asyncio.gather(*(_close(s, force=True) for s in before if s not in servers or not s.enabled),
+        await asyncio.gather(*(_close(s, force=True) for s in before if not in_use and (s not in servers or not s.enabled)),
                              *(connect_server(s, timeout) for s in servers if s.enabled and s._task is None))        # one that is switched off stays out of the prompt too
         return servers
 
@@ -542,5 +551,6 @@ async def load_mcp_tools(dirs, timeout: float = _CONNECT_S, on_log=None, cwd: st
     for s in await connect_mcp(dirs, timeout, cwd):
         tools += s.tools
         if on_log:
-            on_log(f"MCP '{s.name}': 도구 {len(s.tools)}개" if not s.error else f"MCP '{s.name}' 로드 실패(건너뜀): {s.error.split(':')[0]}")
+            why = s.error if is_config_error(s.error) else s.error.split(":")[0]        # the text of an HTTP error can hold a key
+            on_log(f"MCP '{s.name}': 도구 {len(s.tools)}개" if not s.error else f"MCP '{s.name}' 로드 실패(건너뜀): {why}")
     return tools
