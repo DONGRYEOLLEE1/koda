@@ -488,7 +488,8 @@ class KodaTui(App):
         return f"mcp {len(self._mcp_tools)}" + (f" (실패 {failed})" if failed else "")
 
     def _refresh_statusline(self) -> None:
-        self.query_one("#statusline", Static).update(self._statusline_text())
+        for line in self.query("#statusline").results(Static):       # none while koda closes, which takes the widgets away one after the other
+            line.update(self._statusline_text())
 
     @on(UsageUpdate)
     def _on_usage(self, msg: UsageUpdate) -> None:
@@ -1353,7 +1354,8 @@ class KodaTui(App):
                 # approver timeout(=deny) 으로 응답 없이 턴이 끝난 고아 modal 정리 — 늦은 resolve 는
                 # 이미 반환된 worker 에 no-op.
                 self.screen.dismiss(False)
-            self.query_one("#prompt", PromptArea).focus()
+            for prompt in self.query("#prompt").results(PromptArea):
+                prompt.focus()
         self._sync_activity()
         self.refresh_panel()   # 턴 끝의 제목·마지막 답변 시각·상태를 패널에 반영
         if self._mcp_left:
