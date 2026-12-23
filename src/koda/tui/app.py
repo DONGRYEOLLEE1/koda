@@ -198,7 +198,8 @@ class KodaTui(App):
     #question VerticalScroll { height: auto; max-height: 100%; }
     #question_body { color: $text-muted; }
     #question_answers { dock: bottom; height: auto; padding-top: 1; }
-    #question_answers Horizontal { height: auto; align-horizontal: center; margin-top: 1; }
+    #question_keys { color: $text-muted; }
+    #question_answers Horizontal { height: auto; align-horizontal: center; }
     #question_answers Button { min-width: 8; margin: 0 1 0 0; }
     .conversation { width: 1fr; height: 1fr; padding: 0 1; }
     #prompt { height: auto; max-height: 10; }

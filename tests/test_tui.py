@@ -2204,10 +2204,10 @@ def test_allowing_for_the_session_asks_once(tmp_path):
             await _submit(pilot, "테스트")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
             assert "`pytest …` 명령" in _static_text(app.screen.query_one("#question_note"))
-            await pilot.press("a")
+            await pilot.press("a", "enter")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed and "touch x" in _static_text(app.screen.query_one("#question_body")))
             assert record == [True, True]
-            await pilot.press("n")
+            await pilot.press("N", "enter")         # Caps Lock is no reason to ask again
             assert await _wait(pilot, _turn_done(app))
             assert record == [True, True, False] and "pytest" in app._granted_text()
     asyncio.run(go())
@@ -2244,9 +2244,10 @@ def test_typing_does_not_answer_an_approval(tmp_path, monkeypatch):
             assert isinstance(app.screen, ApprovalModal) and record == []
             assert await _wait(pilot, lambda: app.screen.armed)
             await asyncio.sleep(0.8)
-            await pilot.press("y")
+            await pilot.press("y", "enter")
             assert await _wait(pilot, _turn_done(app))
             assert record == [True] and not app.runner.approver.grants.scopes
+            assert app.query_one("#prompt").text == "sayyasn\ngsay"          # nothing that was typed gets lost
     asyncio.run(go())
 
 
@@ -2312,28 +2313,45 @@ def test_every_session_keeps_its_own_half_written_request(tmp_path):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("ending", ["say when done", "add a test", "yes please"])
-def test_a_request_typed_blind_does_not_answer_an_approval(tmp_path, ending):
-    # Enter ends a request, but the next one can follow right behind it.
+@pytest.mark.parametrize("ending", ["say when done", "add a test", "yes"])
+def test_the_next_word_of_a_half_written_request_does_not_answer_an_approval(tmp_path, ending):
+    # The question comes up while the user thinks about how to go on, so the pause before the next word says nothing. Enter ends the request, and the next one can follow right behind it.
+    from koda.agent.calls import in_thread
     record = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        record.append(await asyncio.to_thread(approver, "run_command", {"command": "touch x"}))
+        record.append(await in_thread(approver, "run_command", {"command": "touch x"}))
         return _result(final="끝")
 
     async def go():
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "해줘")
+            await pilot.press(*"then", "space")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
-            for key in ["g", "o", "enter", *(ch if ch != " " else "space" for ch in ending), "enter"]:
+            for key in [*(ch if ch != " " else "space" for ch in ending), "enter", "a", "enter"]:
                 await pilot.press(key)
                 await asyncio.sleep(0.03)
-            assert isinstance(app.screen, ApprovalModal) and record == []
+            assert isinstance(app.screen, ApprovalModal) and record == [] and "y·a·s·n" in _static_text(app.screen.query_one("#question_keys"))
             await asyncio.sleep(0.8)
-            await pilot.press("y")
+            await pilot.press("y", "enter")
             assert await _wait(pilot, _turn_done(app))
-            assert record == [True] and not app.runner.approver.grants.scopes
+            assert record == [True] and not app.runner.approver.grants.scopes and app.query_one("#prompt").text == f"then {ending}"
+    asyncio.run(go())
+
+
+def test_what_is_typed_past_a_question_over_another_dialog_does_not_come_to_the_prompt(tmp_path):
+    # It can be a key for /model.
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 34)) as pilot:
+            app.push_screen(McpAddScreen())
+            await _asked(pilot, "#mcp_add_input")
+            app.push_screen(ApprovalModal("run_command", {"command": "touch x"}))
+            await _asked(pilot)
+            await pilot.press(*"sk-1", "enter", *"sk-2", "escape")
+            await pilot.pause()
+            assert isinstance(app.screen, McpAddScreen) and app.query_one("#prompt").text == ""
     asyncio.run(go())
 
 
@@ -2372,7 +2390,7 @@ def test_two_questions_at_once_come_one_after_the_other(tmp_path):
             for key in ("y", "n"):
                 assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
                 asked = app.screen.tool
-                await pilot.press(key)
+                await pilot.press(key, "enter")
                 assert await _wait(pilot, lambda: asked in record) and record[asked] is (key == "y")
             assert await _wait(pilot, _turn_done(app)) and set(record) == {"first", "second"}
     asyncio.run(go())
@@ -2396,11 +2414,11 @@ def test_keys_typed_ahead_do_not_press_a_button(tmp_path, keys):
             await pilot.press(*keys)
             assert isinstance(app.screen, ConfirmScreen) and answers == []
             await asyncio.sleep(0.8)
-            await pilot.press("y")
+            await pilot.press("y", "enter")
             assert await _wait(pilot, lambda: answers == [True])
             await _submit(pilot, "해줘")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
-            await pilot.press(*(k for k in keys if k != "a"))       # after a pause an `a` would be meant
+            await pilot.press(*keys)
             assert isinstance(app.screen, ApprovalModal) and record == []
             await pilot.press("escape")
             assert await _wait(pilot, _turn_done(app)) and record == [False]
@@ -2415,7 +2433,7 @@ def _cut_off(app) -> list:
     return [w.id for w in parts if w not in seen or seen[w][0].intersection(seen[w][1]).size != w.region.size or not w.region]
 
 
-@pytest.mark.parametrize("size", [(80, 24), (80, 16), (60, 20), (120, 34)])
+@pytest.mark.parametrize("size", [(80, 24), (80, 14), (60, 14), (120, 34)])
 @pytest.mark.parametrize("tool, args", [("run_command", {"command": "npm install left-pad"}), ("run_command", {"command": "\n".join(f"touch {i}.txt" for i in range(60))}),
                                         ("write_file", {"path": "deploy/settings.py", "content": "line\n" * 90})])
 def test_every_part_of_a_question_can_be_seen(tmp_path, size, tool, args):
@@ -2427,9 +2445,11 @@ def test_every_part_of_a_question_can_be_seen(tmp_path, size, tool, args):
             offers = app.runner.approver.grants.offers(tool, args)
             app.push_screen(ApprovalModal(tool, args, offers))
             await _asked(pilot)
-            assert _cut_off(app) == [] and len(app.screen.query("Button")) == 2 + len(offers)
-            await pilot.press("end")                        # the preview gets the rest of the window, and all of it can be read
+            await pilot.press(*"hello", "enter")            # typed on without looking: the hint that this was no answer takes no more room
+            await pilot.pause()
             area = app.screen.query_one(VerticalScroll)
+            assert _cut_off(app) == [] and len(app.screen.query("Button")) == 2 + len(offers) and area.region.height
+            await pilot.press("end")                        # the preview gets the rest of the window, and all of it can be read
             assert await _wait(pilot, lambda: area.scroll_offset.y == area.max_scroll_y) and area.region.bottom <= app.screen.query_one("#question_answers").region.y
     asyncio.run(go())
 

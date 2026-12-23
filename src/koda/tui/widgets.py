@@ -251,7 +251,7 @@ class ProcessGroup(Collapsible):
 
 
 class Question(ModalScreen[object]):
-    """A dialog that needs an answer. It can come up while the user types for the prompt, so its buttons never take the focus (the Enter at the end of a request would press one), and a letter answers only after a pause of QUIET_S. The mouse and Esc count at once."""
+    """A dialog that needs an answer. It can come up while the user types, for the prompt or in another dialog, so its buttons never take the focus (the Enter at the end of a request would press one), and what is typed on is no answer: that takes one letter alone, after a pause of QUIET_S, and then Enter. The mouse and Esc count at once."""
 
     AUTO_FOCUS = "VerticalScroll"       # for the arrow keys
     QUIET_S = 0.7
@@ -263,13 +263,15 @@ class Question(ModalScreen[object]):
         self._title, self._body, self._note = title, body, note
         self._answers = answers
         self._opened_at = time.monotonic()
+        self._line, self._meant = "", False     # typed since the last Enter, and whether that began after a pause
+        self._astray: list[str] = []            # lines that were meant for the prompt
 
     def _quiet_since(self, last_key_at: float) -> bool:
         return time.monotonic() - max(self._opened_at, last_key_at) >= self.QUIET_S
 
     @property
     def armed(self) -> bool:
-        """Whether a letter pressed now would be an answer and not the next one of something else."""
+        """Whether a letter pressed now could begin an answer and not the next word of something else."""
         return self._quiet_since(self.app.last_key_at)
 
     def compose(self) -> ComposeResult:
@@ -280,6 +282,7 @@ class Question(ModalScreen[object]):
             with Vertical(id="question_answers"):
                 if self._note:
                     yield Static(self._note, id="question_note", markup=False)
+                yield Static(f"{'·'.join(letter for letter, *_ in self._answers)} 중 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
                 with Horizontal():
                     for letter, label, variant, id, _ in self._answers:
                         button = Button(f"{label} ({letter})", variant=variant, id=id)
@@ -290,9 +293,27 @@ class Question(ModalScreen[object]):
         self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
 
     def on_key(self, event: Key) -> None:
-        for letter, *_, value in self._answers:
-            if event.key == letter and self._quiet_since(self.app.key_before_at):       # the pause before this very key
-                self.dismiss(value)
+        if event.key == "enter":
+            line, self._line = self._line, ""
+            for letter, *_, value in self._answers:
+                if line.lower() == letter and self._meant:
+                    self.dismiss(value)
+                    return
+            if len(line) > 1:
+                self._astray.append(line)
+            if line:        # one row in every window, or the question itself would lose its place
+                self.query_one("#question_keys", Static).update(f"답이 아닙니다. {'·'.join(letter for letter, *_ in self._answers)} 중 하나만 누르고 Enter")
+        elif event.key == "backspace":
+            self._line = self._line[:-1]
+        elif event.is_printable:
+            self._meant = self._meant if self._line else self._quiet_since(self.app.key_before_at)      # the pause before this very key
+            self._line += event.character
+
+    def dismiss(self, result=None):
+        text, self._astray = "\n".join([*self._astray, *([self._line] if len(self._line) > 1 else [])]), []
+        if text and len(self.app.screen_stack) == 2:        # behind this dialog is the prompt. In another dialog the text can be a key
+            self.app.query_one("#prompt", PromptArea).insert(text)
+        return super().dismiss(result)
 
 
 class ApprovalModal(Question):
