@@ -6,76 +6,70 @@ from types import SimpleNamespace
 from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 
 from koda.middleware.step_budget import StepBudgetMiddleware
+from koda.notes import note
 
 
-def _req(name="read_file", call_id="t1"):
-    return SimpleNamespace(tool_call={"name": name, "args": {}, "id": call_id})
+def _req(n=0, name="read_file"):
+    return SimpleNamespace(tool_call={"name": name, "args": {"offset": n}, "id": f"t{n}"})
 
 
-def _counting_handler(state):
+def _counting_handler(ran: list, text="ok"):
     def handler(request):
-        state["n"] += 1
-        return ToolMessage(content="ok", tool_call_id="t1")
+        ran.append(request.tool_call["args"]["offset"])
+        return ToolMessage(content=text, tool_call_id=request.tool_call["id"])
 
     return handler
 
 
-def test_allows_up_to_cap():
-    state = {"n": 0}
-    mw = StepBudgetMiddleware(max_steps=3)
-    for _ in range(3):
-        res = mw.wrap_tool_call(_req(), _counting_handler(state))
-        assert res.content == "ok"
-    assert state["n"] == 3                     # 상한까지 모두 실행
+def test_allows_up_to_the_limit_then_refuses():
+    ran: list = []
+    mw = StepBudgetMiddleware(max_steps=5)
+    results = [mw.wrap_tool_call(_req(i), _counting_handler(ran)) for i in range(6)]
+    assert ran == [0, 1, 2, 3, 4]
+    assert [r.content for r in results[:3]] == ["ok"] * 3
+    assert "4/5회" in results[3].content                        # told once, while there is still room to finish
+    assert results[4].content == "ok"
+    assert results[5].status == "error" and "상한" in results[5].content and results[5].tool_call_id == "t5"
 
 
-def test_blocks_over_cap():
-    state = {"n": 0}
-    mw = StepBudgetMiddleware(max_steps=3)
-    for _ in range(3):
-        mw.wrap_tool_call(_req(), _counting_handler(state))
-    res = mw.wrap_tool_call(_req(), _counting_handler(state))   # 4번째
-    assert state["n"] == 3                     # 도구는 실행되지 않음
-    assert res.status == "error"
-    assert "상한" in res.content
-    assert res.tool_call_id == "t1"
+def test_count_starts_again_with_a_request_and_goes_on_after_a_koda_note():
+    ran: list = []
+    mw = StepBudgetMiddleware(max_steps=1)
+    mw.wrap_tool_call(_req(0), _counting_handler(ran))
+    mw.before_agent({"messages": [HumanMessage("요청"), note("verify", "이어서 해라")]}, None)
+    assert mw.wrap_tool_call(_req(1), _counting_handler(ran)).status == "error"
+    mw.before_agent({"messages": [HumanMessage("다음 요청")]}, None)
+    assert mw.wrap_tool_call(_req(2), _counting_handler(ran)).status != "error"
+    assert ran == [0, 2]
 
 
-def test_before_agent_resets_budget():
-    state = {"n": 0}
-    mw = StepBudgetMiddleware(max_steps=2)
-    for _ in range(2):
-        mw.wrap_tool_call(_req(), _counting_handler(state))
-    assert mw.wrap_tool_call(_req(), _counting_handler(state)).status == "error"  # 소진
-    mw.before_agent(state={}, runtime=None)    # 새 실행 시작 → 예산 리셋
-    res = mw.wrap_tool_call(_req(), _counting_handler(state))
-    assert res.content == "ok"
-    assert state["n"] == 3                      # 리셋 후 다시 실행됨
+def test_same_call_with_the_same_result_is_noted_then_stopped():
+    ran: list = []
+    mw = StepBudgetMiddleware(max_steps=50)
+    results = [mw.wrap_tool_call(_req(0), _counting_handler(ran)) for _ in range(6)]
+    assert [("연속" in r.content) for r in results] == [False, False, True, True, True, True]
+    assert len(ran) == 5 and results[5].status == "error"
+    assert mw.wrap_tool_call(_req(1), _counting_handler(ran)).content == "ok"       # another call is free again
 
 
 def test_async_path_gates():
-    state = {"n": 0}
-    mw = StepBudgetMiddleware(max_steps=1)
+    ran: list = []
+    mw = StepBudgetMiddleware(max_steps=2)
 
     async def ahandler(request):
-        state["n"] += 1
-        return ToolMessage(content="ok", tool_call_id="t1")
+        return _counting_handler(ran)(request)
 
     async def run():
         await mw.abefore_agent(state={}, runtime=None)
-        first = await mw.awrap_tool_call(_req(), ahandler)
-        second = await mw.awrap_tool_call(_req(), ahandler)
-        return first, second
+        return [await mw.awrap_tool_call(_req(i), ahandler) for i in range(3)]
 
-    first, second = asyncio.run(run())
-    assert first.content == "ok"
-    assert second.status == "error"            # 두 번째는 상한 초과
-    assert state["n"] == 1
+    results = asyncio.run(run())
+    assert ran == [0, 1] and [r.status for r in results] == ["success", "success", "error"]
 
 
 # --- 실제 create_agent 루프에서 캡·리셋이 동작하는지 (before_agent 훅이 프레임워크에서 발화) ---

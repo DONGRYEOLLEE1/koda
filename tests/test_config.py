@@ -32,7 +32,9 @@ def test_no_config_loads_deepseek_defaults():
     s = ModelSettings(_env_file=None)
     assert s.primary == "openai" and s.openai_api_key == ""
     assert s.openai_base_url == "https://api.deepseek.com"
-    assert s.fallback_enabled is True
+    assert s.may_fall_back                              # no cloud key: a local server may step in
+    assert not ModelSettings(_env_file=None, primary="local").may_fall_back      # a local setup never moves to the cloud on its own
+    assert ModelSettings(_env_file=None, primary="local", fallback_enabled=True).may_fall_back
     # 기본 엔드포인트와 짝: off 면 DeepSeek thinking 이 켜진 채라 구조화 출력(강제 tool_choice)이 400 난다
     assert s.reasoning_style == "effort"
     assert s.structured_method == "function_calling"   # DeepSeek 는 json_schema 를 400 으로 거절한다

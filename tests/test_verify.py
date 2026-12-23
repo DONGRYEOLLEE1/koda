@@ -3,14 +3,13 @@ from __future__ import annotations
 from koda.agents import _parse_verdict_text
 
 
-def test_parse_verdict_text_pass_only_when_exact():
+def test_parse_verdict_text_only_when_exact():
     assert _parse_verdict_text("PASS\n근거...") == "pass"
     assert _parse_verdict_text("PASS.") == "pass"
     assert _parse_verdict_text("FAIL\n누락됨") == "fail"
-    # 'PASS 기준 미달…' 이 pass 로 뒤집히면 안 된다(false-PASS 방지 → 안전하게 fail)
-    assert _parse_verdict_text("PASS 기준 미달: return 누락") == "fail"
-    assert _parse_verdict_text("") == "fail"
-    assert _parse_verdict_text("<think>reasoning</think>") == "fail"
+    # Anything else decided nothing: it neither passes the work nor sends the agent back.
+    for text in ("PASS 기준 미달: return 누락", "", "<think>reasoning</think>", "UNVERIFIED"):
+        assert _parse_verdict_text(text) == "unverified", text
 
 
 def test_judge_falls_back_to_text_when_schema_unsupported():
@@ -36,8 +35,7 @@ def test_judge_falls_back_to_text_when_schema_unsupported():
     assert verdict == "pass" and "증거" in detail
 
 
-def test_judge_double_failure_is_safe_fail():
-    # 구조화·폴백 모두 실패 → 안전하게 fail (false-PASS 금지 불변식)
+def test_judge_that_cannot_run_decides_nothing():
     import asyncio
 
     from koda.agents.verify import _judge
@@ -50,4 +48,23 @@ def test_judge_double_failure_is_safe_fail():
             raise RuntimeError("dead endpoint")
 
     verdict, detail = asyncio.run(_judge(Broken(), "판정 과제"))
-    assert verdict == "fail" and "실패" in detail
+    assert verdict == "unverified" and "RuntimeError" in detail
+
+
+def test_fail_must_name_what_is_missing():
+    import asyncio
+
+    from langchain_core.runnables import RunnableLambda
+
+    from koda.agents.verify import Verdict, _judge
+
+    class Model:
+        def __init__(self, missing):
+            self.missing = missing
+
+        def with_structured_output(self, schema, method=None):
+            return RunnableLambda(lambda _: Verdict(reasoning="이유", missing=self.missing, verdict="fail"))
+
+    assert asyncio.run(_judge(Model("  "), "과제"))[0] == "unverified"
+    verdict, detail = asyncio.run(_judge(Model("README 예시가 없다"), "과제"))
+    assert verdict == "fail" and "README 예시가 없다" in detail

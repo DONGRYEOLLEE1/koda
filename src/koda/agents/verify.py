@@ -9,33 +9,70 @@ from ..llm import astructured
 from ..prompts import load_prompt
 from .streaming import _to_text
 
+VERDICTS = ("pass", "fail", "unverified")
+# Above this much change a second reader who sees only the diff is worth a call.
+_REVIEW_FILES, _REVIEW_CHARS = 2, 2000
+
 
 class Verdict(BaseModel):
-    """검증 판정 (구조화 출력)."""
+    """검증 판정 (구조화 출력). 근거를 먼저 쓰게 해 판정이 근거를 따르게 한다."""
 
-    verdict: Literal["pass", "fail"] = Field(description="원 요청을 만족하면 pass, 아니면 fail")
     reasoning: str = Field(description="판정 근거 (한국어, 2문장 이내)")
+    missing: str = Field(default="", description="fail 일 때만: 충족되지 않은 요구와, 그것을 보여 주는 diff 줄이나 도구 출력 인용. 댈 수 없으면 fail 이 아니라 unverified 다")
+    verdict: Literal["pass", "fail", "unverified"] = Field(description="요청을 만족하면 pass, 증거가 미충족을 보여 주면 fail, 증거로 확인할 수 없으면 unverified")
 
 
 def _parse_verdict_text(text: str) -> str:
-    """폴백 텍스트 판정. 첫 비어있지 않은 줄이 정확히 PASS 일 때만 pass, 그 외 안전하게 fail(부분 매칭 오탐 방지)."""
+    """폴백 텍스트 판정. 첫 비어있지 않은 줄이 정확히 PASS 나 FAIL 일 때만 그 판정이고, 그 외는 확인하지 못한 것이다."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     first = lines[0].upper().rstrip(".!:") if lines else ""
-    return "pass" if first == "PASS" else "fail"
+    return {"PASS": "pass", "FAIL": "fail"}.get(first, "unverified")
 
 
-async def _judge(model, vtask: str, config=None):
-    """단일 구조화 판정 (tool-loop 없음 → 빠르고 안정적). 실패 시 텍스트 파싱 폴백."""
+async def _judge(model, vtask: str, config=None) -> tuple[str, str]:
+    """단일 구조화 판정 (tool-loop 없음 → 빠르고 안정적). 실패 시 텍스트 파싱 폴백. 판정하지 못한 것은 실패가 아니라 unverified 다."""
     msgs = [SystemMessage(load_prompt("verifier")), HumanMessage(vtask)]
     v = await astructured(model, Verdict, msgs, config)
     if v is not None:
-        return v.verdict, v.reasoning
+        if v.verdict == "fail" and not v.missing.strip():
+            return "unverified", v.reasoning
+        return v.verdict, v.reasoning if v.verdict != "fail" else f"{v.reasoning}\n미충족: {v.missing.strip()}"
     try:  # 폴백: 일반 호출 + 텍스트 첫 줄 파싱
         resp = await model.ainvoke(
-            [SystemMessage(load_prompt("verifier")), HumanMessage(vtask + "\n\n첫 줄에 PASS 또는 FAIL 만 써라.")],
+            [SystemMessage(load_prompt("verifier")), HumanMessage(vtask + "\n\n첫 줄에 PASS, FAIL, UNVERIFIED 중 하나만 써라.")],
             config=config,
         )
         text = _to_text(resp.content).strip()
         return _parse_verdict_text(text), text or "판정 텍스트 없음"
     except Exception as e:
-        return "fail", f"검증 판정 실패: {type(e).__name__}"
+        return "unverified", f"검증을 실행하지 못했다: {type(e).__name__}"
+
+
+async def _review(model, task: str, changed: list[str], diff: str, config=None) -> str:
+    """Findings of a reader who sees nothing but the diff. A failed review never blocks the verdict."""
+    try:
+        reply = await model.ainvoke([SystemMessage(load_prompt("reviewer")), HumanMessage(
+            load_prompt("reviewer_task").format(task=task, changed="\n".join(changed), diff=diff))], config=config)
+    except Exception:
+        return ""
+    return _to_text(reply.content).strip()
+
+
+async def verify_edit(model, turn, answer: str, changed: list[str], diff: str, on_phase, config=None, context: str = "", rules: str = "") -> tuple[str, str]:
+    """(verdict, reason) for an edit turn, from the diff and the tool log. The answer is passed along as a claim."""
+    log = turn.log
+    if not log.calls and not changed:
+        if log.refused:
+            return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
+        return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
+    vtask = load_prompt("verifier_task").format(
+        task=turn.task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
+    if context:
+        vtask = f"[이전 대화 (현재 요청이 가리키는 맥락)]\n{context}\n\n{vtask}"
+    if rules:
+        vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다)]\n{rules}"
+    if len(changed) >= _REVIEW_FILES or len(diff) > _REVIEW_CHARS:
+        on_phase("review")
+        if review := await _review(model, turn.task, changed, diff, config):
+            vtask += f"\n\n[독립 리뷰 소견]\n{review}"
+    return await _judge(model, vtask, config)

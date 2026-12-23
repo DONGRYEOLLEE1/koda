@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ast
 import difflib
+import json
 import shutil
+import tomllib
+import warnings
 from pathlib import Path
 
 from langchain.tools import tool
@@ -115,6 +119,30 @@ def _mask_error(path: str, before: str, after: str) -> str:
             f"그 줄은 건드리지 말고, 값이 필요 없는 더 좁은 범위만 수정하라.")
 
 
+def _parse_error(path: str, text: str) -> str:
+    kind = Path(path).suffix.lower()
+    try:
+        if kind in (".py", ".pyi"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ast.parse(text)
+        elif kind == ".json":
+            json.loads(text)
+        elif kind == ".toml":
+            tomllib.loads(text)
+    except (SyntaxError, ValueError, RecursionError) as e:
+        return f"{type(e).__name__}: {e}"
+    return ""
+
+
+def _broke_syntax(path: str, before: str, after: str) -> str:
+    """A note when this change made a file unparsable. A file that did not parse before is left without comment."""
+    error = _parse_error(path, after)
+    if not error or (before.strip() and _parse_error(path, before)):
+        return ""
+    return f"\n(koda: 이 수정으로 {path} 가 파싱되지 않는다. {error}. 이어서 고쳐라)"
+
+
 def make_editor_tools(ws: Workspace) -> list:
     """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험)."""
 
@@ -164,7 +192,7 @@ def make_editor_tools(ws: Workspace) -> list:
         if err := _write(p, path, before, content, fmt):
             return err
         return (f"{'덮어씀' if existed else '생성함'}: {path} "
-                f"({len(content)} chars, {len(content.splitlines())} lines)")
+                f"({len(content)} chars, {len(content.splitlines())} lines)") + _broke_syntax(path, before, content)
 
     @tool
     def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> str:
@@ -190,7 +218,7 @@ def make_editor_tools(ws: Workspace) -> list:
         new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
         if err := _write(p, path, text, new_text, fmt):
             return err
-        return _edit_success(path, text, old, new, count if replace_all else 1)
+        return _edit_success(path, text, old, new, count if replace_all else 1) + _broke_syntax(path, text, new_text)
 
     @tool
     def multi_edit(path: str, edits: list) -> str:
@@ -217,7 +245,7 @@ def make_editor_tools(ws: Workspace) -> list:
             return err
         hunk, add, rem = _diff_block(text, work)
         summary = f"수정함: {path} (multi_edit {len(edits)}건 적용, +{add}/-{rem})"
-        return f"{summary}\n{hunk}" if hunk else summary
+        return (f"{summary}\n{hunk}" if hunk else summary) + _broke_syntax(path, text, work)
 
     @tool
     def patch_file(path: str, start_line: int, end_line: int, replacement: str,
@@ -253,7 +281,7 @@ def make_editor_tools(ws: Workspace) -> list:
         new_text = _apply_patch(text, start_line, end_line, replacement)
         if err := _write(p, path, text, new_text, fmt):
             return err
-        return _patch_success(path, text, new_text, start_line, end_line, replacement)
+        return _patch_success(path, text, new_text, start_line, end_line, replacement) + _broke_syntax(path, text, new_text)
 
     @tool
     def create_dir(path: str) -> str:

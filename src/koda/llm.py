@@ -1,14 +1,33 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import re
+from dataclasses import dataclass
+
 import httpx
 from langchain_core.messages import AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 
-from .config import MAX_OUTPUT_TOKENS, ModelSettings
+from .config import ModelSettings
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text or "{}")
+        return True
+    except ValueError:
+        return False
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
-    """ChatOpenAI 는 OpenAI 공식 스펙만 다뤄 서드파티(vLLM·DeepSeek)가 주는 `reasoning_content` 를 버린다. 그 필드를 additional_kwargs 에 남겨 화면에 보일 수 있게 한다."""
+    """ChatOpenAI 는 OpenAI 공식 스펙만 다뤄 서드파티(vLLM·DeepSeek·Splash)가 주는 `reasoning_content` 를 버린다. 그 필드를 additional_kwargs 에 남겨 화면에 보이고, 다음 요청에 되돌려 보낸다."""
+
+    # Without its earlier thinking the model sees replies that did not think and stops thinking after a few steps.
+    replay_reasoning: bool = False
+    # DeepSeek answers 400 when any earlier reply lacks the field, even one that did not think.
+    replay_empty_reasoning: bool = False
 
     def _create_chat_result(self, response, generation_info=None):
         result = super()._create_chat_result(response, generation_info)
@@ -27,51 +46,158 @@ class ReasoningChatOpenAI(ChatOpenAI):
                 gen.message.additional_kwargs["reasoning_content"] = rc
         return gen
 
+    async def _astream(self, *args, **kwargs):
+        """LangChain closes unfinished JSON while it merges the chunks and drops the raw text, so half a file would look like a complete call. The ids of such calls are kept in additional_kwargs["cut_calls"]."""
+        raw: dict = {}
+        async for generation in super()._astream(*args, **kwargs):
+            for c in getattr(generation.message, "tool_call_chunks", None) or []:
+                call = raw.setdefault(c.get("index"), {"id": None, "args": ""})
+                call["id"] = call["id"] or c.get("id")
+                call["args"] += c.get("args") or ""
+            yield generation
+        if cut := [c["id"] for c in raw.values() if not _is_json(c["args"])]:
+            yield ChatGenerationChunk(message=AIMessageChunk(content="", additional_kwargs={"cut_calls": cut}))
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if self.replay_reasoning and payload.get("messages"):
+            sent = [m for m in payload["messages"] if m.get("role") == "assistant"]
+            stored = [m for m in self._convert_input(input_).to_messages() if m.type == "ai"]
+            for out, message in zip(sent, stored, strict=False) if len(sent) == len(stored) else ():
+                thinking = message.additional_kwargs.get("reasoning_content") or ""
+                if thinking or self.replay_empty_reasoning:
+                    out["reasoning_content"] = thinking
+        return payload
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """What a kind of server needs. A new server is a new row here, not another condition in the callers."""
+
+    temperature: float | None       # for agents; None leaves sampling to the server
+    replay_reasoning: bool
+    coder_thinks: bool
+    replay_empty: bool
+    silence_s: float                # longest gap between two pieces of a reply. A local server reading a long prompt stays silent for minutes
+
+
+_LOCAL = Endpoint(None, True, True, False, 900.0)
+_DEEPSEEK = Endpoint(0, True, False, True, 300.0)
+_CLOUD = Endpoint(0, False, False, False, 300.0)
+
+
+def endpoint_for(settings: ModelSettings, provider: str) -> Endpoint:
+    if provider == "local":
+        return _LOCAL
+    return _DEEPSEEK if settings.provider_name == "deepseek" else _CLOUD
+
+
+# --- what an exception from a model call means ---
+
+_OVERFLOW = re.compile(r"context[ _](length|window|size)|maximum context|too many tokens|(prompt|input) is too long|exceed_context", re.I)
+
+
+def is_overflow(exc: BaseException) -> bool:
+    """The prompt did not fit. The same request can succeed after it is shortened."""
+    return getattr(exc, "status_code", None) in (400, 413) and bool(_OVERFLOW.search(str(exc)))
+
+
+def is_transient(exc: BaseException) -> bool:
+    """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        return status in (408, 409, 425, 429) or status >= 500
+    return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))
+            or type(exc).__name__ in ("APIConnectionError", "APITimeoutError", "APIError"))     # APIError: the server reported a failure inside the stream
+
+
+# --- choosing and building models ---
 
 def _chat(model: str, base_url: str, api_key: str, **kw) -> ReasoningChatOpenAI:
     """모든 엔드포인트가 OpenAI 호환이라 이 한 클래스로 만든다."""
     return ReasoningChatOpenAI(model=model, base_url=base_url, api_key=api_key or "nothing", stream_usage=True, **kw)
 
 
-def _health(base_url: str, api_key: str = "", timeout: float = 3.0) -> bool:
-    """로컬 엔드포인트가 실제로 200 을 주는지 확인한다(404/500 은 unhealthy). 인증이 있는 게이트웨이(LiteLLM 등)는 키 없이 401 이라 키를 실어 보낸다."""
+@dataclass(frozen=True)
+class Served:
+    """What GET /models of a local server says about itself."""
+
+    ids: tuple[str, ...] = ()
+    context: int = 0
+    engine: str = ""
+
+
+def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Served | None:
+    """로컬 엔드포인트가 실제로 200 을 주는지 확인하고 서빙 중인 모델을 읽는다(404/500 은 None). 인증이 있는 게이트웨이(LiteLLM 등)는 키 없이 401 이라 키를 실어 보낸다."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=timeout)
-        return resp.status_code == 200
-    except Exception:
-        return False
+        if resp.status_code != 200:
+            return None
+        rows = resp.json().get("data") or []
+        first = rows[0] if rows else {}
+        meta = first.get("meta") or {}
+        context = first.get("context_length") or first.get("max_model_len") or meta.get("n_ctx") or 0
+        return Served(tuple(str(r.get("id")) for r in rows if r.get("id")), int(context), str(first.get("owned_by") or "").lower())
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        return Served() if "resp" in locals() and resp.status_code == 200 else None
+
+
+def _health(base_url: str, api_key: str = "", timeout: float = 3.0) -> bool:
+    return probe(base_url, api_key, timeout) is not None
 
 
 def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
-    """규칙 코드는 판단하지 않고 키 유무·헬스체크로 provider 만 고른다. primary 가 못 쓰이면 반대쪽으로 폴백한다."""
+    """규칙 코드는 판단하지 않고 키 유무·헬스체크로 provider 만 고른다. primary 가 못 쓰이면 폴백이 허용된 경우에만 반대쪽으로 간다."""
     if settings.primary == "openai":
         if settings.openai_api_key:
             return "openai", "openai key present"
-        if settings.fallback_enabled and health(settings.local_base_url, settings.local_api_key):
+        if settings.may_fall_back and health(settings.local_base_url, settings.local_api_key):
             return "local", "no openai key -> local fallback"
         return "openai", "no openai key, no local fallback"
     if health(settings.local_base_url, settings.local_api_key):
         return "local", "local healthy"
-    if settings.fallback_enabled and settings.openai_api_key:
+    if settings.may_fall_back and settings.openai_api_key:
         return "openai", "local unavailable -> openai fallback"
     return "local", "local unhealthy, no fallback"
+
+
+def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, str]:
+    """(settings that fit the running server, what it serves, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404."""
+    served = probe(settings.local_base_url, settings.local_api_key)
+    if served is None:
+        return settings, Served(), f"로컬 모델 서버가 응답하지 않는다: {settings.local_base_url}"
+    changes, said = {}, ""
+    if served.ids and settings.local_model not in served.ids:
+        if len(served.ids) == 1:
+            changes["local_model"] = served.ids[0]
+            if settings.local_model != "local":     # the default name means "whatever is served"
+                said = f"설정한 모델 {settings.local_model} 대신 서버가 띄운 {served.ids[0]} 을(를) 쓴다"
+        else:
+            said = f"서버에 {settings.local_model} 이(가) 없다. 사용 가능: {', '.join(served.ids[:5])}"
+    if served.context and served.context < settings.context_budget_tokens:
+        changes["context_budget_tokens"] = served.context
+    return (settings.model_copy(update=changes) if changes else settings), served, said
 
 
 def build_model(settings: ModelSettings):
     """(chat_model, provider, reason). 로컬/OpenAI 모두 OpenAI 호환 → base_url/api_key/model 만 교체."""
     provider, reason = select_provider(settings)
+    if provider == "local":
+        settings, _, _ = match_local_server(settings)
     if provider == "openai":
         base, key, model = settings.openai_base_url, settings.openai_api_key, settings.openai_model
     else:
         base, key, model = settings.local_base_url, settings.local_api_key, settings.local_model
+    needs = endpoint_for(settings, provider)
     chat = _chat(
         model, base, key,
         temperature=0,
-        # 폭주 차단용 넉넉한 상한 — 짧은 캡은 정상 추론까지 잘라 빈 판정을 냈으므로 반드시 넉넉하게 유지한다.
-        # HistoryTrim 이 프롬프트 상한을 잡을 때 이 값만큼 출력 자리를 비워 둔다.
-        max_tokens=MAX_OUTPUT_TOKENS,
+        max_tokens=settings.max_output_tokens,
         use_responses_api=settings.use_responses_api if provider == "openai" else False,
+        replay_reasoning=needs.replay_reasoning,
+        replay_empty_reasoning=needs.replay_empty,
+        stream_chunk_timeout=needs.silence_s,
     )
     return chat, provider, reason
 
@@ -96,8 +222,12 @@ def build_vision_model(settings: ModelSettings, fallback, provider: str = ""):
     )
 
 
-def reasoning_params(settings: ModelSettings, enabled: bool, budget: int = 0) -> dict:
-    """엔드포인트가 존중하는 reasoning 파라미터만 조립한다. 미지원(off)이면 빈 dict — 알 수 없는 필드를 실어 보내 400 으로 거절당하지 않게 한다."""
+# The field each engine reads as the limit of one reply's thinking, by the owned_by of its /models answer.
+_BUDGET_FIELD = {"splash": "thinking_token_budget", "vllm": "thinking_token_budget", "llamacpp": "thinking_budget_tokens"}
+
+
+def reasoning_params(settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "") -> dict:
+    """엔드포인트가 존중하는 reasoning 파라미터만 조립한다. 미지원(off)이면 빈 dict. 알 수 없는 필드를 실어 보내 400 으로 거절당하지 않게 한다."""
     if settings.reasoning_style == "qwen":  # llama.cpp 는 chat_template 인자로 사고를 켜고 끈다
         extra: dict = {"chat_template_kwargs": {"enable_thinking": enabled}}
         if enabled and budget:
@@ -105,23 +235,32 @@ def reasoning_params(settings: ModelSettings, enabled: bool, budget: int = 0) ->
         return {"extra_body": extra}
     if settings.reasoning_style == "effort":  # vLLM·OpenAI gpt-5 계열은 등급으로 제어한다
         # langchain_openai 의 정식 필드라 extra_body 우회가 필요 없다(Responses API 로도 변환된다).
-        return {"reasoning_effort": settings.reasoning_effort if enabled else "none"}
+        params: dict = {"reasoning_effort": settings.reasoning_effort if enabled else "none"}
+        if enabled and budget and engine in _BUDGET_FIELD:
+            params["extra_body"] = {_BUDGET_FIELD[engine]: budget}
+        return params
     return {}
 
 
-def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0):
-    """reasoning 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
-    params = reasoning_params(settings, enabled, budget)
-    if not params:
-        return model  # 미지원 엔드포인트 — 바꿀 파라미터가 없으니 새 인스턴스를 만들지 않는다
+_SAME = object()
+
+
+def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "", temperature=_SAME):
+    """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
+    params = reasoning_params(settings, enabled, budget, engine)
+    if not params and temperature is _SAME:
+        return model  # 미지원 엔드포인트. 바꿀 파라미터가 없으니 새 인스턴스를 만들지 않는다
     api_key = model.openai_api_key
     if hasattr(api_key, "get_secret_value"):
         api_key = api_key.get_secret_value()
     return _chat(
         model.model_name, model.openai_api_base, api_key,
-        temperature=model.temperature,
+        temperature=model.temperature if temperature is _SAME else temperature,
         max_tokens=model.max_tokens,
         use_responses_api=bool(getattr(model, "use_responses_api", False)),
+        replay_reasoning=getattr(model, "replay_reasoning", False),
+        replay_empty_reasoning=getattr(model, "replay_empty_reasoning", False),
+        stream_chunk_timeout=getattr(model, "stream_chunk_timeout", 300.0),
         **params,
     )
 
@@ -145,8 +284,8 @@ def set_structured_method(method: str) -> None:
 
 
 def _remember_if_unsupported(model_name: str, method: str, exc: Exception) -> None:
-    """400(능력 부재)만 기억한다 — 네트워크·타임아웃 같은 일시 오류를 캐시하면 그 방식이 영구히 죽는다."""
-    if getattr(exc, "status_code", None) == 400:
+    """400(능력 부재)만 기억한다. 네트워크·타임아웃 같은 일시 오류나 컨텍스트 초과를 캐시하면 그 방식이 영구히 죽는다."""
+    if getattr(exc, "status_code", None) == 400 and not is_overflow(exc):
         _UNSUPPORTED_METHODS.add((model_name, method))
 
 
@@ -195,5 +334,15 @@ def _thinking(model, settings: ModelSettings, budget_tokens: int):
 
 
 def _no_think(model, settings: ModelSettings):
-    """reasoning 비활성 인스턴스. coder 의 퇴행성 무한 사고(빈 생성)를 차단한다."""
+    """reasoning 비활성 인스턴스. 라우팅·판정·제목처럼 짧고 형식이 정해진 호출에 쓴다."""
     return _derive(model, settings, enabled=False)
+
+
+def agent_model(model, settings: ModelSettings, provider: str, think: bool, budget: int = 0, engine: str = ""):
+    """The model of a tool-calling agent: the endpoint's own sampling instead of temperature 0, and a limit on thinking where the server takes one."""
+    temperature = settings.temperature if settings.temperature is not None else endpoint_for(settings, provider).temperature
+    return _derive(model, settings, enabled=think, budget=budget, engine=engine, temperature=temperature)
+
+
+def coder_thinks(settings: ModelSettings, provider: str) -> bool:
+    return settings.reasoning_coder == "on" or (settings.reasoning_coder == "auto" and endpoint_for(settings, provider).coder_thinks)

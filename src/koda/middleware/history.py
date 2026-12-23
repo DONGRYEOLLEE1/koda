@@ -4,13 +4,18 @@ import json
 import re
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.messages.utils import count_tokens_approximately, trim_messages
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 
-from ..config import MAX_OUTPUT_TOKENS
+from ..config import MAX_OUTPUT_TOKENS, OUTPUT_ROOM
+from ..llm import is_overflow
+from ..notes import note, note_kind, request_index
 
 # 스키마 크기를 재지 못할 때만 쓰는 폴백. 실측이 원칙이다.
 DEFAULT_TOOLS_RESERVE = 4000
+# Cut deep once instead of a little on every call: each cut makes a local server read the prompt again from there.
+_GOAL = 0.55
+_KEEP_CHARS = 240
 
 
 def _msg_text(m) -> str:
@@ -24,11 +29,16 @@ def _msg_text(m) -> str:
 _CJK_RE = re.compile("[\u3040-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
 
 
+def _thinking_text(m) -> str:
+    return (getattr(m, "additional_kwargs", None) or {}).get("reasoning_content") or ""
+
+
 def _count_tokens(messages) -> int:
-    """CJK 보정 토큰 추정. count_tokens_approximately 는 한/중/일을 ~2x 과소평가해 트림 누락→400 크래시를 부르므로 real ≈ base + cjk/3 으로 보정한다."""
+    """CJK 보정 토큰 추정. count_tokens_approximately 는 한/중/일을 ~2x 과소평가하고 reasoning_content 를 세지 않아 트림 누락→400 크래시를 부른다."""
     base = count_tokens_approximately(messages)
-    cjk = sum(_CJK_RE.subn("", _msg_text(m))[1] for m in messages)
-    return base + cjk // 3
+    thinking = [_thinking_text(m) for m in messages]
+    cjk = sum(_CJK_RE.subn("", _msg_text(m) + t)[1] for m, t in zip(messages, thinking))
+    return base + sum(map(len, thinking)) // 4 + cjk // 3
 
 
 def tool_schema_tokens(tools, default: int = DEFAULT_TOOLS_RESERVE) -> int:
@@ -48,13 +58,44 @@ def tool_schema_tokens(tools, default: int = DEFAULT_TOOLS_RESERVE) -> int:
     return _count_tokens([HumanMessage(schema)])
 
 
+def _shorten(m):
+    """An old step reduced to its trace: which call was made and how its result began. The model can look again if it needs more."""
+    if isinstance(m, ToolMessage):
+        text = _msg_text(m)
+        if len(text) <= _KEEP_CHARS:
+            return m
+        return m.model_copy(update={"content": f"{text[:_KEEP_CHARS]}…\n(koda: 오래된 결과라 줄였다. 전체 {len(text)}자. 필요하면 다시 확인하라)"})
+    if isinstance(m, AIMessage):
+        calls = [{**c, "args": {k: v[:_KEEP_CHARS] + "…" if isinstance(v, str) and len(v) > _KEEP_CHARS else v for k, v in c["args"].items()}}
+                 for c in m.tool_calls]
+        extra = {k: v for k, v in m.additional_kwargs.items() if k != "reasoning_content"}
+        return m.model_copy(update={"tool_calls": calls, "additional_kwargs": extra, "usage_metadata": None})
+    return m
+
+
 class HistoryTrimMiddleware(AgentMiddleware):
+    """Keeps every request inside the context window and leaves room for the reply.
+
+    The size of a prompt is what the server counted for the last reply plus an estimate of what was added since. The estimate alone was up to 2.7 times too low once thinking is sent back. When the window fills, old steps are shortened and, if that is not enough, dropped; the user's request and the newest step always stay.
+    """
+
     def __init__(self, max_prompt_tokens: int = 16000, tools_reserve: int = DEFAULT_TOOLS_RESERVE,
-                 output_reserve: int = MAX_OUTPUT_TOKENS):
-        """max_prompt_tokens: 프롬프트 총 토큰 상한. tools_reserve: 도구 스키마 몫(specs.build 가 실측값을 넘긴다). output_reserve: 응답을 생성할 자리."""
+                 output_reserve: int = OUTPUT_ROOM, max_output: int = MAX_OUTPUT_TOKENS):
+        """max_prompt_tokens: 프롬프트와 응답을 합친 상한. tools_reserve: 도구 스키마 몫(specs.build 가 실측값을 넘긴다). output_reserve: 응답 자리로 늘 비워 두는 양. max_output: 자리가 넉넉할 때의 응답 상한."""
         super().__init__()
         self._max = max_prompt_tokens
-        self._reserve = tools_reserve + output_reserve
+        self._tools = tools_reserve
+        self._room = output_reserve
+        self._max_output = max_output
+        self._short = self._gone = 0      # messages before these positions are shortened / dropped; both only grow during a run
+
+    def before_agent(self, state, runtime):
+        messages = (state or {}).get("messages") or []
+        if not (messages and note_kind(messages[-1])):
+            self._short = self._gone = 0
+
+    async def abefore_agent(self, state, runtime):
+        self.before_agent(state, runtime)
 
     def _system_tokens(self, request) -> int:
         sm = getattr(request, "system_message", None)
@@ -66,33 +107,82 @@ class HistoryTrimMiddleware(AgentMiddleware):
         except Exception:
             return len(str(text)) // 3   # 폴백도 CJK 보수측(3 chars/token)
 
-    def _fit(self, request):
+    def _view(self, msgs: list) -> list:
+        """What is sent: the stored conversation is never changed."""
+        if not self._short and not self._gone:
+            return msgs
+        keep = request_index(msgs)
+        out, dropped = [], 0
+        for i, m in enumerate(msgs):
+            if i < self._gone and i != keep:
+                dropped += 1
+                continue
+            out.append(_shorten(m) if i < self._short and i != keep else m)
+            if i == keep and self._gone > keep:
+                out.append(note("omitted", f"(koda: 이 요청에서 앞서 진행한 메시지 {self._gone - keep - 1}건은 길이 때문에 뺐다. 필요하면 다시 확인하라.)"))
+        return out
+
+    def _estimate(self, request, view) -> int:
+        return self._system_tokens(request) + self._tools + _count_tokens(view)
+
+    def _used(self, request, view) -> int:
+        for i in range(len(view) - 1, -1, -1):
+            usage = getattr(view[i], "usage_metadata", None)
+            if usage and usage.get("input_tokens"):
+                return usage["input_tokens"] + (usage.get("output_tokens") or 0) + _count_tokens(view[i + 1:])
+        return self._estimate(request, view)
+
+    @staticmethod
+    def _steps(msgs: list) -> list[int]:
+        """Positions where a step starts and something other than the request lies before it. Cutting only here keeps every tool result with its call; the newest step is never cut."""
+        keep = request_index(msgs)
+        starts = [i for i, m in enumerate(msgs) if not isinstance(m, ToolMessage)]
+        last_call = next((i for i in reversed(starts) if isinstance(msgs[i], AIMessage) and msgs[i].tool_calls), len(msgs) - 1)
+        return [i for i in starts if i > (0 <= keep < i) and i <= last_call]
+
+    def _cut(self, request, msgs: list, used: int, target: float) -> tuple[list, int]:
+        view = self._view(msgs)
+        scale = used / max(1, self._estimate(request, view))
+        for name in ("_short", "_gone"):
+            for at in self._steps(msgs):
+                if at <= getattr(self, name):
+                    continue
+                setattr(self, name, at)
+                view = self._view(msgs)
+                used = int(self._estimate(request, view) * scale)
+                if used <= target:
+                    return view, used
+        return view, used
+
+    def _fit(self, request, overflowed: bool = False):
         msgs = list(request.messages)
-        # messages 에 허용되는 예산 = 총 상한 − system − (도구 스키마 + 출력 자리). 최소 하한으로 바닥 방지.
-        budget = max(2000, self._max - self._system_tokens(request) - self._reserve)
-        if _count_tokens(msgs) <= budget:
-            return request
-        # 첫 human(작업 지시)은 항상 보존하고 나머지 tail 만 자른다 — head 를 떼고 rest 를
-        # start_on=("ai","human") 로 트림해야 빈 결과를 피한다.
-        head, rest = ([], msgs)
-        if msgs and isinstance(msgs[0], HumanMessage):
-            head, rest = [msgs[0]], msgs[1:]
-        head_tok = _count_tokens(head) if head else 0
-        kept_rest = trim_messages(
-            rest, max_tokens=max(1000, budget - head_tok), strategy="last",
-            token_counter=_count_tokens,
-            start_on=("ai", "human"), end_on=("human", "tool"),  # ai 로 시작 = 쌍 무결성 보존
-            include_system=False, allow_partial=False,
-        )
-        new_msgs = head + kept_rest
-        # kept_rest 가 비면(단일 초대형 tail 쌍이 예산 초과) head 만 남아 히스토리가 증발한다 —
-        # 그 경우 원본을 그대로 보내 컨텍스트 소실·도구 반복 루프를 막는다.
-        if not kept_rest or len(new_msgs) >= len(msgs):
-            return request
-        return request.override(messages=new_msgs)
+        view = self._view(msgs)
+        used = self._used(request, view)
+        limit = max(2000, self._max - self._room)
+        if overflowed:      # the window is smaller than believed, so only the size that was refused is a safe measure
+            view, used = self._cut(request, msgs, used, min(limit, used) * 0.5)
+        elif used > limit:
+            view, used = self._cut(request, msgs, used, limit * _GOAL)
+        if self._short or self._gone:
+            request = request.override(messages=view)
+        settings = getattr(request, "model_settings", None)
+        free = self._max - int(used * 1.03) - 512
+        if settings is not None and free < self._max_output:
+            request = request.override(model_settings={**settings, "max_tokens": max(1024, free)})
+        return request
 
     def wrap_model_call(self, request, handler):
-        return handler(self._fit(request))
+        try:
+            return handler(self._fit(request))
+        except Exception as e:
+            if not is_overflow(e):
+                raise
+            return handler(self._fit(request, overflowed=True))
 
     async def awrap_model_call(self, request, handler):
-        return await handler(self._fit(request))
+        try:
+            return await handler(self._fit(request))
+        except Exception as e:
+            if not is_overflow(e):
+                raise
+            return await handler(self._fit(request, overflowed=True))

@@ -10,9 +10,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # 실효 컨텍스트 예산 기본값. koda 의 구조적 천장(시스템·도구 스키마 약 17k + 압축 후 이력 약 12k + 턴 내부 도구 출력 약 93k)에 맞춘 값이다.
 DEFAULT_CONTEXT_BUDGET = 122_000
 
-# 모델이 한 번에 생성할 수 있는 출력 토큰(llm.py 가 요청에 싣는 max_tokens). 프롬프트 상한을 잡을 때
-# 이만큼은 비워 둬야 한다 — 프롬프트가 컨텍스트를 다 채우면 응답을 생성할 자리가 남지 않는다.
-MAX_OUTPUT_TOKENS = 4096
+# Upper limit of one reply. A file of a few hundred lines does not fit in 4,096 tokens, and thinking counts too.
+MAX_OUTPUT_TOKENS = 32_768
+# What the prompt always leaves free for the reply. Reserving the whole limit would cost a quarter of a 128K window.
+OUTPUT_ROOM = 8_192
 
 
 def budget_scale(context_budget: int) -> float:
@@ -107,7 +108,8 @@ class ModelSettings(BaseSettings):
     local_api_key: str = Field(default="nothing", alias="LOCAL_API_KEY")
     local_base_url: str = Field(default="http://localhost:8080/v1", alias="LOCAL_OPENAI_BASE_URL")
     local_model: str = Field(default="local", alias="LOCAL_MODEL_NAME")
-    fallback_enabled: bool = Field(default=True, alias="FALLBACK_ENABLED")
+    # Unset: a missing cloud key may fall back to the local server, but a local setup never sends code to a cloud model on its own.
+    fallback_enabled: bool | None = Field(default=None, alias="FALLBACK_ENABLED")
 
     # reasoning 제어 방식 — 비면 프로필(OpenAI·DeepSeek 모두 effort). DeepSeek 는 아무것도 안 보내면 thinking 이
     # 켜진 채라 구조화 출력의 강제 tool_choice 를 400 으로 거절하므로 no_think 경로가 reasoning_effort=none 을 명시한다.
@@ -129,15 +131,27 @@ class ModelSettings(BaseSettings):
     vision_api_key: str = Field(default="", alias="VISION_API_KEY")
     vision_structured_method: str = Field(default="", alias="VISION_STRUCTURED_METHOD")
 
-    # 에이전트별 reasoning 예산 (qwen 스타일의 `thinking_budget_tokens`).
+    # 에이전트별 reasoning 예산(토큰). 서버가 받는 요청 필드로 실어 보내고, 받지 않는 서버에는 보내지 않는다.
     thinking_budget_reader: int = Field(default=1024, alias="THINKING_BUDGET_READER")
     thinking_budget_explore: int = Field(default=512, alias="THINKING_BUDGET_EXPLORE")
+    thinking_budget_coder: int = Field(default=8192, alias="THINKING_BUDGET_CODER")
+    # Whether the coder thinks: on, off, or auto (on for a local model, where it was measured to help).
+    reasoning_coder: str = Field(default="auto", alias="REASONING_CODER")
+
+    # Sampling of the agents. Unset: the server's own default on a local model (temperature 0 made Qwen4 repeat calls endlessly), 0 elsewhere.
+    # Routing, verdicts and titles always run at 0.
+    temperature: float | None = Field(default=None, alias="TEMPERATURE")
+    max_output_tokens: int = Field(default=MAX_OUTPUT_TOKENS, alias="MAX_OUTPUT_TOKENS")
 
     # 모델이 받는 컨텍스트 예산. HistoryTrimMiddleware 의 프롬프트 상한이자 압축 임계·도구 출력 상한의 기준값이라, 1M 모델은 이 값만 올리면 파생 상한이 함께 커진다.
     context_budget_tokens: int = Field(default=DEFAULT_CONTEXT_BUDGET, alias="CONTEXT_BUDGET_TOKENS")
 
     # 자동 승인할 읽기 전용 MCP 도구 이름(쉼표 구분, opt-in). 쓰기성·SSRF 가능 MCP 는 넣지 마라 — 자동 실행되어 유출 위험이 된다.
     mcp_auto_approve: str = Field(default="", alias="KODA_MCP_AUTO_APPROVE")
+
+    @property
+    def may_fall_back(self) -> bool:
+        return self.primary == "openai" if self.fallback_enabled is None else self.fallback_enabled
 
     @property
     def mcp_auto_approve_set(self) -> frozenset[str]:
@@ -199,6 +213,13 @@ class ModelSettings(BaseSettings):
     def _valid_primary(cls, v: str) -> str:
         if v not in ("local", "openai"):
             raise ValueError("primary 는 'local' 또는 'openai' 여야 합니다")
+        return v
+
+    @field_validator("reasoning_coder")
+    @classmethod
+    def _valid_reasoning_coder(cls, v: str) -> str:
+        if v not in ("auto", "on", "off"):
+            raise ValueError("reasoning_coder 는 'auto', 'on', 'off' 중 하나여야 합니다")
         return v
 
     @field_validator("reasoning_style")

@@ -75,27 +75,30 @@ class ToolOrderMiddleware(AgentMiddleware):
 
     def __init__(self):
         super().__init__()
-        self._done: dict[str, asyncio.Event] = {}
+        self._done: dict[tuple, asyncio.Event] = {}      # some servers number the calls of every reply from zero again
 
     async def awrap_tool_call(self, request, handler):
         call = request.tool_call
-        reply = last_ai((request.state or {}).get("messages"))
+        messages = (request.state or {}).get("messages") or []
+        reply = last_ai(messages)
         calls = reply.tool_calls if reply else []
         ids = [c["id"] for c in calls]
         if len(ids) < 2 or len(set(ids)) < len(ids) or call["id"] not in ids:
             return await handler(request)
         at = ids.index(call["id"])
         alone = call["name"] not in SAFE_TOOLS
-        waits_for = [c["id"] for c in calls[:at] if alone or c["name"] not in SAFE_TOOLS]
+        # A call that was refused before it could start already has its answer and will never report that it finished.
+        answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+        waits_for = [(reply.id, i) for i, c in enumerate(calls[:at]) if (alone or c["name"] not in SAFE_TOOLS) and c["id"] not in answered]
         try:
-            for i in waits_for:
-                await self._event(i).wait()
+            for key in waits_for:
+                await self._event(key).wait()
             return await handler(request)
         finally:
-            self._event(call["id"]).set()
+            self._event((reply.id, at)).set()
 
-    def _event(self, call_id: str) -> asyncio.Event:
-        return self._done.setdefault(call_id, asyncio.Event())
+    def _event(self, key: tuple) -> asyncio.Event:
+        return self._done.setdefault(key, asyncio.Event())
 
 
 class ToolErrorMiddleware(AgentMiddleware):

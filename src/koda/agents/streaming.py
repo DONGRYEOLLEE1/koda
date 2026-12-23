@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+from ..notes import note_kind
+
 
 @dataclass
 class AgentResult:
@@ -38,12 +40,17 @@ def _to_text(content) -> str:
 def _final_ai(final_state, start: int = 0) -> tuple[str, str, dict]:
     """최종 state 의 이번 시도 구간(messages[start:])에서 마지막 AI 메시지를 추출한다. start 경계가 없으면 이전 턴 답변을 현재 답으로 오인해 빈 응답 게이트를 우회한다."""
     msgs = ((final_state or {}).get("messages") or [])[start:]
-    for m in reversed(msgs):
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
         if getattr(m, "type", "") != "ai":
             continue
         meta = getattr(m, "response_metadata", None) or {}
+        text = _to_text(m.content)
+        while i >= 2 and note_kind(msgs[i - 1]) == "cut" and getattr(msgs[i - 2], "type", "") == "ai":
+            i -= 2                      # an answer cut by the output limit and continued is one answer
+            text = _to_text(msgs[i].content) + text
         return (
-            _to_text(m.content),
+            text,
             meta.get("finish_reason") or "unknown",
             getattr(m, "usage_metadata", None) or {},
         )
@@ -109,20 +116,3 @@ async def astream_agent(agent, messages: list, on_token, config=None, on_event=N
         empty_reason=_empty_reason(answer, finish),
         messages=list((final_state or {}).get("messages") or []),
     )
-
-
-async def resummarize(model, messages: list, nudge: str, on_token, config=None) -> str:
-    """빈 최종 응답 복구 — 이미 끝난 도구 실행 결과가 담긴 누적 messages 에 요약 지시를 붙여 모델
-    콜 1회로 보고를 받는다. 에이전트 전체 재실행(도구 재호출)을 피하므로 값싸다. 도구를 바인딩하지
-    않은 raw 모델을 쓰므로 추가 도구 루프가 없다."""
-    from langchain_core.messages import HumanMessage
-    if not messages:
-        return ""
-    try:
-        resp = await model.ainvoke(list(messages) + [HumanMessage(nudge)], config=config)
-    except Exception:
-        return ""
-    text = _to_text(resp.content).strip()
-    if text:
-        on_token(text)
-    return text

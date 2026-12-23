@@ -14,21 +14,13 @@
 - `read` 와 `inspect` 가 애매하면 **`inspect`** 를 고른다 — investigator 는 reader 의 상위집합(파일 도구 + read-only 셸)이고 부작용이 없어, 잘못 골라도 손해가 없다.
 - `answer` 와 워크스페이스 경로(`read`/`inspect`) 가 애매하면 **워크스페이스 경로**를 고른다 — `answer` 는 파일을 볼 수 없어, 코드 질문을 잘못 보내면 지식으로 추측한 오답이 나온다. "이 프로젝트", "여기", "우리 코드" 같은 지시어가 있으면 워크스페이스 질문이다.
 
-## 복잡 편집 판단 (plan_needed) — 판단은 전적으로 너에게 위임한다
-
-`edit` 인 경우에만 의미가 있다(`answer`·`read`·`inspect` 는 **항상 false**). plan 은 LLM 호출 1회(지연·토큰)이므로 **정말 복잡한 편집에만** 켠다.
-
-- **true**: 여러 파일에 걸치거나 단계가 여럿인 작업(마이그레이션, 광범위 리팩터링, 테스트 작성+실행 동반 등).
-- **false**: 단일 파일·단일 단계 편집 — 함수 하나 추가, 변수·함수 rename, extract 하나, 포맷 정리, 오타·작은 버그 수정 등. **"리팩터링"이라는 단어가 아니라 실제 복잡도(파일 수·단계 수)로 판단하라** — 간단한 리팩토링은 plan 불필요.
-- **불확실하면 false.** 간단한 작업에 planner 를 붙이지 않는 쪽이 기본값이다.
-
 ## 출력 계약
 
 호출 코드는 네 출력을 JSON 스키마로 강제해 파싱한다.
 
-{"route": "answer", "plan_needed": false}
-{"route": "read", "plan_needed": false}
-{"route": "inspect", "plan_needed": false}
-{"route": "edit", "plan_needed": true}
+{"route": "answer"}
+{"route": "read"}
+{"route": "inspect"}
+{"route": "edit"}
 
 다른 텍스트, 설명, 이유, 마크다운, 코드블록을 절대 출력하지 않는다.
