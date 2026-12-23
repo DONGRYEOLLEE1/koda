@@ -10,6 +10,8 @@ from .session import Session
 
 
 class SessionTurn:
+    """Whoever plays a turn holds the session (Session.working) from before run_task until finish() or interrupted() has returned. In between another window would take it for one that was cut off."""
+
     def __init__(self, session: Session, task: str):
         self.session = session
         self.task = task

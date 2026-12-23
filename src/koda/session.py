@@ -74,7 +74,10 @@ class Session:
 
     @contextmanager
     def working(self):
-        """Holds the session for one turn. Two windows can have the same one open: the second waits its turn with an error, and what the other has added meanwhile is read first."""
+        """Holds the session for one turn, until it is stored. Two windows can have the same one open: the second waits its turn with an error, and what the other has added meanwhile is read first."""
+        if self._held:          # by whoever plays this turn
+            yield
+            return
         self._lock.parent.mkdir(parents=True, exist_ok=True)
         with open(self._lock, "w") as f:
             if not (_taken(f) or time.sleep(0.05) or _taken(f)):        # who only asks whether somebody is at work holds it for a moment too
