@@ -68,3 +68,38 @@ def test_fail_must_name_what_is_missing():
     assert asyncio.run(_judge(Model("  "), "과제"))[0] == "unverified"
     verdict, detail = asyncio.run(_judge(Model("README 예시가 없다"), "과제"))
     assert verdict == "fail" and "README 예시가 없다" in detail
+
+
+def test_bare_fail_in_text_names_nothing():
+    import asyncio
+    from types import SimpleNamespace
+
+    from koda.agents.verify import _judge
+
+    class TextOnly:
+        def __init__(self, text):
+            self.text = text
+
+        def with_structured_output(self, *a, **k):
+            raise ValueError("no structured output")
+
+        async def ainvoke(self, msgs, config=None):
+            return SimpleNamespace(content=self.text)
+
+    assert asyncio.run(_judge(TextOnly("FAIL"), "과제"))[0] == "unverified"
+    assert asyncio.run(_judge(TextOnly("FAIL\nREADME 예시가 없다"), "과제"))[0] == "fail"
+
+
+def test_question_to_the_user_is_not_a_false_claim():
+    import asyncio
+
+    from koda.agents.toollog import ToolLog
+    from koda.agents.turn import Turn
+    from koda.agents.verify import verify_edit
+
+    def verdict(answer):
+        return asyncio.run(verify_edit(None, Turn("x", [], ToolLog()), answer, [], "", lambda p: None))[0]
+
+    assert verdict("어느 설정 파일을 고칠까요, config.toml 인가요 .env 인가요?") == "unverified"
+    assert verdict("수정하고 테스트까지 완료했습니다. 더 도와드릴까요?") == "fail"
+    assert verdict("파일을 고쳤습니다.") == "fail"

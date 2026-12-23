@@ -69,6 +69,8 @@ async def settle(agent, turn: Turn, checks: list[Check], on_token, on_phase, con
         for check in checks:
             text = await check.run(turn, result)
             if text and check.name not in turn.objections:
+                if check is USED_A_TOOL:        # a claim without any work is nothing to fall back on
+                    best = None
                 on_phase(check.phase or f"retry:{result.empty_reason or check.name}")
                 _send_back(turn, check.name, text)
                 break
@@ -78,4 +80,7 @@ async def settle(agent, turn: Turn, checks: list[Check], on_token, on_phase, con
 
 def _send_back(turn: Turn, kind: str, text: str) -> None:
     turn.objections.append(kind)
-    turn.messages = [*turn.messages, note(kind, text)]
+    messages = list(turn.messages)
+    if messages and messages[-1].type == "ai" and not messages[-1].text.strip() and not messages[-1].tool_calls:
+        messages.pop()          # some servers refuse an assistant message that says nothing
+    turn.messages = [*messages, note(kind, text)]

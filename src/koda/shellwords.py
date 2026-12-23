@@ -25,7 +25,11 @@ class Word(str):
 class Command:
     words: list[Word] = field(default_factory=list)
     writes: list[Word] = field(default_factory=list)        # files its output goes to
-    piped: bool = False                                     # it reads the output of the command before it
+    after: str = ""                                         # what joins it to the command before it: && || | ;
+
+    @property
+    def piped(self) -> bool:
+        return self.after == "|"
 
 
 @dataclass
@@ -83,10 +87,14 @@ class _Reader:
         self.word, self.into = None, ""
         self.glob = self.wild = self.quoted = False
 
-    def end_command(self, piped: bool = False) -> None:
+    def end_command(self, joint: str = ";") -> None:
         self.end_word()
         self.into = ""
-        self.line.commands.append(Command(piped=piped))
+        last = self.line.commands[-1]
+        if last.words or last.writes:
+            self.line.commands.append(Command(after=joint))
+        elif joint != ";":
+            last.after = joint
 
     def nest(self, text: str) -> None:
         self.line.nested.append(text)
@@ -206,7 +214,7 @@ class _Reader:
                 two = text[self.i:self.i + 2]
                 line.plain &= ch != "&" or two == "&&"
                 self.i += 2 if two in ("||", "&&", "|&", ";;") else 1
-                self.end_command(piped=ch == "|" and two != "||")
+                self.end_command("|" if ch == "|" and two != "||" else two if two in ("||", "&&") else ";")
                 if ch == "\n" and self.heredocs:
                     self.bodies()
             elif ch in " \t":
@@ -242,6 +250,33 @@ class _Reader:
 
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+# Words in front of the program that runs, with their options that take a value.
+WRAPPERS = {"env": {"-u", "-C", "-S"}, "nohup": set(), "nice": {"-n"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": set(), "stdbuf": {"-i", "-o", "-e"},
+            "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"}}
+_RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+_ASSIGNMENT = re.compile(r"(\w+)\+?=")
+
+
+def program(words: list[str]) -> tuple[list[str], set[str], bool]:
+    """(the words of the program that really runs, variables set in front of it, whether xargs feeds it more arguments)"""
+    words, names, fed = list(words), set(), False
+    while words:
+        name = words[0].rsplit("/", 1)[-1]
+        if words[0] in _RESERVED:
+            words = words[1:]
+        elif m := _ASSIGNMENT.match(words[0]):
+            names.add(m.group(1))
+            words = words[1:]
+        elif name in WRAPPERS:
+            fed |= name == "xargs"
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[2 if words[0] in WRAPPERS[name] else 1:]
+            if name in ("timeout", "gtimeout"):
+                words = words[1:]
+        else:
+            break
+    return words, names, fed
 
 
 def read_line(text: str) -> Line:

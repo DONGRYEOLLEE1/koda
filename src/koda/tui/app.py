@@ -1302,9 +1302,9 @@ class KodaTui(App):
         if result.get("empty_final"):
             reason = result.get("empty_reason") or "unknown"
             hint = "출력 예산 소진(재시도 권장)" if reason == "length_truncation" else "재시도 권장"
-            footer.append(f"\n빈 응답 — {hint} (사유: {reason}) · 히스토리에 저장하지 않음",
-                          style=self._theme_color("warning"))
-            self.notify(f"빈 응답: {reason} · {hint} · 히스토리 미저장", severity="error", timeout=6)
+            kept = "실행한 도구는 히스토리에 남김" if result.get("tool_calls") else "히스토리에 저장하지 않음"
+            footer.append(f"\n빈 응답 — {hint} (사유: {reason}) · {kept}", style=self._theme_color("warning"))
+            self.notify(f"빈 응답: {reason} · {hint} · {kept}", severity="error", timeout=6)
         if not run.turn_widgets:   # 산문·툴 세그먼트가 하나도 없는 빈 턴 — 시각적 공백 방지
             await run.conv.mount(Static("(응답 없음)", classes="turn-footer", markup=False))
         await run.conv.mount(Static(footer, classes="turn-footer"))

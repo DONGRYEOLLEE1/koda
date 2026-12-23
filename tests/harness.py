@@ -37,6 +37,7 @@ def check_request(messages) -> None:
             continue
         assert not open_calls, f"calls without a result: {open_calls}"
         if isinstance(m, AIMessage):
+            assert m.text.strip() or m.tool_calls, "an assistant message that says nothing"
             open_calls = [c["id"] for c in m.tool_calls]
     assert not open_calls, f"calls without a result: {open_calls}"
 

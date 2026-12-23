@@ -50,23 +50,28 @@ class ArtifactStore:
         nums = [int(p.name[:3]) for p in self.dir.glob("*.txt") if p.name[:3].isdigit()] \
             if self.dir.is_dir() else []
         self._seq = max(nums, default=0)
+        self._saved: dict[tuple[str, str], dict] = {}
 
     def save(self, tool_name: str, content: str) -> dict:
-        """원문 저장 후 참조 메타데이터를 반환: {id, path, sha256, lines, redacted}."""
-        self._seq += 1
+        """원문 저장 후 참조 메타데이터를 반환: {id, path, sha256, lines, redacted}. The same output again is the same artifact, so a repeated call can be recognised by its result."""
         content, redacted = redact(content)
         data = content.encode("utf-8")[:MAX_ARTIFACT_BYTES]
+        key = tool_name, hashlib.sha256(data).hexdigest()
+        if key in self._saved:
+            return self._saved[key]
+        self._seq += 1
         aid = f"{self._seq:03d}-{tool_name}"
         self.dir.mkdir(parents=True, exist_ok=True)
         path = self.dir / f"{aid}.txt"
         path.write_bytes(data)
-        return {
+        self._saved[key] = {
             "id": aid,
             "path": str(path),
-            "digest": hashlib.sha256(data).hexdigest()[:16],  # sha256 앞 16 hex
+            "digest": key[1][:16],  # sha256 앞 16 hex
             "lines": len(data.decode("utf-8", errors="replace").splitlines()),  # read_range 와 동일 기준
             "redacted": redacted,
         }
+        return self._saved[key]
 
     def read_range(self, artifact_id: str, start: int = 1, end: int = 200) -> str:
         """artifact 의 [start, end] 줄 범위를 반환 (1-기반). 없으면 에러 문자열."""

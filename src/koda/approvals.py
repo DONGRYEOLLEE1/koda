@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .denygate import check_command
-from .shellwords import Word, read_line
+from .shellwords import Word, program, read_line
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "patch_file", "create_dir"})      # delete_path is asked about every time
 
@@ -203,6 +203,19 @@ def _same_check(words: list[str], prefix: tuple[str, ...]) -> bool:
     if tuple(words[:len(prefix)]) != prefix:
         return False
     return prefix[0].rsplit("/", 1)[-1] not in _TARGETS or all(_TARGET_FLAGS.fullmatch(w) for w in words[len(prefix):])
+
+
+def check_result(command: str) -> str:
+    """What the exit code of a line says about the test, the linter or the build in it: "decides" it, is "unclear" because it belongs to a later command (pytest; echo done), or "" when the line runs none. Decided by the programs, because grep pytest checks nothing."""
+    commands = read_line(command).commands
+    found = ""
+    for i, c in enumerate(commands):
+        words = program(c.words)[0]
+        prefix = _prefix(words)
+        name = words[0].rsplit("/", 1)[-1] if words else ""
+        if (prefix and prefix[0] != "git") or words[1:2] in (["-n"], ["--check"], ["--test"]) and name in ("bash", "sh", "node") or _PYTHON.fullmatch(name) and words[1:2] == ["-m"] and words[2:3] in (["py_compile"], ["compileall"], ["doctest"]):
+            found = "decides" if all(later.after in ("&&", "|") for later in commands[i + 1:]) else "unclear"
+    return found
 
 
 @dataclass(frozen=True)

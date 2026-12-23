@@ -11,6 +11,7 @@ from langchain.agents.middleware import ModelRetryMiddleware
 from langchain_core.messages import AIMessage
 
 import koda.agents.specs as S
+from koda.agents.graph import _build_graph
 from koda.workspace import Workspace
 
 EDIT = ("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"})
@@ -21,6 +22,21 @@ TEST = ("run_command", {"command": "grep -c 'x = 2' a.py"})
 def ws(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n")
     return tmp_path
+
+
+class Dropped(httpx.RemoteProtocolError):
+    pass
+
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    real = S._retry_model
+
+    def quick(on_event):
+        m = real(on_event)
+        return ModelRetryMiddleware(max_retries=m.max_retries, retry_on=m.retry_on, on_failure="error", initial_delay=0.0, jitter=False)
+
+    monkeypatch.setattr(S, "_retry_model", quick)
 
 
 # --- one conversation from request to settled answer ---
@@ -64,6 +80,21 @@ def test_claim_without_any_tool_is_sent_back_once_then_fails(ws):
     r = run()
     assert r["verdict"] == "fail" and "실행된 도구가 없고" in r["verify_detail"]
     assert "retry:도구 미사용" in run.phases and run.notes(1) == ["no_tool"] and not run.model.judged    # no model is asked whether nothing happened
+
+
+def test_rejected_claim_does_not_come_back_as_the_answer(ws, no_wait):
+    claim = says("테스트 10건을 추가하고 커밋했습니다.")
+    with pytest.raises(httpx.TransportError):               # the server dies after koda sent the claim back
+        Run(ws, [claim, Dropped("down")])()
+    run = Run(ws, [claim, calls(EDIT), says(""), says(""), says("x 를 2 로 바꿨다")])
+    assert run()["answer"] == "x 를 2 로 바꿨다"
+
+
+def test_words_in_front_of_a_call_are_no_answer(ws, monkeypatch):
+    monkeypatch.setitem(S.AGENTS, "coder", S.AgentSpec("coder", S.make_all_tools, max_steps=1))
+    first = calls(EDIT, text="먼저 파일을 보겠습니다.")
+    run = Run(ws, [first, first, first, first, says("x 를 2 로 바꿨다")])
+    assert run()["answer"] == "x 를 2 로 바꿨다"
 
 
 def test_empty_answer_continues_with_tools(ws):
@@ -139,6 +170,11 @@ def test_cut_answer_is_continued_and_joined(ws):
     assert run()["answer"] == "앞부분 뒷부분"
 
 
+def test_cut_answer_is_joined_across_a_reply_that_was_all_thinking(ws):
+    run = Run(ws, [says("앞부분 ", finish="length"), says("", finish="length", reasoning_content="생각"), says("뒷부분")], route="read")
+    assert run()["answer"] == "앞부분 뒷부분"
+
+
 # --- a person says no ---
 
 def test_a_no_is_asked_for_once(ws):
@@ -185,6 +221,41 @@ def test_calls_of_one_reply_run_in_order(ws):
     assert (ws / "many.txt").read_text() == "".join(f"LINE {i}\n" for i in range(12))
     results = [m.text for m in run.model.requests[1] if m.type == "tool"]
     assert results[12] == "exit_code=0\n12" and results[13].count("LINE") == 12
+
+
+def test_calls_run_in_order_when_every_reply_numbers_them_from_zero(ws):
+    (ws / "n.txt").write_text("".join(f"line {i}\n" for i in range(6)))
+
+    def reply(old, new):
+        m = calls(*[("edit_file", {"path": "n.txt", "old": f"{old} {i}\n", "new": f"{new} {i}\n"}) for i in range(6)])
+        m.tool_calls = [{**c, "id": f"call_{i}"} for i, c in enumerate(m.tool_calls)]
+        return m
+
+    Run(ws, [reply("line", "LINE"), reply("LINE", "Line"), reply("Line", "done"), says("끝")])()
+    assert (ws / "n.txt").read_text() == "".join(f"done {i}\n" for i in range(6))
+
+
+def test_comparison_waits_for_the_render_it_reads(ws):
+    from langchain.tools import tool
+    seen = []
+
+    @tool
+    async def render_page(target: str) -> str:
+        """render"""
+        await asyncio.sleep(0.3)
+        seen.append("render")
+        return "렌더 완료"
+
+    @tool
+    async def screen_diff(before: str, after: str) -> str:
+        """compare"""
+        seen.append("compare")
+        return "동등"
+
+    run = Run(ws, [calls(("render_page", {"target": "a"}), ("screen_diff", {"before": "a", "after": "b"})), says("같다")], route="read")
+    run.graph = _build_graph(run.model, run.model, Workspace(ws), lambda n, a: True, lambda t: None, lambda p: None, [render_page, screen_diff])
+    run()
+    assert seen == ["render", "compare"]
 
 
 def test_reads_of_one_reply_run_side_by_side(ws):
@@ -240,6 +311,15 @@ def test_same_result_again_and_again_is_pointed_out_then_stopped(ws):
     assert any("3번 연속했고 결과가 같다" in t for t in run.texts())
 
 
+def test_repeated_long_output_counts_as_the_same_result(ws):
+    # Long output is stored and the model gets a reference. A new number each time would make every result look new.
+    from koda.artifacts import ArtifactStore
+    (ws / "big.txt").write_text("".join(f"{i:06d}\n" for i in range(9000)))
+    run = Run(ws, [lambda m: calls(("run_command", {"command": "cat big.txt"}))], store=ArtifactStore(ws, "t"))
+    run()
+    assert len([c for c in run.log.calls if c[0] == "run_command"]) == 5 and len(list((ws / ".koda").rglob("*-run_command.txt"))) == 1
+
+
 def test_model_that_repeats_one_call_for_ever_is_wound_up_early(ws):
     run = Run(ws, [lambda m: calls(("run_command", {"command": "cat a.py"}))])
     run()
@@ -255,21 +335,6 @@ def test_same_command_with_new_results_is_not_a_loop(ws):
 
 
 # --- a server that fails ---
-
-class Dropped(httpx.RemoteProtocolError):
-    pass
-
-
-@pytest.fixture
-def no_wait(monkeypatch):
-    real = S._retry_model
-
-    def quick(on_event):
-        m = real(on_event)
-        return ModelRetryMiddleware(max_retries=m.max_retries, retry_on=m.retry_on, on_failure="error", initial_delay=0.0, jitter=False)
-
-    monkeypatch.setattr(S, "_retry_model", quick)
-
 
 def test_dropped_connection_repeats_only_that_call(ws, no_wait):
     run = Run(ws, [calls(EDIT), Dropped("peer closed connection"), says("고쳤다")])
@@ -312,6 +377,72 @@ def test_empty_continuation_keeps_the_first_answer(ws):
     assert run()["answer"] == "고쳤다"
 
 
+class Refused(Exception):
+    status_code = 400
+
+
+def test_window_that_counts_the_reply_too_is_met_on_the_second_try(ws):
+    # vLLM refuses a request when the prompt and the reply asked for do not fit the window together.
+    run = Run(ws, [], context_budget=32768)
+
+    def server(messages):
+        asked = run.model.options[-1].get("max_completion_tokens") or 32768
+        if 6500 + asked > 32768:         # the real prompt is larger than the estimate
+            return Refused("This model's maximum context length is 32768 tokens")
+        return calls(EDIT) if not any(m.type == "tool" for m in messages) else says("고쳤다")
+
+    run.model.steps = [server]
+    assert run()["answer"] == "고쳤다"
+    assert len(run.model.requests) <= 4
+
+
+def test_model_that_writes_less_per_reply_gets_what_it_can(ws, monkeypatch):
+    import koda.llm as L
+    monkeypatch.setattr(L, "_output_limits", {})
+    run = Run(ws, [Refused("max_tokens is too large: 32768. This model supports at most 16384 completion tokens, whereas you provided 32768."), calls(EDIT), says("고쳤다")])
+    assert run()["answer"] == "고쳤다"
+    assert [o.get("max_completion_tokens") for o in run.model.options] == [None, 16384, 16384] and list(L._output_limits.values()) == [16384]
+
+
+def filled(ws, n):
+    """n steps that each read a file, with the size of the prompt as a server would count it."""
+    (ws / "f.txt").write_text("데이터 0123456789\n" * 200)
+    out = []
+    for i in range(n):
+        m = calls(("read_file", {"path": "f.txt", "offset": 1 + i}))
+        m.usage_metadata = {"input_tokens": 4000 + 3000 * i, "output_tokens": 50, "total_tokens": 4050 + 3000 * i}
+        out.append(m)
+    return out
+
+
+def test_retry_after_a_trim_does_not_cut_again(ws, no_wait):
+    run = Run(ws, [*filled(ws, 12), Dropped("x"), Dropped("x"), Dropped("x"), says("끝")], route="read", context_budget=42000)
+    run()
+    after = [run.texts(i) for i in range(12, 16)]
+    assert after[0] == after[1] == after[2] == after[3] and len(after[0]) > 10
+
+
+def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
+    # Tool schemas of MCP servers can fill half the window, and no trim can make them smaller.
+    from langchain.tools import tool
+
+    def big(i):
+        @tool(f"external_{i}")
+        def t(x: str) -> str:
+            """external"""
+            return x
+        t.description = "설명 " * 700
+        return t
+
+    steps = [calls(EDIT), says("했다"), *filled(ws, 9), says("다시 했다")]
+    run = Run(ws, steps, verdicts=["fail", "pass"], context_budget=42000)
+    run.graph = _build_graph(run.model, run.model, Workspace(ws), lambda n, a: True, lambda t: None, run.phases.append, [big(i) for i in range(14)], tool_log=run.log, context_budget=42000)
+    run()
+    last = run.texts(-1)
+    assert sum("데이터 0123456789" in t and "줄였다" not in t for t in last) >= 2       # whole results of the newest steps
+    assert any("빠진 요구" in t for t in last) and "고쳐줘" in last
+
+
 def test_cancel_stops_the_command_and_leaves_a_record(ws):
     async def main():
         run = Run(ws, [calls(EDIT), calls(("run_command", {"command": "sleep 41.17"})), says("끝")])
@@ -324,7 +455,7 @@ def test_cancel_stops_the_command_and_leaves_a_record(ws):
 
     run = asyncio.run(main())
     assert not os.popen("pgrep -f '[s]leep 41.17'").read().strip()
-    assert "수정한 파일: a.py" in run.log.digest()
+    assert "수정한 파일: a.py" in run.log.digest() and "도중에 멈춘 호출" in run.log.digest() and "sleep 41.17" in run.log.digest()
 
 
 # --- what the model is told ---

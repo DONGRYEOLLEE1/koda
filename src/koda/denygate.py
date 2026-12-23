@@ -8,7 +8,7 @@ import os
 import re
 from pathlib import PurePosixPath
 
-from .shellwords import SHELLS, Command, read_line
+from .shellwords import SHELLS, Command, program, read_line
 
 Hit = tuple[str, str]      # ("deny" | "confirm", reason). deny = 무조건 차단, confirm = 대화형 사용자 승인 필수(--yolo 자동승인 무효)
 
@@ -19,11 +19,6 @@ _SECRETS = [
     (re.compile(r"(^|[\s;&|/'\"=(])\.env(?!\.(example|sample|template|dist)\b)(\.\w+)?\b"), "환경 비밀 파일 접근"),
 ]
 
-# Words in front of the program that runs, with their options that take a value.
-_WRAPPERS = {"env": {"-u", "-C", "-S"}, "nohup": set(), "nice": {"-n"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": set(), "stdbuf": {"-i", "-o", "-e"},
-             "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"}}
-_RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
-_ASSIGNMENT = re.compile(r"(\w+)\+?=")
 _ELEVATE = {"sudo", "su", "doas"}
 _FETCH = {"curl", "wget"}
 _INTERPRETER = re.compile(r"(python|ruby|perl|node|php)[\d.]*")
@@ -124,25 +119,9 @@ class _Gate:
         return self.hits
 
     def program(self, words: list[str]) -> tuple[list[str], bool]:
-        """(the words of the program that really runs, whether xargs feeds it more arguments)"""
-        words, fed = list(words), False
-        while words:
-            name = PurePosixPath(words[0]).name
-            if words[0] in _RESERVED:
-                words = words[1:]
-            elif m := _ASSIGNMENT.match(words[0]):
-                self.known.add(m.group(1))
-                words = words[1:]
-            elif name in _WRAPPERS:
-                fed |= name == "xargs"
-                words = words[1:]
-                while words and words[0].startswith("-"):
-                    words = words[2 if words[0] in _WRAPPERS[name] else 1:]
-                if name in ("timeout", "gtimeout"):
-                    words = words[1:]
-            else:
-                break
-        return words, fed
+        rest, names, fed = program(words)
+        self.known |= names
+        return rest, fed
 
     def command(self, words: list[str], before: list[Command], nested: list[str]) -> None:
         words, fed = self.program(words)
@@ -260,6 +239,8 @@ class _Gate:
             targets = named or targets[-1:]
         if any(self.reach(t) == "outside" for t in targets):
             self.confirm("워크스페이스 밖 경로 대상 쓰기성 명령")
+        elif name == "mv" and any(self.reach(t) == "protected" for t in _targets(args)[:-1]):
+            self.confirm("저장소 기록이나 워크스페이스 전체 옮기기(mv)")
 
 
 def check_command(command: str, root: str | os.PathLike | None = None) -> Hit | None:

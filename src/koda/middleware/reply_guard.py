@@ -4,7 +4,7 @@ from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, RemoveMessage
 
 from ..notes import note, note_kind
-from .tool_calls import tool_error
+from .tool_calls import own_content, tool_error
 
 _CUT_CALL = ("오류: 응답이 출력 한도에서 잘려 이 도구 호출은 실행하지 않았다. 파일은 바뀌지 않았다. "
              "내용을 나눠라: write_file 로 앞부분을 먼저 만들고, 나머지는 patch_file 의 파일 끝 삽입이나 edit_file 로 이어 붙여라.")
@@ -64,7 +64,8 @@ class ReplyGuardMiddleware(AgentMiddleware):
         answers = [tool_error(c, _CUT_CALL) for c in refused]
         answers += [tool_error(c, _CUT_CALL if cut else _BAD_JSON.format(error=str(c.get("error") or "파싱 실패")[:160])) for c in broken]
         extra = {k: v for k, v in reply.additional_kwargs.items() if k != "cut_calls"}
-        stored = reply.model_copy(update={"tool_calls": [*kept, *emptied], "invalid_tool_calls": [], "additional_kwargs": extra})
+        # Without its usage: what the server counted was the whole reply, not what is kept of it.
+        stored = reply.model_copy(update={"tool_calls": [*kept, *emptied], "invalid_tool_calls": [], "additional_kwargs": extra, "content": own_content(reply), "usage_metadata": None})
         update = {"messages": [stored, *answers]}
         if len(refused) == len(reply.tool_calls):       # otherwise the intact calls of the same reply still run
             update["jump_to"] = go

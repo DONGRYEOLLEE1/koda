@@ -92,6 +92,7 @@ class ModelSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        env_ignore_empty=True,  # `NAME=` in a project's .env means "not set"
         populate_by_name=True,  # 필드명/alias 둘 다로 생성 가능(테스트 편의)
     )
 
@@ -140,8 +141,9 @@ class ModelSettings(BaseSettings):
 
     # Sampling of the agents. Unset: the server's own default on a local model (temperature 0 made Qwen4 repeat calls endlessly), 0 elsewhere.
     # Routing, verdicts and titles always run at 0.
-    temperature: float | None = Field(default=None, alias="TEMPERATURE")
-    max_output_tokens: int = Field(default=MAX_OUTPUT_TOKENS, alias="MAX_OUTPUT_TOKENS")
+    # koda also reads the .env of the project it works on, so these carry its name: an app there may set TEMPERATURE for itself.
+    koda_temperature: float | None = None
+    koda_max_output_tokens: int = MAX_OUTPUT_TOKENS
 
     # 모델이 받는 컨텍스트 예산. HistoryTrimMiddleware 의 프롬프트 상한이자 압축 임계·도구 출력 상한의 기준값이라, 1M 모델은 이 값만 올리면 파생 상한이 함께 커진다.
     context_budget_tokens: int = Field(default=DEFAULT_CONTEXT_BUDGET, alias="CONTEXT_BUDGET_TOKENS")

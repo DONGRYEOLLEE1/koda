@@ -8,8 +8,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.messages.utils import count_tokens_approximately
 
 from ..config import MAX_OUTPUT_TOKENS, OUTPUT_ROOM
-from ..llm import is_overflow
+from ..llm import is_overflow, output_limit, remember_output_limit
 from ..notes import note, note_kind, request_index
+from .tool_calls import own_content
 
 # 스키마 크기를 재지 못할 때만 쓰는 폴백. 실측이 원칙이다.
 DEFAULT_TOOLS_RESERVE = 4000
@@ -58,6 +59,14 @@ def tool_schema_tokens(tools, default: int = DEFAULT_TOOLS_RESERVE) -> int:
     return _count_tokens([HumanMessage(schema)])
 
 
+def _brief(value):
+    if isinstance(value, str):
+        return value[:_KEEP_CHARS] + "…" if len(value) > _KEEP_CHARS else value
+    if isinstance(value, list):
+        return [_brief(v) for v in value]
+    return {k: _brief(v) for k, v in value.items()} if isinstance(value, dict) else value
+
+
 def _shorten(m):
     """An old step reduced to its trace: which call was made and how its result began. The model can look again if it needs more."""
     if isinstance(m, ToolMessage):
@@ -66,10 +75,8 @@ def _shorten(m):
             return m
         return m.model_copy(update={"content": f"{text[:_KEEP_CHARS]}…\n(koda: 오래된 결과라 줄였다. 전체 {len(text)}자. 필요하면 다시 확인하라)"})
     if isinstance(m, AIMessage):
-        calls = [{**c, "args": {k: v[:_KEEP_CHARS] + "…" if isinstance(v, str) and len(v) > _KEEP_CHARS else v for k, v in c["args"].items()}}
-                 for c in m.tool_calls]
         extra = {k: v for k, v in m.additional_kwargs.items() if k != "reasoning_content"}
-        return m.model_copy(update={"tool_calls": calls, "additional_kwargs": extra, "usage_metadata": None})
+        return m.model_copy(update={"tool_calls": [{**c, "args": _brief(c["args"])} for c in m.tool_calls], "additional_kwargs": extra, "content": own_content(m), "usage_metadata": None})
     return m
 
 
@@ -87,12 +94,17 @@ class HistoryTrimMiddleware(AgentMiddleware):
         self._tools = tools_reserve
         self._room = output_reserve
         self._max_output = max_output
+        self._learnt = False        # the model refused the limit it was built with
+        self._reset()
+
+    def _reset(self) -> None:
         self._short = self._gone = 0      # messages before these positions are shortened / dropped; both only grow during a run
+        self._after_cut = (0, 0)          # (messages, size) at the last cut. What the server counted before it no longer holds
 
     def before_agent(self, state, runtime):
         messages = (state or {}).get("messages") or []
         if not (messages and note_kind(messages[-1])):
-            self._short = self._gone = 0
+            self._reset()
 
     async def abefore_agent(self, state, runtime):
         self.before_agent(state, runtime)
@@ -112,10 +124,11 @@ class HistoryTrimMiddleware(AgentMiddleware):
         if not self._short and not self._gone:
             return msgs
         keep = request_index(msgs)
-        out, dropped = [], 0
+        # What koda last sent the agent back for. Without it the agent no longer knows what is left to do.
+        objection = next((i for i in range(len(msgs) - 1, keep, -1) if note_kind(msgs[i]) in ("verify", "no_tool", "empty")), -1)
+        out = []
         for i, m in enumerate(msgs):
-            if i < self._gone and i != keep:
-                dropped += 1
+            if i < self._gone and i not in (keep, objection):
                 continue
             out.append(_shorten(m) if i < self._short and i != keep else m)
             if i == keep and self._gone > keep:
@@ -125,12 +138,14 @@ class HistoryTrimMiddleware(AgentMiddleware):
     def _estimate(self, request, view) -> int:
         return self._system_tokens(request) + self._tools + _count_tokens(view)
 
-    def _used(self, request, view) -> int:
-        for i in range(len(view) - 1, -1, -1):
+    def _used(self, request, view, msgs) -> tuple[int, bool]:
+        """(size of the prompt, whether a server's count is behind it)"""
+        since, size = self._after_cut
+        for i in range(len(view) - 1, len(view) - 1 - (len(msgs) - since), -1):
             usage = getattr(view[i], "usage_metadata", None)
             if usage and usage.get("input_tokens"):
-                return usage["input_tokens"] + (usage.get("output_tokens") or 0) + _count_tokens(view[i + 1:])
-        return self._estimate(request, view)
+                return usage["input_tokens"] + (usage.get("output_tokens") or 0) + _count_tokens(view[i + 1:]), True
+        return (size + _count_tokens(msgs[since:]), True) if since else (self._estimate(request, view), False)
 
     @staticmethod
     def _steps(msgs: list) -> list[int]:
@@ -145,44 +160,61 @@ class HistoryTrimMiddleware(AgentMiddleware):
         scale = used / max(1, self._estimate(request, view))
         for name in ("_short", "_gone"):
             for at in self._steps(msgs):
-                if at <= getattr(self, name):
+                if at <= getattr(self, name) or used <= target:
                     continue
                 setattr(self, name, at)
                 view = self._view(msgs)
                 used = int(self._estimate(request, view) * scale)
-                if used <= target:
-                    return view, used
+        self._after_cut = len(msgs), used
         return view, used
 
     def _fit(self, request, overflowed: bool = False):
         msgs = list(request.messages)
         view = self._view(msgs)
-        used = self._used(request, view)
+        used, counted = self._used(request, view, msgs)
         limit = max(2000, self._max - self._room)
+        fixed = min(limit, self._system_tokens(request) + self._tools)      # the part no cut can touch
         if overflowed:      # the window is smaller than believed, so only the size that was refused is a safe measure
             view, used = self._cut(request, msgs, used, min(limit, used) * 0.5)
         elif used > limit:
-            view, used = self._cut(request, msgs, used, limit * _GOAL)
+            view, used = self._cut(request, msgs, used, fixed + (limit - fixed) * _GOAL)
         if self._short or self._gone:
             request = request.override(messages=view)
+        # An estimate can be a quarter too low. Many servers refuse a request whose prompt and reply together do not fit.
+        free = max(self._max - int(used * (1.03 if counted else 1.3)) - 512, min(self._room, self._max - used - 512))
+        return self._allow(request, min(free, self._room) if overflowed else free)
+
+    def _allow(self, request, tokens: int):
+        """Limits the reply. max_completion_tokens reaches both the Chat Completions and the Responses API."""
         settings = getattr(request, "model_settings", None)
-        free = self._max - int(used * 1.03) - 512
-        if settings is not None and free < self._max_output:
-            request = request.override(model_settings={**settings, "max_tokens": max(1024, free)})
-        return request
+        if settings is None or (tokens >= self._max_output and not self._learnt):
+            return request
+        return request.override(model_settings={**settings, "max_completion_tokens": max(1024, min(tokens, self._max_output))})
+
+    def _again(self, request, error: Exception):
+        """The request to send after a refusal, or None when repeating it cannot help."""
+        if is_overflow(error):
+            return self._fit(request, overflowed=True)
+        if limit := output_limit(error, self._max_output):      # this model writes less per reply than koda asked for
+            remember_output_limit(request.model, limit)
+            self._max_output, self._learnt = limit, True
+            return self._fit(request)
+        return None
 
     def wrap_model_call(self, request, handler):
         try:
             return handler(self._fit(request))
         except Exception as e:
-            if not is_overflow(e):
+            again = self._again(request, e)
+            if again is None:
                 raise
-            return handler(self._fit(request, overflowed=True))
+        return handler(again)
 
     async def awrap_model_call(self, request, handler):
         try:
             return await handler(self._fit(request))
         except Exception as e:
-            if not is_overflow(e):
+            again = self._again(request, e)
+            if again is None:
                 raise
-            return await handler(self._fit(request, overflowed=True))
+        return await handler(again)

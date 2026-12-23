@@ -171,7 +171,7 @@ def test_cd_back_into_the_workspace_counts_as_inside():
 
 
 @pytest.mark.parametrize("cmd", [
-    "rm -rf /work/repo/*", "rm -rf ./*/", "rm -rf /tmp/*", "rm -rf /var/folders/*", "rm -rf .git/*", "rm -rf .git/objects", "rm -rf /work/repo/.git/refs", "rm -rf ?*",
+    "rm -rf /work/repo/*", "rm -rf ./*/", "rm -rf /tmp/*", "rm -rf /var/folders/*", "rm -rf .git/*", "rm -rf .git/objects", "rm -rf /work/repo/.git/refs", "rm -rf ?*", "rm -rf **", '"sudo" ls',
     "find . -type f ! -name '*.pyc' -delete", "find . -name '*.pyc' -o -type f -delete", "find . -name '*.pyc' -delete; find . -name '*.log' -delete",
 ])
 def test_wide_deletes_are_denied(cmd):
@@ -186,7 +186,7 @@ def test_a_workspace_in_a_temp_folder_is_protected_like_any_other():
     assert check_command(f"rm -rf {root}/build", root=root) is None
 
 
-@pytest.mark.parametrize("cmd", ["cp a.py /usr/local/bin/tool 2>&1", "cp a.py /etc/x > /dev/null", "cp a.py /etc/x\necho done", "cp -t /etc a.py", "cp --target-directory=/etc a.py", "git restore --staged --worktree ."])
+@pytest.mark.parametrize("cmd", ["cp a.py /usr/local/bin/tool 2>&1", "cp a.py /etc/x > /dev/null", "cp a.py /etc/x\necho done", "cp -t /etc a.py", "cp --target-directory=/etc a.py", "git restore --staged --worktree .", "mv .git /tmp/x", "mv * /tmp/all"])
 def test_the_target_of_a_copy_is_found(cmd):
     assert check_command(cmd, root="/work/repo")[0] == "confirm", cmd
 

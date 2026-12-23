@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from ..approvals import check_result, is_read_only
 from ..artifacts import redact
 from ..notes import DECLINED
 
@@ -15,6 +16,7 @@ _OUT_LIMIT = 160      # 도구 출력 요약 한 건
 _SHELL_OUT_LIMIT = 280
 _BLOCK_LIMIT = 9000   # evidence block, newest calls first
 _LOOKUP_LIMIT = 3000  # share of the block that reads and searches may take from edits and commands
+_BRIEF_LIMIT = 3000   # for older edits and commands, named without their output
 _DIGEST_LIMIT = 900
 _CLOCK_SLACK_S = 0.05         # between the clock and the file system's time stamps
 _HEAD_LIMIT = 200             # first output line of a screen tool call in the timeline
@@ -31,12 +33,6 @@ SCREEN_TOOLS = ("render_page", "parse_screen", "screen_diff")
 EDIT_TOOLS = ("write_file", "edit_file", "multi_edit", "patch_file", "delete_path", "create_dir")
 SHELL_TOOLS = ("run_command", "run_readonly_command")
 _LOOKUP_TOOLS = ("read_file", "search_text", "list_files", "run_readonly_command", "read_artifact", "explore", "skill")
-# Commands whose exit code says whether the work holds.
-_CHECK = re.compile(
-    r"\b(pytest|unittest|tox|nox|ruff|mypy|pyright|flake8|eslint|tsc|jest|vitest|mocha|rspec|phpunit|py_compile|compileall"
-    r"|go (test|vet|build)|cargo (test|check|build|clippy)|dotnet (test|build)|mvn|gradlew?|(npm|pnpm|yarn|bun) (run |test)|yarn (test|build|lint)"
-    r"|make [\w\-]*(test|check|lint|build)[\w\-]*|node --(check|test)|(ba)?sh -n)")
-_SHELL_WRITES = re.compile(r"\bsed\s+(-\w+\s+)*-i|[^<>&0-9]>{1,2}\s*(?!/dev/null|&)[\w./~\"'$]|\btee\b|\bgit\s+(apply|checkout|restore|stash|reset|revert|merge|rebase)\b|\b(mv|cp|rm)\s")
 
 
 def _cut(text: str, limit: int) -> str:
@@ -127,11 +123,15 @@ class ToolLog(BaseCallbackHandler):
         self.screen_calls: list[ScreenCall] = []
         self.checkpoint = None      # the workspace before the turn (Checkpoints.take), set by an edit turn
         self._pending: dict[str, tuple[str, str]] = {}
+        self._commands: dict[str, str] = {}         # shell commands in full; calls only keep their beginning
+        self._full: dict[int, str] = {}             # ... by position in calls
         self._busy: dict[str, tuple[float, float | None]] = {}      # when a tool that can change files was running
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
         name = (serialized or {}).get("name") or "tool"
         self._pending[str(run_id)] = (name, _brief(name, inputs))
+        if name in SHELL_TOOLS:
+            self._commands[str(run_id)] = str((inputs or {}).get("command") or "")
         if name not in _LOOKUP_TOOLS:
             self._busy[str(run_id)] = (time.time(), None)
 
@@ -151,6 +151,7 @@ class ToolLog(BaseCallbackHandler):
         self._idle(run_id)
         if entry := self._pending.pop(str(run_id), None):
             text = _text(output)
+            self._full[len(self.calls)] = self._commands.pop(str(run_id), entry[1])
             self._record(entry, not _is_error(text), _outcome(text, entry[0]), text)
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
@@ -180,15 +181,19 @@ class ToolLog(BaseCallbackHandler):
         """Paths changed through the edit tools, in order, each once."""
         return list(dict.fromkeys(arg for name, arg, ok, _ in self.calls if name in EDIT_TOOLS and ok))
 
-    def last_check(self) -> tuple[str, int, bool] | None:
-        """(command, exit code, whether it ran after the last edit) of the newest test, lint or build command."""
-        found = last_edit = None
+    def last_check(self) -> str:
+        """The newest test, lint or build, with what its exit code and its place in the turn say. Facts for the verifier, so nothing is guessed: "" when there was none."""
+        found = None
         for i, (name, arg, ok, summary) in enumerate(self.calls):
-            if ok and (name in EDIT_TOOLS or (name == "run_command" and _SHELL_WRITES.search(arg))):
-                last_edit = i
-            if name == "run_command" and _CHECK.search(arg) and (m := _EXIT_IN_SUMMARY.match(summary)):
-                found = i, arg, int(m.group(1))
-        return (found[1], found[2], last_edit is None or found[0] >= last_edit) if found else None
+            if name == "run_command" and (says := check_result(self._full.get(i, arg))) and (m := _EXIT_IN_SUMMARY.match(summary)):
+                found = i, arg, m.group(0) if says == "decides" else "종료코드는 뒤에 이어진 명령의 것이라 결과는 출력으로 봐야 함"
+        if not found:
+            return ""
+        at, arg, outcome = found
+        edits = [i for i, (name, _, ok, _) in enumerate(self.calls) if name in EDIT_TOOLS and ok]
+        others = sum(name == "run_command" and not is_read_only(self._full.get(i, a)) and not check_result(self._full.get(i, a)) for i, (name, a, *_) in enumerate(self.calls) if i > at)
+        place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if at > edits[-1] else "그 뒤에 파일이 더 수정됨"
+        return f"{arg} → {outcome}, {place}" + (f". 그 뒤 다른 명령이 {others}건 더 실행됨" if others else "")
 
     def digest(self) -> str:
         """What this turn really did, for the next turn. Written by koda, so it cannot claim work that did not happen."""
@@ -199,6 +204,8 @@ class ToolLog(BaseCallbackHandler):
                     for name, arg, _, out in self.calls if name == "run_command"]
         if commands:
             parts.append(("실행한 명령: " if len(commands) <= 5 else f"실행한 명령 {len(commands)}건 중 마지막 5건: ") + ", ".join(commands[-5:]))
+        if cut_off := [f"`{_cut(arg, 90)}`" for name, arg in self._pending.values() if name not in _LOOKUP_TOOLS]:
+            parts.append("도중에 멈춘 호출(어디까지 됐는지 모른다): " + ", ".join(cut_off[:3]))
         if looked := sum(name in _LOOKUP_TOOLS for name, *_ in self.calls):
             parts.append(f"읽기·검색 {looked}회")
         if stopped := [f"{name}({_cut(arg, 60)})" for name, arg, why in self.refused if why == DECLINED]:
@@ -228,23 +235,29 @@ class ToolLog(BaseCallbackHandler):
         for name, arg, why in self.refused[-10:]:
             block += f"\n- (실행되지 않음) {name}({arg}): {why}"
         if check := self.last_check():
-            command, code, after_edit = check
-            block += (f"\n\n[마지막 확인 명령] {command} → exit_code={code}, "
-                      + ("마지막 수정 이후에 실행됨" if after_edit else "그 뒤에 파일이 더 수정됨"))
+            block += f"\n\n[마지막 확인 명령] {check}"
         return block + "\n\n" + self.screen_evidence()
 
     def _fit(self, lines: list[str]) -> str:
-        """Newest calls first, because the last edits and checks decide the verdict. Lookups give way to edits and commands."""
-        kept, size = [], 0
+        """Newest calls first, because the last edits and checks decide the verdict. Older edits and commands lose their output before they are left out, and what is left out is counted: an honest answer may speak of it."""
+        kept, size, brief, full = [], 0, 0, False
+        dropped = {"수정": 0, "명령": 0, "읽기·검색": 0}
         for i in range(len(lines) - 1, -1, -1):
-            if self.calls[i][0] in _LOOKUP_TOOLS and size > _LOOKUP_LIMIT:
+            name, arg, ok, _ = self.calls[i]
+            lookup = name in _LOOKUP_TOOLS
+            full = full or size + len(lines[i]) > _BLOCK_LIMIT
+            if not full and not (lookup and size > _LOOKUP_LIMIT):
+                kept.append(lines[i])
+                size += len(lines[i])
                 continue
-            if size + len(lines[i]) > _BLOCK_LIMIT:
-                break
-            kept.append(lines[i])
-            size += len(lines[i])
-        skipped = len(lines) - len(kept)
-        note = f"(앞선 읽기·검색 등 {skipped}건은 길이 때문에 뺐다. 실행되지 않았다는 뜻이 아니다)\n" if skipped else ""
+            short = f"- #{i + 1} {name}({arg}) → {'성공' if ok else '실패'} (출력 생략)"
+            if not lookup and brief + len(short) <= _BRIEF_LIMIT:
+                kept.append(short)
+                brief += len(short)
+            else:
+                dropped["읽기·검색" if lookup else "수정" if name in EDIT_TOOLS else "명령"] += 1
+        left_out = ", ".join(f"{kind} {n}건" for kind, n in dropped.items() if n)
+        note = f"(길이 때문에 뺀 앞선 호출: {left_out}. 실행되지 않았다는 뜻이 아니다)\n" if left_out else ""
         return note + "\n".join(reversed(kept))
 
     def screen_evidence(self) -> str:

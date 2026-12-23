@@ -258,7 +258,7 @@ def _preflight_config(need_server: bool = False) -> int | None:
         _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=deepseek-v4-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
         _err(f"  # 로컬 llama.cpp 를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=... (현재 {settings.local_base_url} 미응답)")
         return 2
-    if provider == "local" and probe(settings.local_base_url, settings.local_api_key) is None:
+    if provider == "local" and not probe(settings.local_base_url, settings.local_api_key).up:
         _err(f"로컬 모델 서버가 응답하지 않습니다: {settings.local_base_url}")
         _err("  서버를 켜거나 LOCAL_OPENAI_BASE_URL 을 확인하세요. 클라우드 모델로 자동 전환하려면 FALLBACK_ENABLED=true 를 설정합니다.")
         return 2 if need_server else None

@@ -37,7 +37,7 @@ def _retry_model(on_event) -> ModelRetryMiddleware:
         if on_event:
             on_event(f"retry:{type(exc).__name__}")     # the text streamed so far belongs to the failed attempt
         return True
-    return ModelRetryMiddleware(max_retries=3, retry_on=again, on_failure="error", initial_delay=2.0, max_delay=20.0)
+    return ModelRetryMiddleware(max_retries=4, retry_on=again, on_failure="error", initial_delay=2.0, max_delay=20.0)      # half a minute, enough for a server that restarts
 
 
 @dataclass

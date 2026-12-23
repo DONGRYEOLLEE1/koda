@@ -22,6 +22,7 @@ from ..llm import (
     build_vision_model,
     coder_thinks,
     match_local_server,
+    reply_limit,
     set_structured_method,
 )
 from ..mcp import load_mcp_tools
@@ -252,7 +253,7 @@ async def run_task(
                          memory_text, store=store, explore_model=explore_model, skills=skills,
                          context_budget=settings.context_budget_tokens,
                          mcp_auto_approve=settings.mcp_auto_approve_set, tool_log=tool_log, coder_model=coder_model,
-                         project=project, max_output=settings.max_output_tokens)
+                         project=project, max_output=reply_limit(settings, model_name))
     # trace 하나 = 턴 하나. 이름은 세션 제목, 입력·출력은 질의와 답변 원문이며 graph 실행은 그 아래
     # 자식으로 매달린다. trace_name 이 비어 있으면 답변까지 본 뒤 제목을 짓고(내용이 빈약하면 빈 문자열)
     # 그 전 표시는 질의 앞부분으로 대신한다. run_id(세션 id)는 langfuse Sessions 묶음과

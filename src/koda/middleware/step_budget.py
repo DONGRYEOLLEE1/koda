@@ -28,6 +28,7 @@ class StepBudgetMiddleware(AgentMiddleware):
         self._n = self._ignored = 0
         self._last: tuple | None = None
         self._same = self._insisted = 0
+        self._warned = False
 
     @property
     def _over(self) -> str:
@@ -76,7 +77,8 @@ class StepBudgetMiddleware(AgentMiddleware):
         if isinstance(content, str):
             if self._same >= _SAME_NOTE:
                 content += f"\n(koda: 같은 호출을 {self._same}번 연속했고 결과가 같다. 새로 알 수 있는 것이 없다.)"
-            if self._n == max(1, int(self._max * _WARN_AT)):
+            if self._n >= max(1, int(self._max * _WARN_AT)) and not self._warned:
+                self._warned = True
                 content += f"\n(koda: 도구 호출 {self._n}/{self._max}회. 남은 호출 안에서 수정과 확인을 마무리하라.)"
             result.content = content
         return result

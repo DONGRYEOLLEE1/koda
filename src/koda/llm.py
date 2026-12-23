@@ -6,8 +6,10 @@ import re
 from dataclasses import dataclass
 
 import httpx
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
+from langchain_core.utils._merge import merge_lists
 from langchain_openai import ChatOpenAI
 
 from .config import ModelSettings
@@ -15,10 +17,15 @@ from .config import ModelSettings
 
 def _is_json(text: str) -> bool:
     try:
-        json.loads(text or "{}")
+        json.loads(text or "{}", strict=False)      # the rule LangChain reads calls by: a raw line break inside a string is a slip, not a cut
         return True
     except ValueError:
         return False
+
+
+def _thinking_of(piece) -> str:
+    """The thinking in a reply or a piece of one. vLLM renamed the field to `reasoning`."""
+    return piece.get("reasoning_content") or piece.get("reasoning") or ""
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
@@ -32,7 +39,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
     def _create_chat_result(self, response, generation_info=None):
         result = super()._create_chat_result(response, generation_info)
         msg = getattr(response, "choices", None) and response.choices[0].message
-        rc = getattr(msg, "reasoning_content", None) or (getattr(msg, "model_extra", None) or {}).get("reasoning_content")
+        rc = getattr(msg, "reasoning_content", None) or _thinking_of(getattr(msg, "model_extra", None) or {})
         if rc and result.generations:
             result.generations[0].message.additional_kwargs["reasoning_content"] = rc
         return result
@@ -41,21 +48,19 @@ class ReasoningChatOpenAI(ChatOpenAI):
         gen = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
         choices = chunk.get("choices") or []
         if gen is not None and choices and isinstance(gen.message, AIMessageChunk):
-            rc = (choices[0].get("delta") or {}).get("reasoning_content")
+            rc = _thinking_of(choices[0].get("delta") or {})
             if rc:  # 청크가 합쳐질 때 additional_kwargs 의 문자열은 이어 붙는다
                 gen.message.additional_kwargs["reasoning_content"] = rc
         return gen
 
     async def _astream(self, *args, **kwargs):
         """LangChain closes unfinished JSON while it merges the chunks and drops the raw text, so half a file would look like a complete call. The ids of such calls are kept in additional_kwargs["cut_calls"]."""
-        raw: dict = {}
+        raw: list = []
         async for generation in super()._astream(*args, **kwargs):
-            for c in getattr(generation.message, "tool_call_chunks", None) or []:
-                call = raw.setdefault(c.get("index"), {"id": None, "args": ""})
-                call["id"] = call["id"] or c.get("id")
-                call["args"] += c.get("args") or ""
+            if pieces := getattr(generation.message, "tool_call_chunks", None):
+                raw = merge_lists(raw, [dict(c) for c in pieces])       # LangChain's own merge, which also keeps calls apart that share an index
             yield generation
-        if cut := [c["id"] for c in raw.values() if not _is_json(c["args"])]:
+        if cut := [c["id"] for c in raw if not _is_json(c.get("args") or "")]:
             yield ChatGenerationChunk(message=AIMessageChunk(content="", additional_kwargs={"cut_calls": cut}))
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
@@ -99,12 +104,33 @@ _OVERFLOW = re.compile(r"context[ _](length|window|size)|maximum context|too man
 
 def is_overflow(exc: BaseException) -> bool:
     """The prompt did not fit. The same request can succeed after it is shortened."""
-    return getattr(exc, "status_code", None) in (400, 413) and bool(_OVERFLOW.search(str(exc)))
+    return isinstance(exc, ContextOverflowError) or (getattr(exc, "status_code", None) in (400, 413) and bool(_OVERFLOW.search(str(exc))))
+
+
+_output_limits: dict[str, int] = {}     # model name -> what it writes at most per reply, learnt from its refusal
+
+
+def output_limit(exc: BaseException, asked: int) -> int:
+    """The largest reply the model allows, when that is why it refused the request. 0 for any other error."""
+    text = str(exc)
+    if getattr(exc, "status_code", None) not in (400, 422) or not re.search(r"max_(completion_|output_)?tokens", text):
+        return 0
+    return max((n for n in map(int, re.findall(r"\d{3,}", text)) if n < asked), default=0) or 4096
+
+
+def remember_output_limit(model, limit: int) -> None:
+    _output_limits[getattr(model, "model_name", "")] = limit
+
+
+def reply_limit(settings: ModelSettings, model_name: str) -> int:
+    return min(settings.koda_max_output_tokens, _output_limits.get(model_name, settings.koda_max_output_tokens))
 
 
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = getattr(exc, "status_code", None)
+    if re.search(r"insufficient_quota|insufficient balance|billing", str(exc), re.I):
+        return False        # waiting does not fill an account
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
     return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))
@@ -129,31 +155,44 @@ def _chat(model: str, base_url: str, api_key: str, **kw) -> ReasoningChatOpenAI:
 
 @dataclass(frozen=True)
 class Served:
-    """What GET /models of a local server says about itself."""
+    """A model as GET /models of a local server describes it."""
 
-    ids: tuple[str, ...] = ()
+    id: str = ""
     context: int = 0
     engine: str = ""
+    root: str = ""
 
 
-def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Served | None:
-    """로컬 엔드포인트가 실제로 200 을 주는지 확인하고 서빙 중인 모델을 읽는다(404/500 은 None). 인증이 있는 게이트웨이(LiteLLM 등)는 키 없이 401 이라 키를 실어 보낸다."""
+@dataclass(frozen=True)
+class Probe:
+    up: bool                            # something answered at the address
+    healthy: bool = False               # ... with a list of models
+    models: tuple[Served, ...] = ()
+
+
+def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
+    """로컬 엔드포인트가 살아 있는지 확인하고 서빙 중인 모델을 읽는다. 인증이 있는 게이트웨이(LiteLLM 등)는 키 없이 401 이라 키를 실어 보낸다. A server without a model list, or a slow one, is still up."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=timeout)
-        if resp.status_code != 200:
-            return None
-        rows = resp.json().get("data") or []
-        first = rows[0] if rows else {}
-        meta = first.get("meta") or {}
-        context = first.get("context_length") or first.get("max_model_len") or meta.get("n_ctx") or 0
-        return Served(tuple(str(r.get("id")) for r in rows if r.get("id")), int(context), str(first.get("owned_by") or "").lower())
-    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
-        return Served() if "resp" in locals() and resp.status_code == 200 else None
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.InvalidURL):
+        return Probe(up=False)
+    except httpx.HTTPError:
+        return Probe(up=True)
+    if resp.status_code != 200:
+        return Probe(up=True)
+    models = []
+    try:
+        for row in resp.json().get("data") or []:
+            context = row.get("context_length") or row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx") or 0
+            models.append(Served(str(row.get("id") or ""), int(context), str(row.get("owned_by") or "").lower(), str(row.get("root") or "")))
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return Probe(up=True, healthy=True, models=tuple(m for m in models if m.id))
 
 
 def _health(base_url: str, api_key: str = "", timeout: float = 3.0) -> bool:
-    return probe(base_url, api_key, timeout) is not None
+    return probe(base_url, api_key, timeout).healthy
 
 
 def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
@@ -172,21 +211,24 @@ def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
 
 
 def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, str]:
-    """(settings that fit the running server, what it serves, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404."""
-    served = probe(settings.local_base_url, settings.local_api_key)
-    if served is None:
+    """(settings that fit the running server, the model it will use, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404."""
+    found = probe(settings.local_base_url, settings.local_api_key)
+    if not found.up:
         return settings, Served(), f"로컬 모델 서버가 응답하지 않는다: {settings.local_base_url}"
-    changes, said = {}, ""
-    if served.ids and settings.local_model not in served.ids:
-        if len(served.ids) == 1:
-            changes["local_model"] = served.ids[0]
-            if settings.local_model != "local":     # the default name means "whatever is served"
-                said = f"설정한 모델 {settings.local_model} 대신 서버가 띄운 {served.ids[0]} 을(를) 쓴다"
-        else:
-            said = f"서버에 {settings.local_model} 이(가) 없다. 사용 가능: {', '.join(served.ids[:5])}"
-    if served.context and served.context < settings.context_budget_tokens:
-        changes["context_budget_tokens"] = served.context
-    return (settings.model_copy(update=changes) if changes else settings), served, said
+    if not found.models:
+        return settings, Served(), ""
+    said, name = "", settings.local_model
+    model = next((m for m in found.models if m.id in (name, f"{name}:latest")), None)
+    if model is None:
+        if len({m.root or m.id for m in found.models}) > 1:
+            return settings, Served(), f"서버에 {name} 이(가) 없다. 사용 가능: {', '.join(m.id for m in found.models[:5])}"
+        model = found.models[0]         # one model, possibly under several names
+        if name != "local":             # the default name means "whatever is served"
+            said = f"설정한 모델 {name} 대신 서버가 띄운 {model.id} 을(를) 쓴다"
+    changes: dict = {"local_model": model.id} if model.id != name else {}
+    if model.context and model.context < settings.context_budget_tokens:
+        changes["context_budget_tokens"] = model.context
+    return (settings.model_copy(update=changes) if changes else settings), model, said
 
 
 def build_model(settings: ModelSettings):
@@ -202,7 +244,7 @@ def build_model(settings: ModelSettings):
     chat = _chat(
         model, base, key,
         temperature=0,
-        max_tokens=settings.max_output_tokens,
+        max_tokens=reply_limit(settings, model),
         use_responses_api=settings.use_responses_api if provider == "openai" else False,
         replay_reasoning=needs.replay_reasoning,
         replay_empty_reasoning=needs.replay_empty,
@@ -211,8 +253,15 @@ def build_model(settings: ModelSettings):
     return chat, provider, reason
 
 
-# Vision parses list up to 80 elements with text, which does not fit the chat cap.
+# Vision parses list up to 80 elements with text, which does not fit the limit of the short calls.
 VISION_MAX_OUTPUT_TOKENS = 16384
+# Routing, verdicts, titles, memory and summaries. They do not pass through the history trimming, so they ask for little.
+SHORT_OUTPUT_TOKENS = 4096
+
+
+def _room_for(settings: ModelSettings, tokens: int) -> int:
+    """A reply limit that also fits a small window: many servers refuse a request whose prompt and reply together are larger."""
+    return max(1024, min(tokens, settings.context_budget_tokens // 4))
 
 
 def build_vision_model(settings: ModelSettings, fallback, provider: str = ""):
@@ -220,33 +269,35 @@ def build_vision_model(settings: ModelSettings, fallback, provider: str = ""):
     VISION_BASE_URL and VISION_API_KEY default to the endpoint and key of `provider`, the one
     select_provider actually chose (fallback included); without it, of PRIMARY."""
     if not settings.vision_model:
-        return fallback
+        room = _room_for(settings, VISION_MAX_OUTPUT_TOKENS)
+        return fallback if getattr(fallback, "max_tokens", None) in (None, room) else fallback.model_copy(update={"max_tokens": room})
     if (provider or settings.primary) == "local":
         base, key = settings.local_base_url, settings.local_api_key
     else:
         base, key = settings.openai_base_url, settings.openai_api_key
     return _chat(
         settings.vision_model, settings.vision_base_url or base, settings.vision_api_key or key,
-        temperature=0, max_tokens=VISION_MAX_OUTPUT_TOKENS, use_responses_api=False,
+        temperature=0, max_tokens=_room_for(settings, VISION_MAX_OUTPUT_TOKENS), use_responses_api=False,
     )
 
 
-# The field each engine reads as the limit of one reply's thinking, by the owned_by of its /models answer.
-_BUDGET_FIELD = {"splash": "thinking_token_budget", "vllm": "thinking_token_budget", "llamacpp": "thinking_budget_tokens"}
+# The field each engine reads as the limit of one reply's thinking, by the owned_by of its /models answer. vLLM is left out: it answers 400 to its own field in common setups.
+_BUDGET_FIELD = {"splash": "thinking_token_budget", "llamacpp": "thinking_budget_tokens"}
 
 
 def reasoning_params(settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "") -> dict:
     """엔드포인트가 존중하는 reasoning 파라미터만 조립한다. 미지원(off)이면 빈 dict. 알 수 없는 필드를 실어 보내 400 으로 거절당하지 않게 한다."""
+    field = _BUDGET_FIELD.get(engine, "")
     if settings.reasoning_style == "qwen":  # llama.cpp 는 chat_template 인자로 사고를 켜고 끈다
         extra: dict = {"chat_template_kwargs": {"enable_thinking": enabled}}
-        if enabled and budget:
-            extra["thinking_budget_tokens"] = budget  # 최상위 요청 파라미터 (chat_template_kwargs 밖!)
+        if enabled and budget and engine != "vllm":
+            extra[field or _BUDGET_FIELD["llamacpp"]] = budget  # 최상위 요청 파라미터 (chat_template_kwargs 밖!)
         return {"extra_body": extra}
     if settings.reasoning_style == "effort":  # vLLM·OpenAI gpt-5 계열은 등급으로 제어한다
         # langchain_openai 의 정식 필드라 extra_body 우회가 필요 없다(Responses API 로도 변환된다).
         params: dict = {"reasoning_effort": settings.reasoning_effort if enabled else "none"}
-        if enabled and budget and engine in _BUDGET_FIELD:
-            params["extra_body"] = {_BUDGET_FIELD[engine]: budget}
+        if enabled and budget and field:
+            params["extra_body"] = {field: budget}
         return params
     return {}
 
@@ -254,23 +305,24 @@ def reasoning_params(settings: ModelSettings, enabled: bool, budget: int = 0, en
 _SAME = object()
 
 
-def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "", temperature=_SAME):
+def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "", temperature=_SAME, **changes):
     """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
     params = reasoning_params(settings, enabled, budget, engine)
     if not params and temperature is _SAME:
-        return model  # 미지원 엔드포인트. 바꿀 파라미터가 없으니 새 인스턴스를 만들지 않는다
+        changes = {k: v for k, v in changes.items() if getattr(model, k, v) != v}
+        return model.model_copy(update=changes) if changes else model  # 미지원 엔드포인트. 바꿀 파라미터가 없으면 새 인스턴스를 만들지 않는다
     api_key = model.openai_api_key
     if hasattr(api_key, "get_secret_value"):
         api_key = api_key.get_secret_value()
     return _chat(
         model.model_name, model.openai_api_base, api_key,
-        temperature=model.temperature if temperature is _SAME else temperature,
-        max_tokens=model.max_tokens,
-        use_responses_api=bool(getattr(model, "use_responses_api", False)),
-        replay_reasoning=getattr(model, "replay_reasoning", False),
-        replay_empty_reasoning=getattr(model, "replay_empty_reasoning", False),
-        stream_chunk_timeout=getattr(model, "stream_chunk_timeout", 300.0),
-        **params,
+        **{"temperature": model.temperature if temperature is _SAME else temperature,
+           "max_tokens": model.max_tokens,
+           "use_responses_api": bool(getattr(model, "use_responses_api", False)),
+           "replay_reasoning": getattr(model, "replay_reasoning", False),
+           "replay_empty_reasoning": getattr(model, "replay_empty_reasoning", False),
+           "stream_chunk_timeout": getattr(model, "stream_chunk_timeout", 300.0),
+           **params, **changes},
     )
 
 
@@ -344,13 +396,14 @@ def _thinking(model, settings: ModelSettings, budget_tokens: int):
 
 def _no_think(model, settings: ModelSettings):
     """reasoning 비활성 인스턴스. 라우팅·판정·제목처럼 짧고 형식이 정해진 호출에 쓴다."""
-    return _derive(model, settings, enabled=False)
+    return _derive(model, settings, enabled=False, max_tokens=min(model.max_tokens or SHORT_OUTPUT_TOKENS, _room_for(settings, SHORT_OUTPUT_TOKENS)))
 
 
 def agent_model(model, settings: ModelSettings, provider: str, think: bool, budget: int = 0, engine: str = ""):
     """The model of a tool-calling agent: the endpoint's own sampling instead of temperature 0, and a limit on thinking where the server takes one."""
-    temperature = settings.temperature if settings.temperature is not None else endpoint_for(settings, provider).temperature
-    return _derive(model, settings, enabled=think, budget=budget, engine=engine, temperature=temperature)
+    temperature = settings.koda_temperature if settings.koda_temperature is not None else endpoint_for(settings, provider).temperature
+    # No retries inside the client: the agent's own retry waits longer and tells the user.
+    return _derive(model, settings, enabled=think, budget=budget, engine=engine, temperature=temperature, max_retries=0)
 
 
 def coder_thinks(settings: ModelSettings, provider: str) -> bool:

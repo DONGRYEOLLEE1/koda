@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import httpx
 import pytest
 from langchain.chat_models import init_chat_model
 from pydantic import BaseModel
 
+import koda.llm as L
 from koda.config import ModelSettings
 from koda.llm import (
     _UNSUPPORTED_METHODS,
@@ -11,6 +13,7 @@ from koda.llm import (
     _no_think,
     _thinking,
     astructured,
+    build_model,
     build_vision_model,
     select_provider,
     set_structured_method,
@@ -307,3 +310,119 @@ def test_build_vision_model_follows_the_selected_provider():
     # explicit VISION_* still win
     pinned = build_vision_model(_cfg(vision_model="qwen-vl", vision_base_url="http://v:1/v1", vision_api_key="vk"), object(), provider="openai")
     assert pinned.openai_api_base == "http://v:1/v1" and pinned.openai_api_key.get_secret_value() == "vk"
+
+
+# --- what different servers need ---
+
+def _chunks(*pieces):
+    """A stream of tool-call pieces as langchain_openai parses it."""
+    return [{"choices": [{"index": 0, "delta": {"tool_calls": [p]}, "finish_reason": None}]} for p in pieces]
+
+
+def _cut_calls(monkeypatch, *pieces):
+    import asyncio
+
+    from langchain_openai import ChatOpenAI
+
+    model = build_model(_cfg())[0]
+
+    async def stream(self, *args, **kwargs):
+        for c in _chunks(*pieces):
+            yield self._convert_chunk_to_generation_chunk(c, L.AIMessageChunk, None)
+
+    monkeypatch.setattr(ChatOpenAI, "_astream", stream)
+
+    async def run():
+        out = None
+        async for g in model._astream([]):
+            out = g.message if out is None else out + g.message
+        return out
+
+    message = asyncio.run(run())
+    return message.additional_kwargs.get("cut_calls"), [c["args"] for c in message.tool_calls]
+
+
+def _piece(args, id=None, index=0, name="f"):
+    return {"index": index, "id": id, "type": "function", "function": {"name": name if id else None, "arguments": args}}
+
+
+def test_only_unfinished_calls_count_as_cut(monkeypatch):
+    monkeypatch.setattr(L, "probe", lambda *a, **k: L.Probe(up=False))
+    assert _cut_calls(monkeypatch, _piece('{"x": "on', "a"), _piece('e')) [0] == ["a"]
+    assert _cut_calls(monkeypatch, _piece('{"x": "one', "a"), _piece('\ntwo"}')) == (None, [{"x": "one\ntwo"}])       # a raw line break inside a string
+    assert _cut_calls(monkeypatch, _piece('{"x": 1}', "a"), _piece('{"y": 2}', "b")) == (None, [{"x": 1}, {"y": 2}])  # two calls, both numbered 0
+
+
+def test_thinking_is_read_under_both_names():
+    model = L._chat("m", "http://x/v1", "k")
+    for name in ("reasoning_content", "reasoning"):
+        chunk = {"choices": [{"index": 0, "delta": {name: "생각"}, "finish_reason": None}]}
+        assert model._convert_chunk_to_generation_chunk(chunk, L.AIMessageChunk, None).message.additional_kwargs["reasoning_content"] == "생각"
+
+
+@pytest.mark.parametrize("style, engine, field", [
+    ("effort", "splash", "thinking_token_budget"), ("effort", "llamacpp", "thinking_budget_tokens"), ("effort", "vllm", None), ("effort", "", None),
+    ("qwen", "splash", "thinking_token_budget"), ("qwen", "", "thinking_budget_tokens"), ("qwen", "vllm", None),
+])
+def test_thinking_limit_goes_only_where_it_is_understood(style, engine, field):
+    sent = L.reasoning_params(_cfg(reasoning_style=style), True, 500, engine).get("extra_body", {})
+    assert {k for k in sent if "budget" in k} == ({field} if field else set())
+
+
+def test_short_calls_ask_for_little_and_fit_a_small_window():
+    base = L._chat("m", "http://x/v1", "k", max_tokens=32768)
+    assert _no_think(base, _cfg()).max_tokens == 4096
+    small = _cfg(context_budget_tokens=8192)
+    assert _no_think(base, small).max_tokens == 2048 and build_vision_model(small, base).max_tokens == 2048
+    assert _no_think(base, _cfg(reasoning_style="off")).max_tokens == 4096
+
+
+def _serve(monkeypatch, *rows, status=200, error=None):
+    def get(url, headers=None, timeout=None):
+        if error:
+            raise error
+        return httpx.Response(status, json={"data": list(rows)}, request=httpx.Request("GET", url))
+    monkeypatch.setattr(L.httpx, "get", get)
+
+
+def test_window_and_engine_come_from_the_model_that_is_used(monkeypatch):
+    _serve(monkeypatch, {"id": "embed", "max_model_len": 8192, "owned_by": "vllm"}, {"id": "chat", "max_model_len": 131072, "owned_by": "splash"})
+    settings, model, said = L.match_local_server(_cfg(local_model="chat"))
+    assert (model.context, model.engine, said) == (131072, "splash", "") and settings.context_budget_tokens == 122000
+    assert "chat" in L.match_local_server(_cfg(local_model="gone"))[2]
+
+
+def test_one_model_under_two_names_is_still_the_served_model(monkeypatch):
+    _serve(monkeypatch, {"id": "qwen", "root": "/m/qwen.gguf"}, {"id": "gpt-4o", "root": "/m/qwen.gguf"})
+    assert L.match_local_server(_cfg(local_model="old-name"))[0].local_model == "qwen"
+    _serve(monkeypatch, {"id": "llama3:latest"}, {"id": "other"})
+    assert L.match_local_server(_cfg(local_model="llama3"))[0].local_model == "llama3:latest"
+
+
+def test_a_server_without_a_model_list_is_up(monkeypatch):
+    _serve(monkeypatch, status=404)
+    assert L.probe("http://x/v1").up and not L._health("http://x/v1") and L.match_local_server(_cfg())[2] == ""
+    _serve(monkeypatch, error=httpx.ReadTimeout("slow"))
+    assert L.probe("http://x/v1").up
+    for gone in (httpx.ConnectError("no"), httpx.InvalidURL("bad port")):
+        _serve(monkeypatch, error=gone)
+        assert not L.probe("http://x/v1").up and "응답하지 않는다" in L.match_local_server(_cfg())[2]
+
+
+def test_errors_are_told_apart():
+    class E(Exception):
+        def __init__(self, status, text):
+            super().__init__(text)
+            self.status_code = status
+
+    from langchain_core.exceptions import ContextOverflowError
+    assert L.is_overflow(E(400, "maximum context length is 4096")) and L.is_overflow(ContextOverflowError("x")) and not L.is_overflow(E(500, "context length"))
+    assert L.is_transient(E(429, "slow down")) and not L.is_transient(E(429, "insufficient_quota")) and not L.is_transient(E(404, "x"))
+    assert L.output_limit(E(400, "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"), 32768) == 8192
+    assert L.output_limit(E(400, "max_tokens is not valid"), 32768) == 4096 and L.output_limit(E(400, "bad tool schema 123"), 32768) == 0
+
+
+def test_names_an_app_uses_for_itself_do_not_reach_koda(monkeypatch, tmp_path):
+    (tmp_path / ".env").write_text("TEMPERATURE=0.9\nMAX_OUTPUT_TOKENS=512\nKODA_TEMPERATURE=\nCONTEXT_BUDGET_TOKENS=\n")
+    settings = ModelSettings(_env_file=str(tmp_path / ".env"))
+    assert settings.koda_temperature is None and settings.koda_max_output_tokens == 32768 and settings.context_budget_tokens == 122000

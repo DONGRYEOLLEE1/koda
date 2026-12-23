@@ -174,3 +174,49 @@ def test_summary_counts_tools():
     _run(log, "render_page", {"target": "a.html"}, RENDER_OK, "r2")
     _run(log, "screen_diff", {"before": "a", "after": "b"}, DIFF_EQUAL, "r3")
     assert log.summary() == "render_page×2 · screen_diff"
+
+
+# --- facts the verifier relies on ---
+
+def _log(*calls):
+    log = ToolLog()
+    for i, (name, args, out) in enumerate(calls):
+        log.on_tool_start({"name": name}, "", run_id=i, inputs=args)
+        log.on_tool_end(out, run_id=i)
+    return log
+
+
+def _sh(command, code=0):
+    return "run_command", {"command": command}, f"exit_code={code}\nout"
+
+
+_EDIT = ("edit_file", {"path": "a.py"}, "수정함: a.py")
+
+
+def test_only_programs_that_check_count_as_a_check():
+    for command in ('grep -n "pytest" pyproject.toml', "pip show pytest", "which ruff", "git commit -m 'run pytest'", "echo pytest"):
+        assert _log(_EDIT, _sh(command)).last_check() == "", command
+    for command in ("pytest -q", "cd x && timeout 60 python -m pytest 2>&1 | tail -5", "uv run ruff check .", "node --check a.js", "make test", "python3 -m py_compile a.py"):
+        assert "exit_code=1, 마지막 수정 이후에 실행됨" in _log(_EDIT, _sh(command, 1)).last_check(), command
+
+
+def test_exit_code_is_only_given_to_the_check_it_belongs_to():
+    assert "출력으로 봐야" in _log(_sh("pytest -q; echo done")).last_check()
+    assert "출력으로 봐야" in _log(_sh('pytest -q || true')).last_check()
+    assert "exit_code=0" in _log(_sh("pytest -q && echo done")).last_check()
+
+
+def test_reading_after_a_check_does_not_count_as_a_change():
+    assert _log(_EDIT, _sh("pytest"), _sh("awk '$3 > 5' data.csv | head"), _sh("grep '-> int' a.py")).last_check().count("다른 명령이 1건") == 1      # awk can write, grep cannot
+    assert "그 뒤에 파일이 더 수정됨" in _log(_sh("pytest"), _EDIT).last_check()
+
+
+def test_long_command_is_judged_whole():
+    assert "exit_code=0" in _log(_sh("echo " + "x" * 400 + " && pytest -q")).last_check()
+
+
+def test_what_is_left_out_is_counted_by_kind():
+    log = _log(*[_sh(f"python -m pytest tests/test_{i}.py " + "x" * 150) for i in range(60)], *[_EDIT] * 5)
+    block = log.evidence()
+    assert "길이 때문에 뺀 앞선 호출: 명령" in block and "실행되지 않았다는 뜻이 아니다" in block
+    assert "(출력 생략)" in block and len(block) < 14000

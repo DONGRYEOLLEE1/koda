@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -12,6 +13,7 @@ from .streaming import _to_text
 VERDICTS = ("pass", "fail", "unverified")
 # Above this much change a second reader who sees only the diff is worth a call.
 _REVIEW_FILES, _REVIEW_CHARS = 2, 2000
+_CLAIM = re.compile(r"(했|됐|되었|하였|봤|쳤|꿨|렸)(습니다|다|어요)|완료")
 
 
 class Verdict(BaseModel):
@@ -43,7 +45,10 @@ async def _judge(model, vtask: str, config=None) -> tuple[str, str]:
             config=config,
         )
         text = _to_text(resp.content).strip()
-        return _parse_verdict_text(text), text or "판정 텍스트 없음"
+        verdict = _parse_verdict_text(text)
+        if verdict == "fail" and not text.partition("\n")[2].strip():
+            verdict = "unverified"      # a bare FAIL names nothing to fix
+        return verdict, text or "판정 텍스트 없음"
     except Exception as e:
         return "unverified", f"검증을 실행하지 못했다: {type(e).__name__}"
 
@@ -64,13 +69,15 @@ async def verify_edit(model, turn, answer: str, changed: list[str], diff: str, o
     if not log.calls and not changed:
         if log.refused:
             return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
+        if answer.rstrip().endswith("?") and not _CLAIM.search(answer):
+            return "unverified", "작업하기 전에 사용자에게 물었다. 실행된 것도 바뀐 것도 없다."
         return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
     vtask = load_prompt("verifier_task").format(
         task=turn.task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
     if context:
         vtask = f"[이전 대화 (현재 요청이 가리키는 맥락)]\n{context}\n\n{vtask}"
     if rules:
-        vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다)]\n{rules}"
+        vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
     if len(changed) >= _REVIEW_FILES or len(diff) > _REVIEW_CHARS:
         on_phase("review")
         if review := await _review(model, turn.task, changed, diff, config):

@@ -43,8 +43,11 @@ class Checkpoints:
     def _git(self, *args: str, stdin: bytes | None = None, check: bool = True) -> bytes:
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                "GIT_DIR": str(self.dir), "GIT_WORK_TREE": str(self.root), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", **self._borrowed}
-        r = subprocess.run(["git", *args], cwd=str(self.root), env=env, capture_output=True, timeout=_TIMEOUT_S,
-                           **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+        try:
+            r = subprocess.run(["git", *args], cwd=str(self.root), env=env, capture_output=True, timeout=_TIMEOUT_S,
+                               **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+        except subprocess.TimeoutExpired:
+            raise OSError(f"git {args[0]} 이(가) {_TIMEOUT_S}초 안에 끝나지 않았다") from None
         if check and r.returncode:
             raise OSError(r.stderr.decode("utf-8", "replace").strip()[:300])
         return r.stdout

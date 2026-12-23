@@ -363,6 +363,8 @@ def test_history_trim_reserves_tool_schema_and_output_room():
     # 예산 = 상한 − system − (도구 스키마 + 출력 자리). 예약이 커지면 messages 예산이 줄어든다.
     from koda.middleware import HistoryTrimMiddleware
 
+    from koda.middleware.history import _count_tokens
+
     msgs = _agent_history(15, 3000)      # 약 11k 토큰
     kept = {}
     for label, reserve in (("small", 0), ("large", 15_000)):
@@ -371,7 +373,7 @@ def test_history_trim_reserves_tool_schema_and_output_room():
         mw.wrap_model_call(_FakeModelReq(msgs, system_message="sys"),
                            lambda r: seen.setdefault("req", r))
         kept[label] = seen["req"].messages
-    assert len(kept["large"]) < len(kept["small"])   # 스키마 몫이 크면 이력이 더 잘린다
+    assert _count_tokens(kept["large"]) < _count_tokens(kept["small"]) * 0.7   # 스키마 몫이 크면 이력이 더 줄어든다
     assert _no_orphans(kept["large"])                # 잘려도 tool 쌍 무결성은 지킨다
 
 

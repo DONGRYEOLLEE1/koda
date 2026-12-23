@@ -45,9 +45,14 @@ def _final_ai(final_state, start: int = 0) -> tuple[str, str, dict]:
         if getattr(m, "type", "") != "ai":
             continue
         meta = getattr(m, "response_metadata", None) or {}
-        text = _to_text(m.content)
-        while i >= 2 and note_kind(msgs[i - 1]) == "cut" and getattr(msgs[i - 2], "type", "") == "ai":
-            i -= 2                      # an answer cut by the output limit and continued is one answer
+        # A limit can end a run right after a tool step. The words in front of that call are no answer.
+        text = "" if getattr(m, "tool_calls", None) else _to_text(m.content)
+        while text and i and note_kind(msgs[i - 1]) == "cut":       # an answer cut by the output limit and continued is one answer
+            while i and note_kind(msgs[i - 1]) == "cut":
+                i -= 1
+            if not i or getattr(msgs[i - 1], "type", "") != "ai" or getattr(msgs[i - 1], "tool_calls", None):
+                break
+            i -= 1
             text = _to_text(msgs[i].content) + text
         return (
             text,
