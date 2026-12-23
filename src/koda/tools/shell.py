@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
-from pathlib import Path
 from typing import Literal
 
 from langchain.tools import tool
@@ -11,45 +9,20 @@ from langchain.tools import tool
 from .. import proc
 from ..approvals import is_read_only
 from ..workspace import Workspace
-from .sandbox import readonly_prefix
+from .sandbox import _bwrap_prefix, readonly_prefix
 
 # 실행 전 승인이 필요한 도구 이름 (Permission middleware 가 참조)
 DANGEROUS_TOOLS = {"run_command"}
 
-_no_sandbox_warned = False
-
-
-def _warn_no_sandbox_once():
-    global _no_sandbox_warned
-    if not _no_sandbox_warned:
-        _no_sandbox_warned = True
-        sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성 — 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
-
-
-def _bwrap_prefix(ws: Workspace) -> list[str]:
-    """bubblewrap 가용 시 OS 격리 argv 접두. 루트는 read-only·워크스페이스만 쓰기·~/.cache 는 쓰기 허용. 미설치/BH_SANDBOX=off 면 빈 접두."""
-    if os.environ.get("BH_SANDBOX") == "off" or not shutil.which("bwrap"):
-        _warn_no_sandbox_once()  # 결정론 보장의 실제 경계가 bwrap 설치 여부임을 알린다
-        return []
-    prefix = [
-        "bwrap",
-        "--ro-bind", "/", "/",
-        "--bind", str(ws.root), str(ws.root),
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--die-with-parent",
-        "--new-session",
-    ]
-    cache = Path.home() / ".cache"
-    if cache.is_dir():
-        prefix += ["--bind", str(cache), str(cache)]
-    return prefix + ["--"]
-
-
-# Nobody can answer a prompt or save an editor buffer behind a tool call. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start.
-NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.bareRepository", "GIT_CONFIG_VALUE_0": "explicit"}
+# Nobody can answer a prompt or save an editor buffer behind a tool call.
+NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
 _BASH = shutil.which("bash") or "bash"      # found once in koda's own PATH, not in a project's .venv/bin
+
+
+def only_real_repositories(env: dict) -> dict:
+    """The environment of a command nobody was asked about. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start. Commands somebody agreed to do without this, because the tests of a project may work with bare repositories."""
+    n = int(count) if (count := env.get("GIT_CONFIG_COUNT", "")).isdecimal() else 0       # the user's own pairs stay
+    return {**env, "GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "safe.bareRepository", f"GIT_CONFIG_VALUE_{n}": "explicit"}
 
 
 def _workspace_env(ws: Workspace) -> dict:
@@ -92,9 +65,10 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
                 job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env, folder)
                 return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). koda 가 끝날 때 함께 정리된다. 기동은 포트로 확인하라"
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
-            # Nobody was asked about a command that only reads, so it runs where it could not write either.
-            prefix = (readonly_prefix(ws) if is_read_only(command, ws.root) else None) or _bwrap_prefix(ws)
-            result = await jobs.run(command, prefix + argv, ws.root, env, folder, timeout)
+            prefix = None
+            if is_read_only(command, ws.root):      # nobody was asked, so it runs where it could not write either
+                prefix, env = readonly_prefix(ws), only_real_repositories(env)
+            result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, folder, timeout)
         except FileNotFoundError:  # bash/bwrap 자체 부재
             return (
                 "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "

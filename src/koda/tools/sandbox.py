@@ -1,4 +1,4 @@
-"""The operating system's own guard for commands that must not write: bubblewrap on Linux, sandbox-exec on macOS."""
+"""The operating system's own guard for shell commands: bubblewrap on Linux, sandbox-exec on macOS."""
 from __future__ import annotations
 
 import os
@@ -9,6 +9,28 @@ from functools import lru_cache
 from pathlib import Path
 
 from ..workspace import Workspace
+
+_no_sandbox_warned = False
+
+
+def _warn_no_sandbox_once():
+    global _no_sandbox_warned
+    if not _no_sandbox_warned:
+        _no_sandbox_warned = True
+        sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
+
+
+def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
+    """bubblewrap for run_command: everything is as the user has it, the machine's processes and ports included, but only the workspace and ~/.cache can be written, or nothing. Empty without bwrap or with BH_SANDBOX=off."""
+    if os.environ.get("BH_SANDBOX") == "off" or not shutil.which("bwrap"):
+        _warn_no_sandbox_once()     # the user should know whether there is a real boundary
+        return []
+    root = ["--bind" if writable else "--ro-bind", str(ws.root), str(ws.root)]
+    cache = Path.home() / ".cache"
+    return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            *(root if ws.root.is_relative_to("/tmp") else []),      # the new /tmp hides what was mounted there before
+            *(["--bind", str(cache), str(cache)] if writable and cache.is_dir() else []), "--die-with-parent", "--new-session", "--"]
+
 
 # PATH 가 통째로 비어 있는 환경에서만 쓰는 최후 폴백. 평시에는 사용자 PATH 를 그대로 계승한다.
 _FALLBACK_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -98,5 +120,10 @@ def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
 
 
 def readonly_prefix(ws: Workspace) -> list[str] | None:
-    """What to put in front of a command so that it cannot write. None when the system offers nothing."""
+    """What to put in front of a command so that it cannot write, and sees everything else as it is: whether a server runs, for one. None when the system offers nothing."""
+    return _seatbelt_prefix(ws) or _bwrap_prefix(ws, writable=False) or None
+
+
+def sealed_prefix(ws: Workspace) -> list[str] | None:
+    """The same for a shell that runs anything without asking. On Linux it does not see the machine's processes, ports and other files either."""
     return _readonly_bwrap_prefix(ws) or _seatbelt_prefix(ws)

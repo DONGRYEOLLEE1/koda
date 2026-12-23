@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-import subprocess
-import shutil
 import asyncio
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from koda import proc
-from koda.tools.readonly_shell import make_readonly_shell_tools
+from koda.tools import sandbox
+from koda.tools.readonly_shell import _readonly_env, make_readonly_shell_tools
 from koda.tools.sandbox import _seatbelt_works
-from koda.tools.shell import make_shell_tools, shell_argv
+from koda.tools.shell import _workspace_env, make_shell_tools, only_real_repositories, shell_argv
 
 
 def _run(command, tmp_path, timeout=10.0):
@@ -83,6 +87,50 @@ def test_editor_and_credential_prompts_do_not_hang(make_workspace):
     assert out.startswith("exit_code=0") and out.endswith("rc=1")   # an empty message aborts the commit instead of waiting for an editor
 
 
+def test_projects_can_work_with_bare_repositories_but_nobody_is_led_into_one(make_workspace, monkeypatch):
+    # What only looks like a bare repository can come with a clone, and its config names programs for git to start.
+    run = make_shell_tools(make_workspace())[0]
+    assert run.invoke({"command": "git init -q --bare r.git; git -C r.git rev-parse --is-bare-repository"}) == "exit_code=0\ntrue"
+    assert "cannot use bare repository" in run.invoke({"command": "cd r.git && git log"})          # nobody is asked about this one
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    env = _workspace_env(make_workspace())
+    guarded = only_real_repositories(env)
+    assert env["GIT_CONFIG_COUNT"] == "1" and guarded["GIT_CONFIG_COUNT"] == "2" and guarded["GIT_CONFIG_KEY_0"] == "user.name" and guarded["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
+    assert _readonly_env(make_workspace())["GIT_CONFIG_KEY_0"] == "safe.bareRepository"
+
+
+@pytest.fixture
+def with_bwrap(monkeypatch):
+    """As on Linux with bubblewrap. It is not started, only its arguments are looked at."""
+    monkeypatch.delenv("BH_SANDBOX", raising=False)
+    monkeypatch.setattr(sandbox, "_seatbelt_works", lambda: False)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    started = []
+
+    async def record(self, text, argv, *rest):
+        started.append(argv)
+        return proc.Result(0, "")
+
+    monkeypatch.setattr(proc.Jobs, "run", record)
+    return started
+
+
+@pytest.mark.parametrize("command, writes", [("lsof -nP -iTCP:3000 -sTCP:LISTEN", False), ("ps aux | grep uvicorn", False), ("git status", False), ("make", True)])
+def test_commands_see_the_machine_under_bwrap(make_workspace, with_bwrap, command, writes):
+    ws = make_workspace()
+    make_shell_tools(ws)[0].invoke({"command": command})
+    argv = " ".join(with_bwrap[0])
+    assert "--ro-bind / /" in argv and "--unshare" not in argv and (f" --bind {ws.root} " in argv) is writes
+    assert writes or " --bind " not in argv
+    assert "--unshare-all" in sandbox.sealed_prefix(ws)         # the shell that runs anything without asking stays apart
+
+
+def test_workspace_in_the_temp_folder_is_not_hidden_by_the_new_one(with_bwrap):
+    argv = sandbox._bwrap_prefix(SimpleNamespace(root=Path("/tmp/ws")))
+    assert argv[argv.index("--tmpfs") + 2:][:3] == ["--bind", "/tmp/ws", "/tmp/ws"]
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="seatbelt is macOS only")
 def test_readonly_shell_cannot_write_on_macos(make_workspace):
     if not _seatbelt_works():
@@ -111,6 +159,38 @@ def test_output_that_is_dropped_is_mentioned(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "MAX_OUTPUT_BYTES", 1024 * 1024)
     result = asyncio.run(proc.run(["bash", "-c", "head -c 3000000 /dev/zero | tr '\\0' x"], tmp_path, dict(os.environ), 20))
     assert "버렸다" in result.output or result.reason == "output"
+
+
+_KODA = """
+import asyncio, os, signal, sys, threading, time
+from pathlib import Path
+from koda import proc
+from koda.tools.shell import shell_argv
+how, here, env, jobs = sys.argv[1], Path(sys.argv[2]), dict(os.environ), proc.Jobs()
+jobs.start("a server that does not listen", shell_argv("sleep 46.41 & trap '' TERM; sleep 46.42; sleep 46.42"), here, env, here)
+if how == "exit":
+    time.sleep(0.4)
+else:
+    threading.Timer(0.6, os.kill, (os.getpid(), getattr(signal, how))).start()
+    asyncio.run(proc.run(shell_argv("sleep 46.43"), here, env, 30))
+"""
+
+
+def _python(code, *args, **kw):
+    return subprocess.run([sys.executable, "-c", code, *args], env={**os.environ, "PYTHONPATH": str(Path(proc.__file__).parents[1])}, capture_output=True, text=True, timeout=60, **kw)
+
+
+@pytest.mark.parametrize("how, code", [("exit", 0), ("SIGTERM", -signal.SIGTERM), ("SIGHUP", -signal.SIGHUP)])
+def test_everything_ends_with_koda(tmp_path, how, code):
+    # A closed terminal sends SIGHUP, and Python runs no exit handlers then.
+    r = _python(_KODA, how, str(tmp_path))
+    assert r.returncode == code, r.stderr
+    assert not _alive("46.4")
+
+
+def test_under_nohup_a_hang_up_stays_ignored():
+    r = _python("import signal, koda.proc; print(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)", preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    assert r.stdout == "True\n"
 
 
 # --- jobs ---
@@ -153,6 +233,12 @@ def test_server_in_the_background(shell):
     started, listed, _, read, stopped = use(("run_command", {"command": "echo ready; sleep 37.31", "background": True}), ("job", {"action": "list"}), 0.3, ("job", {"action": "read"}), ("job", {"action": "stop", "id": 1}))
     assert "작업 1" in started and "실행 중" in listed and "ready" in read and "멈췄다" in stopped
     assert not _alive("37.31") and not jobs.all()
+
+
+def test_stopping_a_job_ends_what_its_shell_has_left_behind(shell):
+    use, jobs, _ = shell
+    out = use(("run_command", {"command": "sleep 47.51 & echo up", "background": True}), 0.4, ("job", {"action": "stop"}))
+    assert "멈췄다" in out[2] and not _alive("47.51")
 
 
 def test_wrong_number_names_the_jobs_there_are(shell):

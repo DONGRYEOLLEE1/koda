@@ -11,6 +11,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,8 +22,8 @@ _POLL_S = 0.1
 _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
-# Process groups still alive after their tool call returned. They end with koda.
-_left_running: set[int] = set()
+# Commands that run, or have left something running. They end with koda.
+_left_running: set[Command] = set()
 
 
 @dataclass(frozen=True)
@@ -42,14 +43,6 @@ def _signal(pgid: int, sig: int) -> bool:
         return False
 
 
-def _reap() -> None:
-    for pgid in _left_running:
-        _signal(pgid, signal.SIGTERM)
-
-
-atexit.register(_reap)
-
-
 def _decode(data: bytes) -> str:
     """Line by line, so one line in another encoding does not spoil the rest. Colours and progress-bar rewrites are dropped."""
     out = []
@@ -65,12 +58,14 @@ def _decode(data: bytes) -> str:
     return "\n".join(out).strip("\n")
 
 
-def _groups_below(pid: int) -> set[int]:
-    """Process groups of pid and of everything it started. `timeout 600 pytest` moves into a group of its own, so a signal to the shell's group alone would miss it."""
+def _groups_below(*pids: int) -> set[int]:
+    """Process groups of these processes and of everything they started. `timeout 600 pytest` moves into a group of its own, so a signal to the shell's group alone would miss it."""
+    if not pids:
+        return set()
     try:
         rows = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=2).stdout.split("\n")
     except (OSError, subprocess.SubprocessError):
-        return {pid}
+        return set(pids)
     children: dict[int, list[tuple[int, int]]] = {}
     for row in rows:
         try:
@@ -78,12 +73,46 @@ def _groups_below(pid: int) -> set[int]:
         except ValueError:
             continue
         children.setdefault(parent, []).append((child, group))
-    groups, todo = {pid}, [pid]
+    groups, todo = set(pids), list(pids)
     while todo:
         for child, group in children.pop(todo.pop(), []):
             groups.add(group)
             todo.append(child)
     return groups - {os.getpgrp(), 0, 1}
+
+
+def _reap() -> None:
+    """koda ends, and with it everything it has started: a server that ignores the first signal would keep its port."""
+    commands = list(_left_running)
+    groups = _groups_below(*(c.pid for c in commands if c.running)) | {c.pid for c in commands}
+    alive = {g for g in groups if _signal(g, signal.SIGTERM)}
+    end = time.monotonic() + _GRACE_S
+    while alive and time.monotonic() < end:
+        time.sleep(0.02)
+        for group in alive:
+            try:
+                os.waitpid(-group, os.WNOHANG)      # a child nobody waits for would look alive for ever
+            except ChildProcessError:
+                pass
+        alive = {g for g in alive if _signal(g, 0)}
+    for group in alive:
+        _signal(group, signal.SIGKILL)
+
+
+def _end(sig: int, frame) -> None:
+    """A closed terminal and a plain kill end a program without its atexit handlers."""
+    try:
+        _reap()
+    finally:
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+
+
+atexit.register(_reap)
+if threading.current_thread() is threading.main_thread():       # only there can handlers be set
+    for _sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(_sig) == signal.SIG_DFL:            # under nohup a hang-up stays ignored
+            signal.signal(_sig, _end)
 
 
 class Command:
@@ -99,13 +128,15 @@ class Command:
             self._out.close()
             raise
         self.pid, self.started, self.ended = self._proc.pid, time.time(), 0.0
-        _left_running.add(self.pid)
+        _left_running.add(self)
 
     @property
     def running(self) -> bool:
         if self._proc.poll() is None:
             return True
-        self.ended = self.ended or time.time()
+        if not self.ended:
+            self.ended = time.time()
+            self.left_behind()      # its number can belong to somebody else by the time koda ends
         return False
 
     @property
@@ -138,7 +169,7 @@ class Command:
 
     async def stop(self) -> None:
         """SIGTERM, a short grace period, then SIGKILL for the command and everything it started."""
-        if not self.running:
+        if not self.running and not self.left_behind():
             return
         groups = _groups_below(self.pid)
         try:
@@ -151,14 +182,14 @@ class Command:
             for group in groups:
                 _signal(group, signal.SIGKILL)
             self._proc.wait()
-            _left_running.discard(self.pid)
+            _left_running.discard(self)
             self.ended = self.ended or time.time()
 
     def left_behind(self) -> int:
         """The process group, when a finished command left something running in it (`server &`)."""
         if _signal(self.pid, 0):
             return self.pid
-        _left_running.discard(self.pid)
+        _left_running.discard(self)
         return 0
 
     def close(self) -> None:
