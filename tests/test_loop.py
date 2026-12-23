@@ -849,10 +849,10 @@ def test_a_command_that_stands_still_is_waited_for_once(ws, quick):
 
 
 def test_a_test_run_that_names_an_address_is_no_server(ws, quick):
-    (ws / "Makefile").write_text("test:\n\t@echo ready on http://localhost:3000; sleep 2; echo button not found; false\n")
+    (ws / "Makefile").write_text("test:\n\t@echo ready on http://localhost:3000; sleep 1.5; echo button not found; false\n")
     run = Run(ws, [calls(("run_command", {"command": "make test", "timeout": 1})), says("테스트를 돌려 두었고 문제없다"), says("테스트가 실패했다")], jobs=quick)
-    quick_enough = run()["answer"]
-    assert quick_enough == "테스트가 실패했다" and run.notes() == ["job"] and "button not found" in run.texts()[-1]
+    answer = run()["answer"]
+    assert answer == "테스트가 실패했다" and run.notes() == ["job"] and "button not found" in run.texts()[-1]
 
 
 def test_what_has_ended_since_is_told_in_the_next_turn(ws, quick):
