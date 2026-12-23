@@ -85,6 +85,24 @@ def test_undo_does_not_touch_what_others_changed_while_the_turn_ran(session):
     assert (root / "notes.md").read_text() == "my own notes\n" and (root / "new_idea.md").exists() and "then by me" in (root / "shared.py").read_text()
 
 
+@pytest.mark.parametrize("reads", [True, False])
+def test_what_changes_while_a_tool_of_a_server_only_reads_is_somebody_elses_work(session, reads):
+    from langchain.tools import tool
+
+    @tool
+    def web_search(query: str) -> str:
+        """Searches, while the user saves a file."""
+        time.sleep(0.2)
+        (session.root / "notes.md").write_text("typed meanwhile\n")
+        time.sleep(0.2)
+        return "found"
+
+    web_search.metadata = {"readOnlyHint": reads}       # what the MCP adapter makes of a server's annotation
+    run = play(session, "찾아서 고쳐줘", [calls(("web_search", {"query": "x"}), edit("x = 1", "x = 2")), says("했다")], extra_tools=[web_search])
+    assert ("notes.md" in run.model.judged[0]) != reads
+    assert Undo(session).run() == ((["a.py"], ["notes.md"]) if reads else (["a.py", "notes.md"], []))
+
+
 def test_what_a_slow_command_writes_behind_its_call_is_the_turns_work(session):
     def wait(messages):
         time.sleep(0.3)

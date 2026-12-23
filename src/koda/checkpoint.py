@@ -290,7 +290,7 @@ class Checkpoints:
         raw, renamed = self._diff(before, after)
         was, now, ours, commands = self._about(before), self._about(after), self._clock(log), log.busy()
         sights = {fold(path): s for path, s in log.sights.items()}
-        emptied = tuple(path + "/" for path, s in sights.items() if s[0].found == "folder")
+        emptied = tuple(path + "/" for path, s in sights.items() if s[0].found in ("folder", None))
         fresh = {fold(c.path) for c in raw if not c.old}
 
         def happened(c: Change) -> Change | None:

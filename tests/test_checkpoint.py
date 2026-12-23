@@ -385,6 +385,13 @@ def test_folder_deleted_and_built_again_is_the_turns_work(tmp_path):
     assert turn.told == ["M dist/app.js", "D dist/old.js"] and turn.undo() == (["dist/app.js", "dist/old.js"], [])
 
 
+def test_log_that_does_not_know_the_folder_still_claims_its_edits(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n", "old/x.py": "1\n"})
+    turn = Turn(tmp_path, ToolLog()).edit("a.py", "2\n").delete("old", lambda: ((tmp_path / "old/x.py").unlink(), (tmp_path / "old").rmdir()))
+    turn.somebody(lambda: _write(tmp_path, {"b.py": "2\n"})).end()
+    assert turn.told == ["M a.py", "D old/x.py"] and turn.undo() == (["a.py", "old/x.py"], ["b.py"])
+
+
 def test_edits_of_another_session_are_not_claimed(tmp_path):
     _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n"})
     a, b = Turn(tmp_path), Turn(tmp_path)
