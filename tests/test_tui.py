@@ -1434,6 +1434,10 @@ def test_window_of_the_served_model_ends_with_that_model(tmp_path, monkeypatch):
                 assert await _wait(pilot, _turn_done(app)) and given == [122_000]
                 await _submit(pilot, "/model m provider=local")
                 assert await _wait(pilot, lambda: app._ctx_budget == 100_000)
+                await _submit(pilot, "/model effort=medium")
+                assert await _wait(pilot, lambda: app._effort == "high" and _said(app, "사고 강도: medium"))      # by the name the model has
+                await _submit(pilot, "/model effort=lots")
+                assert await _wait(pilot, lambda: _said(app, "사용법")) and app._settings.reasoning_effort == "medium"
                 app._window = 0                                     # as if the server had been started after koda
                 await _submit(pilot, "둘")
                 assert await _wait(pilot, lambda: len(given) == 2 and app._ctx_budget == 100_000)

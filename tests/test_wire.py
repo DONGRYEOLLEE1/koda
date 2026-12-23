@@ -49,7 +49,7 @@ class Server:
                 pass
 
             def do_GET(self):
-                self.send(200, {"data": [{"id": "m", "context_length": 100000, "owned_by": "splash"}]})
+                self.send(200, {"data": [{"id": "m", "context_length": 100000, "owned_by": "splash", "reasoning": {"efforts": ["low", "high"]}}]})
 
             def send(self, code, body):
                 data = json.dumps(body).encode()

@@ -167,15 +167,15 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
     return min(settings.koda_max_output_tokens, _output_limits.get(model_name, settings.koda_max_output_tokens))
 
 
-_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 _efforts: dict[str, str] = {}           # model name -> the effort of thinking it takes in place of the one that is set, learnt from its refusal
 
 
 def nearest_effort(wanted: str, offered) -> str:
     """Models name their efforts differently: Qwen3.8 has low, medium and xhigh, Qwen4 low, high and xhigh. The next higher one of those a model has, or its highest: at low Qwen4 does not think at all and fails at the hard tasks."""
-    known = sorted({e for e in offered if e in _EFFORTS}, key=_EFFORTS.index)
-    rank = _EFFORTS.index(wanted) if wanted in _EFFORTS else _EFFORTS.index("medium")
-    return next((e for e in known if _EFFORTS.index(e) >= rank), known[-1] if known else "")
+    known = sorted({e for e in offered if e in EFFORTS}, key=EFFORTS.index)
+    rank = EFFORTS.index(wanted) if wanted in EFFORTS else EFFORTS.index("medium")
+    return next((e for e in known if EFFORTS.index(e) >= rank), known[-1] if known else "")
 
 
 def effort_instead(exc: BaseException, asked: str) -> str:

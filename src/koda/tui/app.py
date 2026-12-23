@@ -22,7 +22,7 @@ from textual.widgets.option_list import Option
 from ..cli import _err, open_session, retry_text, server_lost
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
-from ..llm import match_local_server, select_provider, window_of
+from ..llm import EFFORTS, match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
@@ -252,6 +252,7 @@ class KodaTui(App):
                  run_task_fn=None, model_name: str = "", settings=None, notice: str = "", window: int = 0):
         super().__init__()
         self._notice = notice          # 화면이 뜨자마자 알릴 것 (꺼져 있는 로컬 서버 등)
+        self._effort = ""               # of thinking, by the name the model in use has for it
         self._window = window          # of the model in use, as its server says. The settings keep what is configured, because the next model can have more
         self._ws = ws
         self._memory = memory
@@ -296,7 +297,7 @@ class KodaTui(App):
             "/mcp": ("MCP 서버 상태·도구 보기, 재연결·끄기", self._cmd_mcp),
             "/status": ("세션·모델·MCP 상태 보기", self._cmd_status),
             "/context": ("컨텍스트 예산이 어디에 쓰이는지 범주별로 보기", self._cmd_context),
-            "/model": ("모델 전환 (대화형). 단축: /model <모델명> [provider=…] [base_url=…] [key=…]", self._cmd_model),
+            "/model": ("모델 전환 (대화형). 단축: /model <모델명> [provider=…] [base_url=…] [key=…], 사고 강도만: /model effort=low", self._cmd_model),
             "/memory": ("메모리 내용 보기", self._cmd_memory),
             "/remember": ("메모리에 저장: /remember [user|project] <내용>", self._cmd_remember),
             "/theme": ("테마 변경: /theme <이름> (인자 없으면 목록)", self._cmd_theme),
@@ -537,7 +538,7 @@ class KodaTui(App):
             ("모델", [
                 ("모델", f"{model} ({provider or '?'})"),
                 ("엔드포인트", base_url or "(미설정)"),
-                ("추론", f"effort={getattr(st, 'reasoning_effort', '?')} · style={getattr(st, 'reasoning_style', '?')}"
+                ("추론", f"effort={self._effort or getattr(st, 'reasoning_effort', '?')} · style={getattr(st, 'reasoning_style', '?')}"
                          f" · 구조화={getattr(st, 'structured_method', '?')}"
                          + (" · Responses API" if getattr(st, "use_responses_api", False) else "")),
             ]),
@@ -599,7 +600,7 @@ class KodaTui(App):
 
     async def _cmd_model(self, arg: str) -> None:
         # 인자 없음: provider 선택 → 모델명·base_url·키 입력 창. 인자 있음: 한 줄 단축 문법.
-        usage = "사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|deepseek] [base_url=…] [key=…]"
+        usage = f"사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort={'|'.join(EFFORTS)}"
         if self._settings is None:
             self.notify("설정을 읽지 못해 전환할 수 없습니다(.env 확인).", severity="warning", timeout=5)
             return
@@ -609,7 +610,13 @@ class KodaTui(App):
         words = arg.split()
         opts = dict(w.split("=", 1) for w in words if "=" in w)
         names = [w for w in words if "=" not in w]
-        if len(names) != 1:
+        if (effort := opts.pop("effort", "")) in EFFORTS and not names and not opts:
+            self._settings, self._effort = self._settings.model_copy(update={"reasoning_effort": effort}), ""
+            self.notify(f"사고 강도: {effort}. 다음 요청부터 쓴다. 모델에 없는 이름이면 가까운 것으로 바뀐다(/status)", timeout=6)
+            if self._settings.primary == "local":
+                self._look_at_model()
+            return
+        if len(names) != 1 or effort:
             self.notify(usage, severity="warning", timeout=5)
             return
         self._switch_model(names[0], opts.get("provider", ""), opts.get("base_url", ""), opts.get("key", ""))
@@ -645,24 +652,24 @@ class KodaTui(App):
             provider, reason = select_provider(settings) if switched else ("local", "")
             if provider == "local":
                 fitted, served, said = match_local_server(settings)
-                name, base, window = fitted.local_model, settings.local_base_url, fitted.context_budget_tokens
+                name, base, window, effort = fitted.local_model, settings.local_base_url, fitted.context_budget_tokens, fitted.reasoning_effort
                 if not switched and not served.id:
                     return          # it is away, so what is known of it stays
             else:
-                name, base, window = settings.openai_model, settings.openai_base_url, 0
+                name, base, window, effort = settings.openai_model, settings.openai_base_url, 0, ""
         except Exception as e:      # an address that is none, for one
             if switched:
                 self.call_from_thread(self.notify, f"모델 서버를 확인하지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
             return
-        self.call_from_thread(self._model_is, settings, name, window)
+        self.call_from_thread(self._model_is, settings, name, window, effort)
         if switched and provider != settings.primary:
             self.call_from_thread(self.notify, f"전환한 서버가 응답하지 않아 폴백 사용: {name} · {base} ({reason})", severity="warning", timeout=8)
         elif switched:
             self.call_from_thread(self.notify, f"모델 전환: {name} · {base}" + (f"\n{said}" if said else ""), severity="warning" if said else "information", timeout=8 if said else 5)
 
-    def _model_is(self, settings, name: str, window: int) -> None:
+    def _model_is(self, settings, name: str, window: int, effort: str = "") -> None:
         if settings is self._settings:      # not after yet another /model
-            self._model_name, self._window = name, window
+            self._model_name, self._window, self._effort = name, window, effort
             self._refresh_statusline()
 
     # --- MCP: connecting in the background and the /mcp screen. Workers on the app's own loop, because koda would have to wait for a thread when it closes ---
