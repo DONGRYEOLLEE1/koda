@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 from ..textfile import NotTextError, decode
 from ..workspace import SandboxError, Workspace

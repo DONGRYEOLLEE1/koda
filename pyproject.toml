@@ -5,11 +5,11 @@ description = "A LangGraph coding agent that routes each request to the narrowes
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "langchain>=1.3",
+    "langchain>=1.3",       # only for tracing: langfuse's handler imports it
+    "langchain-core>=1.4.7",
     "langchain-mcp-adapters>=0.3.0",
     "langchain-openai>=1.3.3",
     "langfuse>=4.12.0",
-    "langgraph>=1.2.7",
     "pydantic-settings>=2.14.2",
     "python-dotenv>=1.2.2",
     "rich>=13.0.0,<15",

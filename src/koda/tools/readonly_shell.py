@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import sys
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 from .. import proc
 from ..denygate import check_command

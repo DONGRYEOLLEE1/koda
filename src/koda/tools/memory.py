@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 from ..memory import Memory
 

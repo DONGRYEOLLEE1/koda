@@ -1,17 +1,16 @@
-"""Looking back: steps of this conversation that a summary has replaced, and earlier sessions in the same workspace. Plain text search, no model and no index."""
+"""Looking back: steps of this conversation that a record has replaced, and earlier sessions in the same workspace. Plain text search, no model and no index."""
 from __future__ import annotations
 
 import json
 from datetime import datetime
 from pathlib import Path
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 from ..artifacts import redact
 from ..transcript import Transcript, text_of
 
 _HITS, _AROUND = 8, 160
-_PAGE = 6000
 _MAX_SESSIONS = 200
 
 
@@ -76,7 +75,7 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
 
     @tool
     def recall(query: str = "", step: int = -1, past_sessions: bool = False) -> str:
-        """이 대화의 앞부분에서 찾는다. 길이 때문에 요약으로 바뀌어 더는 보이지 않는 도구 결과, 코드, 오류 문구도 찾을 수 있다.
+        """이 대화의 앞부분에서 찾는다. 길이 때문에 기록으로 바뀌어 더는 보이지 않는 도구 결과, 코드, 오류 문구도 찾을 수 있다.
         워크스페이스 파일은 여기서 찾지 말고 `search_text` 를 써라. 파일은 그 뒤에 바뀌었을 수 있다.
 
         Args:
@@ -88,7 +87,7 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
             if step >= len(transcript.entries) or not _says(transcript.entries[step])[0]:
                 return f"오류: 단계 {step} 은(는) 없다. query 로 먼저 찾아라."
             what, text = _says(transcript.entries[step])
-            return f"[{step}] {what}\n{text[:_PAGE]}" + (f"\n…(전체 {len(text)}자)" if len(text) > _PAGE else "")
+            return f"[{step}] {what}\n{text}"
         words = query.lower().split()
         if not words:
             return "오류: query 나 step 중 하나를 주어라."

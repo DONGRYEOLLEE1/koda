@@ -4,7 +4,7 @@ import base64
 from pathlib import Path
 
 import httpx
-from langchain.tools import tool
+from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 

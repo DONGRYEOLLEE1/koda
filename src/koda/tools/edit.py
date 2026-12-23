@@ -9,7 +9,7 @@ import tomllib
 import warnings
 from pathlib import Path
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 from ..artifacts import MASK, redact
 from ..textfile import NotTextError, TextFormat, decode, encode, write_atomic
