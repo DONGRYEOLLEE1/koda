@@ -31,6 +31,7 @@ from ..workspace import Workspace
 from .paths import index_paths, match_paths
 from .model import (
     DIFF_TOOLS,
+    ApprovalExpired,
     ApprovalRequest,
     UsageUpdate,
     CompactDone,
@@ -45,6 +46,7 @@ from .model import (
     ToolStart,
     TurnDone,
     TurnFailed,
+    UndoDone,
 )
 from .runner import APPROVAL_TIMEOUT_S, TuiTurnRunner
 from .widgets import (
@@ -139,7 +141,7 @@ class SessionRun:
         self.approval: ApprovalRequest | None = None   # 대기 중인 승인 요청 — 이 세션으로 전환할 때 모달을 띄운다
         self.task = ""                   # 진행 중인 요청
         self.queue: list[str] = []       # 답변 중에 들어온 요청. 턴이 끝나면 차례로 시작한다
-        self.unsent = ""                 # 처리하지 못해 입력창으로 돌려줄 글. 배경 세션이면 그 세션을 열 때 돌려준다
+        self.unsent = ""                 # 보고 있지 않은 세션의 입력창 글. 처리하지 못해 돌려줄 요청도 여기 쌓였다가 그 세션을 열 때 나온다
         self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
         self.prose_stream = None
         self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
@@ -203,9 +205,10 @@ class KodaTui(App):
     .diff-block { margin: 0 0 1 0; padding: 0 0 0 2; }
     .turn-footer { color: $text-muted; margin: 0 0 1 0; }
     ApprovalModal { align: center middle; }
-    #approval_dialog { width: 80%; max-width: 90; height: auto; border: thick $error;
+    #approval_dialog { width: 80%; max-width: 90; height: auto; max-height: 100%; border: thick $error;
                        background: $surface; padding: 1 2; }
-    #approval_args { color: $text-muted; margin: 1 0; }
+    #approval_scroll { height: auto; max-height: 12; margin: 1 0; }
+    #approval_args { color: $text-muted; }
     #approval_buttons { height: auto; align-horizontal: center; margin-top: 1; }
     #approval_buttons Button { margin: 0 2; }
     SessionPicker { align: center middle; }
@@ -838,11 +841,14 @@ class KodaTui(App):
         return run
 
     async def _activate(self, run: SessionRun) -> None:
+        prompt = self.query_one("#prompt", PromptArea)
+        if run is not self._active:         # every session keeps its own half-written request
+            self._active.unsent = prompt.text
+            prompt.clear()
         self._active.conv.display = False
         self._active_id = run.session.id
         run.conv.display = True
         run.conv.anchor()
-        prompt = self.query_one("#prompt", PromptArea)
         self._return_unsent(run)
         self._refresh_statusline()
         self._sync_activity()
@@ -913,6 +919,8 @@ class KodaTui(App):
 
     def on_unmount(self) -> None:
         self._activity_timer.stop()
+        for run in self._runs.values():     # an app that ends for any reason leaves no agent working without a screen
+            run.runner.cancel_turn()
 
     def _rollup(self, tools: Counter) -> str:
         """툴 호출 tally 를 'read×3 edit×2' 로 압축 (claude-statusbar frequency tally)."""
@@ -982,8 +990,9 @@ class KodaTui(App):
         name, _, arg = line.partition(" ")
         if run.busy and name in _IDLE_ONLY:
             self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning", timeout=4)
+            run.unsent = event.value
+            self._return_unsent(run)
             return
-        self.query_one("#prompt", PromptArea).clear()
         if line.startswith("/"):          # 슬래시 커맨드 → 레지스트리 디스패치
             entry = self._commands.get(name)
             if entry is None:
@@ -1132,19 +1141,23 @@ class KodaTui(App):
         if skipped:
             lines.append(f"그 뒤에 또 바뀌어 그대로 두는 파일: {', '.join(skipped[:10])}")
 
+        run = self._active
+
         def done(ok) -> None:
-            if ok:
-                self.run_worker(partial(self._undo, undo), thread=True, group="undo")
+            if not ok:
+                return
+            run.busy, run.task = True, ""       # a request sent meanwhile waits, or it would read files that are about to change
+            self._activity_on(run, "수정 되돌리는 중")
+            self.run_worker(partial(run.runner.undo, undo), thread=True, group=f"turn-{run.session.id}")
 
         self.push_screen(ConfirmScreen("수정 되돌리기", "\n".join(lines), yes="되돌리기"), done)
 
-    def _undo(self, undo: Undo) -> None:
-        try:
-            restored, _ = undo.run()
-        except OSError as e:
-            self.call_from_thread(self.notify, f"되돌리지 못했습니다: {e}", severity="error", timeout=6)
-            return
-        self.call_from_thread(self.notify, f"파일 {len(restored)}개를 되돌렸습니다.", timeout=5)
+    @on(UndoDone)
+    async def _on_undo_done(self, msg: UndoDone) -> None:
+        run = self._run_of(msg)
+        self._end_turn(run)
+        self.notify(msg.note, severity="information" if msg.ok else "error", timeout=5)
+        await self._start_queued(run)
 
     async def _cmd_compact(self, arg: str) -> None:
         # 압축은 LLM 요약 호출 → 턴과 동일하게 worker thread 로. busy 가드는 _on_submit 이 이미 함.
@@ -1443,9 +1456,22 @@ class KodaTui(App):
             self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.",
                         severity="warning", timeout=8)
 
+    @on(ApprovalExpired)
+    def _on_approval_expired(self, msg: ApprovalExpired) -> None:
+        run = self._run_of(msg)
+        if run.approval is not msg.request:
+            return
+        run.approval = None
+        if isinstance(self.screen, ApprovalModal) and self.screen.request is msg.request:
+            self.screen.dismiss(False)
+        self.notify("승인 질문에 답이 없어 거부로 처리했습니다.", severity="warning", timeout=8)
+
     def _show_approval(self, run: SessionRun) -> None:
         msg = run.approval
-        if msg is None or run is not self._active:
+        if msg is None or (isinstance(self.screen, ApprovalModal) and self.screen.request is msg):
+            return
+        if run is not self._active:         # the user moved on while the question waited for a pause in typing
+            self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.", severity="warning", timeout=8)
             return
         # 라벨은 툴 롤업과 무관하게 항상 노출되므로 승인 대기를 라벨로 띄운다(detail 은 롤업에
         # 가려 안 보임). 모달 종료 시 직전 라벨로 복원한다.
@@ -1456,12 +1482,13 @@ class KodaTui(App):
             return
 
         def resolve(answer) -> None:
-            run.approval = None
+            if run.approval is msg:
+                run.approval = None
             run.label = prev_label
             msg.resolve(answer or False)
 
         # modal 닫힘(ESC)·거부·승인 결과가 resolve 로 worker 의 threading.Event 를 깨운다
-        self.push_screen(ApprovalModal(msg.tool, msg.args, msg.offers), resolve)
+        self.push_screen(ApprovalModal(msg.tool, msg.args, msg.offers, msg), resolve)
 
     # --- 텍스트 선택 → 복사 ---
 

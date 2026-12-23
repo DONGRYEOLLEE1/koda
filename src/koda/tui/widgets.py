@@ -8,7 +8,7 @@ from rich.console import Group
 from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.screen import ModalScreen
@@ -82,7 +82,9 @@ class PromptArea(TextArea):
             event.stop()
             event.prevent_default()
             self.typed_at = 0.0
-            self.post_message(self.Submitted(self.text))
+            text = self.text
+            self.clear()        # here and not in the app: keys of the next request can already be waiting
+            self.post_message(self.Submitted(text))
             return
         if event.key in self._NEWLINE_KEYS:
             event.stop()
@@ -260,8 +262,9 @@ class ApprovalModal(ModalScreen[object]):
     BINDINGS = [("escape", "deny", "거부"), ("n", "deny", "거부"), ("y", "once", "이번 한 번"),
                 ("a", "session(0)", "세션 동안"), ("s", "session(1)", "세션 동안(넓게)")]
 
-    def __init__(self, tool: str, args: object, offers=()) -> None:
+    def __init__(self, tool: str, args: object, offers=(), request=None) -> None:
         super().__init__()
+        self.request = request
         self.tool = tool
         self._args = args
         self._offers = list(offers)
@@ -277,7 +280,8 @@ class ApprovalModal(ModalScreen[object]):
     def compose(self) -> ComposeResult:
         with Vertical(id="approval_dialog"):
             yield Static(f"[승인 필요] 도구: {self.tool}", id="approval_title", markup=False)
-            yield Static(_args_preview(self.tool, self._args), id="approval_args", markup=False)
+            with VerticalScroll(id="approval_scroll"):       # the buttons stay on a small screen
+                yield Static(_args_preview(self.tool, self._args), id="approval_args", markup=False)
             notes = [f"{key}: 이번 세션 동안 {scope.label} 허용" for key, scope in zip("as", self._offers)]
             yield Static("\n".join(notes) or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.", id="approval_note", markup=False)
             with Horizontal(id="approval_buttons"):

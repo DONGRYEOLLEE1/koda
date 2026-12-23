@@ -10,6 +10,7 @@ from ..cli import _auto_approver
 from ..llm import explain
 from ..session_turn import SessionTurn
 from .model import (
+    ApprovalExpired,
     ApprovalRequest,
     CompactDone,
     MemorySaved,
@@ -18,6 +19,7 @@ from .model import (
     TurnCancelled,
     TurnDone,
     TurnFailed,
+    UndoDone,
 )
 from .tool_handler import ToolActivityHandler
 
@@ -51,8 +53,10 @@ class ApprovalBridge:
             answered.set()
 
         self._resolve = resolve
-        self._post(ApprovalRequest(name, args, resolve, offers))
-        answered.wait(self._timeout)
+        request = ApprovalRequest(name, args, resolve, offers)
+        self._post(request)
+        if not answered.wait(self._timeout):
+            self._post(ApprovalExpired(request))
         return box[0] if box else False
 
     def cancel(self) -> None:
@@ -109,6 +113,7 @@ class TuiTurnRunner:
     def run_turn(self, task: str) -> None:
         post = self.post
         turn = SessionTurn(self.session, task)
+        result = None
         try:
             with asyncio.Runner() as runner:
                 self._turn_loop = runner.get_loop()
@@ -124,22 +129,24 @@ class TuiTurnRunner:
                     **turn.inputs(),
                 ))
                 result = runner.run(_heartbeat(self._turn_task, lambda p: post(PhaseEvent(p))))
+                if turn.finish(result) and not result.get("empty_final"):
+                    # Cancellable like the turn itself: leaving koda must not wait for this model call.
+                    self._turn_task = self._turn_loop.create_task(turn.afterwards(
+                        self.memory, result, self.settings, self._app._ctx_budget,
+                        lambda kind, note: post(MemorySaved(kind, note)), lambda text: post(PhaseEvent(text))))
+                    runner.run(_heartbeat(self._turn_task, lambda p: None))
         except asyncio.CancelledError:
-            post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
-            return
-        except Exception as e:
-            post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
+            if result is None:
+                post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
+                return
+        except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
+            if result is None:
+                post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
+            else:                   # the work is done, so the request must not come back to be sent again
+                post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
             return
         finally:
             self._turn_loop = self._turn_task = None
-        try:
-            if turn.finish(result) and not result.get("empty_final"):
-                asyncio.run(turn.afterwards(self.memory, result, self.settings, self._app._ctx_budget,
-                                            lambda kind, note: post(MemorySaved(kind, note)), lambda text: post(PhaseEvent(text))))
-        except Exception as e:
-            # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다 — 턴 실패로 강등
-            post(TurnFailed(f"세션 반영 실패 {type(e).__name__}: {e}"))
-            return
         post(TurnDone(result, turns=len(self.session.turns)))
 
     @staticmethod
@@ -148,6 +155,14 @@ class TuiTurnRunner:
             return turn.interrupted(why)
         except Exception:       # saving failed; the turn still has to end on the screen
             return turn.log.digest()
+
+    def undo(self, undo) -> None:
+        try:
+            restored, _ = undo.run()
+        except Exception as e:
+            self.post(UndoDone(f"되돌리지 못했습니다: {e}", ok=False))
+            return
+        self.post(UndoDone(f"파일 {len(restored)}개를 되돌렸습니다."))
 
     def save_session(self) -> bool:
         """이력이 있으면 세션을 저장한다. 저장했으면 True."""

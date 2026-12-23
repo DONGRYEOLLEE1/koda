@@ -266,7 +266,10 @@ async def run_task(
         final = await graph.ainvoke({"task": task, "history": history or [], "record": record}, config=config)
         answer = final.get("answer", "")
         if not title:
-            title = await make_title(task, answer, settings)
+            try:
+                title = await make_title(task, answer, settings)
+            except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
+                asyncio.current_task().uncancel()
         turn.done(answer, name=title or fallback_name)
     tracer.flush()
     return {

@@ -119,3 +119,64 @@ def test_input_typed_before_a_question_does_not_answer_it():
             sys.stdin = old
     os.close(master)
     assert got == [False]
+
+
+def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path):
+    import asyncio
+
+    import koda.agents.graph as G
+    from koda.config import ModelSettings
+    from koda.workspace import Workspace
+
+    class Graph:
+        async def ainvoke(self, state, config=None):
+            return {"answer": "완료", "route": "read"}
+
+    async def slow_title(*a, **k):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(G, "_build_graph", lambda *a, **k: Graph())
+    monkeypatch.setattr(G, "make_title", slow_title)
+    monkeypatch.setattr(G, "build_model", lambda s: (object(), "openai", None))
+    for name in ("_no_think", "agent_model", "build_vision_model"):
+        monkeypatch.setattr(G, name, lambda m, *a, **k: m)
+
+    async def go():
+        settings = ModelSettings(_env_file=None, openai_api_key="x")
+        task = asyncio.create_task(C._run_with_heartbeat(G.run_task("q", Workspace(tmp_path), lambda n, a: True, lambda t: None, settings=settings), lambda p: None))
+        await asyncio.sleep(0.5)
+        task.cancel()
+        return await task
+
+    assert asyncio.run(go())["final"] == "완료"
+
+
+def test_no_progress_line_under_an_open_question():
+    import asyncio
+    seen = []
+
+    async def go(asking):
+        async def work():
+            await asyncio.sleep(0.25)
+        await C._run_with_heartbeat(work(), seen.append, SimpleNamespace(asking=asking), interval=0.1)
+
+    asyncio.run(go(True))
+    assert seen == []
+    asyncio.run(go(False))
+    assert seen
+
+
+def test_chat_goes_on_after_ctrl_c_in_the_memory_step(cli, monkeypatch, tmp_path):
+    async def stopped(*a, **k):
+        raise KeyboardInterrupt
+
+    def second(kw):
+        return _result("둘째 답")
+
+    def first(kw):
+        monkeypatch.setattr("koda.session_turn.remember_from_turn", stopped)
+        return _result("첫 답")
+
+    assert cli(["chat"], [first, second], stdin="하나\n둘\n") == 0
+    saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
+    assert [t["task"] for t in saved.turns] == ["하나", "둘"]

@@ -1970,3 +1970,153 @@ def test_typing_does_not_answer_an_approval(tmp_path, monkeypatch):
             assert await _wait(pilot, _turn_done(app))
             assert record == [True] and not app.runner.approver.grants.scopes
     asyncio.run(go())
+
+
+# --- 끝난 답을 지키기, 섞이지 않는 요청 ---
+
+def test_stopping_during_the_memory_step_keeps_the_answer(tmp_path, monkeypatch):
+    async def slow(memory, task, answer, settings=None):
+        await asyncio.sleep(30)
+        return []
+
+    monkeypatch.setattr(turn_mod, "remember_from_turn", slow)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("답")
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "질문")
+            assert await _wait(pilot, lambda: len(app._active.session.turns) == 1 and app.runner._turn_task is not None)
+            await pilot.press("ctrl+c")
+            assert await _wait(pilot, _turn_done(app), 5)
+            assert not any("중단됨" in f for f in _footers(app)) and app.query_one("#prompt").text == ""
+    asyncio.run(go())
+
+
+def test_failure_to_save_does_not_offer_the_finished_request_again(tmp_path, monkeypatch):
+    def full(self):
+        raise OSError("disk full")
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("배포했다")
+        return _result(final="배포했다")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            monkeypatch.setattr(Session, "save", full)
+            await _submit(pilot, "배포해줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert app.query_one("#prompt").text == "" and any("저장하지 못했습니다" in f for f in _footers(app))
+    asyncio.run(go())
+
+
+def test_requests_sent_in_one_burst_stay_apart(tmp_path):
+    seen = []
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        seen.append(task)
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            app.query_one("#prompt").focus()
+            await pilot.pause()
+            from textual.events import Key
+            for ch in "one":                    # all keys are in the queue before the app looks at the first one
+                app.query_one("#prompt").post_message(Key(ch, ch))
+            app.query_one("#prompt").post_message(Key("enter", "\r"))
+            for ch in "two":
+                app.query_one("#prompt").post_message(Key(ch, ch))
+            app.query_one("#prompt").post_message(Key("enter", "\r"))
+            assert await _wait(pilot, lambda: len(seen) == 2 and not app._active.busy)
+            assert seen == ["one", "two"]
+    asyncio.run(go())
+
+
+def test_every_session_keeps_its_own_half_written_request(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 30)) as pilot:
+            a, prompt = app.runner.session.id, app.query_one("#prompt")
+            prompt.text = "A 에게 쓰던 글"
+            await _panel_key(pilot, "n")
+            assert await _wait(pilot, lambda: app._active_id != a)
+            assert prompt.text == ""
+            prompt.text = "B 에게 쓰던 글"
+            await app._switch_to(a)
+            assert prompt.text == "A 에게 쓰던 글"
+    asyncio.run(go())
+
+
+def test_unanswered_approval_goes_away_with_its_question(tmp_path):
+    record = []
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        record.append(await asyncio.to_thread(approver, "delete_path", {"path": "a"}))
+        await asyncio.sleep(1.5)            # the agent goes on, and the dialog must not stay in front of it
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake, approval_timeout=1.0)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "지워줘")
+            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
+            assert await _wait(pilot, lambda: not isinstance(app.screen, ApprovalModal) and app._active.busy)
+            assert record == [False] and app._active.approval is None
+            assert await _wait(pilot, _turn_done(app))
+    asyncio.run(go())
+
+
+def test_approval_buttons_stay_visible_on_a_small_terminal(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        return _result(final=str(await asyncio.to_thread(approver, "write_file", {"path": "deploy/settings.py", "content": "line\n" * 90})))
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _submit(pilot, "해줘")
+            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
+            for id in ("#approval_title", "#approve", "#deny"):
+                region = app.screen.query_one(id).region
+                assert region.height > 0 and 0 <= region.y and region.bottom <= 24, id
+            await pilot.click("#approve")
+            assert await _wait(pilot, _turn_done(app))
+    asyncio.run(go())
+
+
+def test_request_sent_while_files_are_put_back_waits(tmp_path, monkeypatch):
+    from koda.session_turn import Undo
+    seen, release = [], {}
+
+    def slow_run(self):
+        while not release.get("go"):
+            time.sleep(0.02)
+        self.turn["undone"] = True
+        return ["a.py"], []
+
+    monkeypatch.setattr(Undo, "plan", lambda self: ([("M", "a.py")], []))
+    monkeypatch.setattr(Undo, "run", slow_run)
+    session = Session(tmp_path)
+    session.add_turn("고쳐줘", "고쳤다", "edit", "pass", undo=["x", "y", ["a.py"]])
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        seen.append((task, release.get("go")))
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake, session=session)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "/undo")
+            assert await _wait(pilot, lambda: bool(app.screen.query("#confirm_yes")))
+            await pilot.click("#confirm_yes")
+            assert await _wait(pilot, lambda: app._active.busy)
+            await _submit(pilot, "이어서")
+            assert await _wait(pilot, lambda: app._active.queue == ["이어서"]) and seen == []
+            release["go"] = True
+            assert await _wait(pilot, lambda: seen == [("이어서", True)])
+    asyncio.run(go())

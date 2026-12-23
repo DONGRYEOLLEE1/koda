@@ -41,6 +41,23 @@ class ApprovalRequest(SessionMessage):
         super().__init__()
 
 
+class ApprovalExpired(SessionMessage):
+    """Nobody answered in time, so the call was refused. The question goes away with it."""
+
+    def __init__(self, request: ApprovalRequest) -> None:
+        self.request = request
+        super().__init__()
+
+
+class UndoDone(SessionMessage):
+    """/undo 가 끝남. note 는 알림 문구, ok 가 거짓이면 되돌리지 못했다."""
+
+    def __init__(self, note: str, ok: bool = True) -> None:
+        self.note = note
+        self.ok = ok
+        super().__init__()
+
+
 class TurnDone(SessionMessage):
     """턴 종료. result 는 run_task 반환 dict 그대로, turns 는 세션 누적 턴 수."""
 

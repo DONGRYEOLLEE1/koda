@@ -292,6 +292,11 @@ class SessionApprover:
             return True
         return answer is True
 
+    @property
+    def asking(self) -> bool:
+        """Whether a question is open right now."""
+        return bool(getattr(self._ask, "asking", False))
+
     def cancel(self) -> None:
         """The turn was cancelled while a question was open."""
         if stop := getattr(self._ask, "cancel", None):

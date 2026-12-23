@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import select
+import signal
 import sys
 import threading
 import time
 import warnings
+from contextlib import contextmanager
 
 # with_structured_output 의 Pydantic v2 직렬화 과정에서 나오는 경고는 무해하므로 억제한다.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
@@ -132,6 +134,9 @@ class MarkdownStreamRenderer:
             self._console.print(label, style="dim italic")
             self._render()
         else:
+            if phase.startswith("retry:"):      # what was printed cannot be taken back, but the new text starts on its own line
+                sys.stdout.write("\n")
+                sys.stdout.flush()
             prefix = "\n\n" if phase in _PHASE else "  "
             sys.stderr.write(f"{prefix}{label}\n")
             sys.stderr.flush()
@@ -160,11 +165,19 @@ class TerminalAsk:
 
     def __init__(self):
         self._stopped = threading.Event()
+        self.asking = False
 
     def cancel(self) -> None:
         self._stopped.set()
 
     def __call__(self, name, args, offers=()):
+        self.asking = True
+        try:
+            return self._question(name, args, offers)
+        finally:
+            self.asking = False
+
+    def _question(self, name, args, offers):
         self._stopped.clear()
         scopes = dict(zip("as", offers))
         choices = ["y 이번 한 번", *(f"{key} 이번 세션 동안 {scope.label} 허용" for key, scope in scopes.items()), "Enter 거부"]
@@ -204,15 +217,33 @@ def _auto_approver(name, args) -> bool:
 _auto_approver.auto = True  # denygate confirm 등급이 자동 승인을 거부하는 근거 (HITL 필수)
 
 
-async def _run_with_heartbeat(coro, on_phase, interval: float = 30.0):
-    """장시간 무출력 생성 중에도 살아있음을 표시한다. on_phase("heartbeat:Ns") 로 통합 — rich 는 status line, plain 은 stderr."""
+@contextmanager
+def _undisturbed():
+    """Ctrl+C does nothing while a stopped turn is written down. A second press would otherwise lose the record."""
+    try:
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:      # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+async def _run_with_heartbeat(coro, on_phase, approver=None, interval: float = 30.0):
+    """장시간 무출력 생성 중에도 살아있음을 표시한다. on_phase("heartbeat:Ns") 로 통합 — rich 는 status line, plain 은 stderr. 승인 질문이 떠 있는 동안은 질문 아래에 찍지 않는다."""
     task = asyncio.ensure_future(coro)
     start = time.monotonic()
     while True:
         try:
             return await asyncio.wait_for(asyncio.shield(task), timeout=interval)
         except asyncio.TimeoutError:
-            on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
+            if not getattr(approver, "asking", False):
+                on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
+        except asyncio.CancelledError:
+            task.cancel()
+            return await task       # a turn that only had its title left still has an answer to return
 
 
 def _cmd_run(args) -> int:
@@ -227,7 +258,7 @@ def _cmd_run(args) -> int:
             result = asyncio.run(_run_with_heartbeat(
                 run_task(args.task, ws, approver, renderer.on_token, renderer.on_phase,
                          mcps_dir=mcps_dir, tool_log=log),
-                renderer.on_phase,
+                renderer.on_phase, approver,
             ))
         except (Exception, KeyboardInterrupt) as e:
             stopped = isinstance(e, KeyboardInterrupt)
@@ -368,22 +399,27 @@ def _cmd_chat(args) -> int:
                 result = asyncio.run(_run_with_heartbeat(run_task(
                     line, ws, approver, renderer.on_token, renderer.on_phase,
                     mcp_tools=mcp_tools, mcps_dir=None, **turn.inputs(),
-                ), renderer.on_phase))
+                ), renderer.on_phase, approver))
             except (Exception, KeyboardInterrupt) as e:
                 stopped = isinstance(e, KeyboardInterrupt)
-                _err("\n중단됨" if stopped else f"턴 실패: {explain(e, load_model_settings())}")
-                if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
-                    _err(f"그때까지 한 일: {did}")
+                with _undisturbed():
+                    _err("\n중단됨" if stopped else f"턴 실패: {explain(e, load_model_settings())}")
+                    if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
+                        _err(f"그때까지 한 일: {did}")
                 continue
             renderer.finalize(result["final"])
         verdict = result.get("verdict")
         _err(f"\n--- route: {result['route']}{f' | verdict: {verdict}' if verdict else ''} ---")
-        turn.finish(result)
+        with _undisturbed():
+            turn.finish(result)
         if result.get("empty_final"):
             _err(f"(빈 응답 — 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
             continue
         # 메모리는 세션 종료가 아니라 턴마다 판정해 저장한다 (저장할 게 없으면 조용히 지나간다)
-        asyncio.run(turn.afterwards(memory, result, None, budget, lambda kind, note: _err(f"  + 기억({kind}): {note[:60]}"), lambda text: _err(f"  {text}")))
+        try:
+            asyncio.run(turn.afterwards(memory, result, None, budget, lambda kind, note: _err(f"  + 기억({kind}): {note[:60]}"), lambda text: _err(f"  {text}")))
+        except KeyboardInterrupt:
+            _err("  메모리 정리를 건너뜀 (답은 저장됨)")
 
     if session.history:
         session.save()
