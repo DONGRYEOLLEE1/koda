@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import difflib
-import os
 import shutil
-import tempfile
 from pathlib import Path
 
 from langchain.tools import tool
 
+from ..artifacts import MASK
+from ..textfile import NotTextError, TextFormat, decode, encode, write_atomic
 from ..workspace import Workspace
 
 # 승인이 필요한 위험 도구 이름
@@ -15,27 +15,6 @@ DANGEROUS_TOOLS = {
     "write_file", "edit_file", "multi_edit", "patch_file",
     "create_dir", "delete_path",
 }
-
-ENCODING = "utf-8"
-
-
-def _atomic_write(target: Path, content: str) -> None:
-    """temp 파일에 쓴 뒤 os.replace 로 원자 교체한다. 기존 파일이면 shutil.copymode 로 실행 비트를 보존한다."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    existed = target.exists()
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".koda-tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding=ENCODING, newline="") as f:  # 개행 번역 금지(CRLF 보존)
-            f.write(content)
-        if existed:
-            shutil.copymode(target, tmp)
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def _apply_patch(text: str, start: int, end: int, replacement: str) -> str:
@@ -128,23 +107,62 @@ def _patch_success(path: str, text: str, new_text: str, start: int, end: int, re
     return f"{summary}\n{hunk}" if hunk else summary
 
 
+def _mask_error(path: str, before: str, after: str) -> str:
+    """Refuse to write the mask koda puts over secrets in tool output: the file would lose the real value."""
+    if after.count(MASK) <= before.count(MASK):
+        return ""
+    return (f"실패: {path} 에 {MASK} 를 쓰려고 했다. 이것은 koda 가 비밀값을 가린 표시이지 파일의 실제 내용이 아니다. "
+            f"그 줄은 건드리지 말고, 값이 필요 없는 더 좁은 범위만 수정하라.")
+
+
 def make_editor_tools(ws: Workspace) -> list:
     """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험)."""
 
-    def _read(path: str):
-        """파일 텍스트를 읽어 (text, None), 없으면 (None, 오류문자열). SandboxError 는 전파."""
+    def _target(path: str) -> Path:
+        """Resolved path of something the model may change. .git holds the user's history, so no tool writes there."""
+        p = ws.resolve(path)
+        if p != ws.root and p.relative_to(ws.root).parts[0] == ".git":
+            raise PermissionError(f"'{path}' 는 git 저장소 내부라 수정하지 않는다")
+        return p
+
+    def _read(path: str) -> tuple[Path, str, TextFormat, str]:
+        """(대상, 텍스트, 저장 형식, 오류). 오류가 있으면 그대로 모델에 돌려준다."""
         from .filesystem import not_found_help
+        p = _target(path)
         try:
-            return ws.resolve(path).read_text(encoding=ENCODING), None
-        except (FileNotFoundError, IsADirectoryError):
-            return None, not_found_help(ws, path)
+            text, fmt = decode(p.read_bytes())
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return p, "", TextFormat(), not_found_help(ws, path)
+        except NotTextError as e:
+            return p, "", TextFormat(), f"오류: {path}: {e}. 이 도구로 수정할 수 없다."
+        return p, text, fmt, ""
+
+    def _write(p: Path, path: str, before: str, after: str, fmt: TextFormat) -> str:
+        """저장하고 빈 문자열, 저장할 수 없으면 오류 문자열."""
+        if err := _mask_error(path, before, after):
+            return err
+        try:
+            write_atomic(p, encode(after, fmt))
+        except UnicodeEncodeError as e:
+            return (f"실패: {path} 는 {fmt.encoding} 인코딩이라 {after[e.start:e.end]!r} 를 저장할 수 없다 (무변경). "
+                    f"그 문자를 쓰지 않거나, 사용자가 원하면 파일을 UTF-8 로 바꾸는 작업을 따로 하라.")
+        return ""
 
     @tool
     def write_file(path: str, content: str) -> str:
-        """파일을 생성하거나 전체를 content 로 덮어쓴다(원자적). path 는 루트 기준 상대경로."""
-        p = ws.resolve(path)
-        existed = p.exists()
-        _atomic_write(p, content)
+        """파일을 생성하거나 전체를 content 로 덮어쓴다(원자적). path 는 루트 기준 상대경로.
+
+        기존 파일의 인코딩·줄바꿈 형식은 유지된다. 일부만 바꿀 때는 edit_file 을 써라.
+        """
+        p, before, fmt, existed = _target(path), "", TextFormat(), False
+        if p.is_file():
+            existed = True
+            try:
+                before, fmt = decode(p.read_bytes())
+            except NotTextError:
+                pass
+        if err := _write(p, path, before, content, fmt):
+            return err
         return (f"{'덮어씀' if existed else '생성함'}: {path} "
                 f"({len(content)} chars, {len(content.splitlines())} lines)")
 
@@ -155,16 +173,23 @@ def make_editor_tools(ws: Workspace) -> list:
         기본은 old 가 파일에 **정확히 1회** 나타나야 한다. replace_all=True 면 모든 일치를 바꾼다.
         실패 시 근접 후보나 각 일치 위치를 안내하니 그 정보로 다시 시도하라.
         """
-        text, err = _read(path)
-        if err is not None:
+        p, text, fmt, err = _read(path)
+        if err:
             return err
+        if not old:
+            return "실패: old 가 비어 있다. 새 파일은 write_file 로 만들고, 삽입은 앞뒤 줄을 old 에 넣어라."
+        if old == new:
+            return f"실패: old 와 new 가 같다. {path} 는 바뀌지 않았다."
         count = text.count(old)
         if count == 0:
+            if len(new) >= 20 and new in text:
+                return f"실패: old 는 없고 new 가 이미 {path} 에 있다. 이 수정은 앞에서 적용된 것으로 보인다 (무변경)."
             return _no_match_help(text, old, path)
         if count > 1 and not replace_all:
             return _multi_match_help(text, old, path)
         new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-        _atomic_write(ws.resolve(path), new_text)
+        if err := _write(p, path, text, new_text, fmt):
+            return err
         return _edit_success(path, text, old, new, count if replace_all else 1)
 
     @tool
@@ -174,21 +199,22 @@ def make_editor_tools(ws: Workspace) -> list:
         edits: [{"old": ..., "new": ...}, ...]. 순서대로 적용하며 각 old 는 그 시점 텍스트에서
         정확히 1회 일치해야 한다. 하나라도 실패하면 **전부 롤백**(부분 적용 없음).
         """
-        text, err = _read(path)
-        if err is not None:
+        p, text, fmt, err = _read(path)
+        if err:
             return err
         if not isinstance(edits, list) or not edits:
             return "실패: edits 는 비어있지 않은 [{old, new}] 리스트여야 한다."
         work = text
         for i, e in enumerate(edits):
-            if not isinstance(e, dict) or "old" not in e or "new" not in e:
-                return f"실패: edits[{i}] 는 {{old, new}} 형태여야 한다 (롤백, 무변경)."
+            if not isinstance(e, dict) or not e.get("old") or "new" not in e:
+                return f"실패: edits[{i}] 는 비어 있지 않은 old 와 new 를 가진 {{old, new}} 형태여야 한다 (롤백, 무변경)."
             c = work.count(e["old"])
             if c != 1:
                 why = "를 찾지 못함" if c == 0 else f"가 {c}회 일치(유일해야 함)"
                 return f"실패: edits[{i}] 의 old {why} (롤백, 무변경). read_file 로 확인하라."
             work = work.replace(e["old"], e["new"], 1)
-        _atomic_write(ws.resolve(path), work)
+        if err := _write(p, path, text, work, fmt):
+            return err
         hunk, add, rem = _diff_block(text, work)
         summary = f"수정함: {path} (multi_edit {len(edits)}건 적용, +{add}/-{rem})"
         return f"{summary}\n{hunk}" if hunk else summary
@@ -203,13 +229,11 @@ def make_editor_tools(ws: Workspace) -> list:
         - 삽입: start_line = end_line + 1 (end 다음 앞 삽입). 파일 끝 삽입은 start=총줄수+1, end=총줄수.
           빈 파일은 start=1, end=0.
         - expected_head: 주면 start_line 줄이 이와 일치할 때만 적용(드리프트 자기검증). 불일치 시
-          변경하지 않고 실제 줄을 돌려준다 — read_file 로 최신 줄번호를 확인하라.
+          변경하지 않고 실제 줄을 돌려준다. read_file 로 최신 줄번호를 확인하라.
         """
-        from .filesystem import not_found_help
-        try:  # read_bytes+decode 로 CRLF 를 보존한다(read_text 는 개행을 \n 으로 번역해 손상)
-            text = ws.resolve(path).read_bytes().decode(ENCODING, errors="replace")
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-            return not_found_help(ws, path)
+        p, text, fmt, err = _read(path)
+        if err:
+            return err
         lines = text.splitlines(keepends=True)
         total = len(lines)
         is_insert = start_line == end_line + 1
@@ -219,27 +243,30 @@ def make_editor_tools(ws: Workspace) -> list:
         elif not (1 <= start_line <= end_line <= total):
             return (f"실패: 잘못된 범위 start={start_line} end={end_line} "
                     f"(파일 {total}줄; 1<=start<=end<=총줄수, 삽입은 start=end+1).")
-        if expected_head is not None:  # 삽입 포함 — 삽입 지점(밀려날 줄)도 검증(드리프트 미검출 방지)
+        if expected_head is not None:  # 삽입 포함. 삽입 지점(밀려날 줄)도 검증한다(드리프트 미검출 방지)
             actual = lines[start_line - 1].rstrip("\r\n") if start_line - 1 < total else None
             if actual != expected_head.rstrip("\r\n"):
                 shown = actual if actual is not None else "(EOF · 해당 줄 없음)"
-                return (f"실패(앵커 불일치): {path}:{start_line} 이 expected_head 와 다르다 — "
+                return (f"실패(앵커 불일치): {path}:{start_line} 이 expected_head 와 다르다. "
                         f"파일이 밀렸을 수 있다(드리프트).\n  기대: {expected_head.rstrip(chr(10))}\n"
                         f"  실제: {shown}\nread_file 로 현재 줄번호를 다시 확인하라.")
         new_text = _apply_patch(text, start_line, end_line, replacement)
-        _atomic_write(ws.resolve(path), new_text)
+        if err := _write(p, path, text, new_text, fmt):
+            return err
         return _patch_success(path, text, new_text, start_line, end_line, replacement)
 
     @tool
     def create_dir(path: str) -> str:
         """디렉토리를 생성한다(부모 포함)."""
-        ws.resolve(path).mkdir(parents=True, exist_ok=True)
+        _target(path).mkdir(parents=True, exist_ok=True)
         return f"디렉토리 생성: {path}"
 
     @tool
     def delete_path(path: str) -> str:
-        """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음)."""
-        p = ws.resolve(path)
+        """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음). 워크스페이스 루트와 .git 은 지울 수 없다."""
+        p = _target(path)
+        if p == ws.root:
+            raise PermissionError("워크스페이스 루트는 지울 수 없다")
         if not p.exists():
             return f"없음: {path}"
         if p.is_dir():

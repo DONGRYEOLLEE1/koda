@@ -35,6 +35,20 @@ def test_redact_private_key_block():
     assert n == 1 and "MIIE" not in out
 
 
+def test_only_real_credential_shapes_are_masked():
+    from koda.artifacts import MASK
+    secret = ["OPENAI_API_KEY=sk-proj-abc123DEF456ghi789JKL", "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+              ".env:4:STRIPE_SECRET=rk_live_abcdefghijklmnop1234", "3| DB_PASSWORD='s3cr3t-value'", "postgres://app:Zx9!kd82@db.internal/prod",
+              "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "Authorization: Bearer abcdef1234567890abcdef", '"client_secret": "a8f5f167f44f4964e6c998dee827110c"']
+    code = ["def login(user, password: str) -> bool:", "token = tokens[0]", "api_key=os.environ['X']", "SECRET_KEY = settings.SECRET", "MAX_TOKENS=32768",
+            "test_params[pk_args0-expected_pks0-True]", "Authorization: Bearer ${HF_TOKEN}", "password=password", "SSH_KEY_PATH=/home/me/.ssh/id"]
+    for line in secret:
+        assert MASK in redact(line)[0], line
+    for line in code:
+        assert redact(line) == (line, 0), line
+    assert redact("DB_PASSWORD=hunter2hunter2")[0] == f"DB_PASSWORD={MASK}"        # the name stays readable
+
+
 def test_size_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(artifacts, "MAX_ARTIFACT_BYTES", 100)
     store = ArtifactStore(tmp_path, "run1")

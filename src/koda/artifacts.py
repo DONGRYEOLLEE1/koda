@@ -5,18 +5,38 @@ import re
 from pathlib import Path
 
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 파일당 hard cap
-_REDACT = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-    re.compile(r"\b(sk|pk|ghp|gho|xox[bp])[-_][A-Za-z0-9_\-]{16,}"),
-    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|authorization)\b(\s*[=:]\s*|\s+bearer\s+)\S+"),
+MASK = "[REDACTED]"
+
+# Only shapes real credentials have. The model copies tool output back into edits, so ordinary code such as `password: str` must come through unchanged.
+_TOKENS = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"|\b(?:sk|pk-lf)-(?=[\w\-]*\d)[A-Za-z0-9_\-]{16,}"
+    r"|\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|\bgh[opsu]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{16,}|\bglpat-[A-Za-z0-9_\-]{16,}"
+    r"|\bxox[abeoprs]-[A-Za-z0-9\-]{10,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_\-]{35}"
+    r"|\bhf_[A-Za-z0-9]{30,}|\bnpm_[A-Za-z0-9]{36}"
+    r"|\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", re.S)
+
+_SECRET_NAME = r"(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL)"
+# In these the value is masked and group 1, the name before it, is kept.
+_ASSIGNED = [
+    # NAME=value without spaces, as in .env files and `env` output, also behind a line number, a grep prefix or a diff mark.
+    re.compile(rf"(?m)^((?:\S+:\d+:|[ \t]*\d+[|:])?[ \t+\-]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*{_SECRET_NAME}[A-Z0-9_]*=[\"']?|{_SECRET_NAME}=[\"']?)"
+               r"(?!\d+[\"']?$)[^\s\"'$<(\[{/~.][^\s\"'(\[{]{7,}(?=[\"']?\s*(?:#.*)?$)"),
+    re.compile(r"(?i)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=\-]{16,}"),
+    re.compile(r"(\b\w+://[^\s:/@\"']+:)(?!(?:password|passwd|secret|changeme|example|postgres)@)[^\s:/@\"'{}$<>]{6,}(?=@)"),
+    # "client_secret": "a8f5f167f44f4964e6c998dee827110c": long, quoted, letters and digits mixed.
+    re.compile(r"(?i)([\w\-]*(?:api[_-]?key|secret|token|password|passwd)[\"']?\s*[:=]\s*[\"'])"
+               r"(?=[^\"']*[a-z])(?=(?:[^\"'\d]*\d){3})[A-Za-z0-9+/_=\-.]{24,}(?=[\"'])"),
 ]
 
 
 def redact(text: str) -> tuple[str, int]:
-    """secret 패턴을 [REDACTED] 로 치환. (치환 결과, 치환 횟수)."""
-    total = 0
-    for pat in _REDACT:
-        text, n = pat.subn("[REDACTED]", text)
+    """실제 자격증명 형식만 [REDACTED] 로 치환. (치환 결과, 치환 횟수)."""
+    text, total = _TOKENS.subn(MASK, text)
+    for pat in _ASSIGNED:
+        text, n = pat.subn(lambda m: m.group(1) + MASK, text)
         total += n
     return text, total
 
