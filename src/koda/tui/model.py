@@ -31,12 +31,13 @@ class PhaseEvent(SessionMessage):
 
 
 class ApprovalRequest(SessionMessage):
-    """위험 도구 승인 요청. resolve(bool) 이 threading.Event 를 풀어 worker 를 재개한다."""
+    """위험 도구 승인 요청. resolve(True | Scope | False) 가 threading.Event 를 풀어 worker 를 재개한다. offers 는 이번 세션 동안 허용할 수 있는 범위(approvals.Scope) 목록이다."""
 
-    def __init__(self, tool: str, args: object, resolve: Callable[[bool], None]) -> None:
+    def __init__(self, tool: str, args: object, resolve: Callable[[object], None], offers=()) -> None:
         self.tool = tool
         self.args = args
         self.resolve = resolve
+        self.offers = list(offers)
         super().__init__()
 
 
@@ -50,14 +51,19 @@ class TurnDone(SessionMessage):
 
 
 class TurnCancelled(SessionMessage):
-    """사용자가 Ctrl+C 로 턴을 중단함. 부분 답변은 히스토리에 남기지 않는다."""
+    """사용자가 Ctrl+C 로 턴을 중단함. did 는 그때까지 실제로 실행된 것의 기록이고, 비어 있으면 히스토리에 남긴 것도 없다."""
+
+    def __init__(self, did: str = "") -> None:
+        self.did = did
+        super().__init__()
 
 
 class TurnFailed(SessionMessage):
-    """턴 실행 예외 (chat 의 '턴 실패: ...' 와 동등)."""
+    """턴 실행 예외 (chat 의 '턴 실패: ...' 와 동등). did 는 TurnCancelled 와 같다."""
 
-    def __init__(self, error: str) -> None:
+    def __init__(self, error: str, did: str = "") -> None:
         self.error = error
+        self.did = did
         super().__init__()
 
 

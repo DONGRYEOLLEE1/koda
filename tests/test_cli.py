@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import io
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+import koda.cli as C
+from koda.approvals import Scope
+from koda.session import Session
+
+
+def _result(final="답", **kw):
+    return {"final": final, "route": "edit", "verdict": None, "empty_final": not final, "tool_calls": 1, "title": "", **kw}
+
+
+@pytest.fixture
+def cli(monkeypatch, tmp_path):
+    """Runs a koda command with a stand-in for the agent. cli(argv, stdin, steps) -> exit code"""
+    given = []
+
+    def go(argv, steps, stdin=""):
+        steps = iter(steps)
+
+        async def run_task(task, ws, approver, on_token, on_phase, **kw):
+            given.append((task, kw))
+            step = next(steps)
+            return step(kw) if callable(step) else step
+
+        async def nothing(*a, **k):
+            return []
+
+        monkeypatch.setattr(C, "run_task", run_task)
+        monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
+        monkeypatch.setattr(C, "load_model_settings", lambda: SimpleNamespace(context_budget_tokens=28000, primary="local", local_base_url="http://x"))
+        monkeypatch.setattr("koda.session_turn.remember_from_turn", nothing)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+        return C.main([*argv, "--workspace", str(tmp_path), "--no-mcp"])
+
+    go.given = given
+    return go
+
+
+@pytest.mark.parametrize("verdict, code", [("pass", 0), (None, 0), ("fail", 1), ("unverified", 3)])
+def test_run_tells_scripts_how_it_ended(cli, verdict, code):
+    assert cli(["run", "해줘"], [_result(verdict=verdict)]) == code
+
+
+def test_run_that_breaks_says_what_was_done(cli, capsys):
+    def broken(kw):
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        raise RuntimeError("x")
+
+    def stopped(kw):
+        raise KeyboardInterrupt
+
+    assert cli(["run", "해줘"], [broken]) == 2
+    assert "그때까지 한 일: 수정한 파일: a.py" in capsys.readouterr().err
+    assert cli(["run", "해줘"], [stopped]) == 130
+
+
+def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
+    def stopped(kw):
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        raise KeyboardInterrupt
+
+    assert cli(["chat"], [stopped, _result("이어서 했다")], stdin="하나\n둘\n/undo\n/exit\n") == 0
+    assert [t for t, _ in cli.given] == ["하나", "둘"]
+    assert cli.given[1][1]["record"] == "수정한 파일: a.py"
+    saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
+    assert [t["task"] for t in saved.turns] == ["하나", "둘"]
+
+
+@pytest.mark.parametrize("typed, answer", [("y\n", True), ("a\n", "first"), ("s\n", "second"), ("\n", False), ("n\n", False), ("", False), ("ㅛ\n", False)])
+def test_questions_on_the_terminal(monkeypatch, capsys, typed, answer):
+    offers = [Scope("commands", "`pytest …` 명령", (("pytest",),)), Scope("shell", "모든 셸 명령")]
+    monkeypatch.setattr(sys, "stdin", io.StringIO(typed))
+    got = C.TerminalAsk()("run_command", {"command": "pytest -q"}, offers)
+    assert got == {"first": offers[0], "second": offers[1]}.get(answer, answer)
+    asked = capsys.readouterr().err
+    assert "$ pytest -q" in asked and "a 이번 세션 동안 `pytest …` 명령 허용" in asked
+
+
+def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
+    from koda.config import ModelSettings
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url="http://127.0.0.1:9/v1")
+    monkeypatch.setattr(C, "load_model_settings", lambda: settings)
+    assert C._preflight_config(need_server=True) == 2
+    assert C._preflight_config() is None                 # a conversation can wait until the server is up
+    assert "http://127.0.0.1:9/v1" in capsys.readouterr().err
+
+
+def test_retry_says_what_went_wrong():
+    assert "연결 오류(RemoteProtocolError)" in C._format_phase("retry:RemoteProtocolError")
+    assert "빈 응답" in C._format_phase("retry:no_content") and "도구를 쓰지 않고" in C._format_phase("retry:도구 미사용")

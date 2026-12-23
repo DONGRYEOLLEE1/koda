@@ -25,7 +25,7 @@ class Session:
         self.root = Path(ws_root).resolve()
         self.id = session_id or uuid.uuid4().hex[:8]
         self.history: list[dict] = []   # [{"role": "user"|"assistant", "content": str}]
-        self.turns: list[dict] = []     # [{"task","route","verdict","summary"}] 턴별 기록
+        self.turns: list[dict] = []     # [{"task","route","verdict","summary","record","undo"}] 턴별 기록
         self.title = ""                 # LLM 이 지은 세션 제목. langfuse trace 이름·세션 패널에 쓴다
         self.title_tries = 0            # 제목 생성 시도 횟수 (세션당 최대 2회)
         self.title_manual = False       # /rename 수동 제목. 압축 갱신이 덮지 않는다
@@ -38,13 +38,18 @@ class Session:
     def path(self) -> Path:
         return self.root / KODA_DIR / "sessions" / f"{self.id}.json"
 
-    def add_turn(self, task: str, answer: str, route: str, verdict: str | None, summary: str = "") -> None:
-        """턴 결과를 히스토리에 추가한다. 최종 답변 텍스트만 저장(reasoning/도구 원본 없음). 검증 실패는 답변에 표시해 다음 턴이 사실로 오해하지 않게 한다."""
+    def add_turn(self, task: str, answer: str, route: str, verdict: str | None, summary: str = "", record: str = "", undo: list | None = None) -> None:
+        """턴 결과를 히스토리에 추가한다. 최종 답변 텍스트만 저장(reasoning/도구 원본 없음). 통과하지 못한 검증은 답변에 표시해 다음 턴이 사실로 오해하지 않게 한다. record 는 koda 가 본 실제 실행 기록, undo 는 턴 앞뒤의 체크포인트."""
         self.history.append({"role": "user", "content": task})
-        content = answer if verdict != "fail" else f"{answer}\n\n(koda 검증: 실패, 위 내용은 확인되지 않았다)"
-        self.history.append({"role": "assistant", "content": content})
-        self.turns.append({"task": task, "route": route, "verdict": verdict, "summary": summary})
+        doubt = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}.get(verdict or "")
+        self.history.append({"role": "assistant", "content": f"{answer}\n\n(koda 검증: {doubt})" if doubt else answer})
+        self.turns.append({"task": task, "route": route, "verdict": verdict, "summary": summary, "record": record, "undo": undo})
         self.updated_at = time.time()
+
+    @property
+    def record(self) -> str:
+        """What koda saw the last turn do. The next turn is told, because an answer alone can claim work that never happened."""
+        return self.turns[-1].get("record") or "" if self.turns else ""
 
     def save(self) -> Path:
         self.path.parent.mkdir(parents=True, exist_ok=True)

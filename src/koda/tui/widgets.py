@@ -15,10 +15,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from ..approvals import preview as _args_preview
 from .model import DIFF_TOOLS
-
-_PREVIEW_LIMIT = 500
-_SECRET_KEY = re.compile(r"(?i)token|secret|key|password|authorization|credential")
 
 
 class PromptArea(TextArea):
@@ -46,6 +44,7 @@ class PromptArea(TextArea):
             super().__init__()
 
     picker_open = False   # 앱이 후보 목록을 띄우는 동안 True. 이때 방향키·Tab·Enter·Esc 는 목록으로 간다
+    typed_at = 0.0        # 마지막으로 글자를 친 시각. 제출하면 0. 치는 도중에 승인 창을 띄우지 않기 위해 본다
 
     def slash_token(self) -> tuple[str, tuple[int, int]] | None:
         """첫 줄이 `/` 로 시작하고 커서가 그 첫 단어 안에 있으면 (입력 중인 명령, 시작 위치)."""
@@ -72,6 +71,7 @@ class PromptArea(TextArea):
         self.replace(text, start, self.cursor_location)
 
     async def _on_key(self, event) -> None:
+        self.typed_at = time.monotonic()
         if self.picker_open and event.key in self._PICKER_KEYS:
             event.stop()
             event.prevent_default()
@@ -81,6 +81,7 @@ class PromptArea(TextArea):
         if event.key == "enter":
             event.stop()
             event.prevent_default()
+            self.typed_at = 0.0
             self.post_message(self.Submitted(self.text))
             return
         if event.key in self._NEWLINE_KEYS:
@@ -248,39 +249,57 @@ class ProcessGroup(Collapsible):
         self.collapsed = True
 
 
-def _args_preview(tool: str, args: object) -> str:
-    """args 요약 — 길이 제한 + secret 성 키 redaction, raw dump 금지."""
-    if tool == "run_command" and isinstance(args, dict):
-        v = args.get("argv") or args.get("command") or ""
-        text = "$ " + (" ".join(map(str, v)) if isinstance(v, list) else str(v))
-    else:
-        if isinstance(args, dict):
-            args = {k: ("[REDACTED]" if _SECRET_KEY.search(str(k)) else v) for k, v in args.items()}
-        text = repr(args)
-    return text[:_PREVIEW_LIMIT] + (" …(생략)" if len(text) > _PREVIEW_LIMIT else "")
+class ApprovalModal(ModalScreen[object]):
+    """위험 도구 승인. True(이번 한 번), approvals.Scope(이번 세션 동안), False(거부, ESC 도 같다)로 닫힌다.
 
+    입력창에 글을 치는 도중에 뜰 수 있으므로, 뜬 직후의 키는 승인으로 받지 않는다. 마우스 클릭은 바로 받는다.
+    """
 
-class ApprovalModal(ModalScreen[bool]):
-    """위험 도구 승인 — 승인/거부 버튼, ESC(닫기)=거부."""
+    AUTO_FOCUS = ""         # Enter 가 바로 승인 버튼을 누르지 않게 한다. 포커스는 ARM_S 뒤에 준다
+    ARM_S = 0.5
+    BINDINGS = [("escape", "deny", "거부"), ("n", "deny", "거부"), ("y", "once", "이번 한 번"),
+                ("a", "session(0)", "세션 동안"), ("s", "session(1)", "세션 동안(넓게)")]
 
-    BINDINGS = [("escape", "deny", "거부")]
-
-    def __init__(self, tool: str, args: object) -> None:
+    def __init__(self, tool: str, args: object, offers=()) -> None:
         super().__init__()
         self.tool = tool
         self._args = args
+        self._offers = list(offers)
+        self.armed = False
+
+    def on_mount(self) -> None:
+        self.set_timer(self.ARM_S, self._arm)
+
+    def _arm(self) -> None:
+        self.armed = True
+        self.query_one("#approve", Button).focus()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="approval_dialog"):
             yield Static(f"[승인 필요] 도구: {self.tool}", id="approval_title", markup=False)
             yield Static(_args_preview(self.tool, self._args), id="approval_args", markup=False)
-            yield Static("대화형 승인입니다 (--yolo 자동 승인과 구분됨).", id="approval_note")
+            notes = [f"{key}: 이번 세션 동안 {scope.label} 허용" for key, scope in zip("as", self._offers)]
+            yield Static("\n".join(notes) or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.", id="approval_note", markup=False)
             with Horizontal(id="approval_buttons"):
-                yield Button("승인", variant="success", id="approve")
-                yield Button("거부", variant="error", id="deny")
+                yield Button("승인 (y)", variant="success", id="approve")
+                for i, key in enumerate("as"[:len(self._offers)]):
+                    yield Button(f"세션 허용 ({key})", variant="warning" if i else "primary", id=f"approve_session_{i}")
+                yield Button("거부 (n)", variant="error", id="deny")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "approve")
+        pressed = event.button.id or ""
+        if pressed.startswith("approve_session_"):
+            self.dismiss(self._offers[int(pressed[-1])])
+        else:
+            self.dismiss(pressed == "approve")
+
+    def action_once(self) -> None:
+        if self.armed:
+            self.dismiss(True)
+
+    def action_session(self, i: int) -> None:
+        if self.armed and i < len(self._offers):
+            self.dismiss(self._offers[i])
 
     def action_deny(self) -> None:
         self.dismiss(False)

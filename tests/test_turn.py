@@ -142,10 +142,10 @@ def test_cut_answer_is_continued_and_joined(ws):
 
 def test_a_no_is_asked_for_once(ws):
     asked = []
-    run = Run(ws, [calls(("run_command", {"command": "echo publish"})), says("거부되어 실행하지 않았다")], approver=lambda n, a: asked.append(n), verdicts=["fail"])
+    run = Run(ws, [calls(("run_command", {"command": "python3 -c 'print(1)'"})), says("거부되어 실행하지 않았다")], approver=lambda n, a: asked.append(n), verdicts=["fail"])
     r = run()
     assert asked == ["run_command"] and r["retries"] == 0 and r["verdict"] == "unverified"
-    assert run.log.declined and "echo publish" in run.log.digest() and not run.log.calls
+    assert run.log.declined and "print(1)" in run.log.digest() and not run.log.calls
 
 
 def test_waiting_for_an_approval_does_not_block_cancelling(ws):

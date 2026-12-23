@@ -123,6 +123,7 @@ class ToolLog(BaseCallbackHandler):
         self.calls: list[tuple[str, str, bool, str]] = []
         self.refused: list[tuple[str, str, str]] = []        # (tool, argument, who or what stopped it); these calls never ran
         self.screen_calls: list[ScreenCall] = []
+        self.checkpoint = None      # the workspace before the turn (Checkpoints.take), set by an edit turn
         self._pending: dict[str, tuple[str, str]] = {}
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:

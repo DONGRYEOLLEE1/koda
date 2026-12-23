@@ -4,8 +4,11 @@ import asyncio
 import threading
 import time
 
-from ..agents import remember_from_turn, run_task, summarize_history
+from ..agents import run_task, summarize_history
+from ..approvals import SessionApprover
 from ..cli import _auto_approver
+from ..llm import explain
+from ..session_turn import SessionTurn
 from .model import (
     ApprovalRequest,
     CompactDone,
@@ -33,24 +36,28 @@ async def _heartbeat(task: asyncio.Task, on_phase, interval: float = HEARTBEAT_S
 
 
 class ApprovalBridge:
-    """동기 approver 구현체. .auto 속성이 없어 denygate confirm 등급을 통과 가능한 대화형 승인으로 취급된다."""
+    """Asks in the TUI. Called in a thread of the turn, where it waits for the answer from the UI. No answer in time is a no."""
 
     def __init__(self, post, timeout: float = APPROVAL_TIMEOUT_S):
         self._post = post  # runner.post (thread-safe, 세션 표시를 붙인다)
         self._timeout = timeout
+        self._resolve = None
 
-    def __call__(self, name, args) -> bool:
-        done = threading.Event()
-        verdict = {"ok": False}
+    def __call__(self, name, args, offers=()):
+        answered, box = threading.Event(), []
 
-        def resolve(ok: bool) -> None:
-            verdict["ok"] = bool(ok)
-            done.set()
+        def resolve(answer) -> None:
+            box.append(answer)
+            answered.set()
 
-        self._post(ApprovalRequest(name, args, resolve))
-        if not done.wait(self._timeout):
-            return False
-        return verdict["ok"]
+        self._resolve = resolve
+        self._post(ApprovalRequest(name, args, resolve, offers))
+        answered.wait(self._timeout)
+        return box[0] if box else False
+
+    def cancel(self) -> None:
+        if self._resolve:
+            self._resolve(False)
 
 
 class TuiTurnRunner:
@@ -65,7 +72,7 @@ class TuiTurnRunner:
         self._turn_loop: asyncio.AbstractEventLoop | None = None   # 진행 중인 턴의 루프·태스크. cancel_turn 이 밖에서 끊는다
         self._turn_task: asyncio.Task | None = None
         self._run_task = run_task_fn or run_task
-        self.approver = _auto_approver if auto_yes else ApprovalBridge(self.post, approval_timeout)
+        self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post, approval_timeout), ws.root)
 
     # 모델 설정과 MCP 도구는 세션이 아니라 앱의 것이다 — /model·/mcp 변경이 모든 세션에 같이 적용된다.
     @property
@@ -101,10 +108,7 @@ class TuiTurnRunner:
 
     def run_turn(self, task: str) -> None:
         post = self.post
-        session = self.session
-        # 제목이 없으면 run_task 가 턴 끝에 짓는다(빈약하면 빈 문자열). 2회 실패한 세션은 더 시도하지 않고 질의 앞부분을 trace 이름으로 쓴다.
-        fallback = " ".join(task.split())[:15]
-        trace_name = session.title or (fallback if session.title_tries >= 2 else "")
+        turn = SessionTurn(self.session, task)
         try:
             with asyncio.Runner() as runner:
                 self._turn_loop = runner.get_loop()
@@ -112,53 +116,38 @@ class TuiTurnRunner:
                     task, self._ws, self.approver,
                     lambda t: post(TokenChunk(t)),
                     lambda p: post(PhaseEvent(p)),
-                    history=session.history, mcp_tools=self.mcp_tools,
+                    mcp_tools=self.mcp_tools,
                     mcps_dir=None,  # MCP 는 세션당 1회 사전 로드 (AC 10)
-                    run_id=session.id,  # artifact 를 세션 단위로 이어 쓴다
                     # 툴 가시화: langfuse 와 동일한 config.callbacks 채널로만 관측(실행 로직 무변경).
                     extra_callbacks=[ToolActivityHandler(post)],
-                    trace_name=trace_name,
                     settings=self.settings,
+                    **turn.inputs(),
                 ))
                 result = runner.run(_heartbeat(self._turn_task, lambda p: post(PhaseEvent(p))))
         except asyncio.CancelledError:
-            post(TurnCancelled())
+            post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
             return
         except Exception as e:
-            post(TurnFailed(f"{type(e).__name__}: {e}"))
+            post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
             return
         finally:
             self._turn_loop = self._turn_task = None
         try:
-            if not session.title and session.title_tries < 2:
-                session.title_tries += 1
-                session.title = result.get("title", "")
-            if result.get("empty_final") and result.get("tool_calls"):
-                # 실제로 도구를 돌린 턴은 최종 응답이 비어도 기록한다. 안 그러면 그 작업이 통째로 사라져 다음 턴이 맥락을 잃는다.
-                session.add_turn(task, f"(응답 없음 · 이 턴에서 실행: {result.get('tool_summary') or '도구'})",
-                                 result["route"], result.get("verdict"))
-                session.save()
-            elif not result.get("empty_final"):
-                # 빈 final 은 히스토리·세션에 저장하지 않는다 — chat 과 동일한 오염 방지.
-                session.add_turn(task, result["final"], result["route"], result.get("verdict"))
-                try:  # 메모리는 턴마다 판정해 저장한다. 판정 실패가 턴을 실패시키지는 않는다.
-                    for kind, note in asyncio.run(remember_from_turn(self.memory, task, result["final"], self.settings)):
-                        post(MemorySaved(kind, note))
-                except Exception as e:
-                    post(PhaseEvent(f"메모리 판정 생략({type(e).__name__})"))
-                old = session.old_messages() if session.needs_compaction(self._app._ctx_budget) else []
-                if old:
-                    post(PhaseEvent("문맥 압축 중…"))
-                    summary, new_title = asyncio.run(summarize_history(old, self.settings))
-                    session.apply_compaction(summary)
-                    if new_title and not session.title_manual:  # 압축 요약이 대화 전체를 반영한 제목을 공짜로 준다
-                        session.title = new_title
-                session.save()
+            if turn.finish(result) and not result.get("empty_final"):
+                asyncio.run(turn.afterwards(self.memory, result, self.settings, self._app._ctx_budget,
+                                            lambda kind, note: post(MemorySaved(kind, note)), lambda text: post(PhaseEvent(text))))
         except Exception as e:
             # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다 — 턴 실패로 강등
             post(TurnFailed(f"세션 반영 실패 {type(e).__name__}: {e}"))
             return
-        post(TurnDone(result, turns=len(session.turns)))
+        post(TurnDone(result, turns=len(self.session.turns)))
+
+    @staticmethod
+    def _keep(turn: SessionTurn, why: str) -> str:
+        try:
+            return turn.interrupted(why)
+        except Exception:       # saving failed; the turn still has to end on the screen
+            return turn.log.digest()
 
     def save_session(self) -> bool:
         """이력이 있으면 세션을 저장한다. 저장했으면 True."""

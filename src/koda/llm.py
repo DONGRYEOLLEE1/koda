@@ -111,6 +111,15 @@ def is_transient(exc: BaseException) -> bool:
             or type(exc).__name__ in ("APIConnectionError", "APITimeoutError", "APIError"))     # APIError: the server reported a failure inside the stream
 
 
+def explain(exc: BaseException, settings: ModelSettings | None = None) -> str:
+    """The line the user reads when a turn fails."""
+    if type(exc).__name__ == "APIConnectionError" or isinstance(exc, httpx.ConnectError):
+        local = settings is not None and settings.primary == "local"
+        where = f" ({settings.local_base_url if local else settings.openai_base_url})" if settings else ""
+        return f"모델 서버에 연결하지 못했습니다{where}. " + ("서버가 떠 있는지 확인하세요." if local else "네트워크와 주소를 확인하세요.")
+    return f"{type(exc).__name__}: {exc}"
+
+
 # --- choosing and building models ---
 
 def _chat(model: str, base_url: str, api_key: str, **kw) -> ReasoningChatOpenAI:

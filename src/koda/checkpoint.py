@@ -106,26 +106,25 @@ class Checkpoints:
 
     # --- undo ---
 
-    def undo(self, before, after) -> tuple[list[str], list[str]]:
-        """Put the files of a turn back. (restored, left alone). A file that changed again since the turn is left alone, because that change is not the turn's."""
+    def plan(self, before, after) -> tuple[list[tuple[str, str]], list[str]]:
+        """([(mark, path)] an undo would put back, paths it would leave alone). A file that changed again since the turn is left alone, because that change is not the turn's."""
         if not isinstance(before, str) or not isinstance(after, str):
             raise OSError("이 턴은 되돌릴 수 있는 기록이 없다")
+        moved_on = {path for _, path in self.changes(after, self.take(like=after))}
         changed = self.changes(before, after)
-        now = self.take(like=after)
-        moved_on = {path for _, path in self.changes(after, now)}
-        restored, skipped = [], []
-        for mark, path in changed:
+        return [(mark, path) for mark, path in changed if path not in moved_on], [path for _, path in changed if path in moved_on]
+
+    def undo(self, before, after) -> tuple[list[str], list[str]]:
+        """Put the files of a turn back. (restored, left alone)"""
+        todo, skipped = self.plan(before, after)
+        for mark, path in todo:
             target = self.root / path
-            if path in moved_on:
-                skipped.append(path)
-                continue
             if mark == "A":
                 target.unlink(missing_ok=True)
                 self._prune(target.parent)
             else:
                 self._write_back(before, path, target)
-            restored.append(path)
-        return restored, skipped
+        return [path for _, path in todo], skipped
 
     def _write_back(self, tree: str, path: str, target: Path) -> None:
         mode, _, rest = self._git("ls-tree", "-z", tree, "--", path).decode("utf-8", "surrogateescape").partition(" ")

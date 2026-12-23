@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Literal, TypedDict
 from uuid import uuid4
 
@@ -58,7 +59,6 @@ class _State(TypedDict, total=False):
     retries: int        # verify-fail 재시도 횟수
     empty_reason: str   # 빈 final 분류: no_content | length_truncation | unknown
     empty_retries: int  # 빈 응답 재시도 횟수
-    undo: tuple         # checkpoints before and after an edit turn
 
 
 def _vision_methods(settings) -> tuple[str, ...] | None:
@@ -156,18 +156,15 @@ def _build_graph(model, fast_model, ws: Workspace, approver, on_token, on_phase,
         """One agent does the whole edit: it looks, changes and checks in one conversation, and a failed verdict goes back into that conversation."""
         on_phase("edit")
         checkpoints = Checkpoints(ws.root)
-        before = checkpoints.take()
+        before = tool_log.checkpoint = await asyncio.to_thread(checkpoints.take)
         agent = AGENTS["coder"].build(coder_model or fast_model, ws, approver, extra_tools=[*mcp_tools, explore],
                                       memory_text=memory_text, skills=skills, **common)
         turn = _turn(state)
-        after = None
 
         async def verified(turn: Turn, result) -> str:
-            nonlocal after
             on_phase("verify")
             try:
-                after = checkpoints.take(like=before)
-                changed, diff = checkpoints.evidence(before, after)
+                changed, diff = await asyncio.to_thread(lambda: checkpoints.evidence(before, checkpoints.take(like=before)))
             except OSError as e:
                 turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
                 return ""
@@ -179,7 +176,7 @@ def _build_graph(model, fast_model, ws: Workspace, approver, on_token, on_phase,
 
         result = await settle(agent, turn, [ANSWERED, USED_A_TOOL, Check("verify", verified, "edit")], on_token, on_phase, config)
         return {**_outcome(turn, result), "verdict": turn.verdict, "verify_detail": turn.verify_detail,
-                "retries": turn.objections.count("verify"), "undo": (before, after)}
+                "retries": turn.objections.count("verify")}
 
     g = StateGraph(_State)
     g.add_node("route", route)
@@ -281,7 +278,6 @@ async def run_task(
         "tool_calls": len(tool_log.calls),
         "tool_summary": tool_log.summary(),
         "record": tool_log.digest(),
-        "undo": final.get("undo"),
         "model": model_name,
         "provider": provider,
         "trace_url": tracer.trace_url(),

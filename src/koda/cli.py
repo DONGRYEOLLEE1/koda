@@ -2,24 +2,39 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import select
 import sys
+import threading
 import time
 import warnings
 
 # with_structured_output 의 Pydantic v2 직렬화 과정에서 나오는 경고는 무해하므로 억제한다.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
-from .agents import remember_from_turn, run_task, summarize_history
+from .agents import run_task
+from .agents.toollog import ToolLog
+from .approvals import SessionApprover, preview
 from .config import load_model_settings
+from .llm import explain
 from .memory import Memory, parse_remember
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
 from .session import Session
+from .session_turn import SessionTurn, Undo
 from .workspace import Workspace
 
 _PHASE = {
     "route": "🔎 라우팅", "answer": "💬 답변 중", "read": "📖 읽는 중", "edit": "✏️  편집 중",
-    "verify": "🔍 검증 중", "plan": "📋 계획 수립", "review": "🧐 독립 리뷰",
+    "verify": "🔍 검증 중", "review": "🧐 독립 리뷰", "inspect": "🔎 조사 중",
 }
+_UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
+
+
+def retry_text(reason: str) -> str:
+    if reason == "도구 미사용":
+        return "도구를 쓰지 않고 답해 다시 요청함"
+    if reason in ("no_content", "length_truncation", "unknown", "empty"):
+        return f"빈 응답({reason}), 이어서 다시 요청함"
+    return f"모델 연결 오류({reason}), 그 호출만 다시 시도함"
 
 
 def _use_rich_renderer() -> bool:
@@ -34,7 +49,9 @@ def _format_phase(phase: str) -> str:
     if phase.startswith("tool:"):
         return f"· 도구 실행: {phase[5:]}"
     if phase.startswith("retry:"):
-        return f"· 빈 응답({phase[6:]}) — 변형 재시도"
+        return f"· {retry_text(phase[6:])}"
+    if phase.startswith("model:"):
+        return f"· {phase[6:]}"
     if phase.startswith("mcp:"):
         return f"· {phase[4:]}"
     if phase.startswith("heartbeat:"):
@@ -138,10 +155,33 @@ class MarkdownStreamRenderer:
         self._last_flush = time.monotonic()
 
 
-def _interactive_approver(name, args) -> bool:
-    sys.stderr.write(f"\n[승인 필요] 도구={name} args={args}\n실행을 승인하시겠습니까? [y/N] ")
-    sys.stderr.flush()
-    return sys.stdin.readline().strip().lower() in ("y", "yes")
+class TerminalAsk:
+    """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
+
+    def __init__(self):
+        self._stopped = threading.Event()
+
+    def cancel(self) -> None:
+        self._stopped.set()
+
+    def __call__(self, name, args, offers=()):
+        self._stopped.clear()
+        scopes = dict(zip("as", offers))
+        choices = ["y 이번 한 번", *(f"{key} 이번 세션 동안 {scope.label} 허용" for key, scope in scopes.items()), "Enter 거부"]
+        sys.stderr.write(f"\n[승인 필요] {name}\n{preview(name, args)}\n  {' · '.join(choices)}: ")
+        sys.stderr.flush()
+        answer = self._read().strip().lower()
+        return True if answer in ("y", "yes") else scopes.get(answer, False)
+
+    def _read(self) -> str:
+        """One line. Waits in short steps, so that a cancelled question does not swallow the next line the user types."""
+        try:
+            while not select.select([sys.stdin], [], [], 0.2)[0]:
+                if self._stopped.is_set():
+                    return ""
+        except (OSError, ValueError):
+            pass        # not a real file (tests, some wrappers): just read
+        return sys.stdin.readline()
 
 
 def _auto_approver(name, args) -> bool:
@@ -163,21 +203,25 @@ async def _run_with_heartbeat(coro, on_phase, interval: float = 30.0):
 
 
 def _cmd_run(args) -> int:
-    if (rc := _preflight_config()) is not None:
+    if (rc := _preflight_config(need_server=True)) is not None:
         return rc
     ws = Workspace(args.workspace)
-    approver = _auto_approver if args.yolo else _interactive_approver
+    approver = _auto_approver if args.yolo else SessionApprover(TerminalAsk(), ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
+    log = ToolLog()
     with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
         try:
             result = asyncio.run(_run_with_heartbeat(
                 run_task(args.task, ws, approver, renderer.on_token, renderer.on_phase,
-                         mcps_dir=mcps_dir),
+                         mcps_dir=mcps_dir, tool_log=log),
                 renderer.on_phase,
             ))
-        except Exception as e:
-            print(f"\n실행 실패: {type(e).__name__}: {e}", file=sys.stderr)
-            return 2
+        except (Exception, KeyboardInterrupt) as e:
+            stopped = isinstance(e, KeyboardInterrupt)
+            print("\n중단됨" if stopped else f"\n실행 실패: {explain(e, load_model_settings())}", file=sys.stderr)
+            if did := log.digest():
+                print(f"그때까지 한 일: {did}", file=sys.stderr)
+            return 130 if stopped else 2
         renderer.finalize(result.get("final"))
     verdict = result.get("verdict")
     tail = f" | verdict: {verdict}" if verdict else ""
@@ -189,7 +233,7 @@ def _cmd_run(args) -> int:
     if result.get("empty_final"):  # 빈 final 은 verdict 유무와 무관하게 실패다
         print(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})", file=sys.stderr)
         return 1
-    return 0 if verdict in (None, "", "pass") else 1
+    return {None: 0, "": 0, "pass": 0, "unverified": _UNVERIFIED}.get(verdict, 1)
 
 
 def _err(msg: str) -> None:
@@ -197,10 +241,10 @@ def _err(msg: str) -> None:
     sys.stderr.flush()
 
 
-def _preflight_config() -> int | None:
-    """쓸 수 있는 엔드포인트가 하나도 없으면 첫 호출의 401/연결 오류 대신 안내를 낸다. 정상이면 None."""
+def _preflight_config(need_server: bool = False) -> int | None:
+    """쓸 수 있는 엔드포인트가 하나도 없으면 첫 호출의 401/연결 오류 대신 안내를 낸다. 정상이면 None. 로컬 서버가 꺼져 있으면 알리고, need_server 면 끝낸다(대화형은 나중에 서버를 켤 수 있다)."""
     from pydantic import ValidationError
-    from .llm import select_provider
+    from .llm import probe, select_provider
     try:
         settings = load_model_settings()
     except ValidationError as e:
@@ -214,6 +258,10 @@ def _preflight_config() -> int | None:
         _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=deepseek-v4-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
         _err(f"  # 로컬 llama.cpp 를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=... (현재 {settings.local_base_url} 미응답)")
         return 2
+    if provider == "local" and probe(settings.local_base_url, settings.local_api_key) is None:
+        _err(f"로컬 모델 서버가 응답하지 않습니다: {settings.local_base_url}")
+        _err("  서버를 켜거나 LOCAL_OPENAI_BASE_URL 을 확인하세요. 클라우드 모델로 자동 전환하려면 FALLBACK_ENABLED=true 를 설정합니다.")
+        return 2 if need_server else None
     return None
 
 
@@ -221,6 +269,21 @@ def _deny_approver(name, args) -> bool:
     """비대화형 입력에서 승인 질문은 불가 — stdin 을 읽으면 다음 작업 줄을 승인 답변으로 삼킨다. --yolo 없인 안전하게 거부한다."""
     _err(f"[승인 거부] 비대화형 모드에서 --yolo 없이 위험 도구 '{name}' 는 실행하지 않습니다.")
     return False
+
+
+def _undo(session) -> None:
+    undo = Undo(session)
+    if undo.turn is None:
+        _err("되돌릴 수정이 없습니다.")
+        return
+    try:
+        restored, skipped = undo.run()
+    except OSError as e:
+        _err(f"되돌리지 못했습니다: {e}")
+        return
+    _err(f"되돌림 ({' '.join(undo.turn['task'].split())[:40]}): {', '.join(restored) or '없음'}")
+    if skipped:
+        _err(f"그 뒤에 또 바뀌어 그대로 둔 파일: {', '.join(skipped)}")
 
 
 def _cmd_chat(args) -> int:
@@ -231,7 +294,7 @@ def _cmd_chat(args) -> int:
     if args.yolo:
         approver = _auto_approver
     elif sys.stdin.isatty():
-        approver = _interactive_approver
+        approver = SessionApprover(TerminalAsk(), ws.root)
     else:
         approver = _deny_approver
     memory = Memory(ws.root)
@@ -258,7 +321,7 @@ def _cmd_chat(args) -> int:
 
     interactive = sys.stdin.isatty()
     if interactive:
-        _err("명령: /remember [semantic|episodic|procedural] <내용> /memory /exit  (Ctrl-D 종료)")
+        _err("명령: /undo /remember [semantic|episodic|procedural] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)")
 
     while True:
         if interactive:
@@ -281,51 +344,33 @@ def _cmd_chat(args) -> int:
             _err(memory.read() or "(비어 있음)")
             continue
 
-        # 제목이 없으면 run_task 가 턴 끝에 짓는다(빈약하면 빈 문자열). 2회 실패한 세션은 질의 앞부분을 trace 이름으로 쓴다.
-        trace_name = session.title or (" ".join(line.split())[:15] if session.title_tries >= 2 else "")
+        if line == "/undo":
+            _undo(session)
+            continue
+
+        turn = SessionTurn(session, line)
         # 턴마다 새 renderer — Live 는 턴 종료 시 완전히 정리되고 프롬프트는 context 밖에서 표시되므로 충돌하지 않는다.
         with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
             try:
                 result = asyncio.run(_run_with_heartbeat(run_task(
                     line, ws, approver, renderer.on_token, renderer.on_phase,
-                    history=session.history, mcp_tools=mcp_tools, mcps_dir=None,
-                    run_id=session.id,  # artifact 를 세션 단위로 이어 쓴다
-                    trace_name=trace_name,
+                    mcp_tools=mcp_tools, mcps_dir=None, **turn.inputs(),
                 ), renderer.on_phase))
-            except Exception as e:
-                _err(f"턴 실패: {type(e).__name__}: {e}")
+            except (Exception, KeyboardInterrupt) as e:
+                stopped = isinstance(e, KeyboardInterrupt)
+                _err("\n중단됨" if stopped else f"턴 실패: {explain(e, load_model_settings())}")
+                if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
+                    _err(f"그때까지 한 일: {did}")
                 continue
             renderer.finalize(result["final"])
-        if not session.title and session.title_tries < 2:
-            session.title_tries += 1
-            session.title = result.get("title", "")
         verdict = result.get("verdict")
         _err(f"\n--- route: {result['route']}{f' | verdict: {verdict}' if verdict else ''} ---")
+        turn.finish(result)
         if result.get("empty_final"):
-            # 빈 final 은 히스토리에 저장하지 않는다 — 다음 턴 프롬프트·compaction·메모리 추출 입력을 오염시키기 때문.
-            # 단, 실제로 도구를 돌린 턴은 무슨 일이 있었는지 남긴다.
             _err(f"(빈 응답 — 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
-            if result.get("tool_calls"):
-                session.add_turn(line, f"(응답 없음 · 이 턴에서 실행: {result.get('tool_summary') or '도구'})",
-                                 result["route"], verdict)
-                session.save()
             continue
-        session.add_turn(line, result["final"], result["route"], verdict)
         # 메모리는 세션 종료가 아니라 턴마다 판정해 저장한다 (저장할 게 없으면 조용히 지나간다)
-        try:
-            for kind, note in asyncio.run(remember_from_turn(memory, line, result["final"])):
-                _err(f"  + 기억({kind}): {note[:60]}")
-        except Exception as e:
-            _err(f"  메모리 판정 생략({type(e).__name__})")
-
-        old = session.old_messages() if session.needs_compaction(budget) else []
-        if old:  # 임계 초과 + 자를 오래된 턴이 있을 때만 (압축 = 캐시 prefix 재구성 1회)
-            _err("[문맥 압축 중…]")
-            summary, new_title = asyncio.run(summarize_history(old))
-            session.apply_compaction(summary)  # 빈 요약·빈 대상은 내부 no-op
-            if new_title and not session.title_manual:
-                session.title = new_title
-        session.save()
+        asyncio.run(turn.afterwards(memory, result, None, budget, lambda kind, note: _err(f"  + 기억({kind}): {note[:60]}"), lambda text: _err(f"  {text}")))
 
     if session.history:
         session.save()

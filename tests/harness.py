@@ -100,10 +100,10 @@ class ScriptedModel(BaseChatModel):
 class Run:
     """One turn through the real graph."""
 
-    def __init__(self, root, steps, approver=lambda name, args: True, route="edit", verdicts=("pass",), history=(), task="고쳐줘", record="", **build):
+    def __init__(self, root, steps, approver=lambda name, args: True, route="edit", verdicts=("pass",), history=(), task="고쳐줘", record="", log=None, **build):
         self.model = ScriptedModel(steps=list(steps), route=route, verdicts=list(verdicts))
         self.phases: list[str] = []
-        self.log = ToolLog()
+        self.log = log or ToolLog()
         self.graph = _build_graph(self.model, self.model, Workspace(root), approver, lambda t: None, self.phases.append, [], tool_log=self.log, **build)
         self.input = {"task": task, "history": list(history), "record": record}
 
