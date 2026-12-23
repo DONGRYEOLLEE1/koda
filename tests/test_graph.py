@@ -304,3 +304,15 @@ def test_run_task_shares_the_vision_model_and_props_url(monkeypatch, tmp_path):
                            settings=settings, mcps_dir=None, trace_name="t"))
     assert seen["vision"] == (vision_model, "http://vision:7/props")
     assert seen["screen"] == (vision_model, "http://vision:7/props", ("json_schema",))
+
+
+def test_notice_about_the_model_is_shown_once(monkeypatch, tmp_path):
+    captured: dict = {}
+    _capture_extra_tools(monkeypatch, captured)
+    monkeypatch.setattr(G, "build_model", lambda s: (object(), "local", None))
+    monkeypatch.setattr(G, "match_local_server", lambda s: (s, G.Served(), "서버가 띄운 다른 모델을 쓴다"))
+    monkeypatch.setattr(G, "_told", set())
+    phases: list = []
+    for _ in range(2):
+        asyncio.run(G.run_task("q", Workspace(tmp_path), lambda n, a: True, lambda t: None, phases.append, settings=_dummy_settings(), trace_name="t"))
+    assert phases == ["model:서버가 띄운 다른 모델을 쓴다"]

@@ -1568,8 +1568,8 @@ def run_tui(args) -> int:
         settings = load_model_settings()
         provider, _ = select_provider(settings)
         if provider == "local":
-            served, _, notice = match_local_server(settings)
-            model_name = served.local_model
+            settings, _, notice = match_local_server(settings)
+            model_name = settings.local_model
         else:
             model_name = settings.openai_model
     except Exception:

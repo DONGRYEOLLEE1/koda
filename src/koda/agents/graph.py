@@ -41,6 +41,9 @@ from .turn import ANSWERED, USED_A_TOOL, Check, Turn, settle
 from .verify import verify_edit
 
 
+_told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
+
+
 class _Route(BaseModel):
     """라우팅 판정. 구조화 출력으로 형식을 강제한다. enum 밖 값은 생성될 수 없다."""
 
@@ -207,7 +210,8 @@ async def run_task(
     served = Served()
     if provider == "local":
         settings, served, said = match_local_server(settings)
-        if said:
+        if said and said not in _told:
+            _told.add(said)
             on_phase(f"model:{said}")
     elif settings.primary == "local":
         on_phase(f"model:로컬 서버가 응답하지 않아 클라우드 모델 {settings.openai_model} 로 보낸다")
