@@ -49,38 +49,117 @@ def _why(thinking: str) -> str:
     return _flat(parts[-1] if len(parts[-1]) > 20 or len(parts) < 2 else " ".join(parts[-2:]), _WHY)
 
 
-def lines(entries: list[Entry], thoughts: bool = True) -> list[str]:
-    """One item per thing that happened, each with the number recall() takes. thoughts: with the reason of a step that came without a word."""
-    results: dict[int, dict[str, Entry]] = {}
-    at = -1
-    for e in entries:           # ids can start again with every reply, so a result belongs to the reply in front of it
+# What a record gives up, one after the other, until it is short enough. Everything stays within reach of recall().
+FULL, NO_THOUGHTS, OLD_WORK_COUNTED, OLD_ANSWERS_ONLY, LONG_TEXTS_CUT, OLDEST_TURNS_GONE = range(6)
+_ANSWER, _TEXT, _LINES = 600, 1500, 150     # characters of an old answer, characters of an old request, newest calls of the running request that keep a line of their own
+
+
+def _results(entries: list[Entry]) -> dict[tuple[int, str], Entry]:
+    """{(reply, call id): result}. Ids can start again with every reply, so a result belongs to the reply in front of it."""
+    out, at = {}, -1
+    for e in entries:
         if e.kind == "ai":
             at = e.n
         elif e.kind == "tool":
-            results.setdefault(at, {})[e.data["call"]] = e
-    out = []
-    for e in entries:
+            out[at, e.data["call"]] = e
+    return out
+
+
+def _counted(replies: list[Entry], results: dict) -> str:
+    """The calls of a finished request in one line: what was changed, what was run last, how much was looked at."""
+    calls = [(e, c) for e in replies for c in e.data.get("calls") or []]
+    if not calls:
+        return ""
+    edited = dict.fromkeys(_argument(c) for _, c in calls if c["name"] in EDIT_TOOLS)
+    ran = [(e, c) for e, c in calls if c["name"] == "run_command"]
+    parts = [f"고친 파일: {_flat(', '.join(edited), 300)}"] if edited else []
+    if ran:
+        e, c = ran[-1]
+        r = results.get((e.n, c["id"]))
+        parts.append(f"명령 {len(ran)}번, 마지막은 {_argument(c)}" + (f" → {_outcome(c, text_of(r.data['content']))}" if r else ""))
+    if rest := len(calls) - len(ran) - sum(c["name"] in EDIT_TOOLS for _, c in calls):
+        parts.append(f"그 밖의 도구 {rest}번")
+    return f"[{replies[0].n}~{replies[-1].n}] (도구) " + " · ".join(parts)
+
+
+def _request(e: Entry, detail: int) -> str:
+    text = e.data["text"]
+    if detail >= LONG_TEXTS_CUT and len(text) > _TEXT:
+        text = f"{text[:_TEXT - 300]}\n…(koda: {len(text)}자 중 앞뒤만 남겼다. 전문은 recall(step={e.n}))…\n{text[-300:]}"
+    return f"[{e.n}] 사용자: {text}"
+
+
+def _finished(turn: list[Entry], results: dict, detail: int) -> list[str]:
+    """A request that is done, with its work counted instead of listed."""
+    out = [_request(e, detail) if e.kind == "user" else f"[{e.n}] {_flat(e.data['text'], 600)}" for e in turn if e.kind == "user" or e.kind == "note" and e.data["note"] in _KEPT_NOTES]
+    replies = [e for e in turn if e.kind == "ai"]
+    if work := _counted(replies, results):
+        out.append(work)
+    said = [(e, text) for e in replies if (text := text_of(e.data.get("content") or "").strip())]
+    if detail >= OLD_ANSWERS_ONLY:
+        out += [f"[{e.n}] koda: {text[:_ANSWER]}" + (f"…(전문은 recall(step={e.n}))" if len(text) > _ANSWER else "") for e, text in said[-1:]]
+    else:
+        out += [f"[{e.n}] koda: {text}" for e, text in said]
+    return out
+
+
+def _listed(turn: list[Entry], results: dict, detail: int, running: bool) -> list[str]:
+    """One item per thing that happened. With thoughts: also the reason of a step that came without a word."""
+    calls = sum(len(e.data.get("calls") or []) for e in turn if e.kind == "ai")
+    skip = calls - _LINES if detail >= LONG_TEXTS_CUT else 0
+    out = [f"(이 요청의 앞선 도구 호출 {skip}번은 뺐다. recall(query=...) 로 찾을 수 있다)"] if skip > 0 else []
+    for e in turn:
         d = e.data
         if e.kind == "user":
-            out.append(f"[{e.n}] 사용자: {d['text']}")
+            out.append(f"[{e.n}] 사용자: {d['text']}" if running else _request(e, detail))
         elif e.kind == "note" and d["note"] in _KEPT_NOTES:
             out.append(f"[{e.n}] {_flat(d['text'], 600)}")
         elif e.kind == "ai":
             said = text_of(d.get("content") or "").strip()
             if said:
                 out.append(f"[{e.n}] koda: {said}")
-            elif thoughts and d.get("calls") and (why := _why(d.get("thinking") or "")):
+            elif detail < NO_THOUGHTS and d.get("calls") and (why := _why(d.get("thinking") or "")):
                 out.append(f"[{e.n}] (생각) {why}")
             for c in d.get("calls") or []:
-                r = results.get(e.n, {}).get(c["id"])
-                out.append(f"[{r.n if r else e.n}] {c['name']}({_argument(c)}) → {_outcome(c, text_of(r.data['content'])) if r else '결과 없음'}")
+                skip -= 1
+                if skip < 0:
+                    r = results.get((e.n, c["id"]))
+                    out.append(f"[{r.n if r else e.n}] {c['name']}({_argument(c)}) → {_outcome(c, text_of(r.data['content'])) if r else '결과 없음'}")
     return out
 
 
-def compose(transcript: Transcript, first: int, current: int, extra: str = "", thoughts: bool = True) -> str:
-    """The text that stands for everything before entry `first`. current: entry of the running request, or a position after the end when none runs."""
+def lines(entries: list[Entry], detail: int = FULL, current: int = -1) -> list[list[str]]:
+    """The items of each request, each with the number recall() takes. current: entry of the running request."""
+    results, turns = _results(entries), [[]]
+    for e in entries:
+        if e.kind == "user" and any(x.kind != "note" for x in turns[-1]) and not (0 <= current < e.n):       # words sent while the agent was at work belong to the running request
+            turns.append([])
+        turns[-1].append(e)
+    out = []
+    for turn in turns:
+        running = any(e.n == current for e in turn)
+        out.append(_listed(turn, results, detail, running) if running or detail < OLD_WORK_COUNTED else _finished(turn, results, detail))
+    return out
+
+
+def compose(transcript: Transcript, first: int, current: int, extra: str = "", fits=lambda text: True) -> str:
+    """The text that stands for everything before entry `first`. current: entry of the running request, or a position after the end when none runs. fits: whether a text is short enough. The record gives up what matters least until it is."""
     gone = transcript.entries[:first]
-    text = load_prompt("record_head") + "\n\n" + "\n".join(lines(gone, thoughts))
+    text = ""
+    for detail in range(FULL, OLDEST_TURNS_GONE):
+        turns = lines(gone, detail, current)
+        text = _finish(gone, turns, current, extra)
+        if fits(text):
+            return text
+    while len(turns) > 3 and not fits(text):        # what was agreed at the very beginning stays, and so does what is newest
+        left = max(3, len(turns) * 3 // 4)
+        turns = [turns[0], *turns[len(turns) - left + 1:]]
+        text = _finish(gone, [turns[0], ["(그 뒤의 오래된 요청들은 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다)"], *turns[1:]], current, extra)
+    return text
+
+
+def _finish(gone: list[Entry], turns: list[list[str]], current: int, extra: str) -> str:
+    text = load_prompt("record_head") + "\n\n" + "\n".join(line for turn in turns for line in turn)
     if request := next((e for e in gone if e.n == current), None):
         words = request.data["text"]
         text += f"\n\n(koda: 기록은 여기까지다. 지금 하고 있는 요청은 [{current}] 이고 아직 끝나지 않았다. 처음부터 다시 하지 말고 이어서 하라."

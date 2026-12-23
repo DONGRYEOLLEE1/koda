@@ -22,7 +22,7 @@ from .replies import receive, sort_out
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
-_RECORD = 0.4                   # share of the window a record may take before the thoughts in it go
+_RECORD = 0.4                   # share of the window a record may take
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
 
@@ -253,9 +253,7 @@ class Loop:
 
     def start_over(self, first: int, current: int) -> None:
         """A record in place of everything before entry `first`. The server has to read much of the conversation again now, so this is the time for a new system prompt too. current: entry of the running request."""
-        text = compose(self.transcript, first, current, self.facts())
-        if count_tokens([note("record", text)]) > self.context.limit * _RECORD:
-            text = compose(self.transcript, first, current, self.facts(), thoughts=False)
+        text = compose(self.transcript, first, current, self.facts(), lambda text: count_tokens([note("record", text)]) <= self.context.limit * _RECORD)
         self.context.replace(text, first)
         if self._new_head:
             self.system = SystemMessage(self._new_head())

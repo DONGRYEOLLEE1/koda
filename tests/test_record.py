@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from langchain_core.messages import AIMessage, ToolMessage
 
+from koda.agent.context import text_tokens
 from koda.agent.record import compose, lines
 from koda.transcript import Transcript
 
@@ -24,8 +25,12 @@ def worked() -> Transcript:
     return t
 
 
+def flat(turns):
+    return [line for turn in turns for line in turn]
+
+
 def test_words_stay_and_calls_become_one_line():
-    out = lines(worked().entries)
+    out = flat(lines(worked().entries))
     assert out == [
         "[0] 사용자: 로그인을 고쳐줘.\n커밋은 하지 마.",
         "[1] (생각) 그래서 auth.py 를 먼저 읽는다.",
@@ -42,7 +47,7 @@ def test_results_belong_to_the_call_in_front_of_them():
     t = Transcript()
     for i in range(3):          # a server that numbers every reply from zero
         step(t, "read_file", {"path": f"f{i}"}, "x\n" * (i + 1))
-    assert [x.split("→ ")[1] for x in lines(t.entries)] == ["1줄 읽음", "2줄 읽음", "3줄 읽음"]
+    assert [x.split("→ ")[1] for x in flat(lines(t.entries))] == ["1줄 읽음", "2줄 읽음", "3줄 읽음"]
 
 
 def test_running_request_stands_at_the_end_again():
@@ -62,5 +67,53 @@ def test_errors_and_calls_without_result():
     t = Transcript()
     step(t, "read_file", {"path": "nope"}, "오류: 'nope' 이(가) 없다. 비슷한 것: no.py")
     t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "x"}, "id": "z"}]))
-    out = lines(t.entries)
+    out = flat(lines(t.entries))
     assert out[0].endswith("→ 오류: 'nope' 이(가) 없다. 비슷한 것: no.py") and out[1] == "[2] run_command(`x`) → 결과 없음"
+
+
+def long_session(turns: int, pasted: str = "") -> Transcript:
+    t = Transcript()
+    for i in range(turns):
+        t.user("모든 답은 표로 해줘. " * (i == 0) + f"요청 {i}번: 기능을 넣어줘" + pasted * (i == 3))
+        step(t, "read_file", {"path": f"m{i}.py"}, "x\n" * 40, thinking="무엇을 고칠지 본다. 그래서 이 파일부터 읽는다.")
+        step(t, "edit_file", {"path": f"m{i}.py", "old": "a", "new": "b"}, f"수정함: m{i}.py", text="고친다.")
+        step(t, "run_command", {"command": "pytest -q"}, "exit_code=0\n12 passed")
+        t.ai(AIMessage(f"{i}번을 끝냈습니다. " + "설명입니다. " * 60))
+    return t
+
+
+def test_record_gives_up_detail_until_it_fits():
+    t = long_session(60, pasted="회의록 " * 3000)
+    t.user("이제 마지막 요청")
+    now = len(t.entries) - 1
+    step(t, "read_file", {"path": "now.py"}, "x\n" * 9)
+    sizes = {}
+    for room in (10**9, 30_000, 14_000, 7000, 3000):
+        text = compose(t, len(t.entries), now, fits=lambda x: text_tokens(x) <= room)
+        sizes[room] = text_tokens(text)
+        assert sizes[room] <= room and text.startswith("(koda: 이 대화의 앞부분은") and "모든 답은 표로 해줘" in text      # what was agreed first is never lost
+        assert "이제 마지막 요청" in text and "read_file(now.py) → 9줄 읽음" in text and "아직 끝나지 않았다" in text
+        assert "요청 59번" in text
+    assert sizes[10**9] > 30_000 > sizes[30_000] > sizes[14_000] > sizes[7000]
+    middle = compose(t, len(t.entries), now, fits=lambda x: text_tokens(x) <= 25_000)
+    assert "고친 파일: m7.py · 명령 1번, 마지막은 `pytest -q` → exit_code=0 · 12 passed · 그 밖의 도구 1번" in middle and "read_file(m7.py)" not in middle
+
+
+def test_one_very_long_request_keeps_its_newest_calls():
+    t = Transcript()
+    t.user("전부 옮겨줘")
+    for i in range(500):
+        step(t, "edit_file", {"path": f"pkg/mod{i}.py", "old": "a", "new": "b"}, f"수정함: pkg/mod{i}.py")
+    text = compose(t, len(t.entries), 0, fits=lambda x: text_tokens(x) <= 9000)
+    assert "앞선 도구 호출 350번은 뺐다" in text and "mod499.py" in text and "mod100.py" not in text and text_tokens(text) <= 9000
+
+
+def test_words_sent_during_the_work_belong_to_the_running_request():
+    t = long_session(2)
+    t.user("큰 일을 해줘")
+    now = len(t.entries) - 1
+    step(t, "read_file", {"path": "a.py"}, "x\n")
+    t.user("아, 테스트도 돌려줘")
+    step(t, "read_file", {"path": "b.py"}, "x\n")
+    turns = lines(t.entries, detail=2, current=now)
+    assert len(turns) == 3 and "아, 테스트도 돌려줘" in turns[-1][2] and "read_file(a.py)" in turns[-1][1]
