@@ -147,7 +147,7 @@ class Transcript:
         t = cls(path)
         data = path.read_bytes()
         text, t._size = data.decode("utf-8", "replace"), len(data)
-        for line in text.splitlines():
+        for line in text.split("\n"):       # splitlines() would also end a line at U+2028, which JSON leaves as it is
             try:
                 d = json.loads(line)
                 t.entries.append(Entry(len(t.entries), d.pop("kind"), {k: v for k, v in d.items() if k not in ("n", "at")}, d.get("at") or 0.0))

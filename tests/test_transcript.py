@@ -105,3 +105,13 @@ def test_damaged_line_costs_only_itself(tmp_path):
     lines = t.path.read_text().splitlines()
     t.path.write_text("\n".join([lines[0], "{broken", lines[1]]) + "\n")
     assert [m.content for m in Transcript.load(t.path).view()] == ["하나", "답"]
+
+
+def test_text_with_unusual_line_ends_comes_back_whole(tmp_path):
+    t = Transcript(tmp_path / "a.jsonl")
+    t.user("하나")
+    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": "x"}, "id": "a"}]))
+    t.tool(ToolMessage("앞\u2028뒤\x85끝\x0c\x1e", tool_call_id="a", name="read_file"))
+    t.ai(AIMessage("답"))
+    back = Transcript.load(t.path)
+    assert len(back.entries) == 4 and shape(back.view()) == shape(t.view())
