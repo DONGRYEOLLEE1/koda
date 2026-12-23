@@ -15,9 +15,3 @@ def note(kind: str, text: str) -> HumanMessage:
 
 def note_kind(message) -> str:
     return (getattr(message, "additional_kwargs", None) or {}).get(_KEY, "")
-
-
-def request_index(messages: list) -> int:
-    """Position of the user's current request: the newest human message koda did not write. -1 when there is none."""
-    return next((i for i in range(len(messages) - 1, -1, -1)
-                 if getattr(messages[i], "type", "") == "human" and not note_kind(messages[i])), -1)
