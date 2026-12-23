@@ -44,6 +44,10 @@ def project_of(root: Path) -> Path:
     return common.parent if common.name == ".git" else common
 
 
+def _same(text: str) -> str:
+    return text.casefold().rstrip(" .!")
+
+
 def _age(day: str) -> str:
     try:
         days = (date.today() - date.fromisoformat(day)).days
@@ -115,7 +119,7 @@ class Memory:
                 entries.pop(hits[0])
             elif not text:
                 raise ValueError("저장할 내용이 비어 있다")
-            if text and text in [t for _, t in entries]:
+            if text and _same(text) in [_same(t) for _, t in entries]:
                 if not replaces.strip():
                     return False
             elif text:

@@ -125,6 +125,10 @@ def test_replacing_one_by_another_that_is_there_removes_it(memory):
     assert memory.remember("테스트는 make check 로 돌린다", replaces="pytest -q") and memory.items("project") == ["테스트는 make check 로 돌린다"]
 
 
+def test_a_full_stop_makes_no_other_entry(memory):
+    assert memory.remember("커밋은 영어로 쓴다.") and not memory.remember("커밋은 영어로 쓴다") and memory.items("project") == ["커밋은 영어로 쓴다."]
+
+
 def test_lines_written_by_hand_are_kept(memory, tmp_path):
     memory.remember("하나")
     path = memory._files["project"]
