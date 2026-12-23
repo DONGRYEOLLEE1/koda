@@ -136,13 +136,13 @@ def _has_seatbelt() -> bool:
     return os.environ.get("BH_SANDBOX") != "off" and sys.platform == "darwin" and _seatbelt_works()
 
 
-# No network and no sockets (docker), no other processes, settings or programs. What is left can look at files and compute.
+# No network and no sockets (docker), no other processes, settings or programs. What is left can look at everything and compute. Nobody was asked about these commands, and git alone can start whatever the config of a repository names.
 _SEALED = ('(deny network*)(deny signal)(allow signal (target same-sandbox))(deny appleevent-send)(deny user-preference-write)'
            '(deny process-exec* (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl"))')
 
 
-def _seatbelt_prefix(ws: Workspace, sealed: bool = False) -> list[str] | None:
-    """macOS counterpart of the bwrap prefixes. Unless it is sealed only writes are denied: reads, the network and the keychain stay as the user has them, or `gh auth status` would report a logged-out account."""
+def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
+    """macOS counterpart of the bwrap prefixes. One is enough: ps, lsof and git tell the same in it as outside."""
     if not _has_seatbelt():
         return None
     root = str(ws.root).replace("\\", "\\\\").replace('"', '\\"')
@@ -152,7 +152,7 @@ def _seatbelt_prefix(ws: Workspace, sealed: bool = False) -> list[str] | None:
                f'(deny file-write* (subpath "{root}"))'    # last rule wins, also for a workspace under a temp directory
                # ps and top are setuid programs, which a sandbox does not start. They cannot write.
                '(allow process-exec* (literal "/bin/ps") (literal "/usr/bin/top") (with no-sandbox))')
-    return [_SANDBOX_EXEC, "-p", profile + (_SEALED if sealed else "")]
+    return [_SANDBOX_EXEC, "-p", profile + _SEALED]
 
 
 def readonly_prefix(ws: Workspace) -> list[str] | None:
@@ -166,4 +166,4 @@ def can_seal() -> bool:
 
 def sealed_prefix(ws: Workspace) -> list[str] | None:
     """For a command nobody was asked about that may do more than print: it cannot write and has no network and no hold on other processes. On Linux it does not see the machine's other files either."""
-    return _readonly_bwrap_prefix(ws) or _seatbelt_prefix(ws, sealed=True)
+    return _readonly_bwrap_prefix(ws) or _seatbelt_prefix(ws)

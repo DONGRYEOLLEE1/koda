@@ -22,9 +22,10 @@ _BASH = shutil.which("bash") or "bash"      # found once in koda's own PATH, not
 
 
 def only_real_repositories(env: dict) -> dict:
-    """The environment of a command nobody was asked about. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start. Commands somebody agreed to do without this, because the tests of a project may work with bare repositories."""
+    """The environment of a command nobody was asked about. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start; an unpacked archive can bring a real one with a monitor. Commands somebody agreed to do without this, because the tests of a project may work with bare repositories."""
     n = int(count) if (count := env.get("GIT_CONFIG_COUNT", "")).isdecimal() else 0       # the user's own pairs stay
-    return {**env, "GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "safe.bareRepository", f"GIT_CONFIG_VALUE_{n}": "explicit"}
+    return {**env, "GIT_CONFIG_COUNT": str(n + 2), f"GIT_CONFIG_KEY_{n}": "safe.bareRepository", f"GIT_CONFIG_VALUE_{n}": "explicit",
+            f"GIT_CONFIG_KEY_{n + 1}": "core.fsmonitor", f"GIT_CONFIG_VALUE_{n + 1}": "false"}
 
 
 def _workspace_env(ws: Workspace) -> dict:

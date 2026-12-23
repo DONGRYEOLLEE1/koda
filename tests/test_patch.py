@@ -52,7 +52,7 @@ def test_apply_replace_first_and_last():
 def test_patch_replace(make_workspace):
     ws = make_workspace({"a.py": "x = 1\ny = 2\nz = 3\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 2, "replacement": "y = 20"})
+    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 2, "replacement": "y = 20", "expected_head": "y = 2"})
     assert "패치함" in out
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 20\nz = 3\n"
 
@@ -74,10 +74,22 @@ def test_patch_anchor_match_applies(make_workspace):
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 20\n"
 
 
+def test_second_patch_of_a_reply_does_not_hit_another_line(make_workspace):
+    # Both have the numbers that read_file has shown, and the first takes two lines away.
+    ws = make_workspace({"a.py": "".join(f"line{i}\n" for i in range(1, 11))})
+    patch = {t.name: t for t in make_editor_tools(ws)}["patch_file"]
+    assert patch.invoke({"path": "a.py", "start_line": 2, "end_line": 3, "replacement": "", "expected_head": "line2"}).startswith("패치함")
+    out = patch.invoke({"path": "a.py", "start_line": 7, "end_line": 7, "replacement": "NEW", "expected_head": "line7"})
+    assert "앵커 불일치" in out and "실제: line9" in out and "지금 5번째 줄에 있다" in out
+    assert patch.invoke({"path": "a.py", "start_line": 5, "end_line": 5, "replacement": "NEW", "expected_head": "line7\nline8\n"}).startswith("패치함")       # models also give the first few lines
+    assert (ws.root / "a.py").read_text().split() == ["line1", "line4", "line5", "line6", "NEW", "line8", "line9", "line10"]
+    assert "expected_head" in patch.get_input_schema().model_json_schema()["required"]
+
+
 def test_patch_out_of_range_no_change(make_workspace):
     ws = make_workspace({"a.py": "x = 1\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 5, "end_line": 9, "replacement": "z"})
+    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 5, "end_line": 9, "replacement": "z", "expected_head": ""})
     assert "실패" in out and "범위" in out
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\n"
 
@@ -87,7 +99,7 @@ def test_patch_preserves_exec_bit(make_workspace):
     ws = make_workspace({"run.sh": "#!/bin/sh\necho old\n"})
     (ws.root / "run.sh").chmod(0o755)
     tools = {t.name: t for t in make_editor_tools(ws)}
-    tools["patch_file"].invoke({"path": "run.sh", "start_line": 2, "end_line": 2, "replacement": "echo new"})
+    tools["patch_file"].invoke({"path": "run.sh", "start_line": 2, "end_line": 2, "replacement": "echo new", "expected_head": "echo old"})
     assert _os.stat(ws.root / "run.sh").st_mode & 0o111
     assert (ws.root / "run.sh").read_text(encoding="utf-8") == "#!/bin/sh\necho new\n"
 
@@ -95,9 +107,9 @@ def test_patch_preserves_exec_bit(make_workspace):
 def test_patch_insert_then_delete(make_workspace):
     ws = make_workspace({"a.py": "a\nb\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    tools["patch_file"].invoke({"path": "a.py", "start_line": 3, "end_line": 2, "replacement": "c"})  # EOF 삽입
+    tools["patch_file"].invoke({"path": "a.py", "start_line": 3, "end_line": 2, "replacement": "c", "expected_head": ""})  # EOF 삽입
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "a\nb\nc\n"
-    tools["patch_file"].invoke({"path": "a.py", "start_line": 1, "end_line": 1, "replacement": ""})   # 삭제
+    tools["patch_file"].invoke({"path": "a.py", "start_line": 1, "end_line": 1, "replacement": "", "expected_head": "a"})   # 삭제
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "b\nc\n"
 
 
@@ -123,7 +135,7 @@ def test_patch_tool_preserves_crlf_bytes(make_workspace):
     ws = make_workspace({})
     (ws.root / "crlf.txt").write_bytes(b"a\r\nb\r\nc\r\n")
     tools = {t.name: t for t in make_editor_tools(ws)}
-    tools["patch_file"].invoke({"path": "crlf.txt", "start_line": 2, "end_line": 2, "replacement": "B"})
+    tools["patch_file"].invoke({"path": "crlf.txt", "start_line": 2, "end_line": 2, "replacement": "B", "expected_head": "b"})
     assert (ws.root / "crlf.txt").read_bytes() == b"a\r\nB\r\nc\r\n"
 
 

@@ -306,7 +306,8 @@ class _Reader:
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 # Words in front of the program that runs, with their options that take a value.
 WRAPPERS = {"env": {"-u", "-C", "-S"}, "nohup": set(), "nice": {"-n"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": set(), "stdbuf": {"-i", "-o", "-e"},
-            "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"}}
+            "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"},
+            "ionice": {"-c", "-n"}, "coproc": set(), "unbuffer": set(), "busybox": set(), "watch": {"-n", "--interval"}, "script": {"-t", "-T"}}
 _RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!"}
 _BLOCKS = {"if", "for", "while", "until", "select", "case"}
 _BLOCK_ENDS = {"fi", "done", "esac"}
@@ -332,11 +333,14 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
             words = words[1:]
         elif name in WRAPPERS and not (name == "command" and words[1:2] in (["-v"], ["-V"])):       # command -v only looks a program up
             fed |= name == "xargs"
-            words = words[1:]
+            words, first = words[1:], {"timeout": 1, "gtimeout": 1, "script": 1}.get(name, 0)        # a time, a file
             while words and words[0].startswith("-"):
+                if name == "env" and words[0].startswith(("-S", "--split-string")) or name == "script" and words[0] == "-c":     # the command stands in one word
+                    rest = words[0].partition("=")[2] or words[0][2:] * (not words[0].startswith("--"))
+                    words, first = [*map(Word, rest.split()), *words[1:]] if rest else [*map(Word, " ".join(words[1:2]).split()), *words[2:]], 0
+                    break
                 words = words[2 if words[0] in WRAPPERS[name] else 1:]
-            if name in ("timeout", "gtimeout"):
-                words = words[1:]
+            words = [*map(Word, " ".join(words).split())] if name == "watch" else words[first:]       # watch hands all of it to a shell
         else:
             break
     return words, names, fed

@@ -98,7 +98,7 @@ def test_projects_can_work_with_bare_repositories_but_nobody_is_led_into_one(mak
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
     env = _workspace_env(make_workspace())
     guarded = only_real_repositories(env)
-    assert env["GIT_CONFIG_COUNT"] == "1" and guarded["GIT_CONFIG_COUNT"] == "2" and guarded["GIT_CONFIG_KEY_0"] == "user.name" and guarded["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
+    assert env["GIT_CONFIG_COUNT"] == "1" and guarded["GIT_CONFIG_COUNT"] == "3" and guarded["GIT_CONFIG_KEY_0"] == "user.name" and guarded["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
     assert _readonly_env(make_workspace())["GIT_CONFIG_KEY_0"] == "safe.bareRepository"
 
 

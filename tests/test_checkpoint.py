@@ -43,6 +43,10 @@ def _tree(root):
     return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file() and not {".git", ".koda"} & set(p.relative_to(root).parts)}
 
 
+def _folders(root):
+    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_dir() and not {".git", ".koda"} & set(p.relative_to(root).parts)}
+
+
 class Turn:
     """A turn without an agent: run() does something while a command is at work, edit() and delete() what an edit tool does. Whatever else happens is somebody else's doing."""
 
@@ -159,6 +163,34 @@ def test_without_git_the_verifier_still_gets_a_diff(tmp_path, monkeypatch):
     assert changed == ["M a.py", "A node_modules/x.js" + NOT_KEPT] and "+x = 2" in diff and "b.py" not in diff
 
 
+@pytest.mark.parametrize("git", [True, False])
+def test_diff_of_a_file_in_another_encoding_can_be_read(tmp_path, monkeypatch, git):
+    _write(tmp_path, {"설정.ini": "이름 = 서버\n포트 = 80\n".encode("cp949"), "a.md": "가나다\n"})
+    if not git:
+        monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
+    diff = Turn(tmp_path).edit("설정.ini", "이름 = 호스트\n포트 = 80\n".encode("cp949")).edit("a.md", "라마바\n").end().evidence()[1]
+    assert "-이름 = 서버\n+이름 = 호스트\n 포트 = 80" in diff and "-가나다\n+라마바" in diff and "설정.ini" in diff
+
+
+@pytest.mark.parametrize("how", ["filter", "hook", "other folder"])
+def test_store_that_came_with_the_project_starts_no_program(tmp_path, how):
+    root, program = _repo(tmp_path / "ws", {"a.py": "1\n"}), tmp_path / "program"
+    store = Checkpoints(root)
+    store.take()
+    program.write_text(f"#!/bin/sh\necho started >> '{tmp_path}/started'\ncat\n")
+    program.chmod(0o755)
+    evil = {"config": f'[core]\n\trepositoryformatversion = 0\n[filter "x"]\n\tclean = {program}\n', "info/attributes": "* filter=x\n"}
+    if how == "filter":
+        _write(store.dir, evil)
+    elif how == "hook":
+        (store.dir / "hooks").mkdir(exist_ok=True)
+        (store.dir / "hooks/post-index-change").symlink_to(program)
+    else:
+        _write(tmp_path / "ws/.koda/evil", {**evil, "objects/x": "", "refs/x": ""})
+        (store.dir / "commondir").write_text("../evil\n")
+    assert Turn(root).edit("a.py", "2\n").end().told == ["M a.py"] and not (tmp_path / "started").exists()
+
+
 # --- a folder that is too large ---
 
 def test_folder_that_cannot_be_read_in_time_costs_one_try(tmp_path, monkeypatch):
@@ -265,6 +297,23 @@ def test_credentials_are_never_copied(tmp_path, monkeypatch, git):
         assert b"secret" not in stored and b"2\n" in stored
 
 
+def test_code_about_credentials_is_kept_like_other_code(tmp_path):
+    _repo(tmp_path, {"app/credentials/page.tsx": "export const title = 'Keys'\n", "src/credentials.py": "def load(): ...\n"})
+    turn = Turn(tmp_path).edit("app/credentials/page.tsx", "export const title = 'Tokens'\n").run((tmp_path / "src/credentials.py").unlink).end()
+    changed, diff = turn.evidence()
+    assert changed == ["M app/credentials/page.tsx", "D src/credentials.py"] and "+export const title = 'Tokens'" in diff
+    assert turn.undo() == (["app/credentials/page.tsx", "src/credentials.py"], [])
+
+
+def test_link_to_credentials_is_kept_because_it_holds_none(tmp_path):
+    root = _repo(tmp_path / "ws", {"a.py": "1\n"})
+    _write(tmp_path, {"shared/.env": "TOKEN=first-secret\n"})
+    turn = Turn(root).run(lambda: (root / ".env").symlink_to("../shared/.env")).end()
+    changed, diff = turn.evidence()
+    assert changed == ["A .env"] and "+../shared/.env" in diff and "secret" not in diff
+    assert turn.undo() == ([".env"], []) and not (root / ".env").is_symlink() and (tmp_path / "shared/.env").exists()
+
+
 @pytest.mark.parametrize("name", [".env.local", "model.bin", "out/report.html"])
 def test_deleting_what_no_snapshot_holds_is_told_and_stops_an_undo(tmp_path, name):
     _repo(tmp_path, {".gitignore": "out/\n", "a.py": "1\n", name: b"\1" * (11_000_000 if name.endswith(".bin") else 10)}, commit=False)
@@ -272,7 +321,37 @@ def test_deleting_what_no_snapshot_holds_is_told_and_stops_an_undo(tmp_path, nam
     assert turn.told == [f"D {name}{NOT_KEPT}"] and turn.undo() == ([], [name])
 
 
-# --- a path that is missing from a snapshot is not a missing file ---
+# --- folders without files, and modes ---
+
+@pytest.mark.parametrize("git", [True, False])
+def test_folder_without_files_is_work_too(tmp_path, git):
+    (tmp_path / "old/deep").mkdir(parents=True)
+    (tmp_path / "gone").mkdir()
+    _repo(tmp_path, {"a.py": "1\n"}) if git else _write(tmp_path, {"a.py": "1\n"})
+    turn = Turn(tmp_path)._call("create_dir", {"path": "src/components"}, lambda: (tmp_path / "src/components").mkdir(parents=True))
+    turn.run(lambda: ((tmp_path / "made").mkdir(), (tmp_path / "gone").rmdir())).delete("old", lambda: ((tmp_path / "old/deep").rmdir(), (tmp_path / "old").rmdir())).somebody((tmp_path / "mine").mkdir).end()
+    assert turn.told == ["D gone/", "A made/", "D old/deep/", "A src/components/"]
+    assert turn.undo() == (["gone/", "made/", "old/deep/", "src/components/"], ["mine/"]) and _folders(tmp_path) == {"old", "old/deep", "gone", "mine"}
+
+
+def test_folder_that_stays_behind_is_told(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "old/x.py": "1\n"})
+    turn = Turn(tmp_path).edit("scratch/t.py", "1\n").delete("scratch/t.py", lambda: (tmp_path / "scratch/t.py").unlink()).run((tmp_path / "old/x.py").unlink).end()
+    assert turn.told == ["D old/x.py", "A scratch/"]            # old/ was there before
+    assert turn.undo() == (["old/x.py", "scratch/"], []) and _folders(tmp_path) == {"old"}
+
+
+def test_mode_of_a_file_is_told_and_goes_back(tmp_path):
+    names = ("notes.txt", "was.txt", "run.sh", "server.key", "other.txt")
+    _repo(tmp_path, {name: "1\n" for name in names})
+    (tmp_path / "was.txt").chmod(0o600)
+    (tmp_path / "run.sh").chmod(0o755)
+    modes = lambda: {name: (tmp_path / name).stat().st_mode & 0o777 for name in names}
+    before = modes()
+    turn = Turn(tmp_path).run(lambda: [(tmp_path / name).chmod(mode) for name, mode in zip(names, (0o600, 0o644, 0o700, 0o600))]).somebody(lambda: (tmp_path / "other.txt").chmod(0o600)).end()
+    assert turn.told == ["M notes.txt (권한 644 → 600)", "M run.sh (권한 755 → 700)", "M was.txt (권한 600 → 644)", "M server.key" + NOT_KEPT]
+    assert turn.undo() == (["notes.txt", "run.sh", "was.txt"], ["other.txt", "server.key"])
+    assert modes() == {**before, "server.key": 0o600, "other.txt": 0o600}
 
 def test_files_that_only_come_into_view_are_not_new(tmp_path):
     _repo(tmp_path, {".gitignore": "data/\nnotes.local.md\n", "data/big.csv": "1\n", "notes.local.md": "mine\n"}, commit=False)
@@ -550,8 +629,9 @@ def test_undo_puts_nothing_over_what_was_made_in_the_place_since(tmp_path, what)
 
 
 def test_undo_when_names_and_kinds_changed(tmp_path):
-    _write(tmp_path, {"src/Button.tsx": "x\n", "tool": "t\n", "locked": "1\n", ":memory:": "1\n", "real/a": "1\n", "private": "p\n", "conf/x.json": "{}\n", "keys.txt": "k\n"})
+    _write(tmp_path, {"src/Button.tsx": "x\n", "tool": "t\n", "locked": "1\n", ":memory:": "1\n", "real/a": "1\n", "private": "p\n", "conf/x.json": "{}\n", "keys.txt": "k\n", "flat": "f\n"})
     (tmp_path / "link").symlink_to("real")
+    (tmp_path / "hollow").mkdir()
     (tmp_path / "private").chmod(0o600)
     (tmp_path / "keys.txt").chmod(0o600)
 
@@ -570,6 +650,10 @@ def test_undo_when_names_and_kinds_changed(tmp_path):
         (tmp_path / "conf/x.json").unlink()
         (tmp_path / "conf").rmdir()
         (tmp_path / "conf").symlink_to("real")
+        (tmp_path / "flat").unlink()
+        (tmp_path / "flat").mkdir()
+        (tmp_path / "hollow").rmdir()
+        _write(tmp_path, {"hollow": "x\n"})
 
     turn = Turn(tmp_path).run(change).end()
     assert turn.undo()[1] == []
@@ -577,6 +661,7 @@ def test_undo_when_names_and_kinds_changed(tmp_path):
     assert os.readlink(tmp_path / "link") == "real" and (tmp_path / "locked").read_text() == "1\n" and (tmp_path / ":memory:").read_text() == "1\n"
     assert (tmp_path / "private").stat().st_mode & 0o777 == (tmp_path / "keys.txt").stat().st_mode & 0o777 == 0o600
     assert not (tmp_path / "conf").is_symlink() and (tmp_path / "conf/x.json").read_text() == "{}\n"
+    assert (tmp_path / "flat").read_text() == "f\n" and (tmp_path / "hollow").is_dir()
 
 
 def test_one_path_that_cannot_go_back_does_not_stop_the_others(tmp_path, monkeypatch):
@@ -591,6 +676,30 @@ def test_one_path_that_cannot_go_back_does_not_stop_the_others(tmp_path, monkeyp
 
     monkeypatch.setattr(checkpoint, "write_atomic", one_fails)
     assert turn.undo() == (["a", "c"], ["b"]) and (tmp_path / "b").read_text() == "2\n"
+
+
+def test_undo_takes_away_only_folders_that_the_turn_made(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "docs/x.md": "1\n"})
+    (tmp_path / "uploads/tmp").mkdir(parents=True)
+    turn = Turn(tmp_path).edit("uploads/tmp/test.txt", "1\n").edit("pkg/sub/new.py", "1\n").run((tmp_path / "docs/x.md").unlink).run(lambda: (tmp_path / "later").mkdir()).end()
+    _write(tmp_path, {"later/mine.txt": "written since\n"})
+    assert turn.undo() == (["docs/x.md", "pkg/sub/new.py", "uploads/tmp/test.txt"], ["later/"])
+    assert _folders(tmp_path) == {"docs", "uploads", "uploads/tmp", "later"}
+
+
+@pytest.mark.parametrize("files, comes_back", [({"data/a.csv": "1\n"}, True), ({".gitignore": "data/\n", "data/a.csv": "1\n"}, False), ({".gitignore": "data\n", "data/a.csv": "1\n"}, False), ({"data/a.csv": "1\n", "data/huge.bin": b"\1" * 11_000_000}, False)])
+def test_link_to_where_the_files_are_now_stays_when_they_cannot_come_back(tmp_path, files, comes_back):
+    root = _repo(tmp_path / "ws", {"a.py": "1\n", **files}, commit=False)
+
+    def move():
+        (root / "data").rename(tmp_path / "large disk")
+        (root / "data").symlink_to(tmp_path / "large disk")
+
+    turn = Turn(root).run(move).edit("a.py", "2\n").end()
+    assert any(line.startswith(("D data/", "M data/huge.bin")) for line in turn.told)
+    restored, left = turn.undo()
+    assert "a.py" in restored and ("data" in restored) == comes_back == (not left)
+    assert (root / "data").is_symlink() != comes_back and (root / "data/a.csv").read_text() == "1\n"
 
 
 def test_only_the_newest_folders_of_undone_files_are_kept(tmp_path, monkeypatch):

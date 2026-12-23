@@ -235,7 +235,7 @@ def test_patch_insert_is_add_only(make_workspace):
     # 삽입 → +줄만, -줄 없음(순수 추가)
     ws = make_workspace({"a.py": "a\nb\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 1, "replacement": "NEW"})
+    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 1, "replacement": "NEW", "expected_head": "b"})
     assert "+1/-0" in out
     body = _diff_body(out)
     assert "+NEW" in body and not any(ln.startswith("-") for ln in body.splitlines())
@@ -245,7 +245,7 @@ def test_patch_delete_is_remove_only(make_workspace):
     # 삭제 → -줄만, +줄 없음(순수 삭제)
     ws = make_workspace({"a.py": "a\nb\nc\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 2, "replacement": ""})
+    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 2, "replacement": "", "expected_head": "b"})
     assert "+0/-1" in out
     body = _diff_body(out)
     assert "-b" in body and not any(ln.startswith("+") for ln in body.splitlines())
@@ -331,7 +331,7 @@ def test_edits_keep_crlf_encoding_and_bom(make_workspace):
     t = _editors(ws)
     t["edit_file"].invoke({"path": "crlf.txt", "old": "a = 1\nb = 2", "new": "a = 1\nnew = 0\nb = 2"})
     assert (ws.root / "crlf.txt").read_bytes() == b"a = 1\r\nnew = 0\r\nb = 2\r\n"
-    t["patch_file"].invoke({"path": "kr.ini", "start_line": 2, "end_line": 2, "replacement": "port = 9"})
+    t["patch_file"].invoke({"path": "kr.ini", "start_line": 2, "end_line": 2, "replacement": "port = 9", "expected_head": "port = 1"})
     assert (ws.root / "kr.ini").read_bytes().decode("cp949") == "; 설정\r\nport = 9\r\n이름 = 서버\r\n"
     t["multi_edit"].invoke({"path": "bom.txt", "edits": [{"old": "port = 1", "new": "port = 9"}]})
     assert (ws.root / "bom.txt").read_bytes() == b"\xef\xbb\xbfport = 9\n"
@@ -369,7 +369,7 @@ def test_mask_is_never_written_into_a_file(make_workspace):
     shown = Output().fit(ToolMessage((ws.root / "env.sample").read_text(), tool_call_id="1", name="read_file")).content
     key, port, client = shown.splitlines()      # all the model ever sees of these lines
     assert "9f8e" not in key and "sk-proj" not in client
-    for name, args in (("edit_file", {"old": "port = 1", "new": key}), ("write_file", {"content": shown}), ("patch_file", {"start_line": 1, "end_line": 1, "replacement": key}),
+    for name, args in (("edit_file", {"old": "port = 1", "new": key}), ("write_file", {"content": shown}), ("patch_file", {"start_line": 1, "end_line": 1, "replacement": key, "expected_head": key}),
                        ("multi_edit", {"edits": [{"old": "port = 1", "new": client}]})):
         assert t[name].invoke({"path": "env.sample", **args}).startswith("실패"), name
     assert "가린 표시" in t["edit_file"].invoke({"path": "env.sample", "old": key, "new": "KEY=1"})         # copied exactly, and still not in the file
@@ -381,6 +381,28 @@ def test_mask_is_never_written_into_a_file(make_workspace):
     # The plain word is the user's own, also next to a secret: a log filter may print it.
     for path, old in (("log.py", "x = 1"), ("env.sample", "port = 1")):
         assert t["edit_file"].invoke({"path": path, "old": old, "new": 'print({"password": "[REDACTED]"})'}).startswith("수정함")
+
+
+def test_other_marks_of_koda_are_never_written_into_a_file(make_workspace):
+    from langchain_core.messages import ToolMessage
+
+    from koda.agent.calls import Output
+    stray = "# 로그인 처리 모듈입니다. 세션을 확인합니다.\n".encode() + b"# " + "담당".encode("cp949") + b": kim\nx = 1\n"
+    css = ".a{color:red}\n.b{background:url(data:image/png;base64," + "QUJD" * 1500 + ")}\n.c{color:red}\n"
+    ws = make_workspace({"style.css": css})
+    (ws.root / "auth.py").write_bytes(stray)
+    t = {t.name: t for t in [*make_editor_tools(ws), *make_filesystem_tools(ws)]}
+    for name in ("auth.py", "style.css"):
+        before = (ws.root / name).read_bytes()
+        page = Output().fit(ToolMessage(t["read_file"].invoke({"path": name}), tool_call_id="1", name="read_file")).content
+        first, second, third = (line.split("| ", 1)[1] for line in page.splitlines())
+        for tool, args in (("write_file", {"content": f"{first}\n{second}\nnew\n"}), ("patch_file", {"start_line": 2, "end_line": 3, "replacement": f"{second}\nnew", "expected_head": second}), ("edit_file", {"old": third, "new": second})):
+            assert "표시이지 파일의 실제 내용이 아니다" in t[tool].invoke({"path": name, **args}), (name, tool)
+        assert "표시라" in t["edit_file"].invoke({"path": name, "old": second, "new": "x"}) and (ws.root / name).read_bytes() == before
+        assert t["write_file"].invoke({"path": "moved.txt", "content": second}).startswith("실패")
+        assert t["patch_file"].invoke({"path": name, "start_line": 2, "end_line": 2, "replacement": "new", "expected_head": second}).startswith("패치함")
+    ws.root.joinpath("doc.md").write_text("a \ufffd b\n")
+    assert t["edit_file"].invoke({"path": "doc.md", "old": "a \ufffd", "new": "c \ufffd"}).startswith("수정함")       # it is really in this file
 
 
 def test_git_directory_and_root_cannot_be_changed(make_workspace):
@@ -554,7 +576,7 @@ def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
     assert out.startswith("수정함") and (ws.root / "auth.py").read_bytes() == raw.replace(b"return 1", "return 2  # 고침".encode())
     for other in ("안녕하세요 반갑습니다\n".encode("cp949"), "caf\xe9 25\xb0C\n".encode("latin-1")):
         (ws.root / "o.txt").write_bytes(other)
-        _editors(ws)["patch_file"].invoke({"path": "o.txt", "start_line": 2, "end_line": 1, "replacement": "x"})
+        _editors(ws)["patch_file"].invoke({"path": "o.txt", "start_line": 2, "end_line": 1, "replacement": "x", "expected_head": ""})
         assert (ws.root / "o.txt").read_bytes() == other + b"x\n"
 
 
@@ -573,7 +595,7 @@ def test_unusual_files_keep_their_bytes(make_workspace, raw):
     from koda.textfile import decode, encode
     text, fmt = decode(raw)
     assert encode(text, fmt) == raw
-    _editors(ws)["patch_file"].invoke({"path": "f.csv", "start_line": len(text.splitlines()) + 1, "end_line": len(text.splitlines()), "replacement": "끝"})
+    _editors(ws)["patch_file"].invoke({"path": "f.csv", "start_line": len(text.splitlines()) + 1, "end_line": len(text.splitlines()), "replacement": "끝", "expected_head": ""})
     assert (ws.root / "f.csv").read_bytes().startswith(raw)
 
 

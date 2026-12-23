@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .denygate import names_secret
 from .files import blob_id
+from .textfile import NotTextError, decode
 
 EXCLUDE_DIRS = {".git", ".venv", ".koda", "node_modules", "__pycache__"}
 KEEP_TEXT_BYTES = 256 * 1024  # 이하 텍스트 파일만 원문 보관 (diff 생성용)
@@ -33,8 +34,8 @@ def snapshot(root: Path) -> dict:
                     data = Path(path).read_bytes()
                     sha = blob_id(data)
                     if not names_secret(rel):
-                        text = data.decode("utf-8")
-            except UnicodeDecodeError:
+                        text = decode(data)[0]
+            except NotTextError:
                 pass
             except OSError:
                 continue
