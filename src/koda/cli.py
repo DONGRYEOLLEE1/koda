@@ -454,9 +454,9 @@ def _cmd_chat(args) -> int:
                 _err(f"\n--- verdict: {verdict} ---")
             if result.get("empty_final"):
                 _err(f"(빈 응답, 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
-        if stopped and not interactive:     # the rest of a batch was written for a run that went well
+        if (stopped or result is None) and not interactive:     # the rest of a batch was written for a run that went well
             _err("남은 요청은 실행하지 않습니다.")
-            code = 130
+            code = 130 if stopped else 2
             break
 
     if interactive and len(session.turns) > max(opened_with, session.reviewed):
