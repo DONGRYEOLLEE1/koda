@@ -17,6 +17,7 @@ from textual.widgets import Button, Collapsible, Input, OptionList, Static, Text
 from textual.widgets.option_list import Option
 
 from ..approvals import preview as _args_preview
+from ..mcp import child_log_path
 from .model import DIFF_TOOLS
 
 
@@ -327,7 +328,7 @@ def _server_state(server, connecting: bool) -> str:
 
 
 class McpScreen(ModalScreen[None]):
-    """/mcp 서버 관리 화면. a 추가 · x 삭제 · r 재연결 · d 이 세션만 끄기 · D 영구 끄기 · ESC 닫기. 강조된 서버의 도구가 아래에 보인다."""
+    """/mcp 서버 관리 화면. a 추가 · x 삭제 · r 재연결 · d 이 세션만 켜기/끄기 · A 영구 켜기/끄기 · ESC 닫기. 강조된 서버의 도구가 아래에 보인다."""
 
     BINDINGS = [("escape", "close", "닫기"), ("r", "reconnect", "재연결"), ("d", "toggle", "이 세션 켜기/끄기"),
                 ("A", "persist", "영구 켜기/끄기"), ("a", "add", "추가"), ("x", "delete", "삭제")]
@@ -353,30 +354,32 @@ class McpScreen(ModalScreen[None]):
         t.append(f" {label:<4} ", style=style)
         t.append(f" {s.source} · {s.transport} ", style="dim")
         t.append(f" 도구 {len(s.tools)}" if not s.error else f" {s.error[:50]}", style="dim" if not s.error else "red")
+        if s.ended and not s.error:
+            t.append(f" · {s.ended}번 끝나 다시 띄움", style="yellow")
         return t
 
     def _detail(self, s) -> str:
         lines = [f"{s.target}"]
         if s.error:
             lines.append(f"오류: {s.error}")
+        if s.ended:
+            lines.append(f"이번 실행에서 {s.ended}번 스스로 끝났습니다. 그때 서버가 들고 있던 상태는 없어졌습니다.")
+        if (s.error or s.ended) and s.transport == "stdio":
+            lines.append(f"로그: {child_log_path(s.conn.get('cwd'))}")
         for t in s.tools:
-            desc = (t.description or "").strip().splitlines()[0][:70] if getattr(t, "description", "") else ""
+            desc = next(iter((getattr(t, "description", "") or "").strip().splitlines()), "")[:70]
             lines.append(f"  · {t.name}" + (f"  {desc}" if desc else ""))
         return "\n".join(lines) or "(도구 없음)"
 
     def compose(self) -> ComposeResult:
         with Vertical(id="mcp_dialog"):
             yield Static("MCP 서버  (a 추가 · x 삭제 · r 재연결 · d 이 세션 · A 영구 · ESC 닫기)", id="mcp_title", markup=False)
-            if self._servers:
-                yield OptionList(*(Option(self._row(s), id=s.name) for s in self._servers), id="mcp_list")
-                yield Static("", id="mcp_detail", markup=False)
-            else:
-                yield Static("설정된 서버가 없습니다. 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다.", id="mcp_detail", markup=False)
+            yield OptionList(id="mcp_list")
+            yield Static("", id="mcp_detail", markup=False)
             yield Static("설정: " + " · ".join(str(d) for d in self._dirs), id="mcp_dirs", markup=False)
 
     def on_mount(self) -> None:
-        if self._servers:
-            self.query_one("#mcp_list", OptionList).highlighted = 0
+        self.refresh_servers(self._connecting)
 
     def _current(self):
         return next((s for s in self._servers if s.name == self._selected), None)
@@ -388,13 +391,17 @@ class McpScreen(ModalScreen[None]):
             self._servers = servers
             if self._selected not in [s.name for s in servers]:
                 self._selected = servers[0].name if servers else None
-        if not self._servers:
-            return
         lst = self.query_one("#mcp_list", OptionList)
+        lst.display = bool(self._servers)       # it can be empty at first: while koda still connects, or before the first server is added
         lst.clear_options()
+        if not self._servers:
+            self.query_one("#mcp_detail", Static).update("서버에 연결하는 중입니다." if connecting else "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다.")
+            return
         lst.add_options([Option(self._row(s), id=s.name) for s in self._servers])
         names = [s.name for s in self._servers]
         lst.highlighted = names.index(self._selected) if self._selected in names else 0
+        if self.focused is None:
+            lst.focus()
         self._show_detail()
 
     def _show_detail(self) -> None:

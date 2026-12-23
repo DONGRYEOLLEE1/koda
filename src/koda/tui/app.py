@@ -22,7 +22,7 @@ from ..cli import _err, open_session, retry_text
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
 from ..llm import match_local_server, select_provider
-from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
+from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
 from ..session import Session, SessionBusy
@@ -125,7 +125,7 @@ class SessionRun:
 
     def __init__(self, app, ws, session, memory, auto_yes: bool, run_task_fn):
         self.runner = TuiTurnRunner(app, ws, session, memory, auto_yes, run_task_fn=run_task_fn)
-        self.conv = VerticalScroll(id=f"conv_{session.id}", classes="conversation")
+        self.conv = VerticalScroll(classes="conversation")
         self.conv.display = False        # 활성 세션만 보인다. 배경 세션은 자기 컨테이너에 계속 그린다
         if not session.branch:   # 브랜치·기준 커밋을 세션에 새긴다(저장소가 아니면 빈 값)
             session.branch, base = git_ref(ws.root)
@@ -268,6 +268,7 @@ class KodaTui(App):
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
         self._mcp_connecting = bool(mcp_dirs)
+        self._mcp_lock = asyncio.Lock()       # changes in a row come one after the other, or each would start servers the other knows nothing of
         self._baseline: list | None = None    # 고정 몫(시스템·도구·스킬·메모리)의 범주별 토큰 추정 (MCP 변경 시 무효화)
         self._path_index: list[str] = []      # @경로 후보용 워크스페이스 색인 (3초마다 갱신)
         self._path_index_at = 0.0
@@ -619,13 +620,23 @@ class KodaTui(App):
 
     # --- MCP: connecting in the background and the /mcp screen. Workers on the app's own loop, because koda would have to wait for a thread when it closes ---
 
+    def _mcp_work(self, work, *args) -> None:
+        """What /mcp does goes on in the background. Whatever is wrong with the settings, it must not end koda and with it the turns of all sessions."""
+        async def go() -> None:
+            try:
+                await work(*args)
+            except Exception as e:
+                self.notify(f"MCP 작업을 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
+
+        self.run_worker(go(), group="mcp")
+
     async def _connect_all_mcp(self) -> None:
-        try:
-            servers = await connect_mcp(self._mcp_dirs, cwd=self._ws.root)
-        except Exception as e:  # the adapter is not installed, for one. koda goes on with its own tools
-            self.notify(f"MCP 사용 불가: {e}", severity="warning", timeout=6)
-            servers = []
-        self.post_message(McpLoaded(servers))
+        async with self._mcp_lock:
+            try:
+                self._mcp = await connect_mcp(self._mcp_dirs, cwd=self._ws.root, before=self._mcp)
+            except Exception as e:  # the adapter is not installed, for one. koda goes on with its own tools
+                self.notify(f"MCP 사용 불가: {e}", severity="warning", timeout=6)
+            self.post_message(McpLoaded(self._mcp))
 
     async def _reconnect_mcp(self, server) -> None:
         await connect_server(server)
@@ -634,6 +645,14 @@ class KodaTui(App):
     async def _disconnect_mcp(self, server) -> None:
         await disconnect_server(server)
         self.post_message(McpLoaded(self._mcp))
+
+    async def _check_mcp(self) -> None:
+        """A server can end while nobody calls it, so /mcp asks before it says that all is well."""
+        servers = self._mcp
+        seen = [(s.ended, s.error) for s in servers]
+        await asyncio.gather(*(check_server(s) for s in servers if s.enabled))
+        if seen != [(s.ended, s.error) for s in servers]:
+            self.post_message(McpLoaded(self._mcp))
 
     @on(McpLoaded)
     def _on_mcp_loaded(self, msg: McpLoaded) -> None:
@@ -656,38 +675,39 @@ class KodaTui(App):
         def reconnect(server) -> None:
             server.enabled = True
             self.notify(f"MCP '{server.name}' 재연결 중…", timeout=3)
-            self.run_worker(self._reconnect_mcp(server), group="mcp")
+            self._mcp_work(self._reconnect_mcp, server)
 
         def toggle(server) -> None:
             # Off closes the session too, with the process of a stdio server. The list of tools changes at once.
             if server.enabled:
                 server.enabled = False
                 self._apply_mcp()
-                self.run_worker(self._disconnect_mcp(server), group="mcp")
+                self._mcp_work(self._disconnect_mcp, server)
             else:
                 reconnect(server)
 
         def add() -> None:
             def added(text) -> None:
                 if text:
-                    self.run_worker(self._add_mcp(text), group="mcp")
+                    self._mcp_work(self._add_mcp, text)
 
             self.push_screen(McpAddScreen(), added)
 
         def delete(server) -> None:
             def done(ok) -> None:
                 if ok:
-                    self.run_worker(self._delete_mcp(server), group="mcp")
+                    self._mcp_work(self._delete_mcp, server)
 
             self.push_screen(ConfirmScreen("MCP 서버 삭제", f"'{server.name}' 설정 파일에서 이 서버를 지웁니다.", yes="삭제"), done)
 
         def persist(server) -> None:
-            self.run_worker(self._persist_mcp(server), group="mcp")
+            self._mcp_work(self._persist_mcp, server)
 
         self.push_screen(McpScreen(self._mcp, list(self._mcp_dirs or []), self._mcp_connecting,
                                    toggle, reconnect, add, delete, persist))
+        self._mcp_work(self._check_mcp)
 
-    # --- what /mcp adds, deletes and switches for good: the settings file is written, then all servers are connected anew ---
+    # --- what /mcp adds, deletes and switches for good: the settings file is written, then what has changed is connected or closed ---
 
     async def _reload_mcp(self, note: str) -> None:
         self.notify(note, timeout=4)
@@ -697,9 +717,13 @@ class KodaTui(App):
     async def _add_mcp(self, text: str) -> None:
         from ..mcpcli import spec_from_text
 
-        parsed = spec_from_text(text)
+        parsed, why = None, ""
+        try:
+            parsed = spec_from_text(text)
+        except ValueError as e:         # a quote that is not closed, or no address
+            why = f" ({e})"
         if parsed is None:
-            self.notify("설정을 읽지 못했습니다. JSON 스니펫·URL·실행 명령 중 하나여야 합니다.", severity="warning", timeout=6)
+            self.notify(f"설정을 읽지 못했습니다{why}. JSON 스니펫·URL·실행 명령 중 하나여야 합니다.", severity="warning", timeout=6)
             return
         name, spec = parsed
         try:
@@ -726,15 +750,19 @@ class KodaTui(App):
         if path is None:
             self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
             return
-        data = json.loads(path.read_text(encoding="utf-8"))
-        spec = dict(data["mcpServers"][server.name])
-        spec["enabled"] = not server.enabled
-        write_config(path, server.name, spec)
-        await self._reload_mcp(f"MCP '{server.name}' {'켬' if spec['enabled'] else '끔'} (설정에 기록)")
+        on = not server.enabled
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            write_config(path, server.name, {**data["mcpServers"][server.name], "enabled": on})
+        except OSError as e:
+            self.notify(f"저장 실패: {e}", severity="error", timeout=6)
+            return
+        server.enabled = on
+        await self._reload_mcp(f"MCP '{server.name}' {'켬' if on else '끔'} (설정에 기록)")
 
     def _theme_color(self, name: str) -> str:
-        """테마 색상 hex 조회. 라이트/다크 자동 적응."""
-        return self.theme_variables.get(name, name)
+        """테마 색상 hex 조회. 라이트/다크 자동 적응. The ANSI themes name colors of the terminal, which Rich knows without the prefix."""
+        return self.theme_variables.get(name, name).removeprefix("ansi_")
 
     # --- 세션 패널: 목록 · 세션별 상태 표시 · 전환/새로/삭제 ---
 
@@ -798,6 +826,8 @@ class KodaTui(App):
                     self.notify(f"세션 삭제됨: {msg.session_id}", timeout=3)
             except SessionBusy as e:
                 self.notify(str(e), severity="warning", timeout=6)
+            except OSError as e:
+                self.notify(f"지우지 못했습니다: {e}", severity="error", timeout=6)
             self.refresh_panel()
 
         self.push_screen(ConfirmScreen("세션 삭제", f"세션 {msg.session_id} 의 저장 파일을 삭제합니다. 되돌릴 수 없습니다.", yes="삭제"), done)
@@ -814,6 +844,9 @@ class KodaTui(App):
             except FileNotFoundError:
                 ids = ", ".join(Session.list_ids(self._ws.root)) or "없음"
                 self.notify(f"세션 없음: {session_id} (목록: {ids})", severity="warning", timeout=6)
+                return
+            except Exception as e:      # a file that is broken or not koda's
+                self.notify(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})", severity="error", timeout=8)
                 return
             run = await self._mount_run(session)
         await self._activate(run)
@@ -985,7 +1018,11 @@ class KodaTui(App):
                 self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning", timeout=4)
                 self._put_back(run, event.value)
             else:
-                await entry[1]("".join(arg))
+                try:
+                    await entry[1]("".join(arg))
+                except Exception as e:      # a full disk or an odd file must not end koda, and with it the turns of all sessions
+                    self.notify(f"{name} 을(를) 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
+                    self._put_back(run, event.value)
             return
         if run.busy:
             run.queue.append(line)
@@ -1465,6 +1502,8 @@ class KodaTui(App):
         self._finish_step(step, msg.run_id, msg.output, msg.ok)
         if not msg.ok:
             run.cur_explore = None      # 실패가 섞이면 다음 탐색은 새 줄
+            if [t for s in self._mcp for t in s.active_tools] != self._mcp_tools:       # the call has found out that a server has ended
+                self._apply_mcp()
             return
         if msg.name in DIFF_TOOLS:
             summary, _, body = msg.output.partition("\n")

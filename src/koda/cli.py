@@ -255,6 +255,9 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
     except FileNotFoundError:
         _err(f"세션 없음: {session_id} (목록: {', '.join(Session.list_ids(ws.root)) or '없음'})")
         return None
+    except Exception as e:      # a file that is broken or not koda's
+        _err(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})")
+        return None
     _err(f"세션 재개: {session.id} (턴 {len(session.turns)}개 로드)")
     return session
 

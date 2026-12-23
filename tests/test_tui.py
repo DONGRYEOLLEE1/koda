@@ -1156,7 +1156,7 @@ def test_mcp_connects_in_background_and_panel_toggles(tmp_path, monkeypatch):
     import koda.tui.app as A
     from koda.mcp import McpServer
 
-    async def fake_connect(dirs, timeout=20.0, cwd=None):
+    async def fake_connect(dirs, timeout=20.0, cwd=None, before=()):
         return [McpServer("ctx", "프로젝트", {"url": "http://c", "transport": "streamable_http"},
                           tools=[SimpleNamespace(name="query-docs", description="문서 조회")]),
                 McpServer("bad", "전역", {"url": "http://b", "transport": "streamable_http"}, error="TimeoutError: 20s")]
@@ -1833,7 +1833,7 @@ def test_mcp_screen_add_delete_and_persist(tmp_path, monkeypatch):
 
     reloaded = []
 
-    async def fake_connect(dirs, timeout=20.0, cwd=None):
+    async def fake_connect(dirs, timeout=20.0, cwd=None, before=()):
         reloaded.append(True)
         from koda.mcp import mcp_servers
         return mcp_servers(dirs, cwd)
@@ -1879,7 +1879,7 @@ def test_mcp_add_rejects_garbage(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     g = tmp_path / "home" / ".koda" / "mcps"; g.mkdir(parents=True)
 
-    async def fake_connect(dirs, timeout=20.0, cwd=None):
+    async def fake_connect(dirs, timeout=20.0, cwd=None, before=()):
         return []
 
     monkeypatch.setattr(A, "connect_mcp", fake_connect)
@@ -1957,6 +1957,70 @@ def _held(go_on, seen, end=None):
         on_token(f"{task} 답")
         return _result(final=f"{task} 답")
     return fake
+
+
+def _said(app, text) -> bool:
+    return any(text in n.message for n in app._notifications)
+
+
+def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home):
+    import json
+
+    import koda.tui.app as A
+    from koda.mcp import mcp_servers
+    folder = home / ".koda" / "mcps"
+    folder.mkdir(parents=True)
+    (folder / "ctx.json").write_text(json.dumps({"mcpServers": {"ctx": {"url": "http://localhost:9/mcp"}}}))
+    saved = Session(tmp_path, "5168b737")
+    saved.add_turn("하나", "답")
+    saved.save()
+    (saved.path.parent / "5168b737 2.json").write_text(saved.path.read_text())          # as a sync client leaves a second copy
+    (saved.path.parent / "broken.json").write_text("")
+    go_on, seen, connect = {}, [], {}
+
+    async def slow_connect(dirs, timeout=20.0, cwd=None, before=()):
+        while not connect.get("go"):
+            await asyncio.sleep(0.02)
+        return mcp_servers(dirs, cwd)
+
+    def read_only(*a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(A, "connect_mcp", slow_connect)
+    monkeypatch.setattr(A, "write_config", read_only)
+    monkeypatch.setattr(Memory, "remember", read_only)
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), [folder], auto_yes=True, run_task_fn=_held(go_on, seen))
+        async with app.run_test(size=(120, 35)) as pilot:
+            at_work = app._active
+            await _submit(pilot, "긴 일")
+            assert await _wait(pilot, lambda: bool(seen))
+            await _submit(pilot, "/mcp")                            # while koda still connects, so the list is empty at first
+            assert await _wait(pilot, lambda: type(app.screen).__name__ == "McpScreen")
+            connect["go"] = True
+            assert await _wait(pilot, lambda: app.screen.query_one("#mcp_list").option_count == 1)
+            await pilot.press("a")
+            assert await _wait(pilot, lambda: isinstance(app.screen, McpAddScreen))
+            app.screen.query_one("#mcp_add_input").value = 'npx -y my-mcp --header "Authorization: Bearer x'
+            await pilot.press("enter")
+            assert await _wait(pilot, lambda: _said(app, "No closing quotation"))
+            await pilot.press("A")                                  # settings that another tool manages
+            assert await _wait(pilot, lambda: _said(app, "저장 실패"))
+            await pilot.press("escape")
+            await _submit(pilot, "/remember 테스트는 make check")
+            assert await _wait(pilot, lambda: _said(app, "Permission denied") and app.query_one("#prompt").text.startswith("/remember"))
+            for theme in app.available_themes:                      # /theme lists them all
+                app.theme = theme
+                app._tick_activity()
+                app._refresh_statusline()
+                await pilot.pause()
+            for name in ("5168b737 2", "broken"):
+                await _submit(pilot, f"/resume {name}")
+                assert await _wait(pilot, lambda: app._active_id == "5168b737 2" and (name != "broken" or _said(app, "읽지 못했습니다: broken")))
+            go_on["go"] = True
+            assert await _wait(pilot, lambda: not at_work.busy) and [t["task"] for t in at_work.session.turns] == ["긴 일"]
+    asyncio.run(go())
 
 
 def test_requests_typed_during_an_answer_run_in_order(tmp_path):
