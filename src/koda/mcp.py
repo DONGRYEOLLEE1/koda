@@ -20,6 +20,7 @@ _SECRET_PARAM = re.compile(r"(?i)([?&][\w.\-]*(?:key|token|secret|password|auth)
 
 
 _CHILD_LOG_MAX = 4 * 1024 * 1024   # 서버가 수다스러우면 로그가 무한히 자란다. 열 때 이 크기를 넘으면 비운다
+_CONNECT_S, _PING_S = 20.0, 3.0
 _patched_stdio = False
 
 
@@ -218,7 +219,7 @@ def remove_config(name: str, workspace: str | Path = ".", mcps_dir: str | None =
     return path
 
 
-@dataclass
+@dataclass(eq=False)       # two servers with the same fields are still two, each with a process of its own
 class McpServer:
     """설정 파일에서 읽은 서버 하나와 연결 결과. enabled 는 세션 안에서만 유지되는 사용자 토글이다."""
 
@@ -228,8 +229,13 @@ class McpServer:
     tools: list = field(default_factory=list)
     error: str = ""
     enabled: bool = True   # 설정 파일의 enabled(영구) 를 시작값으로 받고, /mcp 토글이 세션 안에서 바꾼다
+    saved: bool = True     # enabled as the settings file has it
+    ended: int = 0         # how often it has ended by itself
     _stop: asyncio.Event | None = field(default=None, repr=False)   # 세션을 붙든 태스크의 종료 신호
     _task: asyncio.Task | None = field(default=None, repr=False)
+    _session: object = field(default=None, repr=False)
+    _calls: dict = field(default_factory=dict, repr=False)          # tool name: its coroutine in the session that is open now
+    _reopened: bool = field(default=False, repr=False)              # after it ended by itself, and no call has gone well since
 
     @property
     def transport(self) -> str:
@@ -278,7 +284,7 @@ def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
         enabled = bool(conn.pop("enabled", True))
         missing = _unresolved(conn)
         error = f"환경변수 미설정: {', '.join(missing)}" if missing else ""
-        servers[name] = McpServer(name, sources[name], conn, error=error, enabled=enabled)
+        servers[name] = McpServer(name, sources[name], conn, error=error, enabled=enabled, saved=enabled)
     for fname, (source, why) in broken.items():
         servers.setdefault(fname, McpServer(fname, source, {}, error=why))
     return list(servers.values())
@@ -331,15 +337,75 @@ class _Host:
 _host = _Host()
 
 
-def _hop(tool):
-    """도구 코루틴을 host 루프로 넘긴다. 세션 스트림이 그 루프에 묶여 있어 턴의 루프에서 직접 기다리면 안 된다."""
-    orig = tool.coroutine
+class ServerGone(RuntimeError):
+    """The MCP server behind a tool has ended or is switched off."""
+
+
+def _hop(server: McpServer, tool):
+    """도구 코루틴을 host 루프로 넘긴다. 세션 스트림이 그 루프에 묶여 있어 턴의 루프에서 직접 기다리면 안 된다. A turn keeps its tools while the server may be opened anew, so the session is looked up at every call."""
+    name = tool.name
 
     async def call(**kw):
-        return await _host.run(orig(**kw))
+        return await _host.run(_call(server, name, kw))
 
     tool.coroutine = call
     return tool
+
+
+async def _call(server: McpServer, name: str, args: dict):
+    """A call in the session that is open now. When the server turns out to have ended, this one call fails and says so, and the server is opened again for the next: what it held is lost and how far the call came is unknown, so only the agent can decide what to repeat."""
+    task, run = server._task, server._calls.get(name)
+    if run is None:
+        why = server.error or ("꺼져 있다" if task is None else "다시 뜬 뒤로 이 도구가 없다")
+        raise ServerGone(f"MCP 서버 '{server.name}' 의 도구를 지금은 쓸 수 없다({why}). 이 서버 없이 이어서 하라.")
+    try:
+        result = await _answer(task, run(**args))
+    except Exception as e:
+        if not _has_ended(e):
+            raise
+        raise ServerGone(await _open_again(server, task)) from e
+    server._reopened = False
+    return result
+
+
+async def _answer(task: asyncio.Task, request):
+    """What the server answers. An HTTP session that breaks off never tells those who wait for an answer, so its end is watched too."""
+    asked = asyncio.ensure_future(request)
+    try:
+        await asyncio.wait({asked, task}, return_when=asyncio.FIRST_COMPLETED)
+        if not asked.done():
+            raise ConnectionError("Connection closed")
+        return asked.result()
+    finally:
+        asked.cancel()
+
+
+def _has_ended(e: BaseException) -> bool:
+    """Whether an error of a call means that the whole session is over: a process that is gone, a connection that broke, or an HTTP server that was started anew and does not know the session."""
+    return type(e).__name__ in ("ClosedResourceError", "BrokenResourceError") or str(e) in ("Connection closed", "Session terminated")
+
+
+async def _open_again(server: McpServer, task: asyncio.Task) -> str:
+    """After a server has ended by itself: what the agent is told. The first of several calls that find out opens it again. One that ends again before any call has gone well stays closed, or a broken server would be started for ever."""
+    async with _host.lock(server):
+        if server._task is task:
+            server.ended += 1
+            why = "다시 띄운 뒤에도 스스로 끝남"
+            if not server._reopened:
+                server._reopened = True
+                try:
+                    await _open_unlocked(server, _CONNECT_S)
+                    server.error = ""
+                    why = ""
+                except Exception as e:
+                    why = f"스스로 끝난 뒤 다시 띄우지 못함: {_describe(e)}"
+            if why:
+                await _close_unlocked(server)
+                server.error = why
+    if server._task is None:
+        return f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다({server.error or '꺼져 있다'}). 이 서버 없이 이어서 하라."
+    return (f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다. 서버를 다시 띄웠으니 도구는 계속 쓸 수 있다. "
+            "서버가 들고 있던 것(열어 둔 페이지, 로그인, 연결)은 없어졌고 이 호출이 어디까지 됐는지는 모른다. 지금 상태부터 확인하고 필요한 것을 다시 하라.")
 
 
 async def _serve(server: McpServer, ready: asyncio.Future, stop: asyncio.Event, timeout: float) -> None:
@@ -348,8 +414,7 @@ async def _serve(server: McpServer, ready: asyncio.Future, stop: asyncio.Event, 
     from langchain_mcp_adapters.tools import load_mcp_tools as adapter_tools
     try:
         async with MultiServerMCPClient({server.name: server.conn}).session(server.name) as session:
-            tools = await asyncio.wait_for(adapter_tools(session, server_name=server.name), timeout)
-            ready.set_result([_hop(t) for t in tools])
+            ready.set_result((session, await asyncio.wait_for(adapter_tools(session, server_name=server.name), timeout)))
             await stop.wait()
     except BaseException as e:
         if not ready.done():
@@ -362,21 +427,27 @@ async def _open(server: McpServer, timeout: float) -> None:
     if is_config_error(server.error):
         return   # 설정이 완성되지 않은 서버는 연결을 시도하지 않는다
     async with _host.lock(server):
-        await _close_unlocked(server)
-        loop = asyncio.get_running_loop()
-        ready, stop = loop.create_future(), asyncio.Event()
-        task = loop.create_task(_serve(server, ready, stop, timeout))
-        _host.sessions.add(task)
-        task.add_done_callback(_host.sessions.discard)
-        try:
-            server.tools = await asyncio.wait_for(asyncio.shield(ready), timeout)
-        except BaseException:
-            stop.set()
-            task.cancel()
-            raise
-        server._stop, server._task = stop, task
-        if server not in _host.servers:
-            _host.servers.append(server)
+        await _open_unlocked(server, timeout)
+
+
+async def _open_unlocked(server: McpServer, timeout: float) -> None:
+    await _close_unlocked(server)
+    loop = asyncio.get_running_loop()
+    ready, stop = loop.create_future(), asyncio.Event()
+    task = loop.create_task(_serve(server, ready, stop, timeout))
+    _host.sessions.add(task)
+    task.add_done_callback(_host.sessions.discard)
+    try:
+        server._session, tools = await asyncio.wait_for(asyncio.shield(ready), timeout)
+    except BaseException:
+        stop.set()
+        task.cancel()
+        raise
+    server._calls = {t.name: t.coroutine for t in tools}
+    server.tools = [_hop(server, t) for t in tools]
+    server._stop, server._task = stop, task
+    if server not in _host.servers:
+        _host.servers.append(server)
 
 
 async def _close(server: McpServer, force: bool = False) -> None:
@@ -389,8 +460,8 @@ async def _close(server: McpServer, force: bool = False) -> None:
 
 async def _close_unlocked(server: McpServer) -> None:
     stop, task = server._stop, server._task
-    server._stop = server._task = None
-    server.tools = []
+    server._stop = server._task = server._session = None
+    server.tools, server._calls = [], {}
     if stop is not None:
         stop.set()
     if task is not None:
@@ -409,7 +480,7 @@ def _describe(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}"[:200]
 
 
-async def connect_server(server: McpServer, timeout: float = 20.0) -> McpServer:
+async def connect_server(server: McpServer, timeout: float = _CONNECT_S) -> McpServer:
     """서버 하나에 붙어 세션을 열어 두고 도구 목록을 받는다. 실패는 error 에 남기고 예외를 내지 않는다."""
     if is_config_error(server.error):
         return server   # 연결로 해소되지 않는다. 시도하면 아래 성공 경로가 error 를 지운다.
@@ -419,7 +490,7 @@ async def connect_server(server: McpServer, timeout: float = 20.0) -> McpServer:
         raise RuntimeError("MCP 도구를 쓰려면 `uv add langchain-mcp-adapters` 가 필요합니다.") from e
     try:
         await _host.run(_open(server, timeout))
-        server.error = ""
+        server.error, server._reopened = "", False
     except Exception as e:  # 서버 하나가 죽어도 나머지는 계속
         server.error = _describe(e)
     return server
@@ -431,22 +502,41 @@ async def disconnect_server(server: McpServer) -> McpServer:
     return server
 
 
+async def check_server(server: McpServer) -> None:
+    """Asks a connected server whether it is still there. One that has ended is opened again, as after a failed call; one that is busy or does not know the question is there."""
+    if (task := server._task) is None:
+        return
+
+    async def ask() -> None:
+        try:
+            await asyncio.wait_for(_answer(task, server._session.send_ping()), _PING_S)
+        except Exception as e:
+            if _has_ended(e):
+                await _open_again(server, task)
+
+    await _host.run(ask())
+
+
 def close_mcp() -> None:
     """열어 둔 MCP 세션을 모두 닫는다. 프로세스가 끝나기 전(실행기 스레드가 살아 있을 때) 부른다."""
     _host.close_all()
 
 
-async def connect_mcp(dirs, timeout: float = 20.0, cwd: str | Path | None = None) -> list[McpServer]:
-    """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list."""
+async def connect_mcp(dirs, timeout: float = _CONNECT_S, cwd: str | Path | None = None, before=()) -> list[McpServer]:
+    """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list. before: the servers of the last call. Those with the same settings go on as they are, because a turn may be at work with them, and the others are closed."""
     async def connect() -> list[McpServer]:
-        servers = mcp_servers(dirs, cwd)
-        await asyncio.gather(*(connect_server(s, timeout) for s in servers if s.enabled))        # one that is switched off stays out of the prompt too
+        have, servers = {s.name: s for s in before}, []
+        for new in mcp_servers(dirs, cwd):
+            old = have.get(new.name)
+            servers.append(old if old and not new.error and (old.conn, old.saved) == (new.conn, new.saved) else new)
+        await asyncio.gather(*(_close(s, force=True) for s in before if s not in servers or not s.enabled),
+                             *(connect_server(s, timeout) for s in servers if s.enabled and s._task is None))        # one that is switched off stays out of the prompt too
         return servers
 
     return await _host.run(connect())       # reading the settings imports the adapter, and that second must not stop the loop of a screen
 
 
-async def load_mcp_tools(dirs, timeout: float = 20.0, on_log=None, cwd: str | Path | None = None) -> list:
+async def load_mcp_tools(dirs, timeout: float = _CONNECT_S, on_log=None, cwd: str | Path | None = None) -> list:
     """MCP 설정 폴더(들)로 외부 도구를 로드한다. 서버별 격리 + 타임아웃 + graceful skip."""
     tools: list = []
     for s in await connect_mcp(dirs, timeout, cwd):

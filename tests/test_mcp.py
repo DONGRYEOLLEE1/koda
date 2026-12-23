@@ -180,6 +180,133 @@ def test_toggle_workers_overlapping_end_in_last_intent(tmp_path, monkeypatch):
     assert len([e for e in log if e[0] == "enter"]) == len([e for e in log if e[0] == "exit"])
 
 
+_SERVER = """
+import os, sys
+from mcp.server.fastmcp import FastMCP
+open(sys.argv[1], "a").write(f"{os.getpid()} ")
+app = FastMCP("t")
+
+@app.tool()
+def ping() -> str:
+    return "pong"
+
+@app.tool()
+def die() -> str:
+    os._exit(1)
+
+app.run()
+"""
+
+
+def test_server_that_has_ended_is_opened_again_and_the_call_says_so(tmp_path):
+    import asyncio
+    import os
+    import signal
+    import sys
+
+    import koda.mcp as M
+    (tmp_path / "server.py").write_text(_SERVER)
+    pids = tmp_path / "pids"
+    (tmp_path / "mcps").mkdir()
+    _write(tmp_path / "mcps", "t.json", {"mcpServers": {"t": {"command": sys.executable, "args": [str(tmp_path / "server.py"), str(pids)]}}})
+
+    def started():
+        return [int(p) for p in pids.read_text().split()]
+
+    async def go():
+        [server] = await M.connect_mcp(tmp_path / "mcps", cwd=tmp_path)
+        ping, die = server.tools            # what a turn at work keeps, whatever happens to the server
+
+        async def pong():
+            return (await ping.ainvoke({}))[0]["text"] == "pong"
+
+        assert await pong()
+        os.kill(started()[-1], signal.SIGKILL)
+        said = await asyncio.gather(ping.ainvoke({}), ping.ainvoke({}), return_exceptions=True)        # two at once open it once
+        assert [type(e) for e in said] == [M.ServerGone] * 2 and all("다시 띄웠으니" in str(e) for e in said)
+        assert len(started()) == 2 and await pong() and (server.ended, server.error) == (1, "")
+
+        os.kill(started()[-1], signal.SIGKILL)
+        await M.check_server(server)        # /mcp finds out without a call
+        assert server.ended == 2 and await pong()
+        await M.check_server(server)
+        assert server.ended == 2
+
+        with pytest.raises(M.ServerGone, match="다시 띄웠으니"):
+            await die.ainvoke({})
+        with pytest.raises(M.ServerGone, match="이 서버 없이"):      # it ends every time, so it is not started for ever
+            await die.ainvoke({})
+        assert server.error and server.active_tools == [] and len(started()) == 4
+        with pytest.raises(M.ServerGone, match="쓸 수 없다"):
+            await ping.ainvoke({})
+        await M.connect_server(server)      # r in /mcp
+        assert not server.error and await pong()
+        server.enabled = False
+        await M.disconnect_server(server)
+        with pytest.raises(M.ServerGone, match="꺼져 있다"):
+            await ping.ainvoke({})
+        assert len(started()) == 5
+
+    asyncio.run(asyncio.wait_for(go(), 40))
+    M.close_mcp()
+
+
+def test_call_ends_when_the_connection_of_its_session_breaks(tmp_path, monkeypatch):
+    # An HTTP server that is gone takes the task of the session with it, and the library leaves whoever waits for an answer waiting.
+    import asyncio
+    import sys
+
+    from langchain_core.tools import StructuredTool
+
+    import koda.mcp as M
+    log: list = []
+    _fake_adapters(monkeypatch, log)
+
+    async def load_mcp_tools(session, server_name=None):
+        async def look() -> str:
+            [e[2] for e in log if e[0] == "enter"][-1].cancel()
+            await asyncio.sleep(3600)
+        return [StructuredTool.from_function(coroutine=look, name="look", description="look")]
+
+    monkeypatch.setattr(sys.modules["langchain_mcp_adapters.tools"], "load_mcp_tools", load_mcp_tools)
+    _write(tmp_path, "s.json", {"mcpServers": {"web": {"url": "http://web"}}})
+    [server] = asyncio.run(M.connect_mcp(tmp_path))
+    [look] = server.tools
+    for ended, says in ((1, "다시 띄웠으니"), (2, "이 서버 없이")):
+        with pytest.raises(M.ServerGone, match=says):
+            asyncio.run(asyncio.wait_for(look.ainvoke({}), 5))
+        assert server.ended == ended
+    M.close_mcp()
+
+
+def test_reload_touches_only_what_has_changed(tmp_path, monkeypatch):
+    import asyncio
+
+    import koda.mcp as M
+    log: list = []
+    _fake_adapters(monkeypatch, log)
+    for name in "abc":
+        _write(tmp_path, f"{name}.json", {"mcpServers": {name: {"url": f"http://{name}"}}})
+    servers = a, b, c = asyncio.run(M.connect_mcp(tmp_path))
+    tool = a.tools[0]                       # a turn is at work with it
+    c.enabled = False                       # d: off for this session
+    asyncio.run(M.disconnect_server(c))
+    (tmp_path / "b.json").unlink()
+    _write(tmp_path, "d.json", {"mcpServers": {"d": {"url": "http://d"}}})
+    servers = asyncio.run(M.connect_mcp(tmp_path, before=servers))
+
+    def sessions(what):
+        return sorted(e[1] for e in log if e[0] == what)
+
+    assert [s.name for s in servers] == ["a", "c", "d"] and servers[0] is a and servers[1] is c and not c.enabled
+    assert sessions("enter") == ["a", "b", "c", "d"] and sessions("exit") == ["b", "c"]
+    assert asyncio.run(tool.ainvoke({"text": "x"})) == "a:x"
+    _write(tmp_path, "a.json", {"mcpServers": {"a": {"url": "http://a", "enabled": False}}})        # A: off for good
+    servers = asyncio.run(M.connect_mcp(tmp_path, before=servers))
+    assert not servers[0].enabled and sessions("exit") == ["a", "b", "c"] and [s.name for s in M._host.servers] == ["d"]
+    M.close_mcp()
+
+
 def test_closing_does_not_wait_for_a_server_that_never_answers(tmp_path, caplog):
     import asyncio
     import gc
