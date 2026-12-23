@@ -75,7 +75,7 @@ def system_prompt(name: str, skills=(), project: Project | None = None, memory_t
 
 
 class Head:
-    """The system prompt of a conversation. It is written once and sent unchanged, also after a restart, because a server that finds another first line reads everything again. What changes later is told in a note; the prompt itself is written anew when the conversation is summarised, which costs that reading anyway."""
+    """The system prompt of a conversation. It is written once and sent unchanged, also after a restart, because a server that finds another first line reads everything again. What changes later is told in a note; the prompt itself is written anew when the beginning of the conversation is cut, which costs that reading anyway."""
 
     def __init__(self, session: Session, skills, project: Project, memory: Memory):
         self._transcript, self._skills, self._project, self._memory = session.transcript, skills, project, memory
@@ -157,8 +157,8 @@ class Agent:
         return explore
 
     def _running(self) -> str:
-        """For a summary: what goes on in the background."""
-        return "\n".join(["- 뒤에서 도는 작업:", *(f"  - {j}" for j in self.jobs.all())]) if self.jobs.all() else ""
+        """For a record: what goes on in the background."""
+        return "\n".join(["(koda: 지금 뒤에서 도는 작업)", *(f"- {j}" for j in self.jobs.all())]) if self.jobs.all() else ""
 
     # --- checks at a stop ---
 
@@ -314,13 +314,12 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
 
 
 async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), on_phase=None) -> tuple[int, int]:
-    """/compact: everything but the newest steps becomes a summary now. (tokens before, tokens after)"""
-    on_phase = on_phase or (lambda p: None)
+    """/compact: everything but the newest steps becomes a record now. (tokens before, tokens after)"""
     log = ToolLog()
-    agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase, settings or load_model_settings(), None, list(mcp_tools), [log], log)
+    agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
     context = agent.loop.context
     before = context.size()[0]
     first = context.recent(4000)
     if context.old(first):
-        await agent.loop.start_over(first, len(session.transcript.entries))
+        agent.loop.start_over(first, len(session.transcript.entries))
     return before, context.size()[0]

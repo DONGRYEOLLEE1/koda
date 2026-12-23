@@ -65,17 +65,32 @@ def test_nothing_is_touched_while_there_is_room():
     assert not c.full and c.reply_limit() is None
 
 
-def test_old_results_are_shortened_first():
-    t = filled(20)
-    c = Context(t, "system", [], 32_000)
+def test_old_results_are_shortened_by_age():
+    t = filled(40)
+    c = Context(t, "system", [], 60_000)
     assert c.full
     before = c.size()[0]
     assert c.shorten() and not c.full and c.size()[0] < before * 0.6 and not c.shorten()
     view = t.view()
     assert pairs_hold(view) and view[0].content == "이름은 snake_case 로 해줘"
-    assert "줄였다" in view[2].content and view[2].content.startswith("0 xxx") and len(view[1].tool_calls[0]["args"]["note"]) == 600      # models copy the calls they see, shortened ones too
-    assert view[-1].content.endswith("x" * 4000)                    # the newest steps stay word for word
-    assert len(t.entries) == 42 and t.entries[2].data["content"].endswith("x" * 4000)       # the log itself is whole
+    kept = [len(m.content) for m in view if m.type == "tool"]
+    assert kept == sorted(kept) and kept[0] < 700 and kept[-1] == kept[-3] > 4000       # the older the shorter, the newest whole
+    oldest = view[2].content
+    assert oldest.startswith("0 xxx") and oldest.endswith("xxx") and "recall(step=2)" in oldest
+    assert len(view[1].tool_calls[0]["args"]["note"]) == 600                             # models copy the calls they see, shortened ones too
+    assert len(t.entries) == 82 and t.entries[2].data["content"].endswith("x" * 4000)       # the log itself is whole
+
+
+def test_result_that_has_been_shortened_never_grows_again():
+    t = filled(40)
+    c = Context(t, "system", [], 60_000)
+    c.shorten()
+    first = dict(t.limits)
+    for i in range(40, 70):
+        t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"f{i}.py"}, "id": f"c{i}"}]))
+        t.tool(ToolMessage(f"{i} " + "x" * 4000, tool_call_id=f"c{i}", name="read_file"))
+    assert c.full and c.shorten()
+    assert all(t.limits[n] <= limit for n, limit in first.items()) and len(t.limits) > len(first)
 
 
 def test_thinking_of_old_steps_keeps_its_end():
@@ -85,19 +100,19 @@ def test_thinking_of_old_steps_keeps_its_end():
     assert len(thought) < 400 and thought.endswith("그래서 0 를 읽는다")
 
 
-def test_shortening_that_would_not_help_is_not_tried_again():
+def test_shortening_that_would_not_help_leaves_everything():
     t = filled(80, chars=300)
     c = Context(t, "system", [], 24_000)
-    assert c.full and not c.shorten() and t.masked_until == 0
+    assert c.full and not c.shorten() and t.limits == {}
 
 
-def test_summary_stands_for_what_it_replaces():
+def test_record_stands_for_what_it_replaces():
     t = filled(20)
-    c = Context(t, "system", [], 28_000)
+    c = Context(t, "system", [], 32_000)
     first = c.recent()
-    c.replace("요약: 0부터 읽었다", first)
+    c.replace("기록: 0부터 읽었다", first)
     view = t.view()
-    assert view[0].content == "요약: 0부터 읽었다" and pairs_hold(view) and len(view) < 12 and not c.full
+    assert view[0].content == "기록: 0부터 읽었다" and pairs_hold(view) and len(view) < 12 and not c.full
     t.user("다음")
     assert t.view()[-1].content == "다음"
 

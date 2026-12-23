@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from koda.notes import note_kind
 from koda.transcript import Transcript
@@ -77,19 +77,20 @@ def test_messages_in_the_user_s_place_are_one():
     t.note("verify", "a")
     t.note("limit", "b")
     assert note_kind(t.view()[-1]) == "limit"
-    assert [m.content for m in t.view(HumanMessage("하나 더"))][-1] == "a\n\nb\n\n하나 더" and len(t.view()) == 3
+    assert t.view()[-1].content == "a\n\nb" and len(t.view()) == 3
 
 
-def test_summary_and_mask_change_the_view_and_not_the_log():
-    t = Transcript()
+def test_cuts_change_the_view_and_not_the_log(tmp_path):
+    t = Transcript(tmp_path / "a.jsonl")
     t.user("하나")
     for i in range(6):
         step(t, i, "긴 결과 " * 200)
-    t.add("mask", before=7)
-    assert ["줄였다" in m.content for m in t.view() if m.type == "tool"] == [True, True, True, False, False, False]
-    t.add("summary", text="요약", keep=9)
+    t.add("short", limits={1: 0, 2: 256, 4: 256, 6: 512})
+    assert ["오래된 결과라" in m.content for m in t.view() if m.type == "tool"] == [True, True, True, False, False, False]
+    assert shape(Transcript.load(t.path).view()) == shape(t.view())
+    t.add("record", text="기록", keep=9)
     view = t.view()
-    assert view[0].content == "요약" and len(view) == 5 and len(t.entries) == 15 and t.counted == 0
+    assert view[0].content == "기록" and len(view) == 5 and len(t.entries) == 15 and t.counted == 0
 
 
 def test_damaged_line_costs_only_itself(tmp_path):

@@ -173,17 +173,13 @@ def test_explorer_works_apart_and_only_its_summary_comes_back(run):
     assert [m.type for m in last] == ["system", "human", "ai", "tool"] and last[-1].content == "x = 1 하나다"
 
 
-def test_compact_keeps_the_words_of_the_user(run):
+def test_compact_keeps_what_was_said(run):
     session = Session(run.root)
     (run.root / "big.txt").write_text("데이터 0123456789\n" * 300)
-    run(*[calls(("read_file", {"path": "big.txt", "offset": i + 1})) for i in range(8)], says("답"), task="함수 이름은 반드시 snake_case", session=session)
-    run.script(says("## 목표\n요약했다\n\n## 남은 일\n" + "없다 " * 40))
+    run(*[calls(("read_file", {"path": "big.txt", "offset": i + 1})) for i in range(8)], says("모두 읽었고 문제는 없다"), task="함수 이름은 반드시 snake_case", session=session)
     before, after = asyncio.run(R.compact(session, Workspace(run.root), settings()))
-    assert after < before / 2 and run.model.options[0].get("tool_choice") == "none"
-    asked = run.model.requests[0]
-    assert asked[0].type == "system" and len(asked) > 15                # the whole conversation, so the server has it in its cache
     text = session.transcript.view()[0].content
-    assert "요약했다" in text and "함수 이름은 반드시 snake_case" in text
-    (run.root / ".koda" / "memory").mkdir(parents=True, exist_ok=True)
+    assert after < before / 2 and "함수 이름은 반드시 snake_case" in text and "read_file(big.txt, offset=1) →" in text
     run(says("답 2"), task="다음", session=session)
-    assert "요약했다" in run.model.requests[0][1].content and run.model.requests[0][-1].content == "다음"
+    sent = run.model.requests[0]
+    assert "snake_case" in sent[1].content and sent[-1].content == "다음" and any("문제는 없다" in str(m.content) for m in sent)

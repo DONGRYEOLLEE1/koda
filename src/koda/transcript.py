@@ -1,6 +1,6 @@
 """The conversation of a session: one log that only grows, and the view of it that a model is sent.
 
-Every message joins the log once, when it is complete, and is never changed afterwards. What no longer fits the context window is taken out of the view by further entries (mask, summary), so the log itself stays whole: a session can go on after a crash, be searched later and be shown again. Between two such entries the view only grows at its end, which is what a server's prompt cache needs to read nothing twice.
+Every message joins the log once, when it is complete, and is never changed afterwards. What no longer fits the context window is taken out of the view by further entries (short, record), so the log itself stays whole: a session can go on after a crash, be searched later and be shown again. Between two such entries the view only grows at its end, which is what a server's prompt cache needs to read nothing twice.
 """
 from __future__ import annotations
 
@@ -15,8 +15,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from .notes import note, note_kind
 
 MESSAGES = ("user", "note", "ai", "tool")
-KEEP_CHARS = 240            # what is left of an old tool result
-KEEP_THOUGHT = 300          # ... and of old thinking: its end, where the decision is
+KEEP_THOUGHT = 300          # characters left of old thinking: its end, where the decision is
 INTERRUPTED = "오류: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라."
 
 
@@ -25,7 +24,7 @@ class Entry:
     """One line of the log. n is its position, so other entries can point at it."""
 
     n: int
-    kind: str               # user | note | ai | tool, and entries that are not messages: head | facts | mask | summary
+    kind: str               # user | note | ai | tool, and entries that are not messages: head | facts | short | record
     data: dict
     at: float = field(default_factory=time.time)
     _message: BaseMessage | None = None
@@ -62,13 +61,14 @@ def own_content(message: AIMessage):
     return [b for b in content if not (isinstance(b, dict) and b.get("type") == "function_call")] if isinstance(content, list) else content
 
 
-def masked(m: BaseMessage) -> BaseMessage:
-    """An old step without its bulk: how the result began and how the thinking ended. The model can look again if it needs more. Arguments stay whole, because models copy the calls they see, shortened ones too."""
+def shortened(m: BaseMessage, limit: int, step: int = 0) -> BaseMessage:
+    """An old step without its bulk: both ends of a result and the end of the thinking. Arguments stay whole, because models copy the calls they see, shortened ones too."""
     if isinstance(m, ToolMessage):
         text = text_of(m.content)
-        if len(text) <= KEEP_CHARS:
+        if len(text) <= limit + 100:        # the note would be as long as what it saves
             return m
-        return m.model_copy(update={"content": f"{text[:KEEP_CHARS]}…\n(koda: 오래된 결과라 줄였다. 전체 {len(text)}자. 필요하면 다시 확인하라)"})
+        head = limit * 2 // 3
+        return m.model_copy(update={"content": f"{text[:head]}\n…(koda: 오래된 결과라 {len(text)}자 중 {limit}자만 남겼다. 전문은 recall(step={step}))…\n{text[head - limit:]}"})
     if isinstance(m, AIMessage):
         thought = m.additional_kwargs.get("reasoning_content") or ""
         if len(thought) > KEEP_THOUGHT:
@@ -154,19 +154,20 @@ class Transcript:
 
     @property
     def start(self) -> int:
-        """First entry the model still sees in its own words. What lies before it is in the summary."""
-        summary = self.last("summary")
-        return summary.data["keep"] if summary else 0
+        """First entry the model still sees as it was. What lies before it is in the record."""
+        record = self.last("record")
+        return record.data["keep"] if record else 0
 
     @property
-    def masked_until(self) -> int:
-        mask = self.last("mask")
-        return mask.data["before"] if mask else 0
+    def limits(self) -> dict[int, int]:
+        """{entry: characters its result may still have} for the steps that have been shortened. 0 for a reply: only its thinking is."""
+        short = self.last("short")
+        return {int(n): limit for n, limit in short.data["limits"].items()} if short else {}
 
     @property
     def changed_at(self) -> int:
         """Position of the last entry that changed the view behind the model's back. What a server counted before it no longer holds."""
-        return max((e.n for kind in ("summary", "mask") if (e := self.last(kind))), default=-1)
+        return max((e.n for kind in ("record", "short") if (e := self.last(kind))), default=-1)
 
     @property
     def counted(self) -> int:
@@ -180,12 +181,12 @@ class Transcript:
         """The messages the model still sees."""
         return [e for e in self.entries[self.start:] if e.kind in MESSAGES]
 
-    def view(self, *more: BaseMessage, until: int | None = None) -> list[BaseMessage]:
-        """The messages of the next request, without the system message. more: what this one request adds at the end. until: shorten results before this entry, for this one request."""
-        until, out = self.masked_until if until is None else until, []
-        if summary := self.last("summary"):
-            out.append(note("summary", summary.data["text"]))
-        for m in [*(masked(e.message) if e.n < until else e.message for e in self.steps()), *more]:
+    def view(self) -> list[BaseMessage]:
+        """The messages of the next request, without the system message."""
+        limits, out = self.limits, []
+        if record := self.last("record"):
+            out.append(note("record", record.data["text"]))
+        for m in (shortened(e.message, limits[e.n], e.n) if e.n in limits else e.message for e in self.steps()):
             if isinstance(m, HumanMessage) and out and isinstance(out[-1], HumanMessage):       # some chat templates insist on turns
                 m = _joined(out.pop(), m)
             out.append(m)

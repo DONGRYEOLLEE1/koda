@@ -1,6 +1,6 @@
 """The context window: how full it is, what makes room when it is full, and how long a reply may be.
 
-A prompt that only grows at its end costs nothing to repeat, because the server has the rest in its cache. So nothing is touched until the window is nearly full, and then deep enough to last: first old tool results are reduced to their beginning, and when that no longer helps, the model writes a summary of everything but the newest steps.
+A prompt that only grows at its end costs nothing to repeat, because the server has the rest in its cache. So nothing is touched until the window is nearly full, and then deep enough to last: first old tool results are shortened, the older the more, and when that no longer helps, a record takes the place of everything but the newest steps (record.py).
 """
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
 from ..config import MAX_OUTPUT_TOKENS, OUTPUT_ROOM
-from ..transcript import Transcript, masked, text_of
+from ..transcript import Transcript, shortened, text_of
 
 _RECENT, _RECENT_MAX = 0.15, 16_000        # what stays word for word, as a share of the window and in tokens
 _STEP, _STEP_MAX = 0.15, 18_000            # kept free for the next step: one reply and its results took up to 17,963 tokens in recorded runs
 _ENOUGH = 0.55              # below this share of the limit, shortening old results was enough
+_BY_AGE = ((4, 4096), (12, 2048), (28, 1024), (60, 512), (10**9, 256))         # (results newer than the n-th before the kept steps, characters they keep)
+_SHORTEST = 256
 _MARGIN = 512
 _FALLBACK_SCHEMA = 4000     # only when the size of the tool schemas cannot be measured
 # A character loop in Python takes 0.2 s for a history of a million characters, the pattern 0.05 s.
@@ -42,7 +44,7 @@ def schema_tokens(tools) -> int:
 
 class Context:
     def __init__(self, transcript: Transcript, system: str, tools, window: int, max_output: int = MAX_OUTPUT_TOKENS, room: int = OUTPUT_ROOM):
-        """window: prompt and reply together. room: what is always left for the reply, that of a summary too."""
+        """window: prompt and reply together. room: what is always left for the reply."""
         self.transcript = transcript
         self.window, self.room, self.max_output = window, min(room, window // 4), max_output
         self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
@@ -71,7 +73,7 @@ class Context:
 
     @property
     def limit(self) -> int:
-        """The size from which a prompt is made smaller. Nobody waits until nothing fits any more: the summary has to be asked for in this same window."""
+        """The size from which a prompt is made smaller. Nobody waits until nothing fits any more: the next step has to fit as well."""
         return max(2000, self.window - self.room - min(_STEP_MAX, int(self.window * _STEP)))
 
     @property
@@ -99,21 +101,30 @@ class Context:
         return any(e.n < first for e in self.transcript.steps())
 
     def shorten(self) -> bool:
-        """Old results down to their beginning. False when that would not make enough room."""
-        first, until = self.recent(), self.transcript.masked_until
-        steps = self.transcript.steps()
-        if first <= until or not self.old(first):
+        """Old results shortened by age, a little at first and more if it has to be. False when even that would not make enough room, or not enough to be worth reading the conversation again."""
+        first, old = self.recent(), self.transcript.limits
+        steps = [e for e in self.transcript.steps() if e.n < first]
+        if not any(e.kind == "tool" and e.n not in old for e in steps):
             return False
         now = self.fixed + count_tokens(self.transcript.view())
-        saved = sum(count_tokens([e.message]) - count_tokens([masked(e.message)]) for e in steps if until <= e.n < first)
-        if (now - saved) * self._ratio > self.limit * _ENOUGH:
-            return False
-        self.transcript.add("mask", before=first)
-        return True
+        shown = {e.n: count_tokens([shortened(e.message, old[e.n], e.n) if e.n in old else e.message]) for e in steps}
+        for divisor in (1, 2, 4, 8):
+            limits, age = {}, 0
+            for e in reversed(steps):
+                if e.kind == "tool":
+                    limits[e.n] = min(old.get(e.n, _BY_AGE[0][1]), max(_SHORTEST, next(c for a, c in _BY_AGE if age < a) // divisor))
+                    age += 1
+                elif e.kind == "ai":
+                    limits[e.n] = 0
+            size = now + sum(count_tokens([shortened(e.message, limits[e.n], e.n)]) - shown[e.n] for e in steps if e.n in limits)
+            if size * self._ratio <= self.limit * _ENOUGH:
+                self.transcript.add("short", limits=limits)
+                return True
+        return False
 
-    def replace(self, summary: str, first: int) -> None:
-        """Everything before entry `first` is from now on what the summary says."""
-        self.transcript.add("summary", text=summary, keep=first)
+    def replace(self, text: str, first: int) -> None:
+        """Everything before entry `first` is from now on what the text says."""
+        self.transcript.add("record", text=text, keep=first)
 
     # --- the reply ---
 

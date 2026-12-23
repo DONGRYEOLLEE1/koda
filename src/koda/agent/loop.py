@@ -8,25 +8,22 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import SystemMessage, ToolMessage
 
 from ..llm import is_overflow, is_transient, output_limit, remember_output_limit
 from ..notes import note
 from ..prompts import load_prompt
 from ..transcript import INTERRUPTED, Transcript, text_of
 from .calls import Calls
-from .context import Context
-from .replies import receive, sort_out, was_cut
-from .summary import compose, usable
+from .context import Context, count_tokens
+from .record import compose
+from .replies import receive, sort_out
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all, enough for a server that restarts
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
+_RECORD = 0.4                   # share of the window a record may take before the thoughts in it go
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
-
-
-def _ignore(_) -> None:
-    pass
 
 
 @dataclass
@@ -71,7 +68,7 @@ class Turn:
 class Loop:
     def __init__(self, model, system: str, transcript: Transcript, context: Context, calls: Calls, on_token, on_phase, callbacks=(), inbox: Callable[[], list[str]] = list, facts: Callable[[], str] = str,
                  new_head: Callable[[], str] | None = None):
-        """inbox: what the user has sent since the last look, while the agent is at work. facts: what a summary has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is summarised."""
+        """inbox: what the user has sent since the last look, while the agent is at work. facts: what a record has to say about the state of things besides the conversation. new_head: writes the system prompt anew once the conversation is cut."""
         self.model, self.system = model, SystemMessage(system)
         self.transcript, self.context, self.calls = transcript, context, calls
         self.on_token, self.on_phase = on_token, on_phase
@@ -199,7 +196,7 @@ class Loop:
     async def reply(self, answer_only: bool = False):
         """The next reply of the model. A prompt that does not fit is made smaller."""
         if self.context.full:
-            await self.make_room()
+            self.make_room()
         refused = False
         while True:
             try:
@@ -208,60 +205,43 @@ class Loop:
                 if is_overflow(e) and not refused:
                     refused = True
                     self.context.smaller()
-                    await self.make_room()
+                    self.make_room()
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
                     remember_output_limit(self.model, limit)
                     self.context.cap_reply(limit)
                 else:
                     raise
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, quiet: bool = False):
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model = self._no_calls if answer_only else self._with_tools
         options = {"max_completion_tokens": tokens} if tokens else {}
-        on_token, on_phase = (_ignore, _ignore) if quiet else (self.on_token, self.on_phase)
         for wait in (*_WAITS_S, None):
             try:
-                return await receive(model.astream([self.system, *messages], self.config, **options), on_token, on_phase)
+                return await receive(model.astream([self.system, *messages], self.config, **options), self.on_token, self.on_phase)
             except Exception as e:
                 if wait is None or not is_transient(e):
                     raise
-                on_phase(f"retry:{type(e).__name__}")       # the text streamed so far belongs to the failed attempt
+                self.on_phase(f"retry:{type(e).__name__}")       # the text streamed so far belongs to the failed attempt
                 await asyncio.sleep(wait)
 
     # --- room in the window ---
 
-    async def make_room(self) -> None:
+    def make_room(self) -> None:
+        """Nothing a model has to be asked for, so it costs one reading of what is left and nothing else."""
         if self.context.shorten():
             self.on_phase("context:오래된 도구 결과를 줄임")
             return
         first = self.context.recent()
-        if not self.context.old(first):
-            return              # the newest step alone is this large, and it has to stay
-        self.on_phase("context:앞부분을 요약하는 중")
-        await self.start_over(first, self.turn.start)
+        if self.context.old(first):         # otherwise the newest step alone is this large, and it has to stay
+            self.on_phase("context:앞부분을 기록으로 줄임")
+            self.start_over(first, self.turn.start)
 
-    async def start_over(self, first: int, current: int) -> None:
-        """A summary in place of everything before entry `first`. The server has to read the conversation again now, so this is the time for a new system prompt too."""
-        self.context.replace(await self.summary(first, current), first)
+    def start_over(self, first: int, current: int) -> None:
+        """A record in place of everything before entry `first`. The server has to read much of the conversation again now, so this is the time for a new system prompt too. current: entry of the running request."""
+        text = compose(self.transcript, first, current, self.facts())
+        if count_tokens([note("record", text)]) > self.context.limit * _RECORD:
+            text = compose(self.transcript, first, current, self.facts(), thoughts=False)
+        self.context.replace(text, first)
         if self._new_head:
             self.system = SystemMessage(self._new_head())
-
-    async def summary(self, first: int, current: int) -> str:
-        """What stands for everything before entry `first`. The model is asked at the end of the same conversation, so the server has all of it in its cache. current: entry of the running request."""
-        written, until, question = "", None, [note("compact", load_prompt("compact"))]
-        for _ in range(3):
-            try:
-                reply = await self._ask(self.transcript.view(*question, until=until), True, max(1024, self.context.room - 512), quiet=True)
-            except Exception as e:
-                if is_overflow(e) and until is None:
-                    until = first           # once more with shortened results
-                    continue
-                if is_overflow(e) or is_transient(e):
-                    break
-                raise
-            if usable(reply.text) and not reply.tool_calls and not was_cut(reply):
-                written = reply.text.strip()
-                break
-            question = [question[0], *([AIMessage(reply.text)] if reply.text.strip() else []), note("compact", load_prompt("compact_again"))]
-        return compose(written, self.transcript, first, current, self.facts())

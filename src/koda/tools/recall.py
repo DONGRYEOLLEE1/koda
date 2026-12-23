@@ -29,15 +29,21 @@ def _says(entry) -> tuple[str, str]:
 
 
 def _snippet(text: str, words: list[str]) -> str:
+    """The place where the words stand together, or else where the longest of them stands."""
     low = text.lower()
-    at = min((i for w in words if (i := low.find(w)) >= 0), default=0)
+    at = next((i for w in (" ".join(words), max(words, key=len)) if (i := low.find(w)) >= 0), 0)
     start, end = max(0, at - _AROUND), at + _AROUND
     return ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
 
 
-def _find(text: str, words: list[str]) -> bool:
+def _find(text: str, words: list[str]) -> int:
+    """2 when the words stand together as they were asked for, 1 when all of them are there, 0 otherwise."""
     low = text.lower()
-    return all(w in low for w in words)
+    return 2 if " ".join(words) in low else int(all(w in low for w in words))
+
+
+def _best(hits: list[tuple[int, str]]) -> list[str]:
+    return [text for fit in (2, 1) for f, text in hits if f == fit]
 
 
 def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_id: str = "") -> list:
@@ -48,9 +54,9 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
         hits = []
         for e in reversed(transcript.entries):
             what, text = _says(e)
-            if what and e.data.get("call") not in own and _find(text, words) and not (e.kind == "ai" and any(c["name"] == "recall" for c in e.data.get("calls") or [])):
-                hits.append(f"[{e.n}] {what}: {_snippet(text, words)}")
-        return hits
+            if what and e.data.get("call") not in own and (fit := _find(text, words)) and not (e.kind == "ai" and any(c["name"] == "recall" for c in e.data.get("calls") or [])):
+                hits.append((fit, f"[{e.n}] {what}: {_snippet(text, words)}"))
+        return _best(hits)
 
     def before(words: list[str]) -> list[str]:
         files = sorted((p for p in sessions.glob("*.json") if p.stem != own_id), key=lambda p: p.stat().st_mtime, reverse=True) if sessions and sessions.is_dir() else []
@@ -63,10 +69,10 @@ def make_recall_tool(transcript: Transcript, sessions: Path | None = None, own_i
             day = datetime.fromtimestamp(data.get("updated_at") or p.stat().st_mtime).strftime("%Y-%m-%d")
             for t in reversed(data.get("turns") or []):
                 text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"한 일: {t['record']}" if t.get("record") else ""]))
-                if _find(text, words):
+                if fit := _find(text, words):
                     doubt = " · 검증 실패" if t.get("verdict") == "fail" else ""
-                    hits.append(f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}")
-        return hits
+                    hits.append((fit, f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}"))
+        return _best(hits)
 
     @tool
     def recall(query: str = "", step: int = -1, past_sessions: bool = False) -> str:
