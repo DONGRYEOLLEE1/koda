@@ -24,6 +24,7 @@ def hide(folder: Path) -> None:
 MESSAGES = ("user", "note", "ai", "tool")
 KEEP_THOUGHT = 300          # characters left of old thinking: its end, where the decision is
 INTERRUPTED = "오류: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라."
+KILLED = "(koda: 앞 요청을 하는 도중에 koda 가 꺼졌다. 마지막 호출이 실제로 끝났는지는 알 수 없다. 이어서 할 때는 같은 일을 되풀이하기 전에 지금 상태부터 확인하라.)"
 
 
 @dataclass
@@ -91,6 +92,7 @@ class Transcript:
         self.path = path
         self.entries: list[Entry] = []
         self._size = 0              # of the file, as far as this process has read or written it
+        self._torn = False          # the file ends in the middle of a line, which koda was writing when it was killed
 
     # --- writing ---
 
@@ -109,6 +111,7 @@ class Transcript:
             hide(self.path.parent.parent)
         # One write per line: a killed koda leaves whole lines, and at most the last one broken.
         line = (json.dumps({"n": entry.n, "at": round(entry.at, 3), "kind": entry.kind, **entry.data}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        line, self._torn = b"\n" * self._torn + line, False
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)      # tool results can hold what only the user may read
         try:
             os.write(fd, line)
@@ -140,7 +143,7 @@ class Transcript:
 
     @classmethod
     def load(cls, path: Path) -> "Transcript":
-        """A log from disk. Calls that never got their result, because koda was killed while they ran, are answered first: no server takes a call without one."""
+        """A log from disk. Nothing is written, because another koda may be at work in this session: see mend()."""
         t = cls(path)
         data = path.read_bytes()
         text, t._size = data.decode("utf-8", "replace"), len(data)
@@ -150,13 +153,22 @@ class Transcript:
                 t.entries.append(Entry(len(t.entries), d.pop("kind"), {k: v for k, v in d.items() if k not in ("n", "at")}, d.get("at") or 0.0))
             except (ValueError, KeyError, AttributeError):
                 continue
-        if text and not text.endswith("\n"):        # the line koda was writing when it was killed
-            with open(path, "a", encoding="utf-8") as f:
-                f.write("\n")
-            t._size += 1
-        for call in t.open_calls():
-            t.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))
+        t._torn = bool(text) and not text.endswith("\n")
         return t
+
+    @property
+    def cut_off(self) -> bool:
+        """Whether the last request never came to an end: koda was killed, or another koda is still at it."""
+        last = next((e for e in reversed(self.entries) if e.kind in ("user", "ai", "tool") or e.kind == "note" and e.data["note"] == "stopped"), None)
+        return last is not None and (last.kind in ("user", "tool") or last.kind == "ai" and bool(last.data["calls"]))
+
+    def mend(self) -> None:
+        """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""
+        if not self.cut_off:
+            return
+        for call in self.open_calls():
+            self.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))
+        self.note("stopped", KILLED)
 
     def open_calls(self) -> list[dict]:
         """Calls of the last reply without a result."""

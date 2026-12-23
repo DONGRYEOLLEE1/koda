@@ -45,12 +45,17 @@ def test_killed_in_the_middle_of_a_call(tmp_path):
     t.tool(ToolMessage("썼다", tool_call_id="a", name="write_file"))
     with open(t.path, "a") as f:
         f.write('{"n": 3, "kind": "tool", "call": "b", "cont')           # the line that was being written
+    before = t.path.read_bytes()
     back = Transcript.load(t.path)
+    assert back.cut_off and t.path.read_bytes() == before           # another koda may still be at work in it
+    back.mend()
     results = [m for m in back.view() if m.type == "tool"]
     assert [m.tool_call_id for m in results] == ["a", "b"] and "어디까지 됐는지 모르니" in results[1].content
+    assert not back.cut_off and "koda 가 꺼졌다" in back.view()[-1].content
+    back.mend()
     back.user("계속")
     again = Transcript.load(t.path)
-    assert shape(again.view()) == shape(back.view()) and again.view()[-1].content == "계속"
+    assert shape(again.view()) == shape(back.view()) and again.view()[-1].content.endswith("확인하라.)\n\n계속")
 
 
 def test_view_only_grows_at_its_end():

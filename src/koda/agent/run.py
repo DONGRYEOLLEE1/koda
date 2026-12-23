@@ -318,10 +318,11 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
 async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), on_phase=None) -> tuple[int, int]:
     """/compact: everything but the newest steps becomes a record now. (tokens before, tokens after)"""
     log = ToolLog()
-    agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
-    context = agent.loop.context
-    before = context.size()[0]
-    first = context.recent(4000)
-    if context.old(first):
-        agent.loop.start_over(first, len(session.transcript.entries))
-    return before, context.size()[0]
+    with session.working():
+        agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
+        context = agent.loop.context
+        before = context.size()[0]
+        first = context.recent(4000)
+        if context.old(first):
+            agent.loop.start_over(first, len(session.transcript.entries))
+        return before, context.size()[0]

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from langchain_core.messages import AIMessage, ToolMessage
+
 from koda.session import Session
 
 
@@ -121,10 +123,36 @@ def test_session_of_an_older_koda_goes_on(tmp_path):
 def test_session_whose_first_turn_was_cut_off_can_be_opened(tmp_path):
     s = Session(tmp_path, "early")
     s.transcript.user("긴 일을 해줘")
-    assert Session.list_ids(tmp_path) == ["early"]
+    s.transcript.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "make"}, "id": "a"}]))
+    s.transcript.tool(ToolMessage("exit_code=0", tool_call_id="a", name="run_command"))
+    assert Session.list_ids(tmp_path) == ["early"] and Session.newest(tmp_path) == "early"
+    listed = Session.summaries(tmp_path)[0]
+    assert (listed["first_task"], listed["turns"]) == ("긴 일을 해줘", 1) and listed["answered"] > 0
     again = Session.load(tmp_path, "early")
-    assert again.turns == [] and again.transcript.view()[0].content == "긴 일을 해줘"
+    assert again.transcript.view()[0].content == "긴 일을 해줘" and [t["task"] for t in again.turns] == ["긴 일을 해줘"]
+    assert "도구를 1번 쓴 뒤 답이 나오기 전에 koda 가 꺼졌다" in again.history[-1]["content"] and "되돌릴 기록이 없다" in again.turns[0]["undo"]["why"]
+    again.save()
+    once_more = Session.load(tmp_path, "early")
+    assert len(once_more.turns) == 1                    # shown once, however often it is opened
+    with once_more.working():
+        assert "koda 가 꺼졌다" in Session.load(tmp_path, "early", held=True).transcript.view()[-1].content or not once_more.transcript.cut_off
+        assert "다른 koda 창" not in once_more.history[-1]["content"]
     assert Session.delete(tmp_path, "early") and Session.list_ids(tmp_path) == []
+
+
+def test_opening_a_session_that_is_at_work_changes_nothing(tmp_path):
+    one = Session(tmp_path, "s")
+    with one.working():
+        one.transcript.user("긴 일을 해줘")
+        one.transcript.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "make"}, "id": "a"}]))
+        two = Session.load(tmp_path, "s")
+        assert "다른 koda 창에서 작업 중" in two.history[-1]["content"] and not one.transcript.outdated
+        one.transcript.tool(ToolMessage("exit_code=0", tool_call_id="a", name="run_command"))
+        one.transcript.ai(AIMessage("다 했다"))
+        one.add_turn("긴 일을 해줘", "다 했다")
+        one.save()
+    with two.working():
+        assert [t["answer"] for t in two.turns] == ["다 했다"] and two.transcript.view()[-1].content == "다 했다"
 
 
 def test_two_windows_on_one_session(tmp_path):
@@ -133,6 +161,7 @@ def test_two_windows_on_one_session(tmp_path):
     from koda.session import SessionBusy
     one = Session(tmp_path, "s")
     one.transcript.user("하나")
+    one.transcript.ai(AIMessage("답"))
     one.add_turn("하나", "답")
     one.save()
     two = Session.load(tmp_path, "s")
@@ -141,10 +170,11 @@ def test_two_windows_on_one_session(tmp_path):
             with two.working():
                 pass
         one.transcript.user("둘")
+        one.transcript.ai(AIMessage("답 2"))
         one.add_turn("둘", "답 2")
         one.save()
     with two.working():
-        assert [t["task"] for t in two.turns] == ["하나", "둘"] and len(two.transcript.entries) == 2      # nothing the other window did is lost
+        assert [t["task"] for t in two.turns] == ["하나", "둘"] and len(two.transcript.entries) == 4      # nothing the other window did is lost
         two.transcript.user("셋")
     assert one.transcript.outdated and not two.transcript.outdated
 
