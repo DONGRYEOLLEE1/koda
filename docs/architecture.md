@@ -5,82 +5,112 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-    <img src="assets/architecture-light.svg" alt="koda architecture: a router sends each request to answer, reader, investigator or the edit path; on the edit path one coder with write tools works in one conversation, then code checks for an empty answer and for no tool use, and a verifier judges the snapshot diff plus the recorded tool log; each check can send the coder back once; every agent node runs the same middleware chain of call order and tool-call limit, deny gate and approval, workspace confinement, and redaction" width="860">
+    <img src="assets/architecture-light.svg" alt="koda architecture, from top to bottom. koda, koda chat and koda run put a request into one conversation per session. The agent loop asks the model for a reply and runs the tools it calls. When a reply calls none, five checks look at the result: an empty answer, another language, a command that still runs, no work behind the answer, and a verifier that reads the diff of two snapshots, koda's own log of the tool calls and the earlier requests. The first that objects sends a note back into the same conversation. Every tool call passes limits, the deny gate, approval, the workspace sandbox and the masking of credentials. The prompt grows only at its end; when the window is nearly full, a memo, shortened old results and a record of the oldest part make room. Conversations, snapshots and memory lie in the home folder, not in the workspace" width="860">
   </picture>
 </p>
 
-[Routing](#routing-least-privilege-first) · [The graph as Mermaid](#the-graph-as-mermaid) · [Components](#components) · [How an edit is judged](#how-an-edit-is-judged)
+[A turn](#a-turn) · [How a change is judged](#how-a-change-is-judged) · [The context window](#the-context-window) · [What koda keeps](#what-koda-keeps) · [Components](#components)
 
-## Routing: least privilege first
+One agent with one system prompt answers, investigates, edits and runs commands. A session is one conversation with it in one folder, and a turn is one request and the work up to its answer. There is a single agent because every hand-over to another one would lose what was read and done, and give the server a new prompt to read.
 
-A router sends every request to `answer`, `read`, `inspect` or `edit`. General questions get no file tools, and only `edit` gets write tools and a verifier.
+The sections follow the picture from top to bottom. Its second row, what every tool call goes through, is explained in [safety.md](safety.md).
 
-- 5-node LangGraph graph in [`agents/graph.py`](../src/koda/agents/graph.py): the router and four agents. When an agent is done, the turn ends.
-- Tool-call limits from 5 (answer) to 120 (coder) in [`agents/specs.py`](../src/koda/agents/specs.py). At the limit the agent gets a last call without tools to write its answer, and the run ends. An agent that insists on one call whose result never changes ends the same way.
-- Read paths skip verification.
-- Measured at koda @ 6d242f2 on two read-only and general questions (5 runs each, same model): a median 9,969 input tokens per run, against 17,491 for opencode and 39,380 for Hermes Agent ([benchmarks](../benchmarks/README.md)).
-- On the general question of that run (f1, same in 5/5 runs) the request that answers carried a system prompt of 892 characters and 2 tools, against 9,850 characters and 10 tools for opencode and 21,004 characters and 24 tools for Hermes Agent. That is the answering request only: koda also sends a router and a title request in that turn, 3,083 vs 11,946 vs 21,946 characters over the turn. Fewer tools offered, not a measure of quality.
+## A turn
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-query-cost-dark.svg">
-    <img src="assets/bench-query-cost-light.svg" alt="Chart: median cost per run on read-only and general questions (tasks e1 and f1, 10 runs per tool, one-shot runs each in a new directory): koda $0.0015, opencode $0.0031 (2.5 times, paired), Hermes Agent $0.0050 (4.6 times). With every input token cached koda would not be cheaper than opencode; on edit tasks opencode is cheaper" width="860">
-  </picture>
-</p>
+1. Your request joins the conversation.
+2. The model replies. If the reply calls tools, koda runs them, adds the results to the conversation and asks for the next reply, as often as needed.
+3. A reply without a tool call means that the agent thinks it is done. koda then checks the result, in the order of the table below.
+4. The first check that objects adds a note to the same conversation, and the agent goes on with everything it has read, changed and run. When none objects any more, you get the answer and the turn is stored.
 
-The cost gap on these questions depends on the provider cache. Each run used a new, randomly named directory. opencode's and Hermes' prompts carry per-run content (most likely the workspace path), so the provider cache reused only their first ~1.8k / ~2.6k tokens across runs, while koda's prompts, which held no path at that commit, were cached almost whole. If every input token were cached, koda would not be cheaper than opencode on these questions. On edit tasks opencode was cheaper. Conditions and the full table: [benchmarks/README.md](../benchmarks/README.md#results-run-main-20260930).
+| Check | Objects when | At most |
+|---|---|---|
+| empty | the answer has no text. If it stays empty, koda asks for the report alone, without tools | once |
+| language | you wrote in Korean and the answer is in Chinese, which happens with Qwen models | once |
+| job | a command of the turn still runs, or a program started in the background has failed. koda waits and hands over the result (**Slow commands** [below](#components)) | 3 times |
+| no work | no tool was used, although the request wanted work or the answer states facts of the workspace nobody has looked at. Or the agent has only read, and the answer says that work was done | once |
+| verifier | the turn has changed or run something, or should have, and the evidence shows a gap ([next section](#how-a-change-is-judged)) | once |
 
-## The graph as Mermaid
+The last two ask the model in a call of its own, the others are plain code. When you wrote in Korean, stray Chinese words in the answer are put into Korean at the very end by one more short call; a correction that would change anything else is dropped.
 
-The same graph as the diagram above. The checks and the verifier run inside the coder node.
+Neighbouring calls of read-only tools run side by side, every other call alone and in the order written. In the TUI, what you send while the agent works reaches it before its next reply and belongs to the same request.
+
+A request may take 400 tool calls. When the same call, or the same round of up to six calls, keeps coming back with the same result, koda says so after the third time and refuses it after the fifth. An agent that still insists is asked for its answer.
 
 ```mermaid
 flowchart TD
-    Q([request]) --> R{router}
-    R -- answer --> A[answer<br/>no file tools]
-    R -- read --> RD[reader<br/>files + read-only shell]
-    R -- "inspect<br/>(parse fallback)" --> I[investigator<br/>read-only shell]
-    R -- edit --> C[coder<br/>write tools + shell]
-    C --> K{"checks in code<br/>empty answer? no tool used?"}
-    K -- "note, once per check" --> C
-    K --> V{verifier<br/>snapshot diff + tool log}
-    V -- "fail: note, once" --> C
-    V -- "pass, unverified or a second fail" --> D([done])
-    A --> D
-    RD --> D
-    I --> D
+    Q([request]) --> M["model<br/>system prompt + conversation"]
+    M -- "tool calls" --> T["limits, deny gate, approval<br/>tool, sandbox<br/>output cut and masked"]
+    T -- results --> M
+    M -- "no call" --> K{"checks, in order<br/>empty · language · job · no work · verifier"}
+    K -- "note into the same conversation" --> M
+    K -- "no objection left" --> D([answer])
 ```
+
+## How a change is judged
+
+koda takes a snapshot of the workspace before the first call of a turn that can change files, and another one when the agent stops. The verifier is a model call without tools that reads:
+
+- the difference between the two snapshots,
+- the tool calls as koda has recorded them, with their output,
+- the last test, lint or build, with its exit code and whether a file was edited after it,
+- the earlier requests of the session, because a rule from the first one still holds and "go on" means the one that was broken off,
+- the project rules,
+- the agent's answer, as a claim and not as evidence.
+
+Only the turn's own work counts. The edit tools note what they found in a file and what they left there, and for commands koda counts what changed while they ran. A file that only you or another session has changed is left out, one that both have touched is marked as such. New files count, and so do empty folders, changed file modes and files git ignores when an edit tool changed them. Credential files, files over 10 MB and whatever lies in an ignored folder are named without their content, and secrets in the diff are masked. The snapshots lie in a git store of koda's own, so the project's repository is not touched.
+
+The verdict is `pass`, `fail` or `unverified`:
+
+- A `fail` has to name the unmet requirement and the evidence for it. It goes back to the agent once, and the agent may also show that the objection is wrong. After a person has declined a call of the turn it is not sent back.
+- `unverified` means that the evidence cannot settle the question or that the judge could not run. It blocks nothing.
+- A turn that was asked for work, ran nothing and changed nothing fails without a model call. If a call was refused, or the answer asks you something, it is `unverified`.
+
+An answer that has failed is marked in the conversation, so that the next request does not build on it. When the turn used the screen tools, the verifier reads their results before the agent's claims about the screen ([visual.md](visual.md)). The verdict itself is a model call, not a guarantee. Tests such as `test_claim_without_any_tool_is_sent_back_once_then_fails` pin this behaviour.
+
+## The context window
+
+A model can read only so much text at once, its context window, and every request sends the whole conversation again. So the agent must not lose what it still needs, and the server should not have to read the same text twice.
+
+Each request is the system prompt, the tool schemas and the conversation. It only grows at its end, so a server with a prompt cache reads nothing but what is new. The system prompt is written once per conversation and sent unchanged, also after a restart. When the date, the project rules, the skills, the memory or the model change, a note says so.
+
+While the agent works, nothing is cut until the window is nearly full. At the default of 122,000 tokens that is at about 95,800, because 8,192 stay free for the reply and 18,000 for the next step. Then koda makes room, in this order:
+
+1. **Memo.** The agent gets one reply without tools to write down what it still needs: values, decisions, what is left to do. Everything is still in the server's cache at that moment, so this costs the writing and nothing else. When a long request has collected many memos, the agent puts them together in one.
+2. **Shortening.** Old tool results keep between 4,096 and 256 characters, the older the fewer, and old thoughts keep their end. The newest steps stay whole, up to 16,000 tokens.
+3. **Record.** When that is not enough, a record takes the place of everything but the newest steps. It lists in order what you and the agent said, word for word, and each tool call as one line with its outcome. Code writes it, not a model, so there is nothing to wait for and nothing is reworded. When it grows too long it gives up detail step by step: first thoughts and the single calls of finished requests, your own words last. The system prompt is written anew at the same time.
+
+Between two requests koda tidies up earlier. Once about 38,000 tokens are in use, the thoughts on finished requests go, and old results are shortened if that is not enough. It does so only when it frees enough to be worth it, because the server then has to read the rest again.
+
+Nothing is lost by this, because the conversation on disk stays whole. The `recall` tool searches it, shows an earlier step again and also finds requests and answers of past sessions in the same folder. `/compact` makes the record at once.
+
+When a server refuses a prompt as too long and names its window, koda takes that size and keeps to it until it exits. Without a number it first asks for a shorter reply and then assumes a smaller window.
+
+## What koda keeps
+
+What koda keeps about a workspace lies in `~/.koda/projects/<name>-<hash>/`, a folder of its own for each workspace. In the workspace itself `grep -r` would read the conversation back to the agent, and `git clean` would delete it.
+
+| In that folder | What it holds |
+|---|---|
+| `sessions/<id>.jsonl` | The conversation, one line per message, written when the message is complete and before its tools run |
+| `sessions/<id>.json` | The title, and the request, answer and verdict of each turn |
+| `artifacts/<id>/` | Tool output that was cut, up to 2 MB each, with credentials masked |
+| `checkpoints/` | The snapshots for the verifier and `/undo` |
+| `undone/` | Files that `/undo` has replaced: those of the last ten times, and any other for 60 days |
+| `memory.md` | The memory of the project, shared by all worktrees of a repository |
+
+Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that an older koda left in `<workspace>/.koda/sessions/` can still be opened.
+
+**A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. One koda at a time works in a session, and a second window is told so.
+
+**The memory** is what the agent knows in the next session: short lines about you, in `~/.koda/memory/user.md` for all projects, and about this project. The agent adds one with the `remember` tool, which takes a line about you only with your own words as proof. When it has been quiet for a while, a review of the new turns adds at most three. Both files join the system prompt when a conversation begins. Limits and commands: [features.md](features.md#memory).
 
 ## Components
 
-- **Graph.** A LangGraph `StateGraph` built per turn, async end to end. Multi-turn state is the session history injected each turn, with a record of what the previous turn really ran; there is no checkpointer.
-- **One conversation per request.** An agent stops when a reply holds no tool call. [`agents/turn.py`](../src/koda/agents/turn.py) then runs the checks in order: empty answer, and for the coder also no tool used and the verifier. The first that objects adds a note to the same conversation and the agent goes on from there, once per check. An answer that is empty a second time gets one more call without tools, for the report alone.
-- **Agents.** Each agent is a langchain 1.x `create_agent` built from an `AgentSpec` registry: answer, reader, investigator and coder, plus `explore`. Answer holds no file or shell tools, so concept questions never start a search loop. The coder does the whole edit itself: it looks, changes, checks and reports.
-- **Helpers.** Reader, investigator and coder can delegate one read-only `explore` sub-agent per turn that returns only a summary. Before the verdict, a separate reviewer reads the diff when two or more workspace files changed or the diff exceeds 2,000 characters.
-- **Models.** One OpenAI-compatible client for every provider: a `ChatOpenAI` subclass that keeps `reasoning_content` and, for local servers and DeepSeek, sends it back with the later calls of the same turn. The model-name prefix picks a provider profile (base URL, reasoning style, structured-output method, API shape), and explicit environment variables win. Router, verifier, reviewer and session titles run with reasoning off at `temperature=0`. Answer, reader, investigator and explore run with it on, at `REASONING_EFFORT`; so does the coder on a local model, and elsewhere with `REASONING_CODER=on`. Agents send no temperature to a local server and 0 to other providers unless `KODA_TEMPERATURE` is set. A reply may take up to `KODA_MAX_OUTPUT_TOKENS` (32,768), less when the prompt leaves less room or the model allows less.
-- **Structured output.** Router `{route}` and verifier `{reasoning, missing, verdict}` use `STRUCTURED_METHOD`: function calling on DeepSeek and unrecognized endpoints, `json_schema` on OpenAI, and grammar-constrained `json_schema` when you set it for llama.cpp. If structured output fails, both fall back to a plain reply: the router takes the first word and picks `inspect` when it is unclear, and the verifier takes `PASS` or `FAIL` alone on the first non-empty line, a `FAIL` without a reason and anything else being `unverified`.
-- **Middleware, outer to inner.** Around a model call: retry of a dropped or overloaded connection (that call only, up to 4 times over about half a minute) → history trim to the token budget → a guard that sends replies cut by the output limit or holding broken tool arguments back to the model. Around a tool call: argument names → call order (reads side by side, anything else in the order written) → tool-call limit → approval gate (deny list first) → output trim and redaction → errors handed to the model as text.
-- **Prompts.** Agent instructions are the Markdown files in [`src/koda/prompts/`](../src/koda/prompts); code appends the context-budget note, the skill list, the project part (workspace folder, platform, whether it is a git repository, rules from `AGENTS.md` or `CLAUDE.md`), memory and today's date. Answer gets no skills and no project part. A new agent is an `AGENTS` entry in [`agents/specs.py`](../src/koda/agents/specs.py) and a `prompts/<name>.md`, plus the node or tool in `graph.py` that calls it.
-
-## How an edit is judged
-
-The verifier reads the diff between two snapshots of the workspace, taken when the coder started and when it stopped, and the tool calls the runtime actually recorded. Snapshots are trees in a private git store under `.koda/checkpoints`: new untracked files count, and so does a file git ignores when an edit tool changed it. Credential files, files over 10 MB and whatever lies in an ignored folder are left out; if an edit tool changed one, the verifier gets its name without the content. The project's own repository is not touched. What changed while no tool of the turn was running is your work or another session's, so it is not judged, and secrets in the diff are masked. The coder's own summary is passed in marked as a claim, not evidence, and the project rules go along with the request.
-
-The verdict is `pass`, `fail` or `unverified`. A `fail` has to name the unmet requirement and the evidence for it. It goes back into the coder's conversation once, and the coder may show that the objection is wrong instead of changing anything. Evidence that cannot settle the question, or a judge that cannot run, gives `unverified`, which blocks nothing. A turn with no tool calls and no changes fails without an LLM call; if its calls were refused, or the answer only asks you something, it is `unverified`. After a person declined a call, a fail is not sent back. `koda run` exits 1 on a final fail and 3 on `unverified`.
-
-When the turn used the screen tools, the tool log ends with a screen evidence block (render, parse and diff calls with their first lines, whether a baseline render preceded the first edit, and the last diff in full), and the verifier reads it before the coder's claims about the screen ([visual.md](visual.md)).
-
-- Code: [`checkpoint.py`](../src/koda/checkpoint.py), [`agents/toollog.py`](../src/koda/agents/toollog.py), [`agents/verify.py`](../src/koda/agents/verify.py), [`prompts/verifier.md`](../src/koda/prompts/verifier.md).
-- The verdict itself is a model call on that evidence, not a guarantee.
-- Pinned by tests such as `test_claim_without_any_tool_is_sent_back_once_then_fails`.
-
-One edit turn, from routing to verdict:
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/turn-lifecycle-dark.svg">
-    <img src="assets/turn-lifecycle-light.svg" alt="Timeline of one edit turn: the router classifies the request and the coder calls tools in a loop, in one conversation, while koda records every call in a tool log. koda takes a snapshot of the workspace when the coder starts and again before the verdict; the tool log and the snapshot diff are the evidence. With no tool call and no change the turn fails without an LLM call; otherwise one verifier call judges the evidence as pass, fail or unverified, treating the coder's answer as a claim, and a fail goes back into the same conversation once with what is missing" width="860">
-  </picture>
-</p>
-
-In the benchmark's edit tasks (koda @ 6d242f2), koda's verifier passed 5 of the 7 failed edit runs, so `koda run` exited 0 on them (false success). Details: [benchmarks/README.md](../benchmarks/README.md#results-run-main-20260930).
+- **Loop.** [`agent/loop.py`](../src/koda/agent/loop.py) holds the rounds, the checks and the cuts; [`agent/run.py`](../src/koda/agent/run.py) puts an agent together for each turn. LangChain supplies the model client and the tool schemas.
+- **Tool calls.** [`agent/calls.py`](../src/koda/agent/calls.py) takes every call the same way: argument names, limit, deny gate, approval, snapshot before the first change, tool, output. Each call gets exactly one result, and long output is cut with a way back to the whole. The results of one reply share the room in the window, so ten files read at once come as shorter pages.
+- **Explorer.** `explore` hands a question to a read-only sub-agent with a conversation of its own, and only its summary comes back. At most 6 per request, with 30 calls each. Commands of its shell that do more than read run without write access and network; where the system has no sandbox for that, koda asks ([safety.md](safety.md)).
+- **Slow commands.** A command that outlives its time limit, 60 seconds unless the agent asks for more, is not killed. It goes on as a job that the `job` tool lists, reads, waits for or stops. When the agent answers while one still runs, koda waits for it, once per command and for 10 minutes at most (20 seconds when it only reads, like `tail -f`). It stops waiting earlier when the command has done nothing for a minute, when its output names an address to visit, as that of a server does, or when you say something. All jobs end with koda ([`proc.py`](../src/koda/proc.py)).
+- **Models.** One OpenAI-compatible client for every provider: a `ChatOpenAI` subclass that keeps `reasoning_content` and, for local servers and DeepSeek, sends it back with later calls. The model-name prefix picks a provider profile (base URL, reasoning style, structured-output method, API shape), and explicit environment variables win. The explorer thinks, and so does the agent on a local model, elsewhere with `REASONING_CODER=on`. The verifier, titles and other small judgements run with reasoning off at `temperature=0`.
+- **Broken replies.** A reply cut by the output limit or with broken tool arguments goes back to the model, so half a file is never written. A dropped or overloaded connection, or a reply the server gave up on, repeats only that call: four times within half a minute, on a local server for up to four minutes, because it may have to load its model first.
+- **Structured output.** The verifier's `{reasoning, missing, verdict}` and the other small judgements use `STRUCTURED_METHOD`: function calling on DeepSeek and unrecognized endpoints, `json_schema` on OpenAI, and grammar-constrained `json_schema` when you set it for llama.cpp. If it fails, the verifier falls back to a plain reply whose first line has to be `PASS` or `FAIL`; anything else is `unverified`.
+- **Prompts.** The Markdown files in [`src/koda/prompts/`](../src/koda/prompts); `koda.md` is the agent. Code appends the skill list, the project part (workspace folder, system, git, rules from `AGENTS.md` or `CLAUDE.md`), the memory and the date, what changes least first. A new tool goes into [`tools/`](../src/koda/tools) and its `make_all_tools`, and is asked about unless it is listed in `SAFE_TOOLS`.

@@ -18,7 +18,8 @@ from ..denygate import check_command
 from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import OWN_TOOLS, SAFE_TOOLS
-from ..tools.filesystem import paging_note
+from ..tools.edit import MARKS
+from ..tools.filesystem import CUT_MARK, paging_note
 from ..tools.sandbox import can_seal
 
 SHELL_TOOLS = ("run_command", "run_readonly_command")
@@ -139,8 +140,8 @@ class Gate:
 
     def _blocked(self, call: dict) -> ToolMessage | None:
         """The static gate. No approval, --yolo included, gets past a deny."""
-        if call["name"] == "run_command" and MASK in command_text(call["args"]):
-            return self._refuse(call, f"실패: 명령에 든 {MASK} 는 koda 가 비밀값을 가린 표시이지 실제 값이 아니다. 값을 옮겨 적지 말고 파일을 옮기거나 변수로 읽는 명령을 써라.", "비밀값 표시가 든 명령")
+        if call["name"] == "run_command" and (mark := next((m for m in (MASK, CUT_MARK) if m in command_text(call["args"])), "")):
+            return self._refuse(call, f"실패: 명령에 든 {mark} 는 koda 가 {MARKS[mark]}이지 실제 내용이 아니다. 값을 옮겨 적지 말고 파일을 옮기거나 변수로 읽는 명령을 써라.", "koda 의 표시가 든 명령")
         if call["name"] != "run_command" or (hit := check_command(command_text(call["args"]), self.root)) is None:
             return None
         tier, reason = hit

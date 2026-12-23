@@ -197,3 +197,37 @@ def test_refused_prompt_makes_the_window_smaller():
     assert not c.full
     c.smaller()
     assert c.full and c.window < 40_000
+
+
+def test_a_step_of_a_finished_request_holds_nothing_back():
+    t = filled(1)
+    t.ai(AIMessage("읽었다"))
+    for i in range(30):
+        t.user(f"질문 {i}")
+        t.ai(AIMessage("의견 " * 1500))
+    request = t.user("마지막 질문").n
+    c = Context(t, "system", [], 32_000)
+    c.request = request
+    first = c.recent()
+    assert c.full and first > 40 and c.old(first)
+    c.replace("기록", first)
+    assert not c.full and c.transcript.view()[-1].content.endswith("마지막 질문")
+
+
+def test_a_step_of_an_interrupted_request_holds_nothing_back_either():
+    t = filled(1)
+    t.note("stopped", "멈췄다")
+    for i in range(30):
+        request = t.user(f"질문 {i}").n
+        t.ai(AIMessage("의견 " * 1500))
+    c = Context(t, "system", [], 32_000)
+    c.request = request
+    assert c.full and c.recent() > 40 and c.old(c.recent())
+
+
+def test_shares_are_of_what_the_tools_leave():
+    t = filled(12)
+    small, large = Context(t, "system", [], 32_000), Context(t, "규칙 " * 8000, [], 32_000)
+    assert large.space < small.space / 2 and large.recent() > small.recent()
+    text = "기록 " * 4000
+    assert small.fits_record(text) and not large.fits_record(text)

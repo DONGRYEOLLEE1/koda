@@ -18,7 +18,7 @@ SCOPES = ("user", "project")
 _TITLES = {"user": "사용자", "project": "이 프로젝트"}
 LIMITS = {"user": 1500, "project": 2500}        # characters. All of it stands in every prompt
 MAX_ENTRY = 200
-_LINE = re.compile(r"- (?:(\d{4}-\d\d-\d\d) )?(.+)")
+_LINE = re.compile(r"(?:[-*] )?(?:(\d{4}-\d\d-\d\d) )?(.+)")      # a line somebody wrote by hand counts too
 _INVISIBLE = re.compile(r"[\x00-\x1f\x7f​-‏‪-‮⁠-⁯﻿]")
 
 
@@ -30,7 +30,7 @@ def parse_remember(arg: str) -> tuple[str, str]:
 
 def _git(root: Path, *args: str) -> str:
     try:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
+        r = subprocess.run(["git", "-C", str(root), "-c", "core.fsmonitor=false", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -39,6 +39,8 @@ def _git(root: Path, *args: str) -> str:
 def project_of(root: Path) -> Path:
     """The folder that stands for the project: all worktrees of a repository are one. The common directory of a submodule or a bare clone is not called .git and stands for itself, because the folder above it holds others too."""
     common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir") or root)
+    if common != root and _git(root, "check-ignore", "."):       # inside a home folder that is itself a repository, with everything ignored
+        return root
     return common.parent if common.name == ".git" else common
 
 
@@ -105,6 +107,7 @@ class Memory:
             raise ValueError("비밀값처럼 보이는 것이 들어 있어 저장하지 않는다")
         with self._changing(path):
             entries = self.entries(scope)
+            before = sum(len(t) + 14 for _, t in entries)
             if replaces.strip():
                 hits = [i for i, (_, t) in enumerate(entries) if " ".join(replaces.split()) in t]
                 if len(hits) != 1:
@@ -113,10 +116,11 @@ class Memory:
             elif not text:
                 raise ValueError("저장할 내용이 비어 있다")
             if text and text in [t for _, t in entries]:
-                return False
-            if text:
+                if not replaces.strip():
+                    return False
+            elif text:
                 entries.append((date.today().isoformat(), text))
-            if sum(len(t) + 14 for _, t in entries) > LIMITS[scope] and text:
+            if text and sum(len(t) + 14 for _, t in entries) > max(LIMITS[scope], before * bool(replaces.strip())):      # an older koda allowed more, and a full memory must still take a correction
                 raise ValueError(f"기억이 가득 찼다({LIMITS[scope]}자). 낡거나 덜 중요한 항목 하나를 replaces 로 가리켜 바꾸어라. 지금 항목:\n" + self._list(entries[:-1]))
             if path.is_file():
                 path.with_suffix(".bak").write_bytes(path.read_bytes())

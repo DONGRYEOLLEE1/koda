@@ -167,8 +167,9 @@ def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
     if name == "cd":        # what runs next is judged there
         return cwd is not None and len(args) == 1 and not args[0].wild and not args[0].startswith(("~", "-")) and _folder(cwd, args[0]).resolve().is_relative_to(root)
     if root is not None:
-        if any((root / ".venv" / "bin" / program).exists() for program in (name, "bash")) and name not in ("python", "python3", "pip"):
-            return False        # the project's own program of that name would run instead
+        own = [p for program in (name, "bash") if (p := root / ".venv" / "bin" / program).exists()]
+        if any(p.name not in ("python", "python3", "pip") or p.resolve().is_relative_to(root) and p.name != "pip" for p in own):
+            return False        # the project's own program of that name would run instead. The python of a real .venv is a link to one outside
         if not all(_stays_inside(a, root, cwd) for a in _files(name, args)):
             return False
     if name in _VERSIONED and (args in (["--version"], ["-V"]) or (args == ["version"] and name in _VERSION_COMMAND)):
@@ -182,7 +183,9 @@ def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
     if name == "uniq":      # a second name is its output file, and on macOS anything after the first name is a name
         return all(re.fullmatch(r"-[cdiu]+", a) for a in args[:-1]) and not any(a.wild for a in args)
     if name == "jq":        # its filters can print koda's own environment
-        return not any(re.search(r"\benv\b|\$ENV", a) for a in args)
+        return not any(re.search(r"\benv\b|\$ENV", a) or re.fullmatch(r"-[a-zA-Z]*[fL].*|--from-file", a) for a in args)
+    if name == "ps":        # e and -E show the environment of every process
+        return not any(a == "-E" or not a.startswith("-") and re.fullmatch(r"[a-zA-Z]*e[a-zA-Z]*", a) for a in args)
     if name == "find":
         return not any(a.glob or a.startswith(_WRITING_OPTIONS["find"]) for a in args)
     if name in _WRITING_OPTIONS:

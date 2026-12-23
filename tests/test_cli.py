@@ -305,6 +305,16 @@ def test_batch_ends_when_it_is_stopped(cli):
     assert [t for t, _ in cli.given] == ["하나", "둘"]
 
 
+def test_batch_ends_at_a_request_that_fails(cli, capsys):
+    def broken(kw):
+        raise RuntimeError("server gone")
+
+    assert cli(["chat"], [_result("답"), broken, _result("답")], stdin="하나\n둘\n셋\n") == 2         # as koda run does
+    assert [t for t, _ in cli.given] == ["하나", "둘"] and "남은 요청은 실행하지 않습니다" in capsys.readouterr().err
+    assert cli(["chat"], [broken, _result("답")], stdin="하나\n둘\n", terminal=True) == 0         # a person sees it and goes on
+    assert [t for t, _ in cli.given[2:]] == ["하나", "둘"]
+
+
 def test_batch_ends_too_when_the_stop_comes_after_the_answer(cli, tmp_path):
     assert cli(["chat"], [_result("답", stopped=True), _result("답")], stdin="하나\n둘\n") == 130      # stopped while the session got its title
     assert [t for t, _ in cli.given] == ["하나"]

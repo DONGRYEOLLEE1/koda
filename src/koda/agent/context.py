@@ -11,9 +11,11 @@ from functools import lru_cache
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..config import MAX_OUTPUT_TOKENS, OUTPUT_ROOM
+from ..notes import note
 from ..transcript import Transcript, shortened, text_of
 
-_RECENT, _RECENT_MAX = 0.15, 16_000        # what stays word for word, as a share of the window and in tokens
+_RECENT, _RECENT_MAX = 0.2, 16_000         # what stays word for word, as a share of the space and in tokens
+_RECORD = 0.4               # share of the space a record may take
 _STEP, _STEP_MAX = 0.15, 18_000            # kept free for the next step: one reply and its results took up to 17,963 tokens in recorded runs
 _ENOUGH = 0.55              # below this share of the limit, shortening old results was enough
 _TIDY_FROM, _TIDY_GAIN = 0.4, 0.15          # shares of the limit: how full it is before anything goes between two requests, and what that has to bring to be worth reading the rest again
@@ -66,6 +68,7 @@ class Context:
         self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
         self._ratio, self._known = 1.0, False       # how much the server counts for what is estimated, once it has counted
         self._capped = False        # the model refused a longer reply once
+        self.request = 0            # entry of the running request
 
     # --- size ---
 
@@ -97,17 +100,26 @@ class Context:
     def full(self) -> bool:
         return self.size()[0] > self.limit
 
+    @property
+    def space(self) -> int:
+        """What the conversation may take before it is cut: the limit without the system prompt and the tools, which are half of a small window."""
+        return max(1000, self.limit - int(self.fixed * self._ratio))
+
+    def fits_record(self, text: str) -> bool:
+        return count_tokens([note("record", text)]) * self._ratio <= self.space * _RECORD
+
     # --- making room ---
 
     def recent(self, budget: int = 0) -> int:
-        """Position of the first step that stays word for word: a share of the window or the given number of tokens, never less than the newest step, and never a result without its call."""
+        """Position of the first step that stays word for word: a share of the space or the given number of tokens, never less than the newest step of the running request, and never a result without its call."""
         steps = self.transcript.steps()
-        budget = budget or min(_RECENT_MAX, int(self.window * _RECENT))
-        last_call = next((e.n for e in reversed(steps) if e.kind == "ai" and e.data["calls"]), steps[-1].n if steps else 0)
-        first, used = last_call, 0
+        budget = budget or min(_RECENT_MAX, int(self.space * _RECENT))
+        last = steps[-1].n if steps else 0
+        newest = next((e.n for e in reversed(steps) if e.kind == "ai" and e.data["calls"] and e.n >= self.request), min(self.request, last))        # the last step of an older request would hold everything since
+        first, used = newest, 0
         for e in reversed(steps):
             used += int(count_tokens([e.message]) * self._ratio)
-            if used > budget and e.n < last_call:
+            if used > budget and e.n < newest:
                 break
             if e.kind != "tool":
                 first = min(first, e.n)

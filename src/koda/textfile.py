@@ -13,6 +13,7 @@ from uuid import uuid4
 _ENCODINGS = ("utf-8", "cp949", "latin-1")
 _BOMS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
 _STRAY = re.compile("[\udc80-\udcff]")      # a byte that is no UTF-8, as Python's surrogateescape keeps it
+STRAY_MARK = "\ufffd"                       # and how it is shown
 
 
 class NotTextError(ValueError):
@@ -43,7 +44,29 @@ def _mostly_utf8(raw: bytes) -> str | None:
 
 def printable(text: str) -> str:
     """Stray bytes shown as the replacement character. As they are they cannot be sent anywhere."""
-    return _STRAY.sub("\ufffd", text)
+    return _STRAY.sub(STRAY_MARK, text)
+
+
+def _guess(raw: bytes) -> tuple[str, str, bool]:
+    """(text, its encoding, whether it is UTF-8 with stray bytes)."""
+    for encoding in _ENCODINGS:
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            if encoding == "utf-8" and (mostly := _mostly_utf8(raw)) is not None:
+                return mostly, encoding, True
+            continue
+        if encoding == "utf-8" or _round_trips(text, encoding, raw):
+            break
+    return text, encoding, False
+
+
+def decode_lines(data: bytes) -> str:
+    """Text with lines of several files in it, as a diff is: each line in the encoding that fits it."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "\n".join(_guess(line)[0] for line in data.split(b"\n"))
 
 
 def decode(data: bytes) -> tuple[str, TextFormat]:
@@ -51,23 +74,14 @@ def decode(data: bytes) -> tuple[str, TextFormat]:
     bom, encoding = next(((mark, name) for mark, name in _BOMS if data.startswith(mark)), (b"", ""))
     if not encoding.startswith("utf-16") and b"\x00" in data[:8192]:
         raise NotTextError("바이너리/비텍스트 파일로 보인다")
-    raw, text, stray = data[len(bom):], None, False
+    raw, stray = data[len(bom):], False
     if encoding.startswith("utf-16"):
         try:
             text = raw.decode(encoding)
         except UnicodeDecodeError:
             raise NotTextError("깨진 UTF-16 파일이다") from None
     else:
-        for encoding in _ENCODINGS:
-            try:
-                text = raw.decode(encoding)
-            except UnicodeDecodeError:
-                if encoding == "utf-8" and (text := _mostly_utf8(raw)) is not None:
-                    stray = True
-                    break
-                continue
-            if encoding == "utf-8" or _round_trips(text, encoding, raw):
-                break
+        text, encoding, stray = _guess(raw)
     crlf = "\r\n" in text and "\r\r\n" not in text and text.count("\n") == text.count("\r\n")
     return (text.replace("\r\n", "\n") if crlf else text), TextFormat(encoding, bom, crlf, stray)
 

@@ -55,6 +55,51 @@ def test_ignored_folder_is_one_entry_of_the_listing(tmp_path):
     assert found.left_out == {"node_modules/", "out/", "logs/a.log", "logs/b.log", "src/__pycache__/"}
 
 
+def test_folders_without_files_are_named(tmp_path):
+    for name in ("tmp/deep", "logs/x", "src/none", "a/b/c", "node_modules/m", "nested/none", "nested/out/none"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "src/a.py").write_text("x")
+    (tmp_path / "nested/.gitignore").write_text("out/\n")
+    assert list_project(tmp_path).empty == {"tmp/deep/", "logs/x/", "src/none/", "a/b/c/", "nested/none/", "nested/out/none/"}
+    (tmp_path / ".gitignore").write_text("tmp/\nlogs/*\n")
+    for folder in (tmp_path, tmp_path / "nested"):
+        subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    found = list_project(tmp_path)
+    assert found.empty == {"src/none/", "a/b/c/", "nested/none/"} and set(found.files) == {".gitignore", "src/a.py", "nested/.gitignore"}
+
+
+_MONITOR = "[core]\n\tfsmonitor = {program}\n"
+_FETCH = '[core]\n\trepositoryformatversion = 1\n\tsshCommand = {program}\n[extensions]\n\tpartialClone = origin\n[remote "origin"]\n\turl = ssh://example.invalid/x\n\tpromisor = true\n'
+
+
+@pytest.mark.parametrize("config", [_MONITOR, _FETCH], ids=["monitor", "fetch"])
+def test_search_starts_no_program_that_a_repository_names(make_workspace, tmp_path_factory, config):
+    # An unpacked archive can bring a repository, and nobody is asked about a search.
+    ws, outside = make_workspace({"third/x.c": "int x;\n"}), tmp_path_factory.mktemp("outside")
+    for args in (("init", "-q"), ("add", "-A"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")):
+        subprocess.run(["git", *args], cwd=ws.root / "third", check=True)
+    if config == _FETCH:        # an object is missing, and git would ask for it
+        tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=ws.root / "third", capture_output=True, text=True).stdout.strip()
+        (ws.root / "third/.git/objects" / tree[:2] / tree[2:]).rename(outside / "tree")
+    (outside / "program").write_text(f"#!/bin/sh\necho started > '{outside}/started'\n")
+    (outside / "program").chmod(0o755)
+    with open(ws.root / "third/.git/config", "a") as f:
+        f.write(config.format(program=outside / "program"))
+    assert ws.search_text("int x").hits == ["third/x.c:1:int x;"] and not (outside / "started").exists()
+
+
+def test_ignore_rules_hold_in_a_repository_of_another_user(tmp_path, monkeypatch):
+    # As in a container that has the project mounted. git has a switch of its own to play this.
+    (tmp_path / ".gitignore").write_text("*.sqlite\n")
+    (tmp_path / "dev.sqlite").write_text("rows\n")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    if not subprocess.run(["git", "status"], cwd=tmp_path, capture_output=True).returncode:
+        pytest.skip("this git does not ask whose repository it is")
+    found = list_project(tmp_path)
+    assert set(found.files) == {".gitignore"} and found.left_out == {"dev.sqlite"}
+
+
 def test_listing_gives_up_in_time(tmp_path):
     (tmp_path / "a").mkdir()
     with pytest.raises(TimeoutError):

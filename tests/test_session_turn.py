@@ -23,7 +23,7 @@ def play(session, task, steps, **kw):
     turn = SessionTurn(session, task)
     run = Run(session.root, steps, task=task, transcript=session.transcript, log=turn.log, **kw)
     out = run()
-    turn.finish({"final": out["answer"], "verdict": out["verdict"], "verify_detail": out["verify_detail"], "empty_final": not out["answer"].strip(), "tool_calls": len(turn.log.calls), "title": "제목"})
+    turn.finish({"task": run.agent.loop.turn.task, "final": out["answer"], "verdict": out["verdict"], "verify_detail": out["verify_detail"], "empty_final": not out["answer"].strip(), "tool_calls": len(turn.log.calls), "title": "제목"})
     return run
 
 
@@ -155,6 +155,14 @@ def test_edit_that_something_touches_later_can_still_be_undone(session, touch):
     assert Undo(session).run() == (["a.py"], []) and a.read_text() == "x = 1\n" and (session.root / "b.py").exists()
 
 
+@pytest.mark.parametrize("call", [("create_dir", {"path": "src/components"}), ("run_command", {"command": "mkdir -p src/components"})])
+def test_turn_that_only_makes_a_folder_is_a_turn_of_its_own(session, call):
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    run = play(session, "폴더를 만들어줘", [calls(call), says("만들었다")])
+    assert "A src/components/" in run.model.judged[0]            # with an empty list the verifier would send the agent back
+    assert Undo(session).run() == (["src/components/"], []) and not (session.root / "src").exists() and (session.root / "a.py").read_text() == "x = 2\n"
+
+
 def test_undo_stops_at_a_turn_whose_change_has_no_record(session):
     # Turn 2 deletes a file no snapshot holds. An undo that says nothing and takes back turn 1 instead would be the wrong one.
     (session.root / ".env.local").write_text("KEY=1\n")
@@ -210,6 +218,48 @@ def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
     assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n"
 
 
+def test_answer_is_kept_when_only_its_check_was_stopped(session):
+    turn = SessionTurn(session, "2 로")
+    run = Run(session.root, [calls(edit("x = 1", "x = 2")), says("고쳤다")], transcript=session.transcript, log=turn.log)
+
+    async def main():
+        started = asyncio.Event()
+
+        async def for_ever(stop):
+            started.set()
+            await asyncio.sleep(30)
+
+        run.agent._verified = for_ever
+        task = asyncio.create_task(run.go())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    assert turn.interrupted("사용자가 중단함")
+    assert (session.turns[-1]["answer"], session.turns[-1]["verdict"]) == ("고쳤다", "unverified")
+    assert play(session, "다음", [says("응")], work=False).texts(0)[-1].startswith("(koda: 바로 앞 답은 나왔지만 확인하는 도중에")
+    assert Undo(session).run() == (["a.py"], [])
+
+
+def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):
+    waiting = ["주석도 달아줘"]
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")], inbox=lambda: [waiting.pop()] if waiting and session.transcript.last("tool") else [])
+    assert session.turns[-1]["task"].startswith("2 로") and session.turns[-1]["task"].endswith("주석도 달아줘")
+    session.transcript.user("셋째")
+    session.transcript.user("덧붙임")
+    cut_off = Session.load(session.root, session.id)            # koda was killed in the next one
+    assert cut_off.turns[-1]["task"].startswith("셋째") and cut_off.turns[-1]["task"].endswith("덧붙임")
+
+
+def test_name_given_during_a_turn_stays(session):
+    turn = SessionTurn(session, "2 로")
+    session.title, session.title_manual = "결제 버그", True         # /rename, while the agent answers
+    turn.finish({"final": "답", "title": "모델이 지은 제목"})
+    assert session.title == "결제 버그"
+
+
 def test_undo_stops_at_a_turn_without_a_way_back(session, monkeypatch):
     # Going on to the turn before it would put old contents over edits that are still there.
     a = session.root / "a.py"
@@ -230,6 +280,8 @@ def test_undo_stops_at_a_turn_without_a_way_back(session, monkeypatch):
 
 def test_turn_that_did_nothing_is_not_kept(session):
     turn = SessionTurn(session, "질문")
+    assert turn.interrupted("오류로 끝남") == "" and not session.transcript.entries       # the agent never had it, and a note would speak of the request before
+    session.transcript.user("질문")
     assert turn.interrupted("사용자가 중단함") == "" and "실행된 것은 없다" in session.transcript.view()[-1].text
     assert not turn.finish({"final": "", "empty_final": True, "tool_calls": 0})
     assert session.history == [] and session.turns == [] and Undo(session).turn is None

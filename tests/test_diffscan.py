@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from koda import diffscan
-from koda.diffscan import diff_report, snapshot
+from koda.diffscan import diff_report, fair_share, snapshot
 
 
 def test_added_modified_deleted_detected(tmp_path):
@@ -39,15 +39,13 @@ def test_binary_file_one_line(tmp_path):
     assert "binary/large changed" in diff and "+\x00" not in diff
 
 
-def test_per_file_and_total_caps(tmp_path, monkeypatch):
-    monkeypatch.setattr(diffscan, "MAX_DIFF_LINES_PER_FILE", 10)
-    monkeypatch.setattr(diffscan, "MAX_TOTAL_CHARS", 300)
-    (tmp_path / "big.txt").write_text("")
-    before = snapshot(tmp_path)
-    (tmp_path / "big.txt").write_text("\n".join(f"line{i}" for i in range(200)))
-    _, diff = diff_report(before, snapshot(tmp_path))
-    assert "절단" in diff
-    assert len(diff) <= 300 + 40  # 총 상한 + 절단 안내 문구
+def test_small_diffs_stay_whole_and_large_ones_share_the_rest():
+    small, large, larger = "s" * 100, "L" * 5000 + "end of L", "M" * 9000 + "end of M"
+    text = fair_share([large, small, larger], 4100)
+    assert small in text and "end of L" in text and "end of M" in text and 1900 < text.count("L") < 2100 and 1900 < text.count("M") < 2100
+    assert fair_share([large, small], 10_000) == large + small
+    many = [f"diff {i}\n" + "x" * 1000 for i in range(200)]
+    assert all(f"diff {i}\n" in fair_share(many, 10_000) for i in range(200))        # every file is named and shown a little
 
 
 def test_large_files_are_not_read(tmp_path, monkeypatch):

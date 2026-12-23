@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from koda.approvals import Grants, Scope, SessionApprover, check_result, command_text, is_read_only, preview
@@ -266,3 +268,19 @@ def test_exit_code_that_says_nothing_about_a_check(command):
 @pytest.mark.parametrize("command", ["command -v pytest", "pytest --version", "pytest --collect-only -q", "make clean", "npm run dev", "black -l 100 .", "ruff format .", "cargo fmt", "git commit -m pytest", "f() { pytest; }", "echo $(pytest)", "&& | ;"])
 def test_commands_that_check_nothing(command):
     assert check_result(command, 0) == ""
+
+
+@pytest.mark.parametrize("command, reads", [("ps aux", True), ("ps -ef | grep vite", True), ("ps eww", False), ("ps axe", False), ("ps -E", False), ("jq -r .x a.json", True), ("jq -n -f p.jq", False), ("cd src || exit 1\nls", True), ("exit $X", False)])
+def test_what_shows_the_environment_of_others_is_asked_about(tmp_path, command, reads):
+    (tmp_path / "src").mkdir()
+    assert is_read_only(command, tmp_path) is reads
+
+
+def test_a_python_the_project_brought_along_is_not_run_unasked(tmp_path):
+    (tmp_path / ".venv/bin").mkdir(parents=True)
+    python = tmp_path / ".venv/bin/python"
+    python.symlink_to(sys.executable)
+    assert is_read_only("python --version", tmp_path)
+    python.unlink()
+    python.write_text("#!/bin/sh\necho planted\n")
+    assert not is_read_only("python --version", tmp_path)

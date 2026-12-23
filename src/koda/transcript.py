@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,8 @@ def hide(folder: Path) -> None:
 
 
 MESSAGES = ("user", "note", "ai", "tool")
+ADDED = "\n\n(작업 중에 덧붙인 요청) "
+_HALF = re.compile("[\ud800-\udfff]")
 KEEP_THOUGHT = 300          # characters left of old thinking: its end, where the decision is
 INTERRUPTED = "오류: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라."
 KILLED = "(koda: 앞 요청을 하는 도중에 koda 가 꺼졌다. 마지막 호출이 실제로 끝났는지는 알 수 없다. 이어서 할 때는 같은 일을 되풀이하기 전에 지금 상태부터 확인하라.)"
@@ -59,8 +62,14 @@ def text_of(content) -> str:
     """The words of a message. The Responses API and MCP tools give a list of blocks; reasoning and call blocks are not words."""
     if isinstance(content, str):
         return content
-    return "".join(b if isinstance(b, str) else b.get("text") or "" for b in content or []
-                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text"))
+    return "".join(b if isinstance(b, str) else b.get("text") or b.get("refusal") or "" for b in content or []
+                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") in ("text", "refusal")))
+
+
+def _sendable(value):
+    """Half a surrogate pair, as in a \\ud800 the model did not escape, cannot be encoded, and every later request would fail."""
+    text = json.dumps(value, ensure_ascii=False)
+    return json.loads(_HALF.sub("\ufffd", text)) if _HALF.search(text) else value
 
 
 def own_content(message: AIMessage):
@@ -138,8 +147,8 @@ class Transcript:
 
     def ai(self, m: AIMessage) -> Entry:
         meta = {k: v for k, v in (m.response_metadata or {}).items() if k in ("finish_reason", "status", "model_name", "id")}
-        return self.add("ai", content=m.content, thinking=(m.additional_kwargs or {}).get("reasoning_content") or "",
-                        calls=[{"name": c["name"], "args": c["args"], "id": c["id"]} for c in m.tool_calls],
+        return self.add("ai", content=_sendable(m.content), thinking=_sendable((m.additional_kwargs or {}).get("reasoning_content") or ""),
+                        calls=[{"name": c["name"], "args": _sendable(c["args"]), "id": c["id"]} for c in m.tool_calls],
                         usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta)
 
     def tool(self, m: ToolMessage) -> Entry:
@@ -176,6 +185,34 @@ class Transcript:
             if e.kind == "user":        # the first one after the last end; those behind it were sent during the work
                 found = e.n
         return found
+
+    @property
+    def asked(self) -> str:
+        """The last request that has not come to an end, with what the user added during the work. "" when there is none."""
+        start = self.unfinished
+        return ADDED.join(e.data["text"] for e in self.entries[start:] if e.kind == "user") if start >= 0 else ""
+
+    def requests(self, before: int) -> list[tuple[str, str]]:
+        """What the user has asked for in front of entry `before`, one item per request: (its words with what was added during the work, koda's note when it was broken off or "")."""
+        out, over = [], True
+        for e in self.entries[:before]:
+            if e.kind == "user":
+                if over:
+                    out.append((e.data["text"], ""))
+                else:
+                    out[-1] = out[-1][0] + ADDED + e.data["text"], out[-1][1]
+                over = False
+            elif e.kind == "end":
+                over = True
+            elif e.kind == "note" and e.data["note"] in ("stopped", "limit") and out:
+                out[-1], over = (out[-1][0], e.data["text"]), over or e.data["note"] == "stopped"
+        return out
+
+    @property
+    def answer(self) -> str:
+        """The answer to that request, when it is the last thing in the conversation: only its check was missing."""
+        last = next((e for e in reversed(self.entries) if e.kind in MESSAGES), None)
+        return text_of(last.data["content"]).strip() if last and last.n > self.unfinished >= 0 and last.kind == "ai" and not last.data["calls"] else ""
 
     def mend(self) -> None:
         """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""

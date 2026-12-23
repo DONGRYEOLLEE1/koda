@@ -25,7 +25,7 @@ OWN_TOOLS = SAFE_TOOLS | DANGEROUS_TOOLS
 __all__ = [
     "make_filesystem_tools", "make_shell_tools", "make_editor_tools",
     "make_readonly_shell_tools", "make_all_tools", "make_readonly_tools",
-    "make_inspect_tools", "DANGEROUS_TOOLS", "SAFE_TOOLS", "OWN_TOOLS", "with_own_names",
+    "DANGEROUS_TOOLS", "SAFE_TOOLS", "OWN_TOOLS", "with_own_names",
 ]
 
 
@@ -43,15 +43,10 @@ def with_own_names(tools: list) -> list:
 
 
 def make_readonly_tools(ws: Workspace) -> list:
-    """읽기 전용 파일 도구 + read-only 셸 (reader·explore 에이전트용) — 분기 오판에도 폭주 재발 방지."""
+    """What an explorer has: files and a shell, both only for reading."""
     return make_filesystem_tools(ws) + make_readonly_shell_tools(ws)
 
 
-def make_inspect_tools(ws: Workspace) -> list:
-    """읽기 전용 파일 도구 + read-only 셸 명령 (investigator 에이전트용)."""
-    return make_filesystem_tools(ws) + make_readonly_shell_tools(ws)
-
-
-def make_all_tools(ws: Workspace, jobs=None) -> list:
+def make_all_tools(ws: Workspace, jobs=None, last_look=None) -> list:
     """읽기 + 셸 + 편집 도구 전체."""
-    return make_filesystem_tools(ws) + make_shell_tools(ws, jobs) + make_editor_tools(ws)
+    return make_filesystem_tools(ws) + make_shell_tools(ws, jobs) + make_editor_tools(ws, last_look)

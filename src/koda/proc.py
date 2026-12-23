@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024   # a runaway command must not fill the disk
+_READ_BYTES = 2 * 1024 * 1024         # as much of it as anybody reads: the newest part
+_LOG_BYTES, _LOG_LOOK_S = 64 * 1024 * 1024, 2       # a program in the background may print for days
 MAX_JOBS = 16
 _SERVES = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|\b(?:listening|serving|ready) (?:on|at)\b", re.I)
 _LOOK_S = 2                             # between two looks at a command that nobody stands and waits for
@@ -38,6 +40,7 @@ class Result:
     reason: str = ""          # "timeout" or "output" when koda stopped it, "job" when it goes on
     left_running: int = 0     # process group a finished command left behind (`server &`)
     job: int = 0
+    beginning: str = ""       # of an output that was too much
 
 
 def _signal(pgid: int, sig: int) -> bool:
@@ -138,8 +141,8 @@ class Command:
 
     def __init__(self, argv: list[str], cwd: Path, env: dict, path: Path | None = None):
         # A file instead of a pipe: a child left in the background would hold a pipe open and block the call for good.
-        self._out = open(path, "w+b") if path else tempfile.TemporaryFile()
-        self.path = path
+        self._out = open(path, "a+b") if path else tempfile.TemporaryFile()        # a: what follows a cut of the file goes to its new end
+        self.path, self.trimmed = path, False
         try:
             self._proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=self._out, stderr=subprocess.STDOUT, start_new_session=True)
         except BaseException:
@@ -175,9 +178,20 @@ class Command:
 
     def output(self) -> str:
         """The newest part of what it has printed."""
-        start = max(0, self._size() - MAX_OUTPUT_BYTES)
-        text = _decode(os.pread(self._out.fileno(), MAX_OUTPUT_BYTES, start))
-        return f"(koda: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 앞부분은 버렸다)\n{text}" if start else text
+        start = max(0, self._size() - _READ_BYTES)
+        text = _decode(os.pread(self._out.fileno(), _READ_BYTES, start))
+        return f"(koda: 출력이 많아 앞부분은 빼고 마지막 {_READ_BYTES // 1024 // 1024}MB 만 읽었다)\n{text}" if start or self.trimmed else text
+
+    def beginning(self, size: int = 4096) -> str:
+        return _decode(os.pread(self._out.fileno(), size, 0))
+
+    def trim(self) -> None:
+        """Keeps the log of a program that prints without end from filling the disk."""
+        if (size := self._size()) > _LOG_BYTES:
+            newest = os.pread(self._out.fileno(), _READ_BYTES, size - _READ_BYTES)
+            os.ftruncate(self._out.fileno(), 0)
+            os.write(self._out.fileno(), newest)
+            self.trimmed = True
 
     async def wait(self, seconds: float, bounded: bool = True) -> str:
         """Until it ends (""), the time is over ("timeout") or it prints without end ("output", when bounded)."""
@@ -250,7 +264,7 @@ async def run(argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         reason = await command.wait(max(1.0, timeout))
         if reason:
             await command.stop()
-        return Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind())
+        return Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind(), beginning=command.beginning() if reason == "output" else "")
     except asyncio.CancelledError:
         await command.stop()
         raise
@@ -291,13 +305,30 @@ class Jobs:
         self._jobs: dict[int, Job] = {}
         self._last = 0
         self._slow: list[Command] = []      # commands that outlived their call, also those that are done with
+        self._watcher: threading.Thread | None = None
 
     def _keep(self, text: str, command: Command, asked: bool) -> Job:
         self._last += 1
         self._jobs[self._last] = job = Job(self._last, text, command, asked)
+        self._watch()
         if not asked:
             self._slow.append(command)
         return job
+
+    def _watch(self) -> None:
+        """Looks after the logs for as long as something runs."""
+        def look() -> None:
+            while running := self.running():
+                for job in running:
+                    try:
+                        job.command.trim()
+                    except (OSError, ValueError):       # it has just ended and been read
+                        pass
+                time.sleep(_LOG_LOOK_S)
+
+        if self._watcher is None or not self._watcher.is_alive():
+            self._watcher = threading.Thread(target=look, daemon=True, name="koda-logs")
+            self._watcher.start()
 
     def busy(self) -> list[tuple[float, float | None]]:
         """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
@@ -307,7 +338,7 @@ class Jobs:
         return list(self._jobs.values())
 
     def running(self) -> list[Job]:
-        return [j for j in self._jobs.values() if j.command.running]
+        return [j for j in list(self._jobs.values()) if j.command.running]      # a copy: the thread that looks after the logs asks too
 
     def get(self, id: int) -> Job | None:
         return self._jobs.get(id)
@@ -334,7 +365,7 @@ class Jobs:
             return Result(None, command.output(), "job", job=self._keep(text, command, False).id)
         if reason:
             await command.stop()
-        result = Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind())
+        result = Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind(), beginning=command.beginning() if reason == "output" else "")
         self._drop(command)
         return result
 
@@ -370,7 +401,7 @@ def report(r: Result, command: str, timeout: float) -> str:
     if r.reason == "timeout":
         return f"오류: 시간 초과({timeout:g}s)로 중단했다: {command}\n더 큰 timeout 이나 더 작은 범위로 다시 실행하라. 중단 전까지의 출력:\n{body}"
     if r.reason == "output":
-        return f"오류: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 중단했다: {command}\n출력을 줄여 다시 실행하라. 앞부분:\n{body[:4000]}"
+        return f"오류: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 중단했다: {command}\n출력을 줄여 다시 실행하라. 앞부분:\n{r.beginning}\n…\n마지막 부분:\n{body[-2000:]}"
     note = f"\n(이 명령이 띄운 프로세스가 아직 돌고 있다: 프로세스 그룹 {r.left_running}. koda 종료 시 함께 정리된다)" if r.left_running else ""
     return f"exit_code={r.code}\n{body}{note}"
 

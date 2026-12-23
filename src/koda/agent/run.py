@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from langchain_core.messages import ToolMessage
@@ -25,9 +27,10 @@ from ..llm import (
     set_structured_method,
     window_of,
 )
+from ..diffscan import MAX_TOTAL_CHARS
 from ..mcp import load_mcp_tools
-from ..notes import ASIDE
 from ..memory import SCOPES, Memory
+from ..notes import ASIDE
 from ..project import Project, load_project
 from ..prompts import load_prompt
 from ..session import Session
@@ -43,12 +46,12 @@ from ..tools.skill import make_skill_tools
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
-from ..workspace import Workspace
+from ..workspace import SandboxError, Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import make_title
+from .recall import about_chinese, has_chinese, in_korean, is_korean, make_title
 from .loop import Check, Loop, Stop, Turn
-from .toollog import ToolLog
+from .toollog import EDIT_TOOLS, ToolLog, is_error
 from .verify import lacks_grounds, verify_edit
 
 MAX_CALLS = 400             # stops a run that got lost, it does not plan the work
@@ -57,6 +60,8 @@ EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 JOB_NOTES = 3               # how often in a request
+_EARLIER, _WHOLE, _OTHERS = 9000, 6000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other
+_CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
 
@@ -132,7 +137,7 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=None, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self._brief = brief_model
@@ -145,7 +150,7 @@ class Agent:
         transcript = transcript if transcript is not None else Transcript()
         self._explored = 0
         self._work_wanted = False
-        tools = [*make_all_tools(ws, self.jobs), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
+        tools = [*make_all_tools(ws, self.jobs, self._last_look), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
                                tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None)
 
@@ -176,6 +181,26 @@ class Agent:
             return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
         return explore
 
+    def _last_look(self, file: Path) -> float | None:
+        """When the agent last read this file, wrote it or ran a command that names it. None when it never has. From the log, so it is known after a restart too."""
+        def names(call: dict) -> bool:
+            args = call["args"] if isinstance(call["args"], dict) else {}
+            if call["name"] == "run_command":
+                return file.name in str(args.get("command"))
+            path = str(args.get("path") or args.get("file_path") or "")
+            try:
+                return (call["name"] == "read_file" or call["name"] in EDIT_TOOLS) and Path(path).name == file.name and self.ws.resolve(path) == file
+            except (OSError, ValueError, SandboxError):
+                return False
+
+        at, looks = None, set()
+        for e in self.loop.transcript.entries:
+            if e.kind == "ai":
+                looks = {c["id"] for c in e.data["calls"] if names(c)}
+            elif e.kind == "tool" and e.data["call"] in looks and not is_error(text_of(e.data["content"])):
+                at = e.at
+        return at
+
     def _running(self) -> str:
         """For a record: what goes on in the background."""
         return "\n".join(["(koda: 지금 뒤에서 도는 작업)", *(f"- {j}" for j in self.jobs.all())]) if self.jobs.all() else ""
@@ -186,7 +211,7 @@ class Agent:
         """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result. It also hears of a server that died right after its start."""
         failed = [j for j in self.jobs.all() if j.asked and j.command.started >= self.log.began and j.command.failed]
         waiting = [j for j in self.jobs.all() if not j.asked] + failed
-        if not waiting or self.loop.turn.objections.count("job") >= JOB_NOTES:
+        if not waiting or self.loop.turn.objections.count("job") >= JOB_NOTES or self.loop.calls.limits.spent:      # a result nobody can be given stays with the job
             return ""
         self.on_phase("context:뒤에서 도는 명령을 기다리는 중")
         spoken = []
@@ -226,12 +251,48 @@ class Agent:
         return "\n".join(dict.fromkeys(lines[-60:]))
 
     async def _grounded(self, stop: Stop) -> str:
-        """An answer without a single tool call: fine for a question of general knowledge, not for work or for facts of the workspace."""
-        if self.loop.tool_calls or stop.empty:
+        """An answer with no work behind it: fine for a question of general knowledge, not for a request to do something or for facts of the workspace. One that came after reading alone is only looked at when it speaks of work."""
+        read = bool(self.loop.tool_calls)
+        if stop.empty or self.log.declined or read and (self.log.checkpoint is not None or not _CLAIMS.search(stop.answer)):
             return ""
         grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.aside)
         self._work_wanted = bool(grounds and grounds.work)
+        if read:
+            return load_prompt("claims_retry") if self._work_wanted else ""
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
+
+    def _earlier(self) -> str:
+        """The requests before this one, so that the verifier knows what "that function" and "go on" mean. One that was broken off as a whole, the first one and the others in short, the newest first."""
+        asked = self.loop.transcript.requests(self.loop.turn.start)
+        if not asked:
+            return ""
+        broken = len(asked)
+        while broken and asked[broken - 1][1]:
+            broken -= 1
+        out, room = {}, _EARLIER
+        for i in range(len(asked) - 1, -1, -1):
+            text, note = asked[i]
+            text = _both_ends(text, _WHOLE if i >= broken else _OTHERS)
+            if room < len(text):
+                break
+            out[i], room = f"{i + 1}번째{' (중단됨)' if note else ''}: {text}" + (f"\n{note}" if note and i >= broken else ""), room - len(text)
+        return "\n".join(out[i] for i in sorted(out)) + f"\n(지금 요청은 {len(asked) + 1}번째다)"
+
+    async def _readable(self, stop: Stop) -> str:
+        """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
+        return load_prompt("language_retry") if has_chinese(stop.answer) and not is_korean(stop.answer) and self._in_korean() else ""
+
+    def _in_korean(self) -> bool:
+        """Whether the user writes Korean and has not come to speak of another language."""
+        said = [e.data["text"] for e in self.loop.transcript.entries if e.kind == "user"]
+        return is_korean(self.loop.turn.task) and not any(map(about_chinese, [*said[-3:], self.loop.turn.task]))
+
+    async def polish(self, answer: str) -> str:
+        """The answer without the stray words of Chinese that are left in it. What the user or a file has used stays."""
+        if not has_chinese(answer) or not self._in_korean():
+            return answer
+        known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data["content"]) for e in self.loop.transcript.entries if e.kind in ("user", "tool"))
+        return await in_korean(answer, known, self.fast, self.aside)
 
     async def _verified(self, stop: Stop) -> str:
         turn, log, before = self.loop.turn, self.log, self.log.checkpoint
@@ -239,24 +300,27 @@ class Agent:
             return ""           # nothing was changed or run, and nobody asked for it
         self.on_phase("verify")
         try:
-            changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log))
+            changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log, min(MAX_TOTAL_CHARS, self.window)))
         except OSError as e:
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
             return ""
-        earlier = [e.data["text"] for e in self.loop.transcript.entries[:turn.start] if e.kind == "user"][-1:]
         turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
-                                                             context="\n".join(f"user: {t[-600:]}" for t in earlier), rules=self.project.rules if self.project else "")
+                                                             context=self._earlier(), rules=self.project.rules if self.project else "")
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
 
     async def run(self, task: str) -> tuple[Turn, Stop]:
         turn = Turn(task)
-        checks = [Check("empty", _answered), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
+        checks = [Check("empty", _answered), Check("language", self._readable, "retry:다른 언어"), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:
             await self.jobs.stop_unasked()
             raise
+
+
+def _both_ends(text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[:limit * 3 // 4]}\n…({len(text) - limit}자 생략)…\n{text[-limit // 4:]}"
 
 
 async def _answered(stop: Stop) -> str:
@@ -313,7 +377,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}")), jobs=session.jobs, sessions=session.path.parent, session_id=session.id)
+        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 
@@ -331,18 +395,21 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
         title = session.title
         turn, stop = await agent.run(task)
-        if not title and session.title_tries < _TITLE_TRIES:
-            session.title_tries += 1
-            try:
+        written = stop.answer
+        try:
+            stop.answer = await agent.polish(stop.answer)
+            if not title and session.title_tries < _TITLE_TRIES:
+                session.title_tries += 1
                 title = await make_title(task, stop.answer, settings)
-            except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
-                asyncio.current_task().uncancel()
-                stopped = True
+        except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its words and its title
+            asyncio.current_task().uncancel()
+            stopped = True
         span.done(stop.answer, name=title or first_words)
     tracer.flush()
     return {
         "task": turn.task,          # with what the user has added meanwhile
         "final": stop.answer,
+        "written": written,         # the same as it was streamed, before stray words were corrected
         "stopped": stopped,
         "title": title,
         "verdict": turn.verdict,
@@ -365,6 +432,7 @@ async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), 
     with session.working():
         agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
         context = agent.loop.context
+        context.request = 1 << 60       # none is running
         before = context.size()[0]
         if context.old(context.recent(4000)):
             await agent.loop.jot(at_work=False)

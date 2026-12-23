@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -268,6 +269,13 @@ def test_structured_remember_false_leaves_no_cache_and_reports_errors():
     assert m2.attempts == ["function_calling"]
 
 
+def test_one_refused_text_does_not_switch_off_a_method():
+    refused = _FakeModel(works=None)
+    assert structured(refused, _Schema, []) is None and structured(refused, _Schema, [], methods=("json_schema",)) is None
+    assert not _UNSUPPORTED_METHODS          # nothing went through, so it may have been the text
+    assert structured(_FakeModel(works="json_schema"), _Schema, []) is not None
+
+
 def test_astructured_remember_false_leaves_no_cache():
     import asyncio
     m = _FakeModel(works=None)
@@ -441,3 +449,28 @@ def test_names_an_app_uses_for_itself_do_not_reach_koda(monkeypatch, tmp_path):
     (tmp_path / ".env").write_text("TEMPERATURE=0.9\nMAX_OUTPUT_TOKENS=512\nKODA_TEMPERATURE=\nCONTEXT_BUDGET_TOKENS=\n")
     settings = ModelSettings(_env_file=str(tmp_path / ".env"))
     assert settings.koda_temperature is None and settings.koda_max_output_tokens == 32768 and settings.context_budget_tokens == 122000
+
+
+def test_a_server_that_has_its_hands_full_is_not_gone(monkeypatch):
+    said = SimpleNamespace(status_code=200, json=lambda: {"data": [{"id": "m", "context_length": 32768}]})
+    answers = [said, httpx.ReadTimeout("busy"), httpx.ReadTimeout("busy")]
+
+    def get(url, **kw):
+        a = answers.pop(0) if "one" in url else httpx.ReadTimeout("busy")
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    monkeypatch.setattr(L.httpx, "get", get)
+    s = ModelSettings(_env_file=None, primary="local", local_base_url="http://one/v1", local_model="m", fallback_enabled=True, openai_api_key="k", context_budget_tokens=122_000)
+    for _ in range(2):
+        assert L.match_local_server(s)[0].context_budget_tokens == 32768        # what it said last still holds
+    assert L.select_provider(s)[0] == "local"
+    assert L.select_provider(s.model_copy(update={"local_base_url": "http://two/v1"}))[0] == "local"      # never sent to the cloud because of it
+
+
+def test_window_that_is_too_small_is_named(monkeypatch):
+    for window, warned in ((16_384, True), (32_768, False), (0, False)):
+        monkeypatch.setattr(L, "probe", lambda *a: L.Probe(up=True, healthy=True, models=(L.Served("m", window, "", ""),)))
+        settings, _, said = L.match_local_server(ModelSettings(_env_file=None, primary="local", local_model="m"))
+        assert ("컨텍스트 창이" in said) is warned and settings.context_budget_tokens == (window or 122_000)

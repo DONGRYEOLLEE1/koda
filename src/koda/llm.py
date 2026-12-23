@@ -104,7 +104,14 @@ _OVERFLOW = re.compile(r"context[ _](length|window|size)|maximum context|too man
 
 def is_overflow(exc: BaseException) -> bool:
     """The prompt did not fit. The same request can succeed after it is shortened."""
-    return isinstance(exc, ContextOverflowError) or (getattr(exc, "status_code", None) in (400, 413) and bool(_OVERFLOW.search(str(exc))))
+    return isinstance(exc, ContextOverflowError) or (_status(exc) in (400, 413) or type(exc).__name__ == "APIError") and bool(_OVERFLOW.search(str(exc)))
+
+
+def _status(exc: BaseException) -> int | None:
+    """The HTTP status, also of an error that a server with a stream under way can only tell inside it."""
+    body = getattr(exc, "body", None)
+    code = getattr(exc, "status_code", None) or (body.get("code") if isinstance(body, dict) else None)
+    return int(code) if str(code).isdecimal() and 400 <= int(code) < 600 else None
 
 
 # "This model's maximum context length is 32768 tokens", "the available context size (32768 tokens)", "176022 tokens > 131071 maximum input tokens"
@@ -158,8 +165,8 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
 
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
-    status = getattr(exc, "status_code", None)
-    if status == 402 or re.search(r"insufficient_quota|insufficient balance", str(exc), re.I):
+    status = _status(exc)
+    if is_overflow(exc) or status == 402 or re.search(r"insufficient_quota|insufficient balance", str(exc), re.I):
         return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page or speak of a quota too
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
@@ -200,13 +207,19 @@ class Probe:
     models: tuple[Served, ...] = ()
 
 
+_BUSY_S = 10            # how long a server that computes may take to say what it serves
+_probed: dict[str, Probe] = {}      # what each server said last
+
+
 def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
     """로컬 엔드포인트가 살아 있는지 확인하고 서빙 중인 모델을 읽는다. 인증이 있는 게이트웨이(LiteLLM 등)는 키 없이 401 이라 키를 실어 보낸다. A server without a model list, or a slow one, is still up."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=timeout)
+        resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=httpx.Timeout(timeout, read=_BUSY_S))
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.InvalidURL):
         return Probe(up=False)
+    except httpx.ReadTimeout:       # it is there and has its hands full. That is no reason to send the conversation to another provider
+        return _probed.get(base_url, Probe(up=True, healthy=True))
     except httpx.HTTPError:
         return Probe(up=True)
     if resp.status_code != 200:
@@ -218,7 +231,8 @@ def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
             models.append(Served(str(row.get("id") or ""), int(context), str(row.get("owned_by") or "").lower(), str(row.get("root") or "")))
     except (ValueError, AttributeError, TypeError):
         pass
-    return Probe(up=True, healthy=True, models=tuple(m for m in models if m.id))
+    _probed[base_url] = Probe(up=True, healthy=True, models=tuple(m for m in models if m.id))
+    return _probed[base_url]
 
 
 def _health(base_url: str, api_key: str = "", timeout: float = 3.0) -> bool:
@@ -240,6 +254,9 @@ def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
     return "local", "local unhealthy, no fallback"
 
 
+_SMALL_WINDOW = 32_000      # the system prompt and the tools alone take 9,000
+
+
 def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, str]:
     """(settings that fit the running server, the model it will use, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404."""
     found = probe(settings.local_base_url, settings.local_api_key)
@@ -258,6 +275,8 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
     changes: dict = {"local_model": model.id} if model.id != name else {}
     if model.context and model.context < settings.context_budget_tokens:
         changes["context_budget_tokens"] = model.context
+    if 0 < model.context < _SMALL_WINDOW:
+        said = ". ".join(filter(None, [said, f"서버의 컨텍스트 창이 {model.context:,}토큰뿐이라 조금만 길어져도 일을 이어 가기 어렵다. {_SMALL_WINDOW:,} 이상으로 띄우는 것을 권한다"]))
     return (settings.model_copy(update=changes) if changes else settings), model, said
 
 
@@ -388,17 +407,20 @@ async def astructured(model, schema, messages, config=None, methods=None, rememb
     given a list, receives every exception caught so the caller can tell why nothing came back.
     """
     name = getattr(model, "model_name", "") or ""
-    methods = methods or _METHOD_OVERRIDE or STRUCTURED_METHODS
+    methods, refused = methods or _METHOD_OVERRIDE or STRUCTURED_METHODS, []
     for method in methods:
-        if (name, method) in _UNSUPPORTED_METHODS:
+        if (name, method) in _UNSUPPORTED_METHODS and len(methods) > 1:
             continue
         try:
-            return await model.with_structured_output(schema, method=method).ainvoke(messages, config=config)
+            answer = await model.with_structured_output(schema, method=method).ainvoke(messages, config=config)
         except Exception as e:
             if errors is not None:
                 errors.append(e)
-            if remember:
-                _remember_if_unsupported(name, method, e)
+            refused.append((method, e))
+            continue
+        for m, e in refused if remember else ():       # the same text went through another way, so it was the method the server refused and not the text
+            _remember_if_unsupported(name, m, e)
+        return answer
     return None
 
 

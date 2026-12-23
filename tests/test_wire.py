@@ -131,6 +131,25 @@ def test_broken_connection_repeats_the_reply_and_runs_nothing_twice(play, tmp_pa
     assert server.bodies[1]["messages"] == server.bodies[-1]["messages"]
 
 
+@pytest.mark.parametrize("end", [[], [chunk(finish="insufficient_system_resource")], [{"error": {"message": "upstream reset", "code": 502}}]])
+def test_reply_that_the_server_gave_up_on_is_no_answer(play, end):
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], [chunk({"content": "첫째 원인은 설정이고 "}), *end], text("썼다"))
+    assert out["answer"] == "썼다" and server.bodies[1]["messages"] == server.bodies[2]["messages"]
+
+
+def test_server_that_never_says_how_a_reply_ended(play):
+    server, out, _ = play([*call("write_file", WRITE)], [chunk({"content": "썼다"})])
+    assert out["answer"] == "썼다" and len(server.bodies) == 2
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], [chunk({"content": "썼다"})], [chunk({"content": "썼다"})])      # another server since: asked twice, not for ever
+    assert out["answer"] == "썼다" and len(server.bodies) == 3
+
+
+def test_prompt_that_is_refused_inside_the_stream_is_made_smaller(play):
+    refused = [{"error": {"message": "This model's maximum context length is 32768 tokens. However, your request has 40000 input tokens.", "code": 400}}]
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], refused, text("썼다"))
+    assert out["answer"] == "썼다" and len(server.bodies) == 3
+
+
 def test_usage_decides_how_much_room_a_reply_gets(play):
     used = {"usage": {"prompt_tokens": 100000, "completion_tokens": 100, "total_tokens": 100100}, "choices": []}
     server, _, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls"), {**chunk(), **used}], text("썼다"))

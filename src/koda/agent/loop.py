@@ -11,20 +11,21 @@ from dataclasses import dataclass, field
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from ..llm import is_overflow, is_transient, named_window, output_limit, remember_output_limit, remember_window
-from ..notes import ASIDE, note
+from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
-from ..transcript import INTERRUPTED, Transcript, text_of
+from ..transcript import ADDED, INTERRUPTED, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
-from .replies import receive, sort_out
+from .replies import broken_off, receive, sort_out, was_cut
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
-_RECORD = 0.4                   # share of the window a record may take
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
+_MERGE_FROM, _MERGED = 0.2, 0.15        # shares of the space: what its memos may take together, and the one that replaces them
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
+_REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
 
 
@@ -63,6 +64,7 @@ class Turn:
     task: str
     start: int = 0                                          # entry of the request in the transcript
     objections: list[str] = field(default_factory=list)     # checks that sent the agent back
+    said: str = ""                                          # answer to the request as it was before the user added something
     verdict: str | None = None
     verify_detail: str = ""
 
@@ -80,6 +82,7 @@ class Loop:
         self.local = False          # the model runs on the user's own server, which is worth waiting for
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
+        self._ends_well = any(e.kind == "ai" and (e.data.get("meta") or {}).get("finish_reason") for e in transcript.entries[-50:])
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
         self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
@@ -89,7 +92,7 @@ class Loop:
 
     async def run(self, turn: Turn, checks: list[Check]) -> Stop:
         self.context.tidy()
-        turn.start = self.transcript.user(turn.task).n
+        turn.start = self.context.request = self.transcript.user(turn.task).n
         self.turn = turn
         try:
             return await self.settle(checks)
@@ -108,8 +111,12 @@ class Loop:
                 if best is None:
                     raise
                 self.on_phase(f"이어서 진행하지 못함({type(e).__name__}). 앞의 답을 쓴다")
+                if turn.verdict != "fail":      # the answer was sent back for a reason, so it is not shown as if all were well
+                    turn.verdict, turn.verify_detail = "unverified", f"답을 고치던 중 모델 호출이 실패해({type(e).__name__}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다."
                 return best
-            if stop.empty and best is not None:
+            best = best or (Stop(turn.said) if turn.said else None)
+            silent = stop.empty and best is not None and "empty" in turn.objections
+            if silent:      # not before it was asked: the older answer can be the one that was refused
                 stop.answer = best.answer
             elif stop.empty and "empty" in turn.objections and REPORT not in turn.objections:
                 # The work may be done and only the report missing. The same agent writes it, without further tool calls.
@@ -128,6 +135,8 @@ class Loop:
                     self._send_back(check.name, text)
                     break
             else:
+                if silent and turn.verdict is None:
+                    turn.verdict, turn.verify_detail = "unverified", "뒤에 나온 결과를 보고 모델이 답하지 않아 그 전의 답을 보인다."
                 return stop
 
     def _send_back(self, kind: str, text: str) -> None:
@@ -152,7 +161,7 @@ class Loop:
                 told = True
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
-            got = sort_out(reply)
+            got = sort_out(reply, self.calls.tools)
             if got.keep is not None:
                 self.transcript.ai(got.keep)
             for answer in got.answers:
@@ -167,24 +176,29 @@ class Loop:
                 await self.calls.run(got.calls, self.transcript.tool)
             if stuck or ignored > _IGNORED:
                 return self._stop(reply)
-            if not got.calls and not got.bad and not self.heard():
-                return self._stop(reply)
+            if not got.calls and not got.bad:
+                stop = self._stop(reply)
+                if not self.heard():
+                    return stop
+                self.turn.said = stop.answer        # an answer to what was asked so far. What comes now answers the words that came in between
 
     def heard(self) -> bool:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""
         texts = self.inbox()
         for text in texts:
-            self.turn.task += f"\n\n(작업 중에 덧붙인 요청) {text}"
+            self.turn.task += ADDED + text
             self.transcript.user(text)
         return bool(texts)
 
     def _stop(self, reply) -> Stop:
-        meta = reply.response_metadata or {}
-        return Stop(self._answer().lstrip("\n"), meta.get("finish_reason") or "unknown")
+        meta, answer = reply.response_metadata or {}, self._answer().strip("\n")
+        return Stop("\n\n".join(filter(None, [self.turn.said, answer])) if answer.strip() else "", meta.get("finish_reason") or "unknown")
 
     def _answer(self) -> str:
         """The text of the last reply. One that was cut by the output limit and continued is a single answer; words in front of a call are none."""
-        entries = [e for e in self.transcript.entries[self.turn.start + 1:] if e.kind in ("ai", "note", "tool", "user")]
+        since = self.transcript.entries[self.turn.start:]
+        entries = [e for before, e in zip(since, since[1:]) if e.kind in ("ai", "note", "tool", "user")
+                   and not (e.kind == "note" and e.data["note"] in (*MEMOS, "jotted")) and not (before.kind == "note" and before.data["note"] in MEMOS)]
         text, i = "", len(entries) - 1
         while i >= 0 and entries[i].kind == "note" and entries[i].data["note"] == "cut":        # the run ended on a reply that was dropped
             i -= 1
@@ -209,7 +223,7 @@ class Loop:
             try:
                 return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0))
             except Exception as e:
-                if is_overflow(e) and refused < 3:
+                if is_overflow(e) and refused < _REFUSED:
                     refused += 1
                     if 0 < (named := named_window(e)) < self.context.window:
                         self.context.smaller(named)
@@ -218,7 +232,6 @@ class Loop:
                             self.make_room()
                     # Many servers add the reply they were asked for to the prompt, so a shorter reply may be all it takes.
                     elif refused > 1 or self.context.reply_limit(overflowed=True) == self.context.reply_limit():
-                        refused = 3
                         self.context.smaller()
                         self.make_room()
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
@@ -229,11 +242,16 @@ class Loop:
 
     async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
-        model = model or (self._no_calls if answer_only else self._with_tools)
+        model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {"max_completion_tokens": tokens} if tokens else {}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                return await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase)
+                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase)
+                if broken_off(reply, self._ends_well and not no_end):
+                    no_end = True           # twice in a row it is the way of this server, which may be another one than before
+                    raise ConnectionError("the server broke off in the middle of a reply")
+                self._ends_well = bool((reply.response_metadata or {}).get("finish_reason"))
+                return reply
             except Exception as e:
                 if wait is None or not is_transient(e):
                     raise
@@ -245,21 +263,33 @@ class Loop:
     async def jot(self, at_work: bool = True) -> None:
         """Before old results go out of sight the agent writes down what it still needs of them. A record keeps what was said, and what a file told the agent it has often only thought: without this step it read the same notes three times in tests. The whole conversation is in the server's cache at this moment, so it costs the writing and nothing else."""
         entries = self.transcript.entries
-        last = next((e.n for e in reversed(entries) if e.kind == "note" and e.data["note"] == "jot"), -1)
-        room = min(_JOT_TOKENS, self.context.reply_limit() or _JOT_TOKENS)
+        last = next((e.n for e in reversed(entries) if e.kind == "note" and e.data["note"] in MEMOS), -1)
+        kind = "merge" if self._memos() > self.context.space * _MERGE_FROM else "jot"
+        room = max(_JOT_TOKENS, int(self.context.space * _MERGED)) if kind == "merge" else _JOT_TOKENS
+        room = min(room, self.context.reply_limit() or room)
         if sum(e.kind == "tool" for e in entries[last + 1:]) < _JOT_FROM or room < 1024:
             return
         self.on_phase("context:앞부분을 줄이기 전에 알아낸 것을 적는 중")
-        question = load_prompt("jot")
+        question = load_prompt(kind)
         try:
-            reply = await self._ask(self.transcript.view(note("jot", question)), True, room, self._brief, lambda text: None, self._aside)
+            reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside)
         except Exception:       # a help, not a condition: the cut has to come either way
             return
+        if was_cut(reply) and kind == "merge":
+            return              # half of it must not replace the others
         if text := text_of(reply.content).strip():
-            self.transcript.note("jot", question)
+            self.transcript.note(kind, question)
             self.transcript.ai(AIMessage(text, usage_metadata=reply.usage_metadata))
             if at_work:
                 self.transcript.note("jotted", "(koda: 적어 두었다. 하던 일을 이어서 하라.)")
+
+    def _memos(self) -> int:
+        """Tokens of what the agent has written down in the running request since it last put it all together."""
+        out = []
+        for before, e in zip(self.transcript.entries[self.turn.start:], self.transcript.entries[self.turn.start + 1:]):
+            if e.kind == "ai" and before.kind == "note" and before.data["note"] in MEMOS:
+                out = [*(out if before.data["note"] == "jot" else []), AIMessage(text_of(e.data["content"]))]
+        return count_tokens(out)
 
     def make_room(self) -> None:
         """Nothing a model has to be asked for, so it costs one reading of what is left and nothing else."""
@@ -275,7 +305,7 @@ class Loop:
 
     def start_over(self, first: int, current: int) -> None:
         """A record in place of everything before entry `first`. The server has to read much of the conversation again now, so this is the time for a new system prompt too. current: entry of the running request."""
-        text = compose(self.transcript, first, current, self.facts(), lambda text: count_tokens([note("record", text)]) <= self.context.limit * _RECORD)
+        text = compose(self.transcript, first, current, self.facts(), self.context.fits_record)
         self.context.replace(text, first)
         if self._new_head:
             self.system = SystemMessage(self._new_head())

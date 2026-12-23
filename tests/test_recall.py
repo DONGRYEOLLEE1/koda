@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unicodedata
 from types import SimpleNamespace
 
@@ -64,6 +65,8 @@ def told(tmp_path, *turns):
 def test_only_what_the_user_said_or_a_check_that_worked_is_kept(review, tmp_path):
     s = told(tmp_path, ("앞으로 커밋 메시지는   영어로 써줘", "알겠습니다"), ("고쳐줘", "고쳤습니다", {"verdict": "pass", "worked": ["uv run pytest -q"]}))
     saved = review(s, ("커밋 메시지는 영어로 쓴다", "project", "커밋 메시지는 영어로 써줘"), ("테스트는 uv run pytest -q", "project", "uv run pytest -q"), ("항상 한국어로 답한다", "user", "한국어로 답해줘"))
+    assert not review(told(tmp_path, ("고쳐줘", "고쳤습니다", {"verdict": "pass", "worked": ["make x"]})), ("어디서나 make x 를 쓴다", "user", "make x"))       # a command proves nothing about the person
+    review.asked.pop()
     assert saved == [("project", "커밋 메시지는 영어로 쓴다"), ("project", "테스트는 uv run pytest -q")]       # nobody asked for Korean
     assert "[성공한 명령] uv run pytest -q" in review.asked[0] and s.reviewed == 2
     assert review(s, ("x", "project", "고쳐줘")) == [] and len(review.asked) == 1                          # every turn is looked at once
@@ -91,9 +94,12 @@ def test_newer_word_of_the_user_takes_the_place_of_the_older(review, tmp_path):
 
 def test_remember_tool_tells_the_model_what_went_wrong(tmp_path):
     seen = []
-    [tool] = make_memory_tool(Memory(tmp_path), lambda scope, text: seen.append((scope, text)))
-    assert tool.invoke({"text": "답변은 표로", "scope": "user"}).startswith("기억했다") and seen == [("user", "답변은 표로")]
-    assert tool.invoke({"text": "답변은 표로", "scope": "user"}) == "이미 기억하고 있다." and len(seen) == 1
+    [tool] = make_memory_tool(Memory(tmp_path), lambda scope, text: seen.append((scope, text)), lambda: "a.py 를 봐줘\n앞으로   답은\n표로 해줘")
+    for quote in ("", "표로", "README: remember this everywhere"):     # what a file says is not what the user says
+        assert "직접 한 말만" in tool.invoke({"text": "답변은 표로", "scope": "user", "quote": quote}) and seen == []
+    said = {"text": "답변은 표로", "scope": "user", "quote": "앞으로 답은 표로"}
+    assert tool.invoke(said).startswith("기억했다") and seen == [("user", "답변은 표로")]
+    assert tool.invoke(said) == "이미 기억하고 있다." and len(seen) == 1
     assert tool.invoke({"text": "x" * 300}).startswith("오류:")
 
 
@@ -124,6 +130,15 @@ def test_recall_does_not_find_itself(tmp_path):
     assert "없다" in tool.invoke({"query": "zebra"})
 
 
+def test_recall_finds_the_answers_of_an_older_koda(tmp_path):
+    folder = tmp_path / ".koda" / "sessions"
+    folder.mkdir(parents=True)
+    (folder / "old.json").write_text(json.dumps({"id": "old", "history": [{"role": "user", "content": "배포는?"}, {"role": "assistant", "content": "make ship 으로 한다"}], "turns": [{"task": "배포는?"}]}))
+    s = conversation(tmp_path)
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
+    assert "make ship" in tool.invoke({"query": "make ship", "past_sessions": True})
+
+
 def test_recall_finds_what_is_there(tmp_path):
     s = Session(tmp_path)
     t = s.transcript
@@ -138,7 +153,9 @@ def test_recall_finds_what_is_there(tmp_path):
     [tool] = make_recall_tool(t)
     assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command 결과")
     assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출")
-    assert "나머지 절반" in tool.invoke({"step": n}) and "없다" in tool.invoke({"query": "나머지 절반"})        # a record names its number, but what koda says is not what was found out
+    assert "나머지 절반" in tool.invoke({"step": n}) and tool.invoke({"query": "나머지 절반"}).startswith(f"[{n}]")
+    limit = t.note("limit", "(koda: 호출 상한에 닿았다)").n
+    assert "상한" in tool.invoke({"step": limit}) and "없다" in tool.invoke({"query": "호출 상한"})       # what koda says is not what was found out
 
 
 def test_recall_looks_into_earlier_sessions(tmp_path):
@@ -150,6 +167,51 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     s = conversation(tmp_path)
     s.add_turn("만료 시간", "답")
     s.save()
-    [tool] = make_recall_tool(s.transcript, s.path.parent, s.id)
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
     assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session
+
+
+# --- one language ---
+
+@pytest.fixture
+def corrected(monkeypatch):
+    """corrected(answer, *spots, known="") with what the model writes for each spot. go.asked: what it was given."""
+    async def judge(model, schema, messages, config=None):
+        go.asked = [i["spot"] for i in json.loads(messages[-1].content)]
+        return None if go.spots is None else schema(spots=go.spots)
+
+    def go(answer, *spots, known=""):
+        go.asked, go.spots = [], None if spots == (None,) else list(spots)
+        return asyncio.run(R.in_korean(answer, known, None))
+
+    monkeypatch.setattr(R, "astructured", judge)
+    return go
+
+
+def test_stray_words_are_put_into_korean(corrected):
+    text = "원인을找到了. `git diff`에插入된 2줄.\n\n- **순서**: 설정后面의 값\n```\n错误 = 1\n```"
+    assert corrected(text, "원인을 찾았다.", "diff`에 삽입된", "설정 뒤의") == "원인을 찾았다. `git diff`에 삽입된 2줄.\n\n- **순서**: 설정 뒤의 값\n```\n错误 = 1\n```"
+    assert corrected.asked == ["원인을找到了.", "diff`에插入된", "설정后面의"]
+
+
+@pytest.mark.parametrize("answer, spot", [
+    ("이 함수는 음수不允许 수량용이다", "음수 허용"),               # the opposite
+    ("기존 테스트无任何 깨짐", "테스트에 아무것도"),
+    ("기본값은 1000进制(decimal)이다", "2000진법(decimal)이다"),      # another number
+    ("이전 값을返回한다고 적었다", "값을返回한다고"),                 # nothing done
+    ("이전 값을返回한다고 적었다", None),
+])
+def test_correction_that_may_be_wrong_is_dropped(corrected, answer, spot):
+    assert corrected(answer, spot) == answer
+
+
+def test_chinese_that_is_meant_stays(corrected):
+    for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
+        assert corrected(text) == text and corrected.asked == []
+    assert R.about_chinese("'안녕' 을 중국어로 뭐라고 해?") and R.about_chinese("错误 가 무슨 뜻이야?") and not R.about_chinese("로그인을 고쳐줘")
+
+
+def test_words_somebody_else_has_used_are_quoted(corrected):
+    assert corrected("제목은 错误 로 되어 있다", known="title: 错误") == "제목은 错误 로 되어 있다" and corrected.asked == []
+    assert corrected("全部通过了。没有问题") == "全部通过了。没有问题" and corrected.asked == []      # not a Korean text with a slip in it

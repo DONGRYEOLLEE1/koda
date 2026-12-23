@@ -80,6 +80,7 @@ class Listing:
     until: float                                                        # when to give up
     files: dict[str, os.stat_result] = field(default_factory=dict)      # by path relative to the folder, spelled as on disk
     left_out: set[str] = field(default_factory=set)                     # what is there but not in files; a folder ends with "/"
+    empty: set[str] = field(default_factory=set)                        # folders without anything in them
 
     def add(self, name: str, entry: os.DirEntry) -> None:
         try:
@@ -91,9 +92,10 @@ class Listing:
 
 
 def _ask_git(folder: Path, *args: str, **env: str) -> subprocess.CompletedProcess | None:
-    """None when git has no answer. One that comes too late is not the same as none: files it did not name would count as deleted."""
+    """None when git has no answer. One that comes too late is not the same as none: files it did not name would count as deleted. The repository can have come with an archive, so no program its config names is started. For the same reason git need not refuse one of another user, as a folder mounted into a container is."""
     try:
-        r = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT_S, env={**os.environ, "LC_ALL": "C", **env})
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-C", str(folder), *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT_S,
+                           env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", **env})
     except subprocess.TimeoutExpired:
         raise _too_slow(folder) from None
     except OSError:
@@ -121,7 +123,7 @@ class _Disk:
 
     def __init__(self, root: Path):
         self.root, self.closed = root, set()
-        self._folders: dict[str, tuple[str, dict[str, os.DirEntry]]] = {}
+        self._folders: dict[str, tuple[str, dict[str, os.DirEntry]]] = {"": self._read("")}
 
     def find(self, path: str) -> tuple[str, os.DirEntry] | None:
         """(the path as it is spelled on disk, its entry), or None when nothing is there."""
@@ -146,6 +148,11 @@ class _Disk:
             return real, {}
         return real, {**{fold(e.name) + "/": e for e in entries}, **{e.name: e for e in entries}}       # no name on disk ends with "/"
 
+    def rest(self, known: set[str]) -> dict[str, os.DirEntry]:
+        """The folders nothing was looked for in, beside those where something was."""
+        known = known | {real for real, _ in self._folders.values()}
+        return {place: e for real, entries in self._folders.values() for e in entries.values() if e.is_dir(follow_symlinks=False) and (place := f"{real}{e.name}/") not in known and not is_ignored_dir(e.name)}
+
 
 def _packages(path: str) -> str:
     """The first folder on a path that usually holds installed packages or build output, "" when there is none."""
@@ -160,12 +167,12 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
     if above is None or (tracked := _ask_git(folder, "ls-files", "-z")) is None:
         return False
     # Only status tells a folder that is ignored from one that just holds nothing but ignored files. Without an index it goes by names alone; with one it would read every file whose time stamp is new.
-    seen = _ask_git(folder, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "-uall", "--no-renames", "--ignored=matching", "--ignore-submodules=all", "--", ".",
+    seen = _ask_git(folder, "--no-optional-locks", "status", "--porcelain", "-z", "-uall", "--no-renames", "--ignored=matching", "--ignore-submodules=all", "--", ".",
                     GIT_INDEX_FILE="/nonexistent/index")
     names = dict.fromkeys(_split(tracked.stdout))
     if seen is None or "./" in names:
         return False
-    disk, untracked = _Disk(folder), {}
+    disk, untracked, repositories = _Disk(folder), {}, set()
     for line in _split(seen.stdout):
         mark, name = line[:2], line[3:].removeprefix(above)
         if mark == "!!":
@@ -184,23 +191,30 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
         if found := disk.find(name.rstrip("/")):        # else tracked but deleted on disk
             real, entry = found
             if entry.is_dir(follow_symlinks=False):     # a submodule or another repository inside this one
+                repositories.add(real + "/")
                 _collect(folder / real, f"{prefix}{real}/", out, True)
             else:
                 out.add(prefix + real, entry)
     closed = _CLOSED.findall(seen.stderr.decode("utf-8", "surrogateescape"))
     out.left_out |= {prefix + name.removeprefix(above) for name in closed} | {prefix + name for name in disk.closed}
+    for real, entry in disk.rest(repositories).items():     # git does not speak of folders without files
+        if prefix + real not in out.left_out:
+            _collect(Path(entry.path), prefix + real, out, False)
     return True
 
 
 def _collect(folder: Path, prefix: str, out: Listing, ask_git: bool) -> None:
     if time.monotonic() > out.until:
         raise _too_slow(folder)
-    if ask_git and _with_git(folder, prefix, out):
-        return
     try:
         entries = list(os.scandir(folder))
     except OSError:
         out.left_out.add(prefix)
+        return
+    if prefix and not entries:
+        out.empty.add(prefix)
+        return
+    if ask_git and _with_git(folder, prefix, out):
         return
     for e in entries:
         if not e.is_dir(follow_symlinks=False):

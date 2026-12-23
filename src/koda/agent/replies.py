@@ -4,6 +4,7 @@ Left alone, half a file is written as if it were whole, and a reply whose only t
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -20,6 +21,7 @@ _BAD_JSON = "오류: 도구 인자가 올바른 JSON 이 아니라 실행하지 
 _GO_ON = "(koda: 답이 출력 한도에서 잘렸다. 같은 내용을 되풀이하지 말고 끊긴 자리부터 이어서 써라.)"
 _THOUGHT_TOO_LONG = "(koda: 생각이 출력 한도를 다 써서 답도 도구 호출도 나오지 않았다. 다음 한 단계만 짧게 정하고 바로 도구를 호출하거나 답하라.)"
 _KEPT_ARG_CHARS = 400
+_NO_NAME = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 async def receive(stream, on_token, on_phase) -> AIMessage:
@@ -45,6 +47,15 @@ async def receive(stream, on_token, on_phase) -> AIMessage:
     return message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
 
 
+def broken_off(message, ends_well: bool = False) -> bool:
+    """Whether the server gave up in the middle of a reply without an error. ends_well: this server says of every reply how it ended, so one without a word on it has none. Some servers never say."""
+    meta = getattr(message, "response_metadata", None) or {}
+    if str(meta.get("id") or "").startswith("resp_"):       # the Responses API: its event for a failure gets lost on the way
+        return not meta.get("status") or meta["status"] == "failed"
+    finish = meta.get("finish_reason")
+    return finish in ("insufficient_system_resource", "error") or ends_well and not finish
+
+
 def was_cut(message) -> bool:
     meta = getattr(message, "response_metadata", None) or {}
     return meta.get("finish_reason") == "length" or meta.get("status") == "incomplete"
@@ -68,6 +79,19 @@ class Sorted:
     bad: bool = False
 
 
+def _names(reply: AIMessage, tools) -> AIMessage:
+    """functions.read_file, and names no server would take back, made fit to be sent."""
+    def fit(call: dict) -> dict:
+        name = str(call.get("name") or "")
+        name = name if name in tools else _NO_NAME.sub("_", name.removeprefix("functions."))[:64] or "unknown"
+        return call if name == call.get("name") else {**call, "name": name}
+
+    calls, broken = [fit(c) for c in reply.tool_calls], [fit(c) for c in reply.invalid_tool_calls or []]
+    if calls == reply.tool_calls and broken == (reply.invalid_tool_calls or []):
+        return reply
+    return reply.model_copy(update={"tool_calls": calls, "invalid_tool_calls": broken, "content": own_content(reply)})
+
+
 def _own_ids(calls: list[dict]) -> list[dict]:
     """The same calls, each with an id of its own. Some servers leave it out or use one twice, and then nobody could tell the results apart."""
     seen, out = set(), []
@@ -80,7 +104,9 @@ def _own_ids(calls: list[dict]) -> list[dict]:
     return out
 
 
-def sort_out(reply: AIMessage) -> Sorted:
+def sort_out(reply: AIMessage, tools=()) -> Sorted:
+    """tools: the names there are."""
+    reply = _names(reply, tools)
     cut, broken = was_cut(reply), list(reply.invalid_tool_calls or [])
     cut_ids = set(reply.additional_kwargs.get("cut_calls") or [])       # not every server says that it cut a reply
     refused = [c for c in reply.tool_calls if cut or c["id"] in cut_ids]
