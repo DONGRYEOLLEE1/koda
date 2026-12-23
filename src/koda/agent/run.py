@@ -194,7 +194,7 @@ class Agent:
             return ""
         grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.config)
         self._work_wanted = bool(grounds and grounds.work)
-        return load_prompt("no_tool_retry") if grounds and (grounds.work or grounds.unseen) else ""
+        return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
 
     async def _verified(self, stop: Stop) -> str:
         turn, log, before = self.loop.turn, self.log, self.log.checkpoint
