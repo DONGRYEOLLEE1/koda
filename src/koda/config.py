@@ -136,7 +136,7 @@ class ModelSettings(BaseSettings):
     # 에이전트별 reasoning 예산(토큰). 서버가 받는 요청 필드로 실어 보내고, 받지 않는 서버에는 보내지 않는다.
     thinking_budget_reader: int = Field(default=1024, alias="THINKING_BUDGET_READER")
     thinking_budget_explore: int = Field(default=512, alias="THINKING_BUDGET_EXPLORE")
-    thinking_budget_coder: int = Field(default=8192, alias="THINKING_BUDGET_CODER")
+    thinking_budget_coder: int = Field(default=4096, alias="THINKING_BUDGET_CODER")
     # Whether the coder thinks: on, off, or auto (on for a local model, where it was measured to help).
     reasoning_coder: str = Field(default="auto", alias="REASONING_CODER")
 
