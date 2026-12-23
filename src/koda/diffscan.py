@@ -12,7 +12,7 @@ from .textfile import NotTextError, decode
 EXCLUDE_DIRS = {".git", ".venv", ".koda", "node_modules", "__pycache__"}
 KEEP_TEXT_BYTES = 256 * 1024  # 이하 텍스트 파일만 원문 보관 (diff 생성용)
 MAX_TOTAL_CHARS = 48_000
-_LEAST_CHARS = 300          # of every file, however many there are
+_LEAST_CHARS = 300          # a part of a diff that says anything
 
 
 def snapshot(root: Path) -> dict:
@@ -53,7 +53,8 @@ def fair_share(chunks: list[str], limit: int = 0) -> str:
         if size > share:
             break
         room -= size
-    share = max(_LEAST_CHARS, share)
+    if share < _LEAST_CHARS:        # so many files that nobody could read a part of each: the others are named
+        return "".join(c if len(c) <= share else c.split("\n", 1)[0][:200] + "\n" for c in chunks)
     return "".join(c if len(c) <= share else f"{c[:share * 2 // 3]}\n... (이 파일의 diff 가운데 {len(c) - share}자 생략)\n{c[-(share // 3):]}" for c in chunks)
 
 

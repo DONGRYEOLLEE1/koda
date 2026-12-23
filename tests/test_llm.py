@@ -442,6 +442,14 @@ def test_effort_is_the_nearest_a_model_has(monkeypatch, wanted, offered, taken):
     assert L.match_local_server(_cfg(local_model="chat", reasoning_effort=wanted))[0].reasoning_effort == (taken or wanted)
 
 
+def test_a_refusal_in_words_is_an_answer():
+    from langchain_core.messages import AIMessage
+
+    from koda.agent.replies import sort_out
+    said = AIMessage([{"type": "refusal", "refusal": "그건 도울 수 없습니다"}], response_metadata={"finish_reason": "stop"})
+    assert sort_out(said).keep is not None and sort_out(AIMessage("", response_metadata={"finish_reason": "stop"})).keep is None
+
+
 def test_only_a_refused_effort_is_replaced():
     class E(Exception):
         status_code = 400

@@ -45,7 +45,8 @@ def test_small_diffs_stay_whole_and_large_ones_share_the_rest():
     assert small in text and "end of L" in text and "end of M" in text and 1900 < text.count("L") < 2100 and 1900 < text.count("M") < 2100
     assert fair_share([large, small], 10_000) == large + small
     many = [f"diff {i}\n" + "x" * 1000 for i in range(200)]
-    assert all(f"diff {i}\n" in fair_share(many, 10_000) for i in range(200))        # every file is named and shown a little
+    named = fair_share(many, 10_000)
+    assert all(f"diff {i}\n" in named for i in range(200)) and len(named) < 10_000
 
 
 def test_large_files_are_not_read(tmp_path, monkeypatch):
