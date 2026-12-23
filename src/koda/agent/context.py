@@ -15,7 +15,7 @@ from ..notes import note
 from ..transcript import Transcript, shortened, text_of
 
 _RECENT, _RECENT_MAX = 0.2, 16_000         # what stays word for word, as a share of the space and in tokens
-_RECORD = 0.4               # share of the space a record may take
+_RECORD, _RECORD_SMALL, _RECORD_LEAST = 0.25, 0.4, 8000     # share of the space a record may take, and the larger share it may have until it reaches that many tokens. The smaller it is, the longer until the next cut
 _STEP, _STEP_MAX = 0.15, 18_000            # kept free for the next step: one reply and its results took up to 17,963 tokens in recorded runs
 _ENOUGH = 0.55              # below this share of the limit, shortening old results was enough
 _TIDY_FROM, _TIDY_GAIN = 0.4, 0.15          # shares of the limit: how full it is before anything goes between two requests, and what that has to bring to be worth reading the rest again
@@ -105,8 +105,12 @@ class Context:
         """What the conversation may take before it is cut: the limit without the system prompt and the tools, which are half of a small window."""
         return max(1000, self.limit - int(self.fixed * self._ratio))
 
+    @property
+    def record_room(self) -> int:
+        return int(max(self.space * _RECORD, min(self.space * _RECORD_SMALL, _RECORD_LEAST)))
+
     def fits_record(self, text: str) -> bool:
-        return count_tokens([note("record", text)]) * self._ratio <= self.space * _RECORD
+        return count_tokens([note("record", text)]) * self._ratio <= self.record_room
 
     # --- making room ---
 

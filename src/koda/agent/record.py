@@ -52,7 +52,7 @@ def _why(thinking: str) -> str:
 
 # What a record gives up, one after the other, until it is short enough: the words of the user last. Everything stays within reach of recall().
 FULL, NO_THOUGHTS, OLD_WORK_COUNTED, OLD_ANSWERS_ONLY, NEWEST_WORK, NEWER_WORK, OLD_MEMOS_CUT, LONG_TEXTS_CUT, LAST_STEPS = range(9)
-_ANSWER, _TEXT, _MEMO = 600, 1500, 200      # characters of an old answer, an old request and an old memo
+_ANSWER, _TEXT, _MEMO = 1200, 1500, 200     # characters of an old answer, an old request and an old memo. An answer gets half of it from NEWEST_WORK on
 _LINES = {NEWEST_WORK: 150, NEWER_WORK: 60, OLD_MEMOS_CUT: 60, LONG_TEXTS_CUT: 60, LAST_STEPS: 20}      # calls of the running request that keep a line, and the words beside them
 
 
@@ -117,7 +117,7 @@ def _finished(turn: list[Entry], results: dict, detail: int) -> list[str]:
         return out + [f"[{e.n}] koda: {text}" for e, text in said]
     if detail < NEWEST_WORK:
         out += [f"[{e.n}] koda(메모): {_begin(e, text, _MEMO)}" for e, text in said[:-1] if e.n in memos]
-    return out + [f"[{e.n}] koda: {_begin(e, text, _ANSWER)}" for e, text in said[-1:]]
+    return out + [f"[{e.n}] koda: {_begin(e, text, _ANSWER if detail < NEWEST_WORK else _ANSWER // 2)}" for e, text in said[-1:]]
 
 
 def _listed(turn: list[Entry], results: dict, detail: int, running: bool) -> list[str]:

@@ -23,7 +23,7 @@ _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
-_MERGE_FROM, _MERGED = 0.2, 0.15        # shares of the space: what its memos may take together, and the one that replaces them
+_MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
@@ -264,8 +264,8 @@ class Loop:
         """Before old results go out of sight the agent writes down what it still needs of them. A record keeps what was said, and what a file told the agent it has often only thought: without this step it read the same notes three times in tests. The whole conversation is in the server's cache at this moment, so it costs the writing and nothing else."""
         entries = self.transcript.entries
         last = next((e.n for e in reversed(entries) if e.kind == "note" and e.data["note"] in MEMOS), -1)
-        kind = "merge" if self._memos() > self.context.space * _MERGE_FROM else "jot"
-        room = max(_JOT_TOKENS, int(self.context.space * _MERGED)) if kind == "merge" else _JOT_TOKENS
+        kind = "merge" if self._memos() > self.context.record_room * _MERGE_FROM else "jot"
+        room = max(_JOT_TOKENS, int(self.context.record_room * _MERGED)) if kind == "merge" else _JOT_TOKENS
         room = min(room, self.context.reply_limit() or room)
         if sum(e.kind == "tool" for e in entries[last + 1:]) < _JOT_FROM or room < 1024:
             return
