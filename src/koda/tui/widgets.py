@@ -224,11 +224,19 @@ class DiffBlock(Static):
 class ProcessGroup(Collapsible):
     """한 턴의 연속 스텝 묶음. 진행 중엔 펼쳐 두고, 턴이 끝나면 summarize 로 요약 제목 한 줄로 접는다."""
 
+    FULL = 40       # steps. Each one more has the whole open group laid out again: after 400 calls the screen stood still for 0.7 s at every call
+
     def __init__(self) -> None:
         self._t0 = time.monotonic()
+        self._added = 0
         super().__init__(title="과정", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
 
+    @property
+    def full(self) -> bool:
+        return self._added >= self.FULL
+
     async def add(self, step: StepLine) -> None:
+        self._added += 1
         await self.query_one(Collapsible.Contents).mount(step)
 
     def summarize(self) -> None:

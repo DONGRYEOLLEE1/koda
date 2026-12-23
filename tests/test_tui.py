@@ -1115,6 +1115,23 @@ def test_explore_merge_and_split_rules(tmp_path):
     asyncio.run(go())
 
 
+def test_older_steps_of_a_long_turn_fold_while_it_goes_on(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 40)) as pilot:
+            for i in range(ProcessGroup.FULL + 3):
+                app.post_message(ToolStart(f"r{i}", "run_command", f"$ pytest tests/test_{i}.py"))
+                if i != ProcessGroup.FULL - 1:                      # one is still running when the group is full
+                    app.post_message(ToolEnd(f"r{i}", "exit_code=0", name="run_command"))
+            app.post_message(ToolEnd(f"r{ProcessGroup.FULL - 1}", "exit_code=0", name="run_command"))
+            app.post_message(ToolStart("last", "run_command", "$ make"))
+            assert await _wait(pilot, lambda: len(app.query(StepLine)) == ProcessGroup.FULL + 4)
+            first, second = app.query(ProcessGroup)
+            assert first.collapsed and first.title.startswith(f"과정 · 실행 {ProcessGroup.FULL + 3} · ")
+            assert not second.collapsed and [s.title.plain for s in second.query(StepLine)] == ["⏺ $ make"]
+    asyncio.run(go())
+
+
 def test_thinking_toggle_hides_reasoning_steps(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)

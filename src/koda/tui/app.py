@@ -1513,6 +1513,9 @@ class KodaTui(App):
 
     async def _group(self, run: SessionRun) -> ProcessGroup:
         """현재 스텝 구간의 그룹. 없으면 산문을 닫고 대화 끝에 새로 만든다."""
+        if run.cur_group is not None and run.cur_group.full and not run.tool_steps:       # the older steps of a long turn fold while it goes on, when none of them is still running
+            run.cur_group.summarize()
+            run.cur_group = run.cur_explore = None
         if run.cur_group is None or not run.cur_group.is_attached:
             await self._close_prose(run)
             run.cur_group = await self._mount_group(run)
