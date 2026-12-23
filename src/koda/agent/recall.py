@@ -103,7 +103,7 @@ _NOT = (re.compile("不(?![同过過断斷])|[无無未没勿]|非(?!常)|(?<![�
 _WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]")
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
 _MEANT = re.compile(r"중국|일본|러시아|베트남|태국|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)
-_MOST_SPOTS = 30
+_MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
 
 class _Spot(BaseModel):
@@ -173,7 +173,7 @@ async def in_korean(answer: str, known: str, model, config=None) -> str:
         return {s.n: s.fixed.strip() for s in reversed(got.spots)} if got else {}
 
     for again in (False, True):         # once more for what was not taken, one by one: in a list the model goes on copying
-        spots = _spots(answer, known) if is_korean(answer) else []
+        spots = _spots(answer, known)[:_MOST_ALONE if again else None] if is_korean(answer) else []
         if not spots:
             break
         items = [{"n": n, "line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b], "foreign": " ".join(_FOREIGN.findall(answer[a:b]))} for n, (a, b) in enumerate(spots, 1)]

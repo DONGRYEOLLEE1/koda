@@ -226,6 +226,11 @@ def test_what_was_not_taken_is_asked_once_more(monkeypatch):
     assert asked == [[(1, "값을返回한다.", "返回"), (2, "그后面에", "后面"), (3, "있다.已经修复", "已经修复")], [(1, "값을返回한다.", "返回")], [(2, "있다.已经修复", "已经修复")]]
 
 
+def test_a_server_that_corrects_nothing_is_not_asked_without_end(corrected):
+    text = " ".join(f"값{i}을返回한다." for i in range(40))
+    assert corrected(text, None) == text and corrected.calls == 1 + 8 and len(corrected.asked) == 30
+
+
 def test_a_word_the_agent_has_brought_in_itself_is_no_quotation(tmp_path):
     s = Session(tmp_path, "one")
     t = s.transcript
