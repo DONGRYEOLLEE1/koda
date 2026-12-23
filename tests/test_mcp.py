@@ -179,6 +179,35 @@ def test_toggle_workers_overlapping_end_in_last_intent(tmp_path, monkeypatch):
     assert len([e for e in log if e[0] == "enter"]) == len([e for e in log if e[0] == "exit"])
 
 
+def test_closing_does_not_wait_for_a_server_that_never_answers(tmp_path, caplog):
+    import asyncio
+    import gc
+    import os
+    import sys
+    import time
+
+    import koda.mcp as M
+    pid = tmp_path / "pid"
+    _write(tmp_path, "s.json", {"mcpServers": {name: {"command": sys.executable, "args": ["-c", f"import os, time; open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"]} for name in ("a", "b")}})
+
+    async def go():
+        connecting = asyncio.create_task(M.connect_mcp(tmp_path, timeout=20))
+        while not (pid.exists() and pid.read_text()):
+            await asyncio.sleep(0.05)
+        connecting.cancel()         # the screen is closed
+        await asyncio.wait([connecting])
+
+    asyncio.run(asyncio.wait_for(go(), 15))
+    start = time.monotonic()
+    M.close_mcp()
+    assert time.monotonic() - start < 4.5               # two seconds to end by itself, then it is ended
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)                # signal 0 only asks whether the process is there
+    assert not M._host.sessions and not M._host.servers
+    gc.collect()
+    assert "never retrieved" not in caplog.text         # it would end up on the user's terminal
+
+
 def test_env_ref_is_expanded_from_environment_and_env_file(tmp_path, monkeypatch):
     """설정의 ${VAR} 는 환경변수와 계층 .env 로 채운다. API 키를 JSON 에 평문으로 두지 않기 위한 것."""
     from koda.mcp import mcp_servers
