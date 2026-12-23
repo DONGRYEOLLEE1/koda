@@ -147,7 +147,9 @@ async def in_korean(answer: str, known: str, model, config=None) -> str:
         return answer
     for (a, b), new in reversed(list(zip(spots, got.spots))):
         old, new = answer[a:b], new.strip()
+        around = answer[:a].split()[-1:] + answer[b:].split()[:1]
+        doubled = {new.split()[0], new.split()[-1]} & (set(around) - set(old.split())) if new else set()        # it took a word along that stands beside the spot
         lost = _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new)
-        if new and not lost and not _FOREIGN.search(new) and _rest(new) == _rest(old) and len(new) <= 3 * len(old) + 10:
+        if new and "\n" not in new and not lost and not doubled and not _FOREIGN.search(new) and _rest(new) == _rest(old) and len(new) <= 3 * len(old) + 10:
             answer = answer[:a] + new + answer[b:]
     return answer

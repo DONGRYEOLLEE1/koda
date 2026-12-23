@@ -2850,7 +2850,7 @@ def test_words_koda_corrects_after_the_answer_are_corrected_on_the_screen(tmp_pa
         on_token("원인을找到了.\n\n- `a.py` 를 봤다")
         kw["extra_callbacks"][0].on_tool_start({"name": "run_command"}, "", run_id="1", inputs={"command": "x"})
         on_token("고쳤다")
-        return _result(final="원인을 찾았다.\n\n- `a.py` 를 봤다\n\n고쳤다", written="원인을找到了.\n\n- `a.py` 를 봤다\n\n고쳤다")
+        return _result(final="원인을 찾았다.\n\n- `a.py` 를 봤다\n\n고쳤다", corrected={"원인을找到了.": "원인을 찾았다."})
 
     async def go():
         app = _make_app(tmp_path, fake)

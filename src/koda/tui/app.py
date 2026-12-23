@@ -1444,7 +1444,7 @@ class KodaTui(App):
         for w in run.turn_widgets:
             if isinstance(w, ProcessGroup):
                 w.summarize()
-        await self._correct(run, result.get("written") or "", result.get("final") or "")
+        await self._correct(run, result.get("corrected") or {})
         # 스트림 전면 유실일 때만 정본을 산문 세그먼트로 폴백 mount — 스트림된 세그먼트가 있으면
         # 통째 교체 시 멀티툴 턴의 중간 산문이 소실되므로 그대로 둔다.
         if final and not run.draft.strip():
@@ -1481,10 +1481,8 @@ class KodaTui(App):
         if not run.busy:
             self._review_when_quiet(run)
 
-    async def _correct(self, run: SessionRun, written: str, final: str) -> None:
+    async def _correct(self, run: SessionRun, changed: dict[str, str]) -> None:
         """koda puts stray words of another language right after the answer was streamed. The screen says then what the session keeps."""
-        old, new = written.split("\n"), final.split("\n")
-        changed = {a: b for a, b in zip(old, new) if a != b} if len(old) == len(new) else {}
         for md in run.turn_widgets if changed else ():
             if isinstance(md, Markdown) and any(line in changed for line in md.source.split("\n")):
                 await md.update("\n".join(changed.get(line, line) for line in md.source.split("\n")))

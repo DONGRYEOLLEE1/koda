@@ -287,12 +287,15 @@ class Agent:
         said = [e.data["text"] for e in self.loop.transcript.entries if e.kind == "user"]
         return is_korean(self.loop.turn.task) and not any(map(about_chinese, [*said[-3:], self.loop.turn.task]))
 
-    async def polish(self, answer: str) -> str:
-        """The answer without the stray words of Chinese that are left in it. What the user or a file has used stays."""
-        if not has_chinese(answer) or not self._in_korean():
-            return answer
-        known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data["content"]) for e in self.loop.transcript.entries if e.kind in ("user", "tool"))
-        return await in_korean(answer, known, self.fast, self.aside)
+    async def polish(self, answer: str) -> dict[str, str]:
+        """{line: the same without stray words of Chinese}, for the answer and for what the agent said on its way. What the user or a file has used stays."""
+        entries = self.loop.transcript.entries
+        said = "\n".join([answer, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
+        if not has_chinese(said) or not self._in_korean():
+            return {}
+        known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data["content"]) for e in entries if e.kind in ("user", "tool"))
+        put = await in_korean(said, known, self.fast, self.aside)
+        return {old: new for old, new in zip(said.split("\n"), put.split("\n")) if old != new}
 
     async def _verified(self, stop: Stop) -> str:
         turn, log, before = self.loop.turn, self.log, self.log.checkpoint
@@ -395,9 +398,10 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
         title = session.title
         turn, stop = await agent.run(task)
-        written = stop.answer
+        written, corrected = stop.answer, {}
         try:
-            stop.answer = await agent.polish(stop.answer)
+            corrected = await agent.polish(stop.answer)
+            stop.answer = "\n".join(corrected.get(line, line) for line in written.split("\n"))
             if not title and session.title_tries < _TITLE_TRIES:
                 session.title_tries += 1
                 title = await make_title(task, stop.answer, settings)
@@ -410,6 +414,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         "task": turn.task,          # with what the user has added meanwhile
         "final": stop.answer,
         "written": written,         # the same as it was streamed, before stray words were corrected
+        "corrected": corrected,     # {line as it was streamed: as it should read}, also of what was said before the answer
         "stopped": stopped,
         "title": title,
         "verdict": turn.verdict,
