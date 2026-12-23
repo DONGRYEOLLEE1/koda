@@ -17,6 +17,7 @@ from textual.widgets import Button, Collapsible, Input, OptionList, Static, Text
 from textual.widgets.option_list import Option
 
 from ..approvals import preview as _args_preview
+from ..mcp import child_log_path
 from .model import DIFF_TOOLS
 
 
@@ -223,11 +224,19 @@ class DiffBlock(Static):
 class ProcessGroup(Collapsible):
     """한 턴의 연속 스텝 묶음. 진행 중엔 펼쳐 두고, 턴이 끝나면 summarize 로 요약 제목 한 줄로 접는다."""
 
+    FULL = 40       # steps. Each one more has the whole open group laid out again: after 400 calls the screen stood still for 0.7 s at every call
+
     def __init__(self) -> None:
         self._t0 = time.monotonic()
+        self._added = 0
         super().__init__(title="과정", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
 
+    @property
+    def full(self) -> bool:
+        return self._added >= self.FULL
+
     async def add(self, step: StepLine) -> None:
+        self._added += 1
         await self.query_one(Collapsible.Contents).mount(step)
 
     def summarize(self) -> None:
@@ -250,7 +259,7 @@ class ProcessGroup(Collapsible):
 
 
 class Question(ModalScreen[object]):
-    """A dialog that needs an answer. It can come up while the user types for the prompt, so its buttons never take the focus (the Enter at the end of a request would press one), and a letter answers only after a pause of QUIET_S. The mouse and Esc count at once."""
+    """A dialog that needs an answer. It can come up while the user types, for the prompt or in another dialog, so its buttons never take the focus (the Enter at the end of a request would press one), and what is typed on is no answer: that takes one letter alone, after a pause of QUIET_S, and then Enter. The mouse and Esc count at once."""
 
     AUTO_FOCUS = "VerticalScroll"       # for the arrow keys
     QUIET_S = 0.7
@@ -262,13 +271,15 @@ class Question(ModalScreen[object]):
         self._title, self._body, self._note = title, body, note
         self._answers = answers
         self._opened_at = time.monotonic()
+        self._line, self._meant = "", False     # typed since the last Enter, and whether that began after a pause
+        self._astray: list[str] = []            # lines that were meant for the prompt
 
     def _quiet_since(self, last_key_at: float) -> bool:
         return time.monotonic() - max(self._opened_at, last_key_at) >= self.QUIET_S
 
     @property
     def armed(self) -> bool:
-        """Whether a letter pressed now would be an answer and not the next one of something else."""
+        """Whether a letter pressed now could begin an answer and not the next word of something else."""
         return self._quiet_since(self.app.last_key_at)
 
     def compose(self) -> ComposeResult:
@@ -279,6 +290,7 @@ class Question(ModalScreen[object]):
             with Vertical(id="question_answers"):
                 if self._note:
                     yield Static(self._note, id="question_note", markup=False)
+                yield Static(f"{'·'.join(letter for letter, *_ in self._answers)} 중 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
                 with Horizontal():
                     for letter, label, variant, id, _ in self._answers:
                         button = Button(f"{label} ({letter})", variant=variant, id=id)
@@ -289,9 +301,27 @@ class Question(ModalScreen[object]):
         self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
 
     def on_key(self, event: Key) -> None:
-        for letter, *_, value in self._answers:
-            if event.key == letter and self._quiet_since(self.app.key_before_at):       # the pause before this very key
-                self.dismiss(value)
+        if event.key == "enter":
+            line, self._line = self._line, ""
+            for letter, *_, value in self._answers:
+                if line.lower() == letter and self._meant:
+                    self.dismiss(value)
+                    return
+            if len(line) > 1:
+                self._astray.append(line)
+            if line:        # one row in every window, or the question itself would lose its place
+                self.query_one("#question_keys", Static).update(f"답이 아닙니다. {'·'.join(letter for letter, *_ in self._answers)} 중 하나만 누르고 Enter")
+        elif event.key == "backspace":
+            self._line = self._line[:-1]
+        elif event.is_printable:
+            self._meant = self._meant if self._line else self._quiet_since(self.app.key_before_at)      # the pause before this very key
+            self._line += event.character
+
+    def dismiss(self, result=None):
+        text, self._astray = "\n".join([*self._astray, *([self._line] if len(self._line) > 1 else [])]), []
+        if text and len(self.app.screen_stack) == 2:        # behind this dialog is the prompt. In another dialog the text can be a key
+            self.app.query_one("#prompt", PromptArea).insert(text)
+        return super().dismiss(result)
 
 
 class ApprovalModal(Question):
@@ -327,7 +357,7 @@ def _server_state(server, connecting: bool) -> str:
 
 
 class McpScreen(ModalScreen[None]):
-    """/mcp 서버 관리 화면. a 추가 · x 삭제 · r 재연결 · d 이 세션만 끄기 · D 영구 끄기 · ESC 닫기. 강조된 서버의 도구가 아래에 보인다."""
+    """/mcp 서버 관리 화면. a 추가 · x 삭제 · r 재연결 · d 이 세션만 켜기/끄기 · A 영구 켜기/끄기 · ESC 닫기. 강조된 서버의 도구가 아래에 보인다."""
 
     BINDINGS = [("escape", "close", "닫기"), ("r", "reconnect", "재연결"), ("d", "toggle", "이 세션 켜기/끄기"),
                 ("A", "persist", "영구 켜기/끄기"), ("a", "add", "추가"), ("x", "delete", "삭제")]
@@ -353,30 +383,32 @@ class McpScreen(ModalScreen[None]):
         t.append(f" {label:<4} ", style=style)
         t.append(f" {s.source} · {s.transport} ", style="dim")
         t.append(f" 도구 {len(s.tools)}" if not s.error else f" {s.error[:50]}", style="dim" if not s.error else "red")
+        if s.ended and not s.error:
+            t.append(f" · {s.ended}번 끝나 다시 띄움", style="yellow")
         return t
 
     def _detail(self, s) -> str:
         lines = [f"{s.target}"]
         if s.error:
             lines.append(f"오류: {s.error}")
+        if s.ended:
+            lines.append(f"이번 실행에서 {s.ended}번 스스로 끝났습니다. 그때 서버가 들고 있던 상태는 없어졌습니다.")
+        if (s.error or s.ended) and s.transport == "stdio":
+            lines.append(f"로그: {child_log_path(s.conn.get('cwd'))}")
         for t in s.tools:
-            desc = (t.description or "").strip().splitlines()[0][:70] if getattr(t, "description", "") else ""
+            desc = next(iter((getattr(t, "description", "") or "").strip().splitlines()), "")[:70]
             lines.append(f"  · {t.name}" + (f"  {desc}" if desc else ""))
         return "\n".join(lines) or "(도구 없음)"
 
     def compose(self) -> ComposeResult:
         with Vertical(id="mcp_dialog"):
             yield Static("MCP 서버  (a 추가 · x 삭제 · r 재연결 · d 이 세션 · A 영구 · ESC 닫기)", id="mcp_title", markup=False)
-            if self._servers:
-                yield OptionList(*(Option(self._row(s), id=s.name) for s in self._servers), id="mcp_list")
-                yield Static("", id="mcp_detail", markup=False)
-            else:
-                yield Static("설정된 서버가 없습니다. 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다.", id="mcp_detail", markup=False)
+            yield OptionList(id="mcp_list")
+            yield Static("", id="mcp_detail", markup=False)
             yield Static("설정: " + " · ".join(str(d) for d in self._dirs), id="mcp_dirs", markup=False)
 
     def on_mount(self) -> None:
-        if self._servers:
-            self.query_one("#mcp_list", OptionList).highlighted = 0
+        self.refresh_servers(self._connecting)
 
     def _current(self):
         return next((s for s in self._servers if s.name == self._selected), None)
@@ -388,13 +420,17 @@ class McpScreen(ModalScreen[None]):
             self._servers = servers
             if self._selected not in [s.name for s in servers]:
                 self._selected = servers[0].name if servers else None
-        if not self._servers:
-            return
         lst = self.query_one("#mcp_list", OptionList)
+        lst.display = bool(self._servers)       # it can be empty at first: while koda still connects, or before the first server is added
         lst.clear_options()
+        if not self._servers:
+            self.query_one("#mcp_detail", Static).update("서버에 연결하는 중입니다." if connecting else "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다.")
+            return
         lst.add_options([Option(self._row(s), id=s.name) for s in self._servers])
         names = [s.name for s in self._servers]
         lst.highlighted = names.index(self._selected) if self._selected in names else 0
+        if self.focused is None:
+            lst.focus()
         self._show_detail()
 
     def _show_detail(self) -> None:

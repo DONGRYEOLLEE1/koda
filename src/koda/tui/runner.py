@@ -7,7 +7,9 @@ import time
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
+from ..gitinfo import git_ref
 from ..llm import explain
+from ..notes import MEMOS
 from ..session import SessionBusy
 from ..session_turn import SessionTurn
 from .model import (
@@ -99,7 +101,8 @@ class TuiTurnRunner:
     def post(self, msg) -> None:
         """worker → UI 메시지. 어느 세션의 이벤트인지 표시해 동시 실행에서도 화면이 섞이지 않게 한다."""
         msg.session_id = self.session.id
-        self._app.post_message(msg)
+        if self._app.is_running:        # while koda closes there is no place left where it could be shown
+            self._app.post_message(msg)
 
     # --- 아래 메서드들은 worker thread 진입점: run_worker(..., thread=True) 로만 호출 ---
 
@@ -140,25 +143,46 @@ class TuiTurnRunner:
                     settings=self.settings,
                     **turn.inputs(),
                 ), lambda p: post(PhaseEvent(p)))
+                self.session.branch = git_ref(self._ws.root)[0]         # the work may have changed it, and so may the user
                 if turn.finish(result):
                     self.unsaved = False
         except asyncio.CancelledError:
-            post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
+            left = self._unanswered(task)
+            post(TurnCancelled(self._keep(turn, "사용자가 중단함"), left))
             return
         except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
-            post(TurnFailed(str(e), ""))
+            post(TurnFailed(str(e), "", [task]))
             return
         except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
             if result is None:
-                post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
+                left = self._unanswered(task)
+                post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}"), left))
             else:                   # the work is done, so the request must not come back to be sent again
                 self.unsaved = True
                 post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
             return
         post(TurnDone(result, turns=len(self.session.turns)))
 
+    def _unanswered(self, task: str) -> list[str]:
+        """What the user has asked for since the agent's last answer, when the turn breaks off. The transcript knows: words sent during the work stand in it too, and so does whether an answer came before or after them."""
+        entries, start = self.session.transcript.entries, self.session.transcript.unfinished
+        if start < 0 or entries[start].data["text"] != task:       # it broke off before the agent had the request
+            return [task]
+
+        def note(i: int) -> str:
+            return entries[i].data["note"] if 0 <= i < len(entries) and entries[i].kind == "note" else ""
+
+        asked: list[str] = []
+        for i, e in enumerate(entries[start:], start):
+            if e.kind == "user":
+                asked.append(e.data["text"])
+            elif e.kind == "ai" and not e.data["calls"] and note(i - 1) not in MEMOS and note(i + 1) not in ("cut", "no_work", "language", "job"):      # no memo, and nothing that was cut short or that koda has taken back
+                asked = []
+        return asked
+
     def _keep(self, turn: SessionTurn, why: str) -> str:
         try:
+            self.session.branch = git_ref(self._ws.root)[0]
             return turn.interrupted(why)
         except Exception:       # the turn still has to end on the screen
             self.unsaved = True
@@ -226,6 +250,9 @@ class TuiTurnRunner:
                 before, after = self._run(runner, compact(self.session, self._ws, self.settings, self.mcp_tools), lambda p: None)
         except asyncio.CancelledError:
             post(CompactDone("압축을 중단했습니다. 대화는 그대로입니다."))
+            return
+        except SessionBusy as e:
+            post(CompactDone(str(e)))
             return
         except Exception as e:
             post(CompactDone(f"압축 실패({type(e).__name__}): {e}"))
