@@ -4,10 +4,14 @@ It does not have to understand all of bash. Whatever the words do not show (a va
 """
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 
-_NAME = re.compile(r"\$(\w+|[@*#!$-])|\$\{(\w+)\}|\$\{[^}]*\}")
+_VARIABLE = re.compile(r"\$\w+|\$[@*#!$-]|\$\{[^}$`]*\}?")       # ${X:-$(b)} is read on at the $
+_BACKTICKS = re.compile(r"(?:\\.|[^`\\])*", re.S)
+_TEXT = re.compile(r"[^\\$`\"]+")
+_BRACES = re.compile(r"(?<!\$)\{([^{}]*,[^{}]*)\}")
 _REDIRECT = re.compile(r"&>>?|>>|>\||>&|<&|<>|<<<|<<-?|>|<")
 _HEREDOC_WORD = re.compile(r"[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([\w.-]+))")
 _DESCRIPTOR = re.compile(r"[ \t]*(\d+|-)(?=[ \t\n;|&<>()]|$)")      # 2>&1. With anything else attached it is a file name
@@ -25,51 +29,63 @@ class Word(str):
 class Command:
     words: list[Word] = field(default_factory=list)
     writes: list[Word] = field(default_factory=list)        # files its output goes to
+    reads: list[Word] = field(default_factory=list)         # files its input comes from
+    given: list[str] = field(default_factory=list)          # text it gets as input: a heredoc or <<< text
+    nested: list[str] = field(default_factory=list)         # command text that runs for it in a shell of its own: $(...), `...`, <(...), ( ... ), ... &
     after: str = ""                                         # what joins it to the command before it: && || | ;
+    in_pipe: bool = False                                   # a cd or a variable there ends with it
+    background: bool = False                                # nobody waits for it
+    braces: bool = False                                    # nested is a { group; }, which runs in the same shell
+
+    def __bool__(self) -> bool:
+        return any((self.words, self.writes, self.reads, self.given, self.nested))
 
     @property
     def piped(self) -> bool:
         return self.after == "|"
 
+    @property
+    def negated(self) -> bool:
+        return "!" in self.words[:len(self.words) - len(program(self.words)[0])]
+
 
 @dataclass
 class Line:
     commands: list[Command]
-    nested: list[str]           # command text the shell runs along the way: $(...), `...`, <(...)
     plain: bool                 # the words above are all there is to it
 
 
-def _closing(text: str, i: int) -> int:
-    """Index of the parenthesis that closes the one just before i, or the end."""
-    depth, quote = 1, ""
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\":
-            i += 1
-        elif quote:
-            quote = "" if ch == quote else quote
-        elif ch in "'\"":
-            quote = ch
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if not depth:
-                return i
-        i += 1
-    return len(text)
+def _closing(text: str, i: int, closes: str = ")") -> int:
+    """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote, a heredoc or a comment closes nothing."""
+    reader = _Reader(text, i)
+    reader.read(closes)
+    return min(reader.i, len(text))
+
+
+def _alternatives(text: str) -> list[str]:
+    """The words that a{b,c} becomes."""
+    words = [text]
+    while len(words) < 100 and any(map(_BRACES.search, words)):
+        words = [w[:m.start()] + part + w[m.end():] if m else w for w in words for m in [_BRACES.search(w)] for part in (m.group(1).split(",") if m else [""])]
+    return words
 
 
 class _Reader:
-    def __init__(self, text: str):
-        self.text, self.i = text, 0
-        self.line = Line([Command()], [], not _ODD.search(text))
+    def __init__(self, text: str, i: int = 0):
+        self.text, self.i = text, i
+        self.line = Line([Command()], True)
         self.word: str | None = None
-        self.glob = self.wild = self.quoted = False
-        self.into = ""                      # where the next word goes: "" arguments, ">" a file written, "<" a file read
-        self.heredocs: list[tuple[str, bool]] = []
+        self.glob = self.wild = self.quoted = self.braces = False
+        self.into = ""                      # where the next word goes: "" arguments, ">" a file written, "<" a file read, "<<<" input
+        self.heredocs: list[tuple[Command, str, bool]] = []
+        self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
+        self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
 
     # --- pieces ---
+
+    @property
+    def command(self) -> Command:
+        return self.line.commands[-1]
 
     def add(self, text: str) -> None:
         self.word = (self.word or "") + text
@@ -77,27 +93,43 @@ class _Reader:
     def end_word(self) -> None:
         if self.word is None:
             return
-        word = Word(self.word)
-        word.glob, word.wild = self.glob, self.wild
-        command = self.line.commands[-1]
-        if self.into == ">":
-            command.writes.append(word)
-        elif not self.into:
-            command.words.append(word)
+        c = self.command
+        for text in _alternatives(self.word) if self.braces and not _ASSIGNMENT.match(self.word) else [self.word]:
+            word = Word(text)
+            word.glob, word.wild = self.glob, self.wild
+            {"": c.words, ">": c.writes, "<": c.reads, "<<<": c.given}[self.into].append(word)
+        if keywords(c.words) == c.words:
+            if self.word in _BLOCKS:
+                self.blocks.append((self.word, self.list))
+            elif self.word in _BLOCK_ENDS and self.blocks:
+                self.list = self.blocks.pop()[1]
         self.word, self.into = None, ""
-        self.glob = self.wild = self.quoted = False
+        self.glob = self.wild = self.quoted = self.braces = False
 
     def end_command(self, joint: str = ";") -> None:
         self.end_word()
         self.into = ""
-        last = self.line.commands[-1]
-        if last.words or last.writes:
+        if self.command:
             self.line.commands.append(Command(after=joint))
         elif joint != ";":
-            last.after = joint
+            self.command.after = joint
+        if joint == "|":
+            for c in self.line.commands[-2:]:
+                c.in_pipe = True
+        elif joint == ";":
+            self.list = len(self.line.commands) - 1, self.i
+
+    def to_background(self) -> None:
+        """At the & behind a list of commands: a shell of its own runs them."""
+        self.end_word()
+        first, at = self.list
+        own = Command(after=self.line.commands[first].after, nested=[self.text[at:self.i]], background=True)
+        self.heredocs = [(own if any(command is c for c in self.line.commands[first:]) else command, end, expands) for command, end, expands in self.heredocs]
+        self.line.commands[first:] = [own]
+        self.line.plain = False
 
     def nest(self, text: str) -> None:
-        self.line.nested.append(text)
+        self.command.nested.append(text)
         self.line.plain = False
 
     def expansion(self) -> None:
@@ -107,39 +139,36 @@ class _Reader:
         if text.startswith("$?", i):
             self.add("0")
             self.i += 2
-        elif text.startswith("$(", i):
+            return
+        self.line.plain = False
+        if text.startswith("$(", i):
             end = _closing(text, i + 2)
-            inner = text[i + 2:end]
-            self.nest(inner)
-            self.add(f"$({' '.join(inner.split())})")
+            self.nest(text[i + 2:end])
             self.i = end + 1
         elif text[i] == "`":
-            end = text.find("`", i + 1)
-            end = len(text) if end < 0 else end
-            self.nest(text[i + 1:end])
-            self.add(text[i:end + 1])
+            end = _BACKTICKS.match(text, i + 1).end()
+            self.nest(re.sub(r"\\([\\`$])", r"\1", text[i + 1:end]))
             self.i = end + 1
         else:
-            self.line.plain = False
-            m = _NAME.match(text, i)
-            self.add(f"${m.group(1) or m.group(2)}" if m and (m.group(1) or m.group(2)) else m.group(0) if m else "$")
+            m = _VARIABLE.match(text, i)
             self.i = m.end() if m else i + 1
+        self.add(text[i:self.i])
 
-    def double_quoted(self) -> None:
-        self.i += 1
-        self.add("")
-        while self.i < len(self.text) and self.text[self.i] != '"':
-            ch = self.text[self.i]
-            if ch in "$`":
+    def text_to(self, end: str) -> None:
+        """Text in which only $, ` and some backslashes mean something: up to the closing quote, or a whole heredoc (end "")."""
+        text = self.text
+        while self.i < len(text) and text[self.i] != end:
+            ch = text[self.i]
+            if m := _TEXT.match(text, self.i):
+                ch = m.group(0)
+            elif ch in "$`":
                 self.expansion()
                 continue
-            if ch == "\\" and self.text[self.i + 1:self.i + 2] in ('"', "\\", "$", "`", "\n"):
+            elif ch == "\\" and text[self.i + 1:self.i + 2] in ('"', "\\", "$", "`", "\n"):
                 self.i += 1
-                ch = "" if self.text[self.i] == "\n" else self.text[self.i]
+                ch = "" if text[self.i] == "\n" else text[self.i]
             self.add(ch)
-            self.i += 1
-        self.line.plain &= self.i < len(self.text)
-        self.i += 1
+            self.i += len(ch) or 1
 
     def redirect(self, op: str) -> None:
         if self.word is not None and self.word.isdigit() and not self.quoted:
@@ -152,28 +181,28 @@ class _Reader:
             self.line.plain = False
             if m := _HEREDOC_WORD.match(self.text, self.i):
                 self.i = m.end()
-                self.heredocs.append((m.group(1) or m.group(2) or m.group(3) or "", m.group(3) is not None and "\\" not in m.group(0)))
+                self.heredocs.append((self.command, m.group(1) or m.group(2) or m.group(3) or "", m.group(3) is not None and "\\" not in m.group(0)))
         else:
-            self.into = ">" if ">" in op else "<"
+            self.into = ">" if ">" in op else "<<<" if op == "<<<" else "<"
             self.line.plain &= self.into == ">"
 
     def bodies(self) -> None:
-        """The heredocs that start after this line end. A body is data, unless a shell reads it."""
-        for end, expands in self.heredocs:
-            m = re.compile(rf"(.*?)(?:^[\t]*{re.escape(end)}[ \t]*$|\Z)", re.S | re.M).match(self.text, self.i)
-            body, self.i = m.group(1), m.end()
-            reader = next((c for c in reversed(self.line.commands) if c.words), None)
-            if reader and any(w.rsplit("/", 1)[-1] in SHELLS for w in reader.words):
-                self.nest(body)
-            elif expands:
-                for k in range(len(body)):
-                    if body.startswith("$(", k) and body[k - 1:k] != "\\":
-                        self.nest(body[k + 2:_closing(body, k + 2)])
+        """The heredocs that start after this line end."""
+        for command, end, expands in self.heredocs:
+            m = re.compile(rf"(.*?)(?:^[\t]*{re.escape(end)}[ \t]*(?:\n|(?=\))|\Z)|\Z)", re.S | re.M).match(self.text, self.i)
+            self.i = m.end()
+            command.given.append(m.group(1))
+            if expands:
+                body = _Reader(m.group(1))
+                body.text_to("")
+                command.nested += body.command.nested
         self.heredocs = []
+        self.list = self.list[0], self.i
 
     # --- the loop ---
 
-    def read(self) -> Line:
+    def read(self, closes: str = "") -> Line:
+        """closes: what ends the text, when it is part of a longer one."""
         text, n, line = self.text, len(self.text), self.line
         while self.i < n:
             ch = text[self.i]
@@ -192,9 +221,14 @@ class _Reader:
                 line.plain &= end < n
                 self.add(body)
                 self.quoted, self.i = True, end + 1
-            elif ch == '"':
-                self.double_quoted()
+            elif ch == '"' or text.startswith('$"', self.i):
+                line.plain &= ch == '"'
+                self.i += 2 if ch == "$" else 1
+                self.add("")
+                self.text_to('"')
+                line.plain &= self.i < n
                 self.quoted = True
+                self.i += 1
             elif ch == "\\":
                 if text[self.i + 1:self.i + 2] != "\n":
                     self.add(text[self.i + 1:self.i + 2])
@@ -212,7 +246,8 @@ class _Reader:
                 self.redirect(m.group(0))
             elif ch in "|&;\n":
                 two = text[self.i:self.i + 2]
-                line.plain &= ch != "&" or two == "&&"
+                if ch == "&" and two != "&&":
+                    self.to_background()
                 self.i += 2 if two in ("||", "&&", "|&", ";;") else 1
                 self.end_command("|" if ch == "|" and two != "||" else two if two in ("||", "&&") else ";")
                 if ch == "\n" and self.heredocs:
@@ -220,20 +255,39 @@ class _Reader:
             elif ch in " \t":
                 self.end_word()
                 self.i += 1
-            elif ch in "()":
-                line.plain = False
+            elif ch == "(":
+                end = _closing(text, self.i + 1)
+                if (self.word is not None or self.command.words) and not text[self.i + 1:end].strip():
+                    self.end_word()
+                    self.command.words.insert(len(keywords(self.command.words)), Word("function"))      # f() is function f
+                    line.plain = False
+                else:
+                    self.nest(text[self.i + 1:end])
+                    if self.word is not None:       # a=(b c): what it stands for is not in the word
+                        self.add("$" + text[self.i:end + 1])
+                self.i = end + 1
+            elif ch == ")":
+                self.end_word()
+                if closes == ch and not (self.blocks and self.blocks[-1][0] == "case"):
+                    break
+                line.plain = False              # behind the pattern of a case
                 self.i += 1
                 self.end_command()
+            elif ch in "{}" and self.word is None and text[self.i:self.i + 2] != "{}" and (text[self.i + 1:self.i + 2] or " ") in " \t\n;|&)":
+                if closes == ch:
+                    break
+                line.plain = False
+                self.i += 1
+                if ch == "{":
+                    end = _closing(text, self.i, "}")
+                    self.nest(text[self.i:end])
+                    self.command.braces, self.i = True, end + 1
             elif ch in "{}":
-                if self.word is None and text[self.i:self.i + 2] != "{}" and (text[self.i + 1:self.i + 2] or " ") in " \t\n;|&)":
-                    self.end_command()      # { a group; }
-                    line.plain = False
-                    self.i += 1
-                else:
-                    pair = text.startswith("{}", self.i)
-                    line.plain &= pair      # {a,b} makes several words
-                    self.add("{}" if pair else ch)
-                    self.i += 2 if pair else 1
+                pair = text.startswith("{}", self.i)
+                line.plain &= pair      # {a,b} makes several words
+                self.braces |= not pair
+                self.add("{}" if pair else ch)
+                self.i += 2 if pair else 1
             elif ch == "#" and self.word is None:
                 end = text.find("\n", self.i)
                 self.i = n if end < 0 else end
@@ -245,7 +299,7 @@ class _Reader:
                 self.i += 1
         self.end_word()
         line.plain &= not self.into         # a redirect without a file
-        line.commands = [c for c in line.commands if c.words or c.writes]
+        line.commands = [c for c in line.commands if c]
         return line
 
 
@@ -253,8 +307,17 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 # Words in front of the program that runs, with their options that take a value.
 WRAPPERS = {"env": {"-u", "-C", "-S"}, "nohup": set(), "nice": {"-n"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": set(), "stdbuf": {"-i", "-o", "-e"},
             "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"}}
-_RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
-_ASSIGNMENT = re.compile(r"(\w+)\+?=")
+_RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!"}
+_BLOCKS = {"if", "for", "while", "until", "select", "case"}
+_BLOCK_ENDS = {"fi", "done", "esac"}
+_KEYWORDS = _RESERVED | _BLOCKS | _BLOCK_ENDS
+_MAX_PLACES = 1000          # every cd that can fail doubles them
+_ASSIGNMENT = re.compile(r"(\w+)(\+?)=")
+
+
+def keywords(words: list[str]) -> list[str]:
+    """The words in front that only shape the line: do for, then !, done."""
+    return list(itertools.takewhile(_KEYWORDS.__contains__, words))
 
 
 def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
@@ -265,9 +328,9 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
         if words[0] in _RESERVED:
             words = words[1:]
         elif m := _ASSIGNMENT.match(words[0]):
-            names[m.group(1)] = words[0][m.end():]
+            names[m.group(1)] = (f"${{{m.group(1)}}}" if m.group(2) else "") + words[0][m.end():]
             words = words[1:]
-        elif name in WRAPPERS:
+        elif name in WRAPPERS and not (name == "command" and words[1:2] in (["-v"], ["-V"])):       # command -v only looks a program up
             fed |= name == "xargs"
             words = words[1:]
             while words and words[0].startswith("-"):
@@ -279,5 +342,53 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
     return words, names, fed
 
 
+class Walk:
+    """Where the commands of a line run. A cd can fail, and only what && joins to it knows that it did not; one inside if, for or case may not run at all. So there can be several places."""
+
+    def __init__(self, start: set):
+        self.start = self.here = set(start)
+        self.done, self.failed = set(start), set()          # the places after the last command, by how it ended
+        self.blocks: list[tuple[Command, set, set]] = []    # the open ones, where a branch of them begins, and where branches have ended
+
+    def enter(self, c: Command) -> set:
+        """The places the next command can run in."""
+        if c.after == "&&":
+            here, self.done = self.done or self.failed, set()
+        elif c.after == "||":
+            here, self.failed = self.failed or self.done, set()
+        else:
+            here, self.done, self.failed = self.done | self.failed, set(), set()
+        here = here or self.start
+        words = set(keywords(c.words))
+        if self.blocks:
+            block, begin, ended = self.blocks.pop()
+            if words & _BLOCK_ENDS:
+                here = begin if c.in_pipe or block.in_pipe else here | begin | ended
+            else:
+                if words & {"then", "do"}:          # the condition may have moved
+                    begin = here | begin
+                elif words & {"else", "elif"}:
+                    here, ended = begin, here | ended
+                elif "case" in block.words:         # any command can be the first of a branch
+                    here = ended = here | begin | ended
+                self.blocks.append((block, begin, ended))
+        if words & _BLOCKS:
+            self.blocks.append((c, here, set()))
+        if len(here) > _MAX_PLACES:
+            raise OverflowError("too many places")
+        self.here = here
+        return here
+
+    def leave(self, c: Command, done: set, failed: set) -> None:
+        """done, failed: the places after the command went well and after it did not."""
+        if c.in_pipe:
+            done = failed = self.here
+        if c.negated:
+            done, failed = failed, done
+        self.done, self.failed = self.done | done, self.failed | failed
+
+
 def read_line(text: str) -> Line:
-    return _Reader(text).read()
+    line = _Reader(text).read()
+    line.plain &= not _ODD.search(text)
+    return line

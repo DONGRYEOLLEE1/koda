@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from koda.approvals import Grants, Scope, SessionApprover, command_text, is_read_only, preview
+from koda.approvals import Grants, Scope, SessionApprover, check_result, command_text, is_read_only, preview
 
 READS = [
     "ls -al", "ls | head", "cat a.py", "grep -rn 'def test_' tests | head -50", "find . -name '*.py' -not -path './.venv/*' | sort",
@@ -69,6 +69,35 @@ def test_cd_through_a_link_out_of_the_workspace_is_asked_about(tmp_path):
     assert not is_read_only("cd out && ls", root)
 
 
+@pytest.fixture
+def neighbours(tmp_path):
+    """A workspace next to another project."""
+    root = tmp_path / "ws"
+    for folder in (root / "src" / "app", tmp_path / "other"):
+        folder.mkdir(parents=True)
+        (folder / "a.txt").write_text("x")
+    for name in ("a.txt", ".env", "server.key"):
+        (root / name).write_text("x")
+    return root
+
+
+@pytest.mark.parametrize("command", [
+    "cat ../other/a.txt", "cd src && cat ../../other/a.txt", "cd src/app && ls ../../../other", "cd src; cat ../../other/a.txt", "cd src && cd .. && cd .. && ls", "cat ~+/../other/a.txt", "cd src && head ~+/../../other/a.txt",
+    "cd nowhere; ls ..", "cd nowhere; cat ../other/a.txt", "cd nowhere || ls ..", "cd src | ls ..",       # it runs where the shell was
+    "cd src && cat ../.env", "cat server.key", "echo ../*", "grep -e x /etc/hosts", "grep x /etc/hosts", "grep -- -x /etc/hosts", "grep /etc/host* a.txt", "rg --files /etc", "cut -d / -f1 /etc/hosts",
+])
+def test_reading_elsewhere_is_asked_about_wherever_cd_has_led(neighbours, command):
+    assert not is_read_only(command, neighbours)
+
+
+@pytest.mark.parametrize("command", [
+    "cd src && ls ..", "cd src; cat ../a.txt", "cd src && cd .. && ls src", "cd src/app && cat ../../a.txt && git status", "cd nowhere; ls",
+    "ls | cut -d '/' -f1", "git ls-files | cut -d / -f1 | sort -u", "sort -t / -k2 a.txt", "echo /", "printf '%s\\n' /etc/hosts", "basename /etc/hosts .d", "tr / _", "grep -rn '/etc/hosts' src", "grep -n '~' a.txt", 'echo ".env"',
+])
+def test_words_that_name_no_file_and_folders_inside_are_free(neighbours, command):
+    assert is_read_only(command, neighbours)
+
+
 # --- what a session allows ---
 
 def run(command, **kw):
@@ -104,6 +133,28 @@ def test_further_targets_are_not_covered(tmp_path, allowed, other):
     g = Grants(tmp_path)
     g.add(g.offers(*run(allowed))[0])
     assert g.covers(*run(allowed + " -s")) and not g.covers(*run(other))
+
+
+@pytest.mark.parametrize("runner", ["uv run ", "poetry run "])
+def test_further_targets_behind_a_runner_are_not_covered(tmp_path, runner):
+    g = Grants(tmp_path)
+    g.add(g.offers(*run(runner + "make test"))[0])
+    assert g.covers(*run(runner + "make test -j4")) and not g.covers(*run(runner + "make test deploy"))
+
+
+@pytest.mark.parametrize("command", ["mvn test -Dtest=UserTest", "./gradlew test --tests UserTest", "make test ARGS=-v", "just test unit", "uv run make test V=1", "cd src && make test V=1", "make lint", "pytest a.py"])
+def test_what_was_allowed_for_the_session_is_not_asked_about_again(tmp_path, command):
+    asked = []
+    approver = SessionApprover(lambda name, args, offers: asked.append(1) or offers[0], tmp_path)
+    assert all(approver(*run(command)) for _ in range(3)) and len(asked) == 1
+
+
+def test_allowing_one_test_covers_another_but_no_other_target(tmp_path):
+    g = Grants(tmp_path)
+    g.add(g.offers(*run("mvn test -Dtest=A"))[0])
+    g.add(g.offers(*run("./gradlew test --tests A"))[0])
+    assert g.covers(*run("mvn test -Dtest=B#c")) and g.covers(*run("./gradlew test --tests 'b.C*' --info"))
+    assert not any(g.covers(*run(c)) for c in ("mvn test -Dtest=B deploy", "mvn test -Dexec=x", "./gradlew test --tests B publish", "./gradlew test --tests 'B publish'"))
 
 
 @pytest.mark.parametrize("command", ["coverage run x.py", "tox -e py", "nox -s x"])
@@ -157,3 +208,30 @@ def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):
     assert [approver(*run("pytest")) for _ in range(5)] == [False, True, True, True, True]
     assert len(asked) == 3
     assert approver(*run("touch x")) is False       # anything but a clear yes is a no
+
+
+# --- what an exit code says ---
+
+@pytest.mark.parametrize("command", [
+    "pytest -q", "cd x && pytest -q 2>&1 | tail -40", "source v/bin/activate && python -m pytest", "pytest && ruff check .", "ls x; pytest", "pytest -q && echo ok", "(cd a && pytest) && (cd b && npm test)", "{ pytest; } | tail -3", "OUT=$(pytest -q)",
+    "npm run typecheck", "make build", "cargo clippy", "black --check .", "npx prettier -c .", "cargo fmt -- --check", "ruff check --fix .", "bash -n a.sh",
+])
+def test_exit_code_of_a_check_alone_decides(command):
+    assert {check_result(command), check_result(command, 0), check_result(command, 1)} == {"decides"}
+
+
+@pytest.mark.parametrize("command", ["npm run build 2>&1 | grep -i error", "pytest | head -5", "npm run build && ls dist/app.js", "npm ci && npm test", "pytest | tee log", "test -f a && pytest"])
+def test_with_other_commands_only_zero_decides(command):
+    assert check_result(command, 0) == "decides" and check_result(command, 1) == check_result(command) == "unclear"
+
+
+@pytest.mark.parametrize("command", [
+    "pytest -q; ruff check .", "pytest -q\nruff check .", "pytest; echo done", "ruff check . || pytest", "pytest || true", "! pytest", "pytest > log 2>&1 &", "cd x && pytest &", "if pytest; then echo ok; fi", "for f in *.py; do python -m py_compile $f; done", "git diff --name-only | xargs ruff check", "(pytest; ruff check .)",
+])
+def test_exit_code_that_says_nothing_about_a_check(command):
+    assert check_result(command) == check_result(command, 0) == check_result(command, 1) == "unclear"
+
+
+@pytest.mark.parametrize("command", ["command -v pytest", "pytest --version", "pytest --collect-only -q", "make clean", "npm run dev", "black -l 100 .", "ruff format .", "cargo fmt", "git commit -m pytest", "f() { pytest; }", "echo $(pytest)", "&& | ;"])
+def test_commands_that_check_nothing(command):
+    assert check_result(command, 0) == ""

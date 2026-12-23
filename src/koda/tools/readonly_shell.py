@@ -8,8 +8,8 @@ from langchain.tools import tool
 from .. import proc
 from ..denygate import check_command
 from ..workspace import Workspace
-from .sandbox import _readonly_home, _readonly_path, readonly_prefix
-from .shell import NON_INTERACTIVE, shell_argv
+from .sandbox import _readonly_home, _readonly_path, sealed_prefix
+from .shell import NON_INTERACTIVE, only_real_repositories, shell_argv
 
 _no_sandbox_warned = False
 
@@ -29,14 +29,14 @@ def _readonly_env(ws: Workspace) -> dict:
     으로 답했다(#96). 축소는 안전 경계도 아니다: 절대경로로 부르면 그대로 실행되고, 실제 차단은
     denygate(자격증명 경로는 confirm 등급까지 하드 차단)와 bwrap 읽기 전용 바인드가 맡는다.
     """
-    return {
+    return only_real_repositories({
         "PATH": _readonly_path(),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "HOME": _readonly_home(ws),
         "PYTHONDONTWRITEBYTECODE": "1",
         "UV_NO_CACHE": "1",         # uv refuses to start when it cannot write its cache
         **NON_INTERACTIVE,
-    }
+    })
 
 
 def make_readonly_shell_tools(ws: Workspace) -> list:
@@ -62,7 +62,7 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
         hit = check_command(command, ws.root)  # 유한한 재앙 deny-list 만 하드 차단
         if hit is not None:
             return f"거부됨(안전 차단): {hit[1]}. 이 명령은 조사 경로에서 실행할 수 없다."
-        prefix = readonly_prefix(ws)
+        prefix = sealed_prefix(ws)
         if prefix is None:
             _warn_no_sandbox_once()
         try:

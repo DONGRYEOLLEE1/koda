@@ -10,8 +10,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .denygate import check_command
-from .shellwords import Word, program, read_line
+from .denygate import check_command, names_secret
+from .shellwords import Command, Walk, Word, program, read_line
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "patch_file", "create_dir"})      # delete_path is asked about every time
 
@@ -37,6 +37,10 @@ _GIT_READERS = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tr
 _GIT_WRITING = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
 _GIT_LISTS = {"branch": {"-a", "-r", "-v", "-vv", "--list", "--show-current"}, "remote": {"-v"}, "tag": {"-l", "--list"}, "stash": {"list"}}
 _PRINT_LINES = re.compile(r"(\d+(,(\d+|\$))?p;?\s*)+")
+# Arguments that are text, whatever files there are: all of them, the first one, the one behind an option.
+_TEXT_ONLY = {"basename", "dirname", "echo", "printf", "tr"}
+_PATTERN_FIRST = {"egrep", "fgrep", "grep", "rg"}
+_SEPARATOR = {"column": "-s", "cut": "-d", "paste": "-d", "sort": "-t"}
 _VERSION_COMMAND = {"cargo", "docker", "go", "npm"}       # for the others "version" is a file or a target of the project
 _VERSIONED = {"python", "python3", "node", "npm", "pnpm", "yarn", "bun", "uv", "pip", "pip3", "cargo", "rustc", "go", "java", "ruff", "pytest", "git", "make", "docker"}
 
@@ -47,9 +51,17 @@ _TASKS = {"npm": {"test", "run"}, "pnpm": {"test", "run"}, "yarn": {"test", "run
           "cargo": {"test", "check", "build", "clippy", "fmt"}, "go": {"test", "vet", "build", "fmt"}, "dotnet": {"test", "build"},
           "mvn": {"test", "verify", "compile"}, "gradle": {"test", "check", "build"}, "gradlew": {"test", "check", "build"}}
 _TARGETS = {"make", "just", "mvn", "gradle", "gradlew"}        # a further word is a further target: `make test` does not cover `make test deploy`
-_TARGET_FLAGS = re.compile(r"-s|-k|-q|-B|-j\d*|--(silent|quiet|info|stacktrace|console=\w+)")
+_TARGET_FLAGS = re.compile(r"((-s|-k|-q|-B|-j\d*|-Dtest=[\w.#*,+]+|--tests[ =][\w.*]+|--(silent|quiet|info|stacktrace|console=\w+))( |$))*")
 _RUNNERS = (("uv", "run"), ("poetry", "run"), ("pdm", "run"), ("pipenv", "run"), ("bundle", "exec"), ("pnpm", "exec"), ("npx",), ("uvx",), ("bunx",))
 _PYTHON = re.compile(r"python[\d.]*")
+
+# What says something about the project when it ends well, and what else can have given the exit code of a line.
+_CHECK_TASK = re.compile(r"(?i)(?<![a-z])(type|unit|pre|post|re)?-?(tests?|check|lint|build|compile|verify|validate|tsc|types|clippy|vet|ci|e2e|spec|coverage|all)(?![a-z])")
+# Formatters end well whatever they find, unless one of these words tells them to check.
+_FORMATTERS = {"black": {"--check"}, "fmt": {"--check"}, "isort": {"-c", "--check", "--check-only"}, "prettier": {"-c", "--check", "-l", "--list-different"}, "ruff": {"check", "--check"}}
+_RUNS_NOTHING = {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--fixtures", "--init", "--listTests", "--markers", "--print-config", "--showConfig"}
+_CANNOT_FAIL = {"cd", "echo", "export", "printf", "set", "source", ".", ":", "true"}       # or the check behind them does not run
+_FILTERS = {"cat", "cut", "nl", "sed", "sort", "tail", "tr", "uniq", "wc"}      # nor can these behind a pipe. head can end the check early, grep fails when it finds nothing, tee when the folder is missing
 
 
 _SECRET_KEY = re.compile(r"(?i)token|secret|key|password|authorization|credential")
@@ -89,23 +101,19 @@ def preview(name: str, args) -> str:
     return f"{text[:limit - tail]}\n…({len(text) - limit}자 생략)…\n{text[-tail:]}"
 
 
-def simple_commands(text: str) -> list[list[Word]] | None:
-    """The words of each command of a shell line, assignments in front removed. None when the words alone do not say what will run or when output goes to a file."""
+def simple_commands(text: str) -> list[Command] | None:
+    """The commands of a shell line, assignments in front removed. None when the words alone do not say what will run or when output goes to a file."""
     line = read_line(text)
     if not line.plain:
         return None
-    out = []
     for command in line.commands:
-        words = command.words
-        while words and (m := _ASSIGNMENT.match(words[0])):
+        while command.words and (m := _ASSIGNMENT.match(command.words[0])):
             if m.group(1) not in _HARMLESS_ENV:
                 return None
-            words = words[1:]
-        if any(target != "/dev/null" for target in command.writes) or (command.writes and not words):
+            command.words = command.words[1:]
+        if any(target != "/dev/null" for target in command.writes) or (command.writes and not command.words):
             return None
-        if words:
-            out.append(words)
-    return out
+    return [c for c in line.commands if c.words]
 
 
 def _has_option(args: list[Word], options: tuple[str, ...]) -> bool:
@@ -126,34 +134,42 @@ def _git_reads(args: list[str]) -> bool:
     return args[0] in _GIT_READERS or (args[0] in _GIT_LISTS and set(args[1:]) <= _GIT_LISTS[args[0]] and (args[0] != "stash" or len(args) == 2))
 
 
-def _stays_inside(word: Word, root: Path) -> bool:
-    """Whether the files a word names, if it names any, are the project's own and hold no secrets. read_file would refuse the others too."""
+def _files(name: str, args: list[Word]) -> list[Word]:
+    """The arguments that can name a file."""
+    if name in _TEXT_ONLY:
+        return [a for a in args if a.wild]
+    if name in _PATTERN_FIRST and "--" not in args and not _has_option(args, ("-e", "-f", "--regexp", "--file")):
+        text = next((a for a in args if not a.startswith("-")), None)
+    else:
+        text = next((a for option, a in zip(args, args[1:]) if option == _SEPARATOR.get(name)), None)
+    return [a for a in args if a is not text or a.wild]
+
+
+def _stays_inside(word: Word, root: Path, cwd: Path) -> bool:
+    """Whether the files a word names, if it names any, are the project's own and hold no secrets."""
     for part in {word, Word(word.partition("=")[2])} - {""}:
         path = os.path.expanduser(part)
-        names = glob.glob(path, root_dir=root) if word.wild else [path]
+        if path.startswith("~"):        # ~+ and ~- are folders too
+            return False
+        names = glob.glob(path, root_dir=cwd) if word.wild else [path]
         for name in names[:200]:
-            place = root / name
+            place = cwd / name
             if not os.path.lexists(place):
                 continue
-            if check_command(f"cat {name}", root) or not (place.resolve().is_relative_to(root) or str(place) == "/dev/null"):
+            if names_secret(name) or not (place.resolve().is_relative_to(root) or str(place) == "/dev/null"):
                 return False
     return True
 
 
-def _reads_only(words: list[Word], root) -> bool:
+def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
     name, args = words[0], words[1:]
+    if name == "cd":        # what runs next is judged there
+        return cwd is not None and len(args) == 1 and not args[0].wild and not args[0].startswith(("~", "-")) and _folder(cwd, args[0]).resolve().is_relative_to(root)
     if root is not None:
-        root = Path(root).resolve()
-        try:
-            if any((root / ".venv" / "bin" / program).exists() for program in (name, "bash")) and name not in ("python", "python3", "pip"):
-                return False        # the project's own program of that name would run instead
-            if name != "cd" and not all(_stays_inside(a, root) for a in args):
-                return False
-        except (OSError, ValueError):       # not a usable file name
+        if any((root / ".venv" / "bin" / program).exists() for program in (name, "bash")) and name not in ("python", "python3", "pip"):
+            return False        # the project's own program of that name would run instead
+        if not all(_stays_inside(a, root, cwd) for a in _files(name, args)):
             return False
-    if name == "cd":        # what runs next is judged as running inside the workspace
-        target = os.path.normpath(os.path.join(root, args[0])) if root is not None and len(args) == 1 and not args[0].wild and not args[0].startswith(("~", "-")) else ""
-        return bool(target) and Path(target).resolve().is_relative_to(root)
     if name in _VERSIONED and (args in (["--version"], ["-V"]) or (args == ["version"] and name in _VERSION_COMMAND)):
         return True
     if name == "git":
@@ -171,12 +187,34 @@ def _reads_only(words: list[Word], root) -> bool:
     return name in _READERS
 
 
+def _folder(cwd: Path, target: str) -> Path:
+    return Path(os.path.normpath(cwd / target))
+
+
+def _more_than_reads(command: str, root) -> list[list[Word]] | None:
+    """The commands of a line that can do more than print. None when the words alone do not say what will run, or when there are none."""
+    commands = simple_commands(command)
+    if not commands:
+        return None
+    root = Path(root).resolve() if root is not None else None
+    walk, out = Walk({root}), []
+    try:
+        for c in commands:
+            here = walk.enter(c)
+            if not all(_reads_only(c.words, root, cwd) for cwd in here):
+                out.append(c.words)
+            if c.words[0] == "cd" and root is not None and len(c.words) == 2:
+                walk.leave(c, {_folder(cwd, c.words[1]) for cwd in here}, {cwd for cwd in here if not _folder(cwd, c.words[1]).is_dir()})
+            else:
+                walk.leave(c, here, here)
+    except (OSError, ValueError):       # not a usable file name
+        return None
+    return out
+
+
 def is_read_only(command: str, root=None) -> bool:
     """Whether a shell line can only print. Such a line is as harmless as read_file, so nobody is asked."""
-    if check_command(command, root):
-        return False
-    parts = simple_commands(command)
-    return bool(parts) and all(_reads_only(words, root) for words in parts)
+    return not check_command(command, root) and _more_than_reads(command, root) == []
 
 
 def _prefix(words: list[str]) -> tuple[str, ...] | None:
@@ -202,20 +240,40 @@ def _prefix(words: list[str]) -> tuple[str, ...] | None:
 def _same_check(words: list[str], prefix: tuple[str, ...]) -> bool:
     if tuple(words[:len(prefix)]) != prefix:
         return False
-    return prefix[0].rsplit("/", 1)[-1] not in _TARGETS or all(_TARGET_FLAGS.fullmatch(w) for w in words[len(prefix):])
+    return not _TARGETS & {w.rsplit("/", 1)[-1] for w in prefix} or bool(_TARGET_FLAGS.fullmatch(" ".join(words[len(prefix):])))
 
 
-def check_result(command: str) -> str:
-    """What the exit code of a line says about the test, the linter or the build in it: "decides" it, is "unclear" because it belongs to a later command (pytest; echo done), or "" when the line runs none. Decided by the programs, because grep pytest checks nothing."""
+def _is_check(words: list[str]) -> bool:
+    """Whether a command that ends well says something about the project: a test run, a linter, a build. Decided by the program, because grep pytest checks nothing."""
+    name, first = words[0].rsplit("/", 1)[-1], words[1:2]
+    if (name in ("bash", "sh") and first == ["-n"]) or (name == "node" and first in (["--check"], ["--test"])) or (_PYTHON.fullmatch(name) and first == ["-m"] and words[2:3] in (["py_compile"], ["compileall"], ["doctest"])):
+        return True
+    prefix = _prefix(words)
+    if not prefix or prefix[0] == "git" or _RUNS_NOTHING & set(words):
+        return False
+    tool = prefix[-1].rsplit("/", 1)[-1]
+    return bool(_FORMATTERS[tool] & set(words[len(prefix):])) if tool in _FORMATTERS else tool in _CHECKERS or bool(_CHECK_TASK.search(tool))
+
+
+def check_result(command: str, code: int | None = None) -> str:
+    """What the exit code of a line says about the tests, linters and builds in it: "decides" whether they went well, is "unclear" because another command can have given it, or "" when the line runs none. code None: what holds for every code. Lines run with pipefail."""
     commands = read_line(command).commands
-    found = ""
-    for i, c in enumerate(commands):
-        words = program(c.words)[0]
-        prefix = _prefix(words)
+    says, can_fail = [], []
+    for c in commands:
+        words, _, fed = program(c.words)
         name = words[0].rsplit("/", 1)[-1] if words else ""
-        if (prefix and prefix[0] != "git") or words[1:2] in (["-n"], ["--check"], ["--test"]) and name in ("bash", "sh", "node") or _PYTHON.fullmatch(name) and words[1:2] == ["-m"] and words[2:3] in (["py_compile"], ["compileall"], ["doctest"]):
-            found = "decides" if all(later.after in ("&&", "|") for later in commands[i + 1:]) else "unclear"
-    return found
+        if c.nested and not words:      # ( a group ) ends with the code of its last command
+            says.append(check_result(c.nested[-1], code))
+        else:
+            says.append(("unclear" if fed else "decides") if words and _is_check(words) else "")
+        can_fail.append(not says[-1] and bool(words or c.nested) and name not in _CANNOT_FAIL and not (c.piped and name in _FILTERS))
+    if not any(says):
+        return ""
+    last = max((i for i, c in enumerate(commands) if c.after in ("", ";")), default=0)       # the code is that of the commands from here on
+    if any(says[:last]) or "unclear" in says or any(c.negated or c.background for c in commands[last:]) or any(c.after == "||" for c in commands[last + 1:]):
+        return "unclear"
+    # 0 proves that every part went well. Any other code can come from any part.
+    return "decides" if code == 0 or not any(can_fail[last:]) else "unclear"
 
 
 @dataclass(frozen=True)
@@ -252,8 +310,8 @@ class Grants:
         if self._allowed("shell") or (command,) in self._allowed("same"):
             return True
         prefixes = [p for value in self._allowed("commands") for p in value]
-        parts = simple_commands(command)
-        return bool(parts) and all(_reads_only(w, self._root) or any(_same_check(w, p) for p in prefixes) for w in parts)
+        parts = _more_than_reads(command, self._root)
+        return parts is not None and all(any(_same_check(w, p) for p in prefixes) for w in parts)
 
     def offers(self, name: str, args) -> list[Scope]:
         """What a person may allow beyond this one call, narrowest first."""
@@ -266,9 +324,9 @@ class Grants:
         command = command_text(args)
         if check_command(command, self._root):
             return []
-        open_parts = [w for w in simple_commands(command) or [] if not _reads_only(w, self._root)]
-        prefixes = [_prefix(w) for w in open_parts]
-        if prefixes and all(prefixes):
+        parts = _more_than_reads(command, self._root) or []
+        prefixes = [p for w in parts if (p := _prefix(w)) and _same_check(w, p)]
+        if parts and len(prefixes) == len(parts):
             unique = tuple(dict.fromkeys(prefixes))
             narrow = Scope("commands", ", ".join(f"`{' '.join(p)} …`" for p in unique) + " 명령", unique)
         else:
