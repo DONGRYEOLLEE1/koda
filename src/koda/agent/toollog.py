@@ -141,21 +141,19 @@ def _tell_others(root: Path, path: str, left: str | None, at: float) -> None:
         pass
 
 
-def _said_by_others(root: Path, path: str, since: float) -> list[str | None]:
-    """The content another koda process has left at this path since then: [content], or [] when none was there."""
-    found = []
+def _left_by_others(root: Path, since: float) -> dict[str, str | None]:
+    """{path: the content that another koda process has left there last, since that time}."""
+    rows = []
     try:
         files = [(p, p.stat().st_mtime) for p in (store_of(root) / "edits").glob("*.jsonl") if p.stem != str(os.getpid())]
         for p, changed in files:
             if changed < time.time() - 86400:
                 p.unlink(missing_ok=True)
             elif changed >= since:
-                rows = map(json.loads, p.read_text(encoding="utf-8").splitlines())
-                found += [(at, left) for at, name, left in rows if at >= since and fold(name) == fold(path)]
+                rows += [(at, fold(name), left) for at, name, left in map(json.loads, p.read_text(encoding="utf-8").splitlines()) if at >= since]
     except (OSError, ValueError):
         pass
-    return [max(found, key=lambda f: f[0])[1]] if found else []
-
+    return {name: left for _, name, left in sorted(rows, key=lambda row: row[0])}
 
 
 class ToolLog(BaseCallbackHandler):
@@ -181,6 +179,7 @@ class ToolLog(BaseCallbackHandler):
         self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
+        self._others, self._asked = {}, 0.0         # what other koda processes have left in the files, and when they were asked
         self._since: dict[int, int] = {}            # position in calls of its result: the same number, -1 for a job of an earlier turn
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, metadata=None, **kwargs) -> None:
@@ -240,7 +239,11 @@ class ToolLog(BaseCallbackHandler):
     def left_by_another(self, path: str, content: str) -> bool:
         """Whether an edit tool of another session has put this content there since the turn began."""
         log, left, at = _last.get((self.root, fold(path)), (self, "", 0.0))
-        return log is not self and left == content and at >= self.began or bool(self.root) and _said_by_others(self.root, path, self.began) == [content]
+        if log is not self and left == content and at >= self.began:
+            return True
+        if self.root and time.time() - self._asked > 1:         # once for all the files of a turn
+            self._others, self._asked = _left_by_others(self.root, self.began), time.time()
+        return self._others.get(fold(path), self) == content
 
     def busy(self) -> list[tuple[float, float]]:
         """When commands and tools of servers were at work, which can change any file, also behind their call. One that only reads is left out: what changed meanwhile was the user or another session. One that was cancelled counts until now."""

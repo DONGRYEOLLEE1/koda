@@ -126,13 +126,13 @@ class Transcript:
         lines = "".join(json.dumps({"n": e.n, "at": round(e.at, 3), "kind": e.kind, **e.data}, ensure_ascii=False) + "\n" for e in entries).encode("utf-8", "replace")
         lines = b"\n" * self._torn + lines
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)      # tool results can hold what only the user may read
+        written = 0
         try:
-            written = os.write(fd, lines)
             while written < len(lines):
                 written += os.write(fd, lines[written:])
-        finally:
+        finally:        # the disk can be full in the middle of a line, and what comes next must not be glued to it
             os.close(fd)
-        self._size, self._torn = self._size + len(lines), False
+            self._size, self._torn = self._size + written, self._torn if not written else written < len(lines)
 
     @property
     def outdated(self) -> bool:

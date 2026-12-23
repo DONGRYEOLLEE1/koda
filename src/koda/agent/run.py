@@ -20,11 +20,13 @@ from ..llm import (
     Served,
     _no_think,
     agent_model,
+    asks_local_server,
     build_model,
     build_vision_model,
     close_connections,
     coder_thinks,
     match_local_server,
+    probe,
     reply_limit,
     set_structured_method,
     window_of,
@@ -329,10 +331,12 @@ _BRIEF = 512        # tokens of thinking for writing something down
 
 async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list) -> tuple[Agent, dict]:
     """The agent of a session as the settings want it, and what the caller may show of it."""
-    model, provider, _reason = build_model(settings)
+    # In a thread, because a server that computes takes its time to answer, and stopping has to work meanwhile.
+    found = await in_thread(probe, settings.local_base_url, settings.local_api_key) if asks_local_server(settings) else None
+    model, provider, _reason = build_model(settings, found)
     served = Served()
     if provider == "local":
-        settings, served, said = match_local_server(settings)
+        settings, served, said = match_local_server(settings, found)
         if said and said not in _told:
             _told.add(said)
             on_phase(f"model:{said}")
@@ -391,7 +395,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
                 stop.answer = "\n".join(corrected.get(line, line) for line in written.split("\n"))
                 if not title and session.title_tries < _TITLE_TRIES:
                     session.title_tries += 1
-                    title = await make_title(task, stop.answer, settings)
+                    title = await make_title(task, stop.answer, settings, agent.fast)
             except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its words and its title
                 asyncio.current_task().uncancel()
                 stopped = True

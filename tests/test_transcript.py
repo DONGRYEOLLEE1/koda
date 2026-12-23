@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from koda.notes import note_kind
@@ -17,6 +18,26 @@ def step(t: Transcript, i: int, text="내용", **extra) -> None:
 
 def shape(messages):
     return [(m.type, m.content, getattr(m, "tool_calls", None), dict(m.additional_kwargs), getattr(m, "status", "")) for m in messages]
+
+
+def test_a_line_that_a_full_disk_has_cut_does_not_spoil_the_next(tmp_path, monkeypatch):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("하나")
+    write, room = os.write, [10]
+
+    def full(fd, data):
+        if room[0] == 0:
+            raise OSError(28, "No space left on device")
+        n = write(fd, data[:room[0]])
+        room[0] -= n
+        return n
+
+    monkeypatch.setattr(os, "write", full)
+    with pytest.raises(OSError):
+        t.ai(AIMessage("이 줄은 반만 들어간다"))
+    monkeypatch.setattr(os, "write", write)
+    t.ai(AIMessage("둘"))
+    assert [e.kind for e in Transcript.load(t.path).entries] == ["user", "ai"] and not t.outdated and len(t.entries) == 2
 
 
 def test_what_is_read_back_is_what_was_sent(tmp_path):

@@ -248,7 +248,7 @@ def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path
         await asyncio.sleep(30)
 
     monkeypatch.setattr(G, "make_title", slow_title)
-    monkeypatch.setattr(G, "build_model", lambda s: (ScriptedModel(steps=[says("완료")], work=False), "openai", None))
+    monkeypatch.setattr(G, "build_model", lambda s, found: (ScriptedModel(steps=[says("완료")], work=False), "openai", None))
     for name in ("_no_think", "agent_model", "build_vision_model"):
         monkeypatch.setattr(G, name, lambda m, *a, **k: m)
 

@@ -29,10 +29,10 @@ def _fast_model(settings):
     return _no_think(build_model(settings)[0], settings)
 
 
-async def make_title(task: str, answer: str = "", settings=None) -> str:
+async def make_title(task: str, answer: str = "", settings=None, model=None) -> str:
     """세션 제목(10~15자)을 질의와 첫 답변으로 짓는다. 내용이 빈약하거나(LLM 이 `없음`) 호출이 실패하면 빈 문자열을 돌려 호출자가 다음 실질 턴에서 재시도하게 한다."""
     try:
-        reply = await _fast_model(settings).ainvoke([SystemMessage(load_prompt("session_title")), HumanMessage(f"[질의]\n{task[:4000]}\n\n[답변]\n{answer[:500]}")])
+        reply = await (model or _fast_model(settings)).ainvoke([SystemMessage(load_prompt("session_title")), HumanMessage(f"[질의]\n{task[:4000]}\n\n[답변]\n{answer[:500]}")])
         title = _clean_title(text_of(reply.content))
     except Exception:
         return ""

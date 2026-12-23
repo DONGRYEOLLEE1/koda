@@ -46,7 +46,7 @@ def run(monkeypatch, tmp_path):
     """run(steps, task=..., **run_task arguments) with a scripted model in place of the server."""
     tracer, titles = Tracer(), []
 
-    async def title(task, answer="", settings=None):
+    async def title(task, answer="", settings=None, model=None):
         titles.append((task, answer))
         return "세션 제목"
 
@@ -57,7 +57,7 @@ def run(monkeypatch, tmp_path):
 
     def script(*steps, work=False, provider="openai"):
         go.model = ScriptedModel(steps=list(steps), work=work)
-        monkeypatch.setattr(R, "build_model", lambda s: (go.model, provider, None))
+        monkeypatch.setattr(R, "build_model", lambda s, found: (go.model, provider, None))
 
     def go(*steps, task="질의", work=False, provider="openai", **kw):
         script(*steps, work=work, provider=provider)
@@ -222,7 +222,7 @@ def test_vision_methods():
 def test_notice_about_the_model_is_shown_once(run, monkeypatch):
     from koda.llm import Served
     monkeypatch.setattr(R, "_told", set())
-    monkeypatch.setattr(R, "match_local_server", lambda s: (s, Served(), "다른 모델을 쓴다"))
+    monkeypatch.setattr(R, "match_local_server", lambda s, found: (s, Served(), "다른 모델을 쓴다"))
     phases = []
     for _ in range(2):
         run(says("답"), provider="local", on_phase=phases.append)

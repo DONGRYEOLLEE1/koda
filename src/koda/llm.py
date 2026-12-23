@@ -332,9 +332,9 @@ def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
 _SMALL_WINDOW = 32_000      # the system prompt and the tools alone take 9,000
 
 
-def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, str]:
-    """(settings that fit the running server, the model it will use, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404."""
-    found = probe(settings.local_base_url, settings.local_api_key)
+def match_local_server(settings: ModelSettings, found: Probe | None = None) -> tuple[ModelSettings, Served, str]:
+    """(settings that fit the running server, the model it will use, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404. found: what the server has said just now."""
+    found = found or probe(settings.local_base_url, settings.local_api_key)
     if not found.up:
         return settings, Served(), f"로컬 모델 서버가 응답하지 않는다: {settings.local_base_url}"
     if not found.models:
@@ -357,11 +357,16 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
     return (settings.model_copy(update=changes) if changes else settings), model, said
 
 
-def build_model(settings: ModelSettings):
-    """(chat_model, provider, reason). 로컬/OpenAI 모두 OpenAI 호환 → base_url/api_key/model 만 교체."""
-    provider, reason = select_provider(settings)
+def asks_local_server(settings: ModelSettings) -> bool:
+    """Whether the choice of a model depends on the local server."""
+    return settings.primary == "local" or not settings.openai_api_key and settings.may_fall_back
+
+
+def build_model(settings: ModelSettings, found: Probe | None = None):
+    """(chat_model, provider, reason). 로컬/OpenAI 모두 OpenAI 호환 → base_url/api_key/model 만 교체. found: what the local server has said just now."""
+    provider, reason = select_provider(settings, (lambda *_: found.healthy) if found else _health)
     if provider == "local":
-        settings, _, _ = match_local_server(settings)
+        settings, _, _ = match_local_server(settings, found)
     if provider == "openai":
         base, key, model = settings.openai_base_url, settings.openai_api_key, settings.openai_model
     else:
