@@ -192,21 +192,32 @@ class Transcript:
         start = self.unfinished
         return ADDED.join(e.data["text"] for e in self.entries[start:] if e.kind == "user") if start >= 0 else ""
 
-    def requests(self, before: int) -> list[tuple[str, str]]:
-        """What the user has asked for in front of entry `before`, one item per request: (its words with what was added during the work, koda's note when it was broken off or "")."""
+    def _asked(self, before: int) -> list[tuple[int, str, str]]:
         out, over = [], True
         for e in self.entries[:before]:
             if e.kind == "user":
                 if over:
-                    out.append((e.data["text"], ""))
+                    out.append((e.n, e.data["text"], ""))
                 else:
-                    out[-1] = out[-1][0] + ADDED + e.data["text"], out[-1][1]
+                    out[-1] = out[-1][0], out[-1][1] + ADDED + e.data["text"], out[-1][2]
                 over = False
             elif e.kind == "end":
                 over = True
             elif e.kind == "note" and e.data["note"] in ("stopped", "limit") and out:
-                out[-1], over = (out[-1][0], e.data["text"]), over or e.data["note"] == "stopped"
+                out[-1], over = (*out[-1][:2], e.data["text"]), over or e.data["note"] == "stopped"
         return out
+
+    def requests(self, before: int) -> list[tuple[str, str]]:
+        """What the user has asked for in front of entry `before`, one item per request: (its words with what was added during the work, koda's note when it was broken off or "")."""
+        return [(text, note) for _, text, note in self._asked(before)]
+
+    def begun(self, request: int) -> int:
+        """Entry of the request where the work of the one at `request` began: of the first of those in front of it that were broken off, one after the other. A request that was broken off is not done, and "go on" belongs to it."""
+        for n, _, note in reversed(self._asked(request)):
+            if not note:
+                break
+            request = n
+        return request
 
     @property
     def answer(self) -> str:
@@ -225,9 +236,10 @@ class Transcript:
 
     @property
     def answered(self) -> str:
-        """The answer to the first part of that request, when the user then added something."""
-        parts = [text_of(e.data["content"]).strip() for e, after in zip(self.entries[self.unfinished:], self.entries[self.unfinished + 1:])
-                 if e.kind == "ai" and not e.data["calls"] and after.kind == "user"] if self.unfinished >= 0 else []
+        """The answer to the first part of that request, when the user then added something. One that a check has refuted since is none."""
+        start = self.unfinished
+        since = self.entries[max([start, *(e.n for e in self.entries[start:] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify"))]):] if start >= 0 else []
+        parts = [text_of(e.data["content"]).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
         return "\n\n".join(filter(None, parts))
 
     def mend(self) -> None:

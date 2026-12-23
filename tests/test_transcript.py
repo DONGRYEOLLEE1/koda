@@ -164,3 +164,14 @@ def test_step_that_can_not_be_written_is_not_remembered(tmp_path, monkeypatch):
         t.ai(AIMessage("답"))
     monkeypatch.setattr(os, "write", real)
     assert len(t.entries) == 1 and len(Transcript.load(t.path).entries) == 1
+
+
+def test_an_answer_that_was_refuted_is_none():
+    t = Transcript()
+    t.user("테스트를 추가해줘")
+    t.ai(AIMessage("추가했고 전부 통과했습니다."))
+    t.user("존댓말로 해줘")
+    assert t.answered == "추가했고 전부 통과했습니다."
+    t.ai(AIMessage("네."))
+    t.note("no_work", "도구를 하나도 호출하지 않았다")
+    assert t.answered == ""

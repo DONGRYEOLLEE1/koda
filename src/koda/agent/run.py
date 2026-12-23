@@ -265,7 +265,11 @@ class Agent:
 
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
-        return load_prompt("language_retry") if has_chinese(stop.answer) and not is_korean(stop.answer) and self._in_korean() else ""
+        if not has_chinese(stop.answer) or is_korean(stop.answer) or not self._in_korean():
+            return ""
+        if not is_korean(self.loop.turn.said):      # an answer in Korean from before the user added something stays
+            self.loop.turn.said = ""
+        return load_prompt("language_retry")
 
     def _in_korean(self) -> bool:
         """Whether the user writes Korean and has not come to speak of another language."""

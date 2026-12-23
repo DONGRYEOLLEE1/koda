@@ -147,46 +147,6 @@ def test_a_request_that_was_broken_off_goes_on_with_what_was_found_out():
     assert text.count("limit=30") == 200 and "read_file(big.py)" in text and "read_file(m1.py)" not in text
 
 
-def test_words_added_to_a_request_do_not_end_it():
-    t = long_session(3)
-    t.user("큰 일을 해줘")
-    memo(t, "알아낸 것: " + "limit=30 " * 200)
-    t.user("아, 주석은 한국어로 달아줘")
-    step(t, "read_file", {"path": "big.py"}, "x\n")
-    t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
-    t.user("계속해줘")
-    text = compose(t, len(t.entries), len(t.entries) - 1, fits=lambda x: "고친다." not in x and len(x) < 9000)
-    assert text.count("limit=30") == 200 and "read_file(m1.py)" not in text
-
-
-def test_memos_of_the_running_job_outlive_old_requests():
-    t = Transcript()
-    t.add("head", system="x")           # a real log begins with it
-    t.user("커밋은 절대 하지 마.")
-    t.ai(AIMessage("알겠습니다"))
-    for i in range(40):
-        t.user(f"질문 {i}")
-        t.ai(AIMessage(f"답 {i} " * 60))
-    now = t.user("전부 옮겨줘").n
-    for i in range(6):
-        memo(t, f"메모{i}. " * 100)
-        step(t, "read_file", {"path": f"m{i}.py"}, "x\n")
-    text = compose(t, len(t.entries), now, fits=lambda x: len(x) < 9000)
-    assert [text.count(f"메모{i}.") for i in range(6)] == [100] * 6 and "커밋은 절대" in text and "질문 5\n" not in text and "질문 39" in text
-    least = compose(t, len(t.entries), now, fits=lambda x: len(x) < 2500)
-    assert least.count("메모5.") == 100 and least.count("메모0.") < 100 and "커밋은 절대" in least
-
-
-def test_a_paste_that_was_refused_is_not_carried_along():
-    t = Transcript()
-    t.user("이 로그를 봐줘\n" + "ERROR worker\n" * 20_000)
-    t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
-    now = t.user("파일로 저장했어. 그걸 봐줘").n
-    step(t, "read_file", {"path": "log.txt"}, "x\n")
-    text = compose(t, len(t.entries), now, fits=lambda x: len(x) < 9000)
-    assert len(text) < 9000 and "이 로그를 봐줘" in text and "recall(step=0)" in text
-
-
 def test_what_the_user_wrote_outlives_the_list_of_calls():
     t = Transcript()
     t.user("규칙 " * 1500)
@@ -196,3 +156,86 @@ def test_what_the_user_wrote_outlives_the_list_of_calls():
         step(t, "edit_file", {"path": f"pkg/mod{i}.py", "old": "a", "new": "b"}, f"수정함: pkg/mod{i}.py", text="고친다. " * 5)
     text = compose(t, len(t.entries), 2, fits=lambda x: text_tokens(x) <= 7000)
     assert text.count("규칙 ") >= 1500 and "호출 240번은 뺐다" in text and text.count("고친다.") == 300 and text_tokens(text) <= 7000
+
+
+def session_of(turns: int, words: str = "", answer: str = "설명입니다. " * 60) -> Transcript:
+    """As a real log is: the system prompt first, and a mark at the end of every request."""
+    t = Transcript()
+    t.add("head", system="x")
+    for i in range(turns):
+        t.user(f"규칙 {i}: 이름은 r{i} 로 해." + words)
+        t.ai(AIMessage(f"답 {i}. {answer}"))
+        t.end()
+    return t
+
+
+def fits(tokens: int):
+    return lambda text: text_tokens(text) <= tokens
+
+
+def test_the_very_first_request_stays_in_a_real_log():
+    t = session_of(80, words=" 자세히 적는다." * 40)
+    text = compose(t, len(t.entries), len(t.entries), fits=fits(3000))
+    assert "규칙 0:" in text and "규칙 79:" in text and "오래된 요청들은 길이 때문에 뺐다" in text and text_tokens(text) <= 3000
+
+
+def test_old_answers_go_before_the_memos_of_the_running_work_and_the_words_of_the_user():
+    t = session_of(40)
+    now = t.user("전부 옮겨줘").n
+    for i in range(6):
+        memo(t, f"메모 {i}: " + "port=8080 " * 150)
+        step(t, "read_file", {"path": f"m{i}.py"}, "x\n")
+    text = compose(t, len(t.entries), now, fits=fits(9000))
+    assert text.count("port=8080") == 900 and all(f"규칙 {i}:" in text for i in range(40)) and "답 0." not in text and "답 39." in text
+    small = compose(t, len(t.entries), now, fits=fits(5500))       # the older ones get shorter, but not at once two lines long
+    assert 300 < small.count("port=8080") < 900 and all(f"규칙 {i}:" in small for i in range(40)) and text_tokens(small) <= 5500
+    pasted = session_of(25, words=" 오류는 이거야. " + "Traceback: bad value in line 10\n" * 50)
+    now = pasted.user("전부 옮겨줘").n
+    for i in range(4):
+        memo(pasted, f"메모 {i}: " + "port=8080 " * 150)
+        step(pasted, "read_file", {"path": f"m{i}.py"}, "x\n")
+    text = compose(pasted, len(pasted.entries), now, fits=fits(9000))
+    assert text.count("port=8080") == 600 and all(f"규칙 {i}:" in text for i in range(25))          # long texts of old requests get shorter before that, too
+
+
+def broken_off(t, *asked, memos=True):
+    for words in asked:
+        t.user(words)
+        if memos:
+            memo(t, f"알아낸 것 {words[:9]}: " + "limit=30 " * 200)
+        step(t, "read_file", {"path": "big.py"}, "x\n")
+        t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
+        t.end()
+
+
+def test_a_request_that_was_broken_off_more_than_once_is_still_there():
+    t = session_of(9)
+    broken_off(t, "큰 일을 해줘. " + "요구 사항 하나. " * 300, "계속해줘", "계속해줘")
+    now = t.user("계속해줘").n
+    step(t, "read_file", {"path": "now.py"}, "x\n")
+    text = compose(t, len(t.entries), now, fits=fits(4000))
+    assert "큰 일을 해줘" in text and text.count("요구 사항 하나") == 300 and "규칙 0:" in text
+
+
+def test_work_is_known_to_be_unfinished_whatever_came_in_between():
+    t = session_of(30)
+    begin = t.user("큰 일을 해줘").n
+    memo(t, "알아낸 것: " + "limit=30 " * 200)
+    step(t, "read_file", {"path": "big.py"}, "x\n")
+    t.user("아, 주석은 한국어로")                      # sent while the agent was at work
+    last = step(t, "read_file", {"path": "more.py"}, "x\n") or len(t.entries)
+    t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
+    t.end()
+    now = t.user("계속해줘").n
+    assert t.begun(now) == begin
+    for cut in (last, now + 1):         # also when the note on the end of it still stands behind the record
+        assert compose(t, cut, now, fits=fits(5000)).count("limit=30") == 200
+
+
+def test_a_paste_that_was_too_long_does_not_come_back():
+    t = session_of(3)
+    broken_off(t, "이 로그를 봐줘 " + "2026-12-24 ERROR reset by peer\n" * 5000, memos=False)
+    now = t.user("로그를 파일로 저장했어. 그걸 봐줘").n
+    step(t, "read_file", {"path": "log.txt"}, "x\n")
+    text = compose(t, len(t.entries), now, fits=fits(5000))
+    assert text_tokens(text) <= 5000 and "이 로그를 봐줘" in text and "전문은 recall(step=" in text and "답 2." in text

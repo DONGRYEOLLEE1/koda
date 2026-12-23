@@ -50,10 +50,12 @@ def _why(thinking: str) -> str:
     return _flat(parts[-1] if len(parts[-1]) > 20 or len(parts) < 2 else " ".join(parts[-2:]), _WHY)
 
 
-# What a record gives up, one after the other, until it is short enough: the words of the user and what the agent has noted in its running job last. Everything stays within reach of recall().
-FULL, NO_THOUGHTS, OLD_WORK_COUNTED, OLD_ANSWERS_ONLY, NEWEST_WORK, NEWER_WORK, LONG_TEXTS_CUT, LAST_STEPS, MEMOS_CUT = range(9)
+# What a record gives up, one after the other, until it is short enough: the words of the user last. Everything stays within reach of recall().
+FULL, NO_THOUGHTS, OLD_WORK_COUNTED, OLD_ANSWERS_ONLY, NEWEST_WORK, NEWER_WORK, LONG_TEXTS_CUT, LAST_STEPS = range(8)
+_ALL = 10**9
+_LESS = ((32, _ALL), (16, _ALL), (8, _ALL), (4, _ALL), (2, _ALL), (0, 8000), (0, 4000), (0, 2000), (0, 1000), (0, 200))       # after that: (how many finished requests, the newest, keep more than the words of the user, characters of a memo of the running one that is not the newest)
 _ANSWER, _TEXT, _MEMO = 1200, 1500, 200     # characters of an old answer, an old request and an old memo. An answer gets half of it from NEWEST_WORK on
-_LINES = {NEWEST_WORK: 150, NEWER_WORK: 60, LONG_TEXTS_CUT: 60, LAST_STEPS: 20, MEMOS_CUT: 20}      # calls of the running request that keep a line, and the words beside them
+_LINES = {NEWEST_WORK: 150, NEWER_WORK: 60, LONG_TEXTS_CUT: 60, LAST_STEPS: 20}      # calls of the running request that keep a line, and the words beside them
 
 
 def _results(entries: list[Entry]) -> dict[tuple[int, str], Entry]:
@@ -84,10 +86,10 @@ def _counted(replies: list[Entry], results: dict) -> str:
     return f"[{replies[0].n}~{replies[-1].n}] (도구) " + " · ".join(parts)
 
 
-def _request(e: Entry, detail: int) -> str:
+def _request(e: Entry, detail: int, limit: int = _TEXT) -> str:
     text = e.data["text"]
-    if detail >= LONG_TEXTS_CUT and len(text) > _TEXT:
-        text = f"{text[:_TEXT - 300]}\n…(koda: {len(text)}자 중 앞뒤만 남겼다. 전문은 recall(step={e.n}))…\n{text[-300:]}"
+    if detail >= LONG_TEXTS_CUT and len(text) > limit:
+        text = f"{text[:limit * 4 // 5]}\n…(koda: {len(text)}자 중 앞뒤만 남겼다. 전문은 recall(step={e.n}))…\n{text[-limit // 5:]}"
     return f"[{e.n}] 사용자: {text}"
 
 
@@ -106,9 +108,11 @@ def _begin(e: Entry, text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[:limit]}…(전문은 recall(step={e.n}))"
 
 
-def _finished(turn: list[Entry], results: dict, detail: int) -> list[str]:
-    """A request that is done, with its work counted instead of listed."""
-    out = [_request(e, detail) if e.kind == "user" else f"[{e.n}] {_flat(e.data['text'], 600)}" for e in turn if e.kind == "user" or e.kind == "note" and e.data["note"] in _KEPT_NOTES]
+def _finished(turn: list[Entry], results: dict, detail: int, new: bool) -> list[str]:
+    """A request that is done, with its work counted instead of listed. When it is not new, only what the user said, and of a long text less."""
+    out = [_request(e, detail, _TEXT if new else _TEXT // 3) if e.kind == "user" else f"[{e.n}] {_flat(e.data['text'], 600)}" for e in turn if e.kind == "user" or e.kind == "note" and e.data["note"] in _KEPT_NOTES]
+    if not new:
+        return out
     replies = [e for e in turn if e.kind == "ai"]
     if work := _counted(replies, results):
         out.append(work)
@@ -120,22 +124,22 @@ def _finished(turn: list[Entry], results: dict, detail: int) -> list[str]:
     return out + [f"[{e.n}] koda: {_begin(e, text, _ANSWER if detail < NEWEST_WORK else _ANSWER // 2)}" for e, text in said[-1:]]
 
 
-def _listed(turn: list[Entry], results: dict, detail: int, running: bool) -> list[str]:
-    """One item per thing that happened. With thoughts: also the reason of a step that came without a word."""
+def _listed(turn: list[Entry], results: dict, detail: int, memo: int, whole: bool) -> list[str]:
+    """One item per thing that happened. With thoughts: also the reason of a step that came without a word. memo: characters of a memo that is not the newest. whole: the words of the user stay as they are."""
     calls, memos = sum(len(e.data.get("calls") or []) for e in turn if e.kind == "ai"), _memos(turn)
-    skip = calls - _LINES.get(detail, calls)
+    skip = calls - _LINES.get(min(detail, LAST_STEPS), calls)
     newest = max((e.n for e in turn if e.kind == "ai" and not e.data.get("calls")), default=-1)
     out = [f"(이 요청의 앞선 도구 호출 {skip}번은 뺐다. recall(query=...) 로 찾을 수 있다)"] if skip > 0 else []
     for e in turn:
         d = e.data
         if e.kind == "user":
-            out.append(f"[{e.n}] 사용자: {d['text']}" if running else _request(e, detail))
+            out.append(f"[{e.n}] 사용자: {d['text']}" if whole else _request(e, detail))
         elif e.kind == "note" and d["note"] in _KEPT_NOTES:
             out.append(f"[{e.n}] {_flat(d['text'], 600)}")
         elif e.kind == "ai":
             said = text_of(d.get("content") or "").strip()
-            if not memos.get(e.n, True) or detail >= MEMOS_CUT and not d.get("calls") and e.n != newest:
-                said = _begin(e, said, _MEMO)
+            if not memos.get(e.n, True) or not d.get("calls") and e.n != newest:
+                said = _begin(e, said, memo if memos.get(e.n, True) else _MEMO)
             elif skip > 0 and skip >= len(d.get("calls") or [1] * calls):       # goes with its calls
                 said = ""
             if said:
@@ -150,42 +154,42 @@ def _listed(turn: list[Entry], results: dict, detail: int, running: bool) -> lis
     return out
 
 
-def lines(entries: list[Entry], detail: int = FULL, current: int = -1) -> list[list[str]]:
-    """The items of each request, each with the number recall() takes. current: entry of the running request."""
-    results, turns = _results(entries), [[]]
+def _split(entries: list[Entry], current: int, begun: int) -> tuple[list[list[Entry]], int]:
+    """(the entries of each request, number of the first that is not done)"""
+    turns = [[]]
     for e in entries:
         if e.kind == "user" and any(x.kind in ("user", "ai", "tool") for x in turns[-1]) and not (0 <= current < e.n):       # words sent while the agent was at work belong to the running request
             turns.append([])
         turns[-1].append(e)
-    first = next((i for i, turn in enumerate(turns) if any(e.n == current for e in turn)), len(turns))
-    def has(i: int, *notes: str) -> bool:
-        return any(e.kind == "note" and e.data["note"] in notes for e in turns[i])
-
-    while first and has(first - 1, "stopped", "limit"):         # a request that was broken off is not done, and "go on" belongs to it
-        first -= 1
-        while first and has(first, "stopped") and any(e.kind == "user" for e in turns[first - 1]) and not has(first - 1, "stopped") and not any(e.kind == "end" for e in turns[first - 1]):
-            first -= 1          # and so does what came before words that were sent during its work
-    return [_listed(turn, results, detail, any(e.n == current for e in turn)) if i >= first or detail < OLD_WORK_COUNTED else _finished(turn, results, detail) for i, turn in enumerate(turns)]
+    return turns, next((i for i, turn in enumerate(turns) if any(e.n == begun for e in turn)), len(turns))
 
 
-def _ends(turns: list[list[str]], keep: int) -> list[list[str]]:
-    """What was agreed at the very beginning, and what is newest."""
-    return turns if keep >= len(turns) else [turns[0], ["(그 뒤의 오래된 요청들은 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다)"], *turns[len(turns) - keep + 1:]]
+def lines(entries: list[Entry], detail: int = FULL, current: int = -1, begun: int = -1, whole: bool = True) -> list[list[str]]:
+    """The items of each request, each with the number recall() takes. current: entry of the running request. begun: entry of the one it goes on with, see Transcript.begun(). whole: also what the user said there stays as it is."""
+    results, (turns, first) = _results(entries), _split(entries, current, begun if begun >= 0 else current)
+    new, memo = _LESS[detail - LAST_STEPS - 1] if detail > LAST_STEPS else (_ALL, _ALL)
+    return [_listed(turn, results, detail, memo, i >= first and (whole or any(e.n == current for e in turn))) if i >= first or detail < OLD_WORK_COUNTED
+            else _finished(turn, results, detail, i >= first - new) for i, turn in enumerate(turns)]
 
 
 def compose(transcript: Transcript, first: int, current: int, extra: str = "", fits=lambda text: True) -> str:
     """The text that stands for everything before entry `first`. current: entry of the running request, or a position after the end when none runs. fits: whether a text is short enough. The record gives up what matters least until it is."""
-    gone, turns, text = transcript.entries[:first], [], ""
-    for detail in range(FULL, LAST_STEPS + 1):
-        turns = lines(gone, detail, current)
+    gone, begun = transcript.entries[:first], transcript.begun(current)
+    whole = fits("\n".join(e.data["text"] for e in gone if e.kind == "user" and e.n >= begun))        # not a paste that was too long for the window
+    text = ""
+    for detail in range(FULL, LAST_STEPS + len(_LESS) + 1):
+        turns = lines(gone, detail, current, begun, whole)
         text = _finish(gone, turns, current, extra, _REPEATED if detail < NEWEST_WORK else _TEXT)
         if fits(text):
             return text
-    keep = len(turns)
-    while keep > 3 and not fits(text):
-        keep = max(3, keep * 3 // 4)
-        text = _finish(gone, _ends(turns, keep), current, extra, _TEXT)
-    return text if fits(text) else _finish(gone, _ends(lines(gone, MEMOS_CUT, current), keep), current, extra, _TEXT)
+    asked = _split(gone, current, begun)[1]
+    spare = [i for i in range(1, len(turns) - 2) if i != asked]        # what was agreed at the very beginning stays, and so do what is newest and the request that is worked on
+    while spare and not fits(text):
+        for i in spare[:max(1, len(spare) // 4)]:
+            turns[i] = []
+        spare = [i for i in spare if turns[i]]
+        text = _finish(gone, [turns[0], ["(그 뒤의 오래된 요청들은 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다)"], *turns[1:]], current, extra, _TEXT)
+    return text
 
 
 def _finish(gone: list[Entry], turns: list[list[str]], current: int, extra: str, repeated: int) -> str:

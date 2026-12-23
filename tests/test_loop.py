@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 from harness import Run, ScriptedModel, calls, says
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 import koda.agent.loop as loop
@@ -713,28 +713,6 @@ def test_one_request_of_very_many_steps(ws):
     assert "merge" in asked and len(records) < 15 and len(asked) < 15
 
 
-def test_a_memo_that_was_to_replace_the_others_and_did_not_end_costs_no_facts(ws):
-    window, asked = 32_768, []
-
-    def server(messages):
-        refused, reply = counted(run, messages, window)
-        if refused:
-            return refused
-        if run.model.options[-1].get("tool_choice") == "none":
-            merge = "메모 하나로" in messages[-1].text[-900:]
-            asked.append("merge" if merge else "jot")
-            assert not merge or "자 안으로" in messages[-1].text and "{limit}" not in messages[-1].text
-            return reply(says(words(800, len(asked)), finish="length" if merge else "stop"))
-        done = sum(e.kind == "tool" for e in run.transcript.entries)
-        (ws / "f.txt").write_text(words(500, done) + "끝\n")
-        return reply(calls(("run_command", {"command": f"cat f.txt # {done}"}), text=words(30, done)) if done < 90 else says("다 했다"))
-
-    run = Run(ws, [server], work=False, window=window)
-    assert run()["answer"] == "다 했다"
-    kinds = [e.data["note"] for e in run.transcript.entries if e.kind == "note"]
-    assert "merge" in asked and "merge" not in kinds and kinds.count("jot") == asked.count("jot") and asked.count("merge") < asked.count("jot") / 2
-
-
 def test_a_memo_that_has_to_be_asked_for_again_takes_nothing_off_the_screen(ws, monkeypatch):
     monkeypatch.setattr(loop, "_WAITS_S", (0, 0))
     broken = [httpx.RemoteProtocolError("dropped")]
@@ -749,36 +727,6 @@ def test_a_memo_that_has_to_be_asked_for_again_takes_nothing_off_the_screen(ws, 
 
     run = Run(ws, [server], work=False, window=32_768)
     assert run()["answer"] == "다 했다" and not broken and not [p for p in run.phases if p.startswith("retry:")]
-
-
-def test_what_a_broken_off_request_has_found_out_is_still_there_when_it_goes_on(ws):
-    def server(messages):
-        refused, reply = counted(run, messages, 32_768)
-        done = sum(e.kind == "tool" for e in run.transcript.entries)
-        if done == 9:
-            return RuntimeError("the server is gone")
-        (ws / "f.txt").write_text(words(1200, done) + "끝\n")
-        return refused or reply(calls(("run_command", {"command": f"cat f.txt # {done}"}), text=f"찾은 것 {done}"))
-
-    run = Run(ws, [server], work=False, window=32_768)
-    with pytest.raises(RuntimeError):
-        run()
-    run.transcript.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
-    before = [m.text for m in run.model.requests[-1] if m.type == "tool"]
-    again = Run(ws, [says("이어서 했다")], work=False, window=32_768, transcript=run.transcript, task="계속해줘")
-    again()
-    assert [m.text for m in again.model.requests[0] if m.type == "tool"] == before and len(before) > 3
-
-
-def test_an_answer_that_was_refused_does_not_come_back_with_the_added_words(ws):
-    waiting = []
-
-    def claims(messages):
-        waiting.append("앞으로 존댓말로 답해줘")
-        return says("테스트 10건을 추가했고 전부 통과했습니다.")
-
-    run = Run(ws, [claims, says("x 를 바꿨고 테스트도 통과했습니다."), calls(EDIT), says("x 만 바꿨습니다. 테스트는 없습니다.")], inbox=lambda: [waiting.pop()] if waiting else [])
-    assert run()["answer"] == "x 만 바꿨습니다. 테스트는 없습니다."
 
 
 def test_a_long_talk_after_one_look_at_a_file(ws):
@@ -1040,3 +988,61 @@ def test_a_thought_that_ran_into_its_limit_is_not_thought_twice(ws):
     run.agent.loop._with_tools = Named(steps=[], name="usual").bind_tools([])
     run()
     assert asked == ["usual", "short", "usual", "short"]
+
+
+def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_written(ws):
+    """Half of it must not replace them, and what is new has to be written down all the same."""
+    window, asked = 32_768, []
+
+    def server(messages):
+        refused, reply = counted(run, messages, window)
+        if refused:
+            return refused
+        if run.model.options[-1].get("tool_choice") == "none":
+            asked.append("merge" if "메모 하나로" in messages[-1].text[-900:] else "jot")
+            return reply(says(words(9000 if asked[-1] == "merge" else 1500, len(asked)), finish="length" if asked[-1] == "merge" else "stop"))
+        done = sum(e.kind == "tool" for e in run.transcript.entries)
+        (ws / "f.txt").write_text(words(500, done) + "끝\n")
+        return reply(calls(("run_command", {"command": f"cat f.txt # {done}"})) if done < 130 else says("다 했다"))
+
+    run = Run(ws, [server], work=False, window=window)
+    assert run()["answer"] == "다 했다"
+    assert asked.count("merge") == 1 and asked[asked.index("merge") + 1] == "jot" and asked[-1] == "jot"
+    assert [e.data["note"] for e in run.transcript.entries if e.kind == "note" and e.data["note"] in ("jot", "merge")] == [k for k in asked if k == "jot"]
+
+
+def test_what_was_thought_in_a_request_that_was_broken_off_is_still_there(ws):
+    def seen(broken):
+        t = Transcript()
+        t.user("오류를 삼키는 곳을 찾아줘")
+        for i in range(12):
+            t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"m{i}"}, "id": str(i)}], additional_kwargs={"reasoning_content": f"FOUND {i}. " + "I look at the caller. " * 100}))
+            t.tool(ToolMessage("x = 1\n" * 600, tool_call_id=str(i), name="read_file"))
+        if broken:
+            t.note("stopped", "멈췄다")
+        else:
+            t.ai(AIMessage("찾았다"))
+        t.end()
+        run = Run(ws, [says("응")], work=False, transcript=t, task="계속해줘", window=48_000)
+        run()
+        return sum("FOUND" in (m.additional_kwargs.get("reasoning_content") or "") for m in run.model.requests[0])
+    assert seen(broken=True) == 12 and seen(broken=False) == 0
+
+
+def test_an_answer_that_was_refuted_is_not_shown_in_front_of_the_right_one(ws):
+    waiting = []
+
+    def claims(messages):
+        waiting.append("존댓말로 해줘")
+        return says("테스트 10건을 추가하고 전부 통과했습니다.")
+
+    run = Run(ws, [claims, says("네."), calls(EDIT), says("x 를 2 로 바꿨습니다.")], inbox=lambda: [waiting.pop()] if waiting else [])
+    assert run()["answer"] == "x 를 2 로 바꿨습니다."
+    silent = Run(ws, [claims, says("네."), says("")], inbox=lambda: [waiting.pop()] if waiting else [])
+    assert silent()["answer"] == ""
+
+
+def test_a_refusal_is_an_answer(ws):
+    run = Run(ws, [AIMessage([{"type": "refusal", "refusal": "도와드릴 수 없습니다."}])], work=False)
+    assert run()["answer"] == "도와드릴 수 없습니다." and len(run.model.requests) == 1
+    assert run.transcript.last("ai").data["content"] == "도와드릴 수 없습니다."         # its block has no id, and OpenAI wants one back

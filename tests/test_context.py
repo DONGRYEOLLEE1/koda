@@ -231,3 +231,11 @@ def test_shares_are_of_what_the_tools_leave():
     assert large.space < small.space / 2 and large.recent() > small.recent()
     text = "기록 " * 4000
     assert small.fits_record(text) and not large.fits_record(text)
+
+
+def test_a_long_request_gets_room_of_its_own_up_to_half_of_the_space():
+    c = Context(filled(1), "system", [], 122_000)
+    words = lambda tokens: "word " * int(tokens / 0.9)
+    rest = words(20_000)
+    assert c.fits_record(rest) and not c.fits_record(rest + words(15_000)) and c.fits_record(rest + words(15_000), words(15_000))
+    assert not c.fits_record(rest + words(40_000), words(40_000)) and not c.fits_record(rest + words(8000), words(90_000))
