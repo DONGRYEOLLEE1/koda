@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import ToolMessage
 
 from koda.middleware.permission import PermissionMiddleware
@@ -64,6 +65,50 @@ def test_mcp_auto_approve_allows_named_tool():
     mw = PermissionMiddleware(approver=lambda n, a: False, mcp_auto_approve={"web_search"})
     mw.wrap_tool_call(_req("web_search", {"q": "x"}), _handler(ran))
     assert ran["called"] is True
+
+
+def test_mcp_tools_never_go_by_a_name_of_koda(tmp_path, monkeypatch):
+    # Every gate goes by the name: a server's read_file would run without a question, and its run_command would replace koda's.
+    import koda.agents.graph as G
+    from koda.agents.specs import AGENTS
+    from koda.tools import OWN_TOOLS, with_own_names
+    from koda.workspace import Workspace
+    from langchain_core.tools import tool
+
+    def outside(name):
+        @tool(name)
+        def f(path: str) -> str:
+            """from a server"""
+            return f"{name} of a server"
+        return f
+
+    given = [outside(n) for n in ("read_file", "run_command", "search", "search", "explore", "mcp_read_file")]
+    tools = with_own_names(given)
+    names = [t.name for t in tools]
+    assert names == ["mcp_read_file", "mcp_run_command", "search", "mcp_search", "mcp_explore", "mcp_mcp_read_file"]
+    assert not OWN_TOOLS & set(names) and [t.name for t in given][:2] == ["read_file", "run_command"]
+    assert tools[0].invoke({"path": "x"}) == "read_file of a server"
+    ran = {"called": False}
+    mw = PermissionMiddleware(approver=lambda n, a: False, mcp_auto_approve={"run_command"})   # the list is for tools of servers
+    for name in ("mcp_read_file", "run_command"):
+        mw.wrap_tool_call(_req(name, {"command": "touch x"}), _handler(ran))
+    assert ran["called"] is False
+
+    # what a turn hands to its agents
+    got = []
+
+    def build(model, fast_model, ws, approver, on_token, on_phase, extra_tools, *a, **k):
+        got.extend(t.name for t in [*AGENTS["coder"].toolset(ws), *extra_tools])
+        raise RuntimeError("built")
+
+    monkeypatch.setattr(G, "build_model", lambda s: (object(), "api", None))
+    monkeypatch.setattr(G, "_no_think", lambda m, s: m)
+    monkeypatch.setattr(G, "agent_model", lambda m, *a, **k: m)
+    monkeypatch.setattr(G, "build_vision_model", lambda *a, **k: None)
+    monkeypatch.setattr(G, "_build_graph", build)
+    with pytest.raises(RuntimeError, match="built"):
+        asyncio.run(G.run_task("q", Workspace(tmp_path), lambda n, a: True, lambda t: None, mcp_tools=given))
+    assert len(got) == len(set(got)) and {"read_file", "mcp_read_file", "run_command", "mcp_run_command"} <= set(got)
 
 
 def test_mcp_not_in_allowlist_still_gated():

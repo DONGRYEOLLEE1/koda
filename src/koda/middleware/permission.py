@@ -8,7 +8,7 @@ from langchain.agents.middleware import AgentMiddleware
 from ..approvals import command_text, is_read_only
 from ..denygate import check_command
 from ..notes import DECLINED
-from ..tools import SAFE_TOOLS
+from ..tools import OWN_TOOLS, SAFE_TOOLS
 from .tool_calls import tool_error
 
 
@@ -43,7 +43,7 @@ class PermissionMiddleware(AgentMiddleware):
         super().__init__()
         self._approver = approver
         self._agent = agent
-        self._mcp_auto = frozenset(mcp_auto_approve)  # 자동 승인 허용된 읽기 전용 MCP 이름(opt-in)
+        self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS  # 자동 승인 허용된 읽기 전용 MCP 이름(opt-in)
         self._root = root
         self._log = log
 

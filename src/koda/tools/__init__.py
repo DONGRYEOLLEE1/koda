@@ -17,11 +17,27 @@ SAFE_TOOLS = {
     "parse_screen", "render_page", "screen_diff",
 }
 
+# Gates, records and screens know a tool by its name alone, so nothing else may go by one of these.
+OWN_TOOLS = SAFE_TOOLS | DANGEROUS_TOOLS
+
 __all__ = [
     "make_filesystem_tools", "make_shell_tools", "make_editor_tools",
     "make_readonly_shell_tools", "make_all_tools", "make_readonly_tools",
-    "make_inspect_tools", "DANGEROUS_TOOLS", "SAFE_TOOLS",
+    "make_inspect_tools", "DANGEROUS_TOOLS", "SAFE_TOOLS", "OWN_TOOLS", "with_own_names",
 ]
+
+
+def with_own_names(tools: list) -> list:
+    """Tools of MCP servers, renamed where a name is taken: one called read_file would run without a question, and one called run_command would replace koda's."""
+    taken, out = set(OWN_TOOLS), []
+    for tool in tools:
+        name = tool.name
+        if name in taken:
+            name = next(n for n in (f"mcp_{tool.name}", *(f"mcp{i}_{tool.name}" for i in range(2, len(tools) + 2))) if n not in taken)
+            tool = tool.model_copy(update={"name": name})
+        taken.add(name)
+        out.append(tool)
+    return out
 
 
 def make_readonly_tools(ws: Workspace) -> list:

@@ -8,7 +8,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 
-from ..tools import SAFE_TOOLS
+from ..tools import OWN_TOOLS, SAFE_TOOLS
 
 # Argument names other harnesses use and models have been trained on.
 _ALIASES = {
@@ -17,7 +17,6 @@ _ALIASES = {
     "file_path": "path", "filePath": "path", "filepath": "path", "filename": "path",
     "pattern": "query", "cmd": "command",
 }
-_OWN_TOOLS = SAFE_TOOLS | {"run_command", "write_file", "edit_file", "multi_edit", "patch_file", "create_dir", "delete_path"}
 
 
 def tool_error(call: dict, text: str) -> ToolMessage:
@@ -45,7 +44,7 @@ def _rename(item: dict) -> dict:
 def normalize_args(call: dict) -> dict:
     """The same call with koda's argument names, and a multi_edit list that arrived as a JSON string unpacked."""
     args = call.get("args")
-    if call.get("name") not in _OWN_TOOLS or not isinstance(args, dict):
+    if call.get("name") not in OWN_TOOLS or not isinstance(args, dict):
         return call
     args = _rename(args)
     if call["name"] in ("run_command", "run_readonly_command") and "argv" in args:      # one command only, so that what the gates read is what runs

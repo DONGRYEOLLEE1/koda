@@ -32,6 +32,7 @@ from ..prompts import load_prompt
 from ..skills import load_skills
 from ..tracing import get_tracer
 from ..workspace import Workspace
+from ..tools import with_own_names
 from ..tools.screen import make_screen_tools
 from ..tools.vision import make_vision_tools
 from .recall import make_title
@@ -245,7 +246,7 @@ async def run_task(
     vision_model = build_vision_model(settings, fast_model, provider)
     base_url = settings.vision_base_url or (settings.local_base_url if provider == "local" else settings.openai_base_url)
     props_url = base_url.rstrip("/").removesuffix("/v1") + "/props"
-    extra_tools = [*mcp_tools, *make_vision_tools(ws, vision_model, props_url),
+    extra_tools = [*with_own_names(mcp_tools), *make_vision_tools(ws, vision_model, props_url),
                    *make_screen_tools(ws, vision_model, props_url, _vision_methods(settings))]
     tracer = get_tracer()
     tool_log = tool_log if tool_log is not None else ToolLog()   # 이 턴의 실제 도구 실행 기록. 검증 증거·히스토리 요약에 쓴다
