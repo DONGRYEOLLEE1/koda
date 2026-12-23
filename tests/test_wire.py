@@ -12,10 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import koda.agent.loop as loop
-from koda.agent.run import Agent
+from koda.agent.run import Agent, run_task
 from koda.agent.toollog import ToolLog
 from koda.config import ModelSettings
 from koda.llm import _no_think, agent_model, build_model
+from koda.session import Session
 from koda.workspace import Workspace
 
 
@@ -106,6 +107,20 @@ def play(tmp_path, monkeypatch):
 
 
 WRITE = json.dumps({"path": "a.py", "content": "LIMIT = 1000\n"})
+
+
+def test_next_turn_does_not_begin_with_the_connections_of_the_last(tmp_path):
+    # Every turn has an event loop of its own, and most servers keep a connection open for the next request.
+    looks = [*call("list_files", '{"path": "."}'), chunk(finish="tool_calls")]
+    server, seen = Server([looks, text("하나"), looks, text("둘"), looks, text("셋")]), []
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+    session = Session(tmp_path)         # without a title, which is a call without a stream: such a connection stays open
+    try:
+        answers = [asyncio.run(asyncio.wait_for(run_task("무슨 파일이 있어?", Workspace(tmp_path), lambda n, a: True, lambda t: None, seen.append, session=session, settings=settings), 20))["final"] for _ in range(3)]
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+    assert answers == ["하나", "둘", "셋"] and not [p for p in seen if p.startswith("retry:")]
 
 
 def test_thinking_goes_back_with_the_call_it_led_to(play):

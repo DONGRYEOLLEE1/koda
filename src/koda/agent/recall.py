@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from ..config import load_model_settings
-from ..llm import _no_think, astructured, build_model
+from ..llm import _no_think, astructured, build_model, close_connections
 from ..memory import Memory
 from ..prompts import load_prompt
 from ..session import Session
@@ -70,7 +70,10 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
         commands += worked
         lines += [f"[성공한 명령] {c}" for c in worked[-5:]]
     text = f"[이미 기억한 것]\n{memory.read() or '(없음)'}\n\n" + "\n".join(lines)[-_REVIEW_CHARS:]
-    review = await astructured(_fast_model(settings), _Review, [SystemMessage(load_prompt("memory_review")), HumanMessage(text)])
+    try:
+        review = await astructured(_fast_model(settings), _Review, [SystemMessage(load_prompt("memory_review")), HumanMessage(text)])
+    finally:
+        await close_connections()
     if review is None:
         return []
     session.reviewed = len(session.turns)

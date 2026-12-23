@@ -21,6 +21,7 @@ from ..llm import (
     agent_model,
     build_model,
     build_vision_model,
+    close_connections,
     coder_thinks,
     match_local_server,
     reply_limit,
@@ -395,21 +396,24 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
     log = tool_log if tool_log is not None else ToolLog(ws.root)
     tracer = get_tracer()
     first_words, stopped = " ".join(task.split())[:15] or "koda", False
-    with session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
-        agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
-        title = session.title
-        turn, stop = await agent.run(task)
-        written, corrected = stop.answer, {}
-        try:
-            corrected = await agent.polish(stop.answer)
-            stop.answer = "\n".join(corrected.get(line, line) for line in written.split("\n"))
-            if not title and session.title_tries < _TITLE_TRIES:
-                session.title_tries += 1
-                title = await make_title(task, stop.answer, settings)
-        except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its words and its title
-            asyncio.current_task().uncancel()
-            stopped = True
-        span.done(stop.answer, name=title or first_words)
+    try:
+        with session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
+            agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
+            title = session.title
+            turn, stop = await agent.run(task)
+            written, corrected = stop.answer, {}
+            try:
+                corrected = await agent.polish(stop.answer)
+                stop.answer = "\n".join(corrected.get(line, line) for line in written.split("\n"))
+                if not title and session.title_tries < _TITLE_TRIES:
+                    session.title_tries += 1
+                    title = await make_title(task, stop.answer, settings)
+            except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its words and its title
+                asyncio.current_task().uncancel()
+                stopped = True
+            span.done(stop.answer, name=title or first_words)
+    finally:
+        await close_connections()
     tracer.flush()
     return {
         "task": turn.task,          # with what the user has added meanwhile
@@ -435,12 +439,15 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
 async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), on_phase=None) -> tuple[int, int]:
     """/compact: everything but the newest steps becomes a record now. (tokens before, tokens after)"""
     log = ToolLog(ws.root)
-    with session.working():
-        agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
-        context = agent.loop.context
-        context.request = 1 << 60       # none is running
-        before = context.size()[0]
-        if context.old(context.recent(4000)):
-            await agent.loop.jot(at_work=False)
-            agent.loop.start_over(context.recent(4000), len(session.transcript.entries))
-        return before, context.size()[0]
+    try:
+        with session.working():
+            agent, _ = await _agent(session, ws, lambda name, args: False, lambda t: None, on_phase or (lambda p: None), settings or load_model_settings(), None, list(mcp_tools), [log], log)
+            context = agent.loop.context
+            context.request = 1 << 60       # none is running
+            before = context.size()[0]
+            if context.old(context.recent(4000)):
+                await agent.loop.jot(at_work=False)
+                agent.loop.start_over(context.recent(4000), len(session.transcript.entries))
+            return before, context.size()[0]
+    finally:
+        await close_connections()

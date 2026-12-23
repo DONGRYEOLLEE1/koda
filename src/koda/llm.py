@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import socket
 from dataclasses import dataclass
+from functools import lru_cache
+from urllib.request import getproxies
 
 import httpx
 from langchain_core.exceptions import ContextOverflowError
@@ -183,11 +187,56 @@ def explain(exc: BaseException, settings: ModelSettings | None = None) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+# --- connections ---
+
+_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+
+
+@lru_cache(maxsize=1)
+def _keepalive() -> list[tuple[int, int, int]]:
+    """Socket options by which the system notices within two minutes that the other end is gone, as after a laptop has slept. Those that this system takes."""
+    wanted = (("SOL_SOCKET", "SO_KEEPALIVE", 1), ("IPPROTO_TCP", "TCP_KEEPIDLE", 60), ("IPPROTO_TCP", "TCP_KEEPALIVE", 60),
+              ("IPPROTO_TCP", "TCP_KEEPINTVL", 10), ("IPPROTO_TCP", "TCP_KEEPCNT", 3), ("IPPROTO_TCP", "TCP_USER_TIMEOUT", 120_000))
+    taken = []
+    with socket.socket() as probe:
+        for level, name, value in wanted:
+            option = getattr(socket, level), getattr(socket, name, -1), value
+            try:
+                probe.setsockopt(*option)
+            except OSError:
+                continue
+            taken.append(option)
+    return taken
+
+
+def _client() -> httpx.AsyncClient | None:
+    """A connection belongs to the event loop it was opened in, and every turn has a loop of its own. The client that LangChain shares in the whole process would hand a turn the open connections of the last one, or of another session at work: the server gets the request and answers it, and nobody can read the answer. None where no loop runs."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if os.environ.get("OPENAI_PROXY"):      # LangChain makes a client for it, and refuses another beside it
+        return None
+    if loop not in _clients:
+        for known in list(_clients):
+            if known.is_closed():
+                _clients.pop(known, None)
+        own = {} if getproxies() else {"transport": httpx.AsyncHTTPTransport(socket_options=_keepalive())}      # httpx follows the proxies of the system only with its own transport
+        _clients[loop] = httpx.AsyncClient(timeout=None, follow_redirects=True, **own)
+    return _clients[loop]
+
+
+async def close_connections() -> None:
+    """At the end of the work that had this event loop."""
+    if client := _clients.pop(asyncio.get_running_loop(), None):
+        await client.aclose()
+
+
 # --- choosing and building models ---
 
 def _chat(model: str, base_url: str, api_key: str, **kw) -> ReasoningChatOpenAI:
     """모든 엔드포인트가 OpenAI 호환이라 이 한 클래스로 만든다."""
-    return ReasoningChatOpenAI(model=model, base_url=base_url, api_key=api_key or "nothing", stream_usage=True, **kw)
+    return ReasoningChatOpenAI(model=model, base_url=base_url, api_key=api_key or "nothing", stream_usage=True, http_async_client=_client(), **kw)
 
 
 @dataclass(frozen=True)
