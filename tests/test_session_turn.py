@@ -274,6 +274,36 @@ def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
     assert "검증에서 걸렸고" in play(session, "다음", [says("응")], work=False).texts(0)[-1]
 
 
+def test_stopping_the_repair_keeps_the_answers_to_all_that_was_asked(session):
+    t, turn = session.transcript, SessionTurn(session, "2 로 바꾸고 이유도 알려줘")
+    t.user("2 로 바꾸고 이유도 알려줘")
+    t.ai(AIMessage("바꿨다. 이유는 이렇다"))
+    t.user("배포는?")
+    t.ai(AIMessage("make release"))
+    t.note("verify", "테스트를 돌리지 않았다")         # the verifier has read both
+    assert turn.interrupted("사용자가 중단함")
+    assert (session.turns[-1]["answer"], session.turns[-1]["verdict"]) == ("바꿨다. 이유는 이렇다\n\nmake release", "fail")
+
+
+@pytest.mark.parametrize("then", ["go on", "undo", "restart"])
+def test_turn_that_could_not_be_saved_at_once_stays_one_turn(session, monkeypatch, then):
+    save = Session.save
+    monkeypatch.setattr(Session, "save", lambda self: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    with pytest.raises(OSError):
+        play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")], verdicts=["fail"])
+    monkeypatch.setattr(Session, "save", save)
+    if then == "restart":           # koda saves once more when it is closed
+        session.save()
+        assert Session.unfinished(session.root) == ""
+        session = Session.load(session.root, session.id)
+    if then != "undo":
+        with session.working():
+            run = play(session, "다음", [says("응")], work=False)
+        assert "검증을 통과하지 못했다" in run.texts(0)[-1] and "koda 가 꺼졌다" not in run.texts(0)[-1]
+    assert [t["task"] for t in session.turns] == ["2 로", "다음"][:1 + (then != "undo")]
+    assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n"
+
+
 def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):
     waiting = ["주석도 달아줘"]
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")], inbox=lambda: [waiting.pop()] if waiting and session.transcript.last("tool") else [])

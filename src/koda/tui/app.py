@@ -22,7 +22,7 @@ from textual.widgets.option_list import Option
 from ..cli import _err, open_session, retry_text, server_lost
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
-from ..llm import EFFORTS, match_local_server, select_provider, window_of
+from ..llm import EFFORTS, coder_thinks, effort_of, match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
@@ -538,7 +538,7 @@ class KodaTui(App):
             ("모델", [
                 ("모델", f"{model} ({provider or '?'})"),
                 ("엔드포인트", base_url or "(미설정)"),
-                ("추론", f"effort={self._effort or getattr(st, 'reasoning_effort', '?')} · style={getattr(st, 'reasoning_style', '?')}"
+                ("추론", f"{self._thinking()} · style={getattr(st, 'reasoning_style', '?')}"
                          f" · 구조화={getattr(st, 'structured_method', '?')}"
                          + (" · Responses API" if getattr(st, "use_responses_api", False) else "")),
             ]),
@@ -598,9 +598,36 @@ class KodaTui(App):
         t.append("\n\n  " + ("서버가 마지막 답에서 센 값" if run.session.transcript.counted else "아직 답이 없어 추정한 값"), style=muted)
         self.push_screen(InfoScreen("컨텍스트  (ESC 닫기)", t))
 
+    def _thinking(self) -> str:
+        """Whether and how hard the agent thinks with the model in use."""
+        if (st := self._settings) is None:
+            return "effort=?"
+        if st.reasoning_style == "off":
+            return "모델이 정한 대로"
+        if not coder_thinks(st, "openai" if self._model_name == st.openai_model else "local"):
+            return "사고 끔(켜기: /model effort=medium)"
+        return "사고 켬" if st.reasoning_style == "qwen" else f"effort={effort_of(self._model_name, self._effort or st.reasoning_effort)}"
+
+    def _set_effort(self, effort: str) -> None:
+        """Whoever names an effort wants the agent to think, which it does not by itself with a cloud model."""
+        st = self._settings
+        if st.reasoning_style == "off":
+            self.notify("REASONING_STYLE=off 라 사고에 대한 설정을 모델에 보내지 않습니다. 바꾸려면 .env 에서 qwen 이나 effort 로 정하세요.", severity="warning", timeout=8)
+            return
+        self._settings, self._effort = st.model_copy(update={"reasoning_coder": "off"} if effort == "off" else {"reasoning_coder": "on", "reasoning_effort": effort}), ""
+        if effort == "off":
+            said = "사고를 끈다. 다음 요청부터 쓴다"
+        elif st.reasoning_style == "qwen":
+            said = "사고를 켠다. 다음 요청부터 쓴다. 이 서버에는 강도가 없어 켜고 끄기만 한다"
+        else:
+            said = f"사고 강도: {effort}. 다음 요청부터 쓴다. 모델에 없는 이름이면 가까운 것으로 바뀐다(/status)"
+        self.notify(said, timeout=6)
+        if self._settings.primary == "local":
+            self._look_at_model()
+
     async def _cmd_model(self, arg: str) -> None:
         # 인자 없음: provider 선택 → 모델명·base_url·키 입력 창. 인자 있음: 한 줄 단축 문법.
-        usage = f"사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort={'|'.join(EFFORTS)}"
+        usage = f"사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort={'|'.join(EFFORTS)}|off"
         if self._settings is None:
             self.notify("설정을 읽지 못해 전환할 수 없습니다(.env 확인).", severity="warning", timeout=5)
             return
@@ -610,11 +637,8 @@ class KodaTui(App):
         words = arg.split()
         opts = dict(w.split("=", 1) for w in words if "=" in w)
         names = [w for w in words if "=" not in w]
-        if (effort := opts.pop("effort", "")) in EFFORTS and not names and not opts:
-            self._settings, self._effort = self._settings.model_copy(update={"reasoning_effort": effort}), ""
-            self.notify(f"사고 강도: {effort}. 다음 요청부터 쓴다. 모델에 없는 이름이면 가까운 것으로 바뀐다(/status)", timeout=6)
-            if self._settings.primary == "local":
-                self._look_at_model()
+        if (effort := opts.pop("effort", "")) in (*EFFORTS, "off") and not names and not opts:
+            self._set_effort(effort)
             return
         if len(names) != 1 or effort:
             self.notify(usage, severity="warning", timeout=5)
@@ -1305,6 +1329,8 @@ class KodaTui(App):
         run.conv.anchor()
         self._refresh_statusline()
         self._activity_on(run, _WORKING)
+        if self._settings is not None and self._settings.primary == "local" and self._model_name == self._settings.openai_model:
+            self._look_at_model()       # the last turn had to go to the cloud, and the server may be back
         # 세션별 group — 다른 세션의 턴을 취소하지 않고 나란히 돈다.
         self.run_worker(partial(run.runner.run_turn, task), thread=True,
                         exclusive=True, group=f"turn-{run.session.id}")

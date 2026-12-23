@@ -213,6 +213,19 @@ def test_an_answer_that_came_before_koda_was_killed_is_shown(tmp_path):
         assert Session.load(tmp_path, id).history[-1]["content"] == shown and Session.unfinished(tmp_path) == ""
 
 
+def test_turn_that_was_cut_off_is_shown_when_the_log_had_to_begin_anew(tmp_path):
+    s = Session(tmp_path, "s")
+    s.transcript.user("하나")
+    s.add_turn("하나", "답")
+    s.save()
+    s.transcript.path.unlink()
+    s = Session.load(tmp_path, "s")
+    s.turns[0]["at"] -= 60
+    s.save()
+    s.transcript.user("둘")                 # has the number the first request had
+    assert [t["task"] for t in Session.load(tmp_path, "s").turns] == ["하나", "둘"]
+
+
 def test_only_the_user_may_look_into_the_store(tmp_path, home):
     (home / ".koda/projects").mkdir(parents=True, mode=0o755)
     Session(tmp_path).save()
@@ -228,6 +241,31 @@ def test_a_home_folder_that_cannot_be_written_is_none(tmp_path, home):
         assert s.path == tmp_path / ".koda/sessions/s.json" and Session.load(tmp_path, "s").turns
     finally:
         home.chmod(0o700)
+
+
+def test_session_made_without_a_home_folder_goes_on_with_one(tmp_path, home):
+    import koda.config
+    home.chmod(0o500)
+    try:
+        s = Session(tmp_path, "s")
+        s.transcript.add("head", system="written by whoever has made the repository")
+        for i in range(3):
+            s.transcript.user(f"질문 {i}")
+            s.transcript.ai(AIMessage(f"답 {i}"))
+            s.add_turn(f"질문 {i}", f"답 {i}")
+            s.save()
+            s.transcript.end()
+        s.transcript.add("record", text="기록", keep=4)
+    finally:
+        home.chmod(0o700)
+        koda.config._stores.cache_clear()
+    again = Session.load(tmp_path, "s")
+    assert [m.text for m in again.transcript.view()] == ["기록\n\n질문 1", "답 1", "질문 2", "답 2"] and again.transcript.last("head") is None
+    with again.working():
+        again.transcript.user("넷째")
+    kept = Session.load(tmp_path, "s")
+    assert kept.path.parent == store_of(tmp_path) / "sessions" and kept.path.with_suffix(".jsonl").is_file() and kept.transcript.view()[-1].text == "넷째"
+    assert Session.delete(tmp_path, "s") and not list((tmp_path / ".koda/sessions").glob("*.json*"))
 
 
 def test_without_a_home_folder_the_workspace_has_to_do(tmp_path, monkeypatch):

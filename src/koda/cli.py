@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 # with_structured_output 의 Pydantic v2 직렬화 과정에서 나오는 경고는 무해하므로 억제한다.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
@@ -91,6 +91,16 @@ class _Tail:
             yield Segment.line()
 
 
+def _end_line() -> None:
+    """Keeps an answer apart from what follows it, while somebody reads: Ctrl+C ends `tee` as well, and `head` leaves when it has enough. That is no failure of the turn, and a line end that cannot be written would change koda's exit code."""
+    with suppress(OSError, ValueError):         # no file behind it
+        pipe = select.poll()
+        pipe.register(sys.stdout, select.POLLOUT)
+        if any(state & (select.POLLERR | select.POLLHUP) for _, state in pipe.poll(0)):
+            return
+    print(flush=True)
+
+
 class MarkdownStreamRenderer:
     """The answer while it is written: on a terminal a Markdown region that is drawn over again, elsewhere plain text as it comes. Either way the text stays on the screen exactly once; a region leaves it there in finalize()."""
 
@@ -118,8 +128,7 @@ class MarkdownStreamRenderer:
     def __exit__(self, *args):
         self.finalize()         # a turn that breaks off keeps what it has written so far
         if not self._rich and self._buffer and not self._buffer.endswith("\n"):
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            _end_line()
         return False
 
     def on_reply(self):
@@ -582,7 +591,7 @@ def _cmd_chat(args) -> int:
             _err("실행하지 않은 요청: " + " · ".join(t.strip()[:200] for t in ask.typed))
             ask.typed.clear()
         if not interactive:
-            print(flush=True)       # keeps the answers of a batch apart
+            _end_line()
         if result:
             if not interactive:
                 code = max(code, _exit_code(result), key=(0, _UNVERIFIED, 1).index)

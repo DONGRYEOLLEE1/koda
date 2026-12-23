@@ -20,7 +20,7 @@
 
 `REASONING_STYLE`, `REASONING_EFFORT`, `REASONING_CODER`, `THINKING_BUDGET_CODER`, `THINKING_BUDGET_EXPLORE`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `FALLBACK_ENABLED`, `KODA_MCP_AUTO_APPROVE`, `LANGFUSE_*`. 필요 없는 것은 빼거나 비워 둔다.
 
-- `REASONING_CODER`(`auto`): 에이전트의 사고를 켤지 정한다. `on`, `off`, `auto` 중 하나이고, `auto` 는 로컬 모델이면 켜고 그 밖에는 끈다. 탐색 에이전트는 언제나 켠다.
+- `REASONING_CODER`(`auto`): 에이전트의 사고를 켤지 정한다. `on`, `off`, `auto` 중 하나이고, `auto` 는 로컬 모델이면 켜고 그 밖에는 끈다. 로컬 모델에서만 재 봤기 때문이다. 탐색 에이전트는 언제나 켠다. TUI 에서는 `/model effort=medium` 으로 그 세션 동안 켜고 `/model effort=off` 로 끈다.
 - `REASONING_EFFORT`(`medium`): 사고를 켤 때 모델에 요청하는 강도. 모델에 그 이름의 강도가 없으면 한 단계 높은 것을 쓴다. 이름은 로컬 서버가 모델 목록에서 알려 주면(Splash) 거기서, 아니면 서버의 거절 답에서 읽는다. Qwen4 에는 `low`·`high`·`xhigh` 가 있어 `high` 로 돈다. `low` 로 하면 거의 생각하지 않는다. 우리 과제 26개에서 중앙값이 331초에서 200초로 줄었지만, 푼 과제도 23개에서 14개로 줄었다. 세션 중에는 `/model effort=low` 로 바꾸고, 그 뒤 서버가 대화 전체를 한 번 다시 읽는다.
 - `THINKING_BUDGET_CODER`(4096), `THINKING_BUDGET_EXPLORE`(512): 에이전트와 탐색 에이전트가 응답 하나에 쓰는 사고 토큰. 사고가 한도에서 잘리면 에이전트의 다음 응답은 그 1/4 만 받는다. 그러지 않으면 모델이 같은 생각을 처음부터 다시 한다. 이 값을 읽는 서버에만 보낸다. llama.cpp 와 Splash 이고, `REASONING_STYLE=qwen` 이면 vLLM 을 뺀 모든 서버다.
 - `KODA_TEMPERATURE`(기본은 없음): 에이전트와 탐색 에이전트의 샘플링. 주지 않으면 로컬 서버는 자기 기본값을 쓰고 다른 provider 에는 0 을 보낸다. 판정·제목 같은 짧은 판단은 언제나 0 이다. koda 는 작업 중인 프로젝트의 `.env` 도 읽고 그 프로젝트의 앱이 자기 `TEMPERATURE` 를 쓸 수 있어서, 이 값과 다음 값에는 koda 의 이름을 붙였다.

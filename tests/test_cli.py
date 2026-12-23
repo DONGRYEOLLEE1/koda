@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
@@ -75,6 +76,27 @@ def test_answers_of_a_batch_stay_apart(cli, capsys):
 
     assert cli(["chat"], [says("하나 끝."), says("## 둘")], stdin="하나\n둘\n") == 0
     assert capsys.readouterr().out == "하나 끝.\n\n## 둘\n\n"
+
+
+@pytest.mark.parametrize("when, code, left, kept", [("during the answer", 130, 2, []), ("after the answer", 130, 2, ["먼저 설정부터 보면"]), ("nobody stops it", 2, 1, ["먼저 설정부터 보면"])])
+def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, monkeypatch, capsys, when, code, left, kept):
+    # Ctrl+C ends `tee` as well as the turn, and `head` leaves when it has enough.
+    ours, theirs = os.pipe()
+
+    def step(kw):
+        kw["on_token"]("먼저 설정부터 보면")
+        os.close(ours)
+        if when == "during the answer":
+            raise KeyboardInterrupt
+        return _result("먼저 설정부터 보면", stopped=when == "after the answer")
+
+    pipe = open(theirs, "w", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", pipe)
+    assert cli(["chat"], [step, _result("답")], stdin="하나\n둘\n셋\n") == code
+    with suppress(OSError):
+        pipe.close()
+    assert f"실행하지 않은 요청 {left}건" in capsys.readouterr().err
+    assert [t["answer"] for name in Session.list_ids(tmp_path) for t in Session.load(tmp_path, name).turns] == kept
 
 
 def test_an_empty_answer_in_a_batch_is_a_failure(cli):

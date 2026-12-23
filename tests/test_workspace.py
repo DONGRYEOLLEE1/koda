@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import os
 import subprocess
 import time
@@ -128,6 +129,32 @@ def test_search_of_one_large_file_keeps_to_the_time_and_to_the_lines(make_worksp
     (ws.root / "slow.csv").write_text(("a," * 40 + "b\n") * 200)
     start = time.monotonic()
     assert not ws.search_text("^(.*?,)+(.*?,)+(.*?,)+P", "slow.csv").whole and time.monotonic() - start < 3
+
+
+@pytest.mark.parametrize("raw", [
+    codecs.BOM_UTF16_LE + ("행 1\r\n" * 400 + "지점 needle\r\n").encode("utf-16-le"),     # what PowerShell writes for >
+    ("row\n" * 20_000 + "카트\n지점 needle\n").encode("cp949"),            # Korean that begins late. The bytes of 카트 are valid UTF-8 too
+    ("이름 값\n" + "row\n" * 20_000 + "카트\n지점 needle").encode("cp949"),
+    b"\xff\n" + ("row\n" * 20_000 + "지점 needle\n").encode(),           # one stray byte
+    codecs.BOM_UTF8 + ("\r".join(f"{i}%" for i in range(900)) + "\n지점 needle\n").encode(),         # a progress bar
+], ids=["utf-16", "cp949 behind ascii", "cp949", "stray byte", "progress bar"])
+def test_a_large_file_has_the_lines_that_read_file_shows(make_workspace, monkeypatch, raw):
+    import koda.workspace as W
+    monkeypatch.setattr(W, "_SEARCH_MAX_BYTES", 2000)
+    ws = make_workspace()
+    (ws.root / "x.log").write_bytes(raw)
+    lines = ws.read_file("x.log").splitlines()
+    assert ws.search_text("^지점", "x.log").hits == [f"x.log:{lines.index('지점 needle') + 1}:지점 needle"]
+    assert len(ws.search_text("카트", "x.log").hits) == lines.count("카트")
+
+
+def test_korean_text_in_one_long_line_can_be_searched(make_workspace, monkeypatch):
+    import koda.workspace as W
+    monkeypatch.setattr(W, "_SEARCH_MAX_BYTES", 2000)
+    ws = make_workspace()
+    for shift in range(4):          # wherever the cuts fall, also in the middle of a letter
+        (ws.root / "x.json").write_bytes((" " * shift + "가나다 라마바 " * 400 + "끝").encode("cp949"))
+        assert ws.search_text("라마바", "x.json").hits and ws.search_text("끝", "x.json").hits[0].startswith("x.json:1:")
 
 
 def test_a_pipe_does_not_hold_up_a_search(make_workspace):

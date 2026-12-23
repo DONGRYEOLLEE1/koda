@@ -178,6 +178,11 @@ class Session:
         s.reviewed = data.get("reviewed", len(s.turns))     # an older koda looked through every turn at once
         if log.is_file():
             s.transcript = Transcript.load(log)
+        elif (left := _older(s.root) / log.name).is_file():     # by a koda that could not write into its home folder, as in a container
+            s.transcript.entries = Transcript.load(left).entries
+            for e in s.transcript.entries:
+                if e.kind in ("head", "facts"):     # the system prompt is written anew, because this one can have come with the repository. Its place stays: entries point at others by number
+                    e.kind, e.data = "gone", {}
         if data.get("history"):
             s._from_history(data["history"])
         s._show_cut_off(held)
@@ -239,7 +244,7 @@ class Session:
         s = cls(ws_root, session_id)
         if s._busy():
             raise SessionBusy(f"세션 {session_id} 은(는) 다른 koda 창에서 작업 중이라 지우지 않았습니다")
-        files = [p for p in (s.path, s.path.with_suffix(".jsonl"), _older(s.root) / s.path.name) if p.is_file()]
+        files = [p for d in (s.path.parent, _older(s.root)) for p in (d / f"{session_id}.json", d / f"{session_id}.jsonl") if p.is_file()]
         for p in [*files, s._lock]:
             p.unlink(missing_ok=True)
         shutil.rmtree(store_of(s.root) / "artifacts" / session_id, ignore_errors=True)
@@ -262,7 +267,7 @@ class Session:
             return ""
         if s._busy() or s.transcript.answer:
             return ""
-        return (s.title or " ".join(s.transcript.entries[start].data["text"].split())[:40]) if (start := s.transcript.unfinished) >= 0 else ""
+        return (s.title or " ".join(s.transcript.entries[start].data["text"].split())[:40]) if (start := s.transcript.unfinished) >= 0 and not s._stored(start) else ""
 
     @classmethod
     def list_ids(cls, ws_root: str | Path) -> list[str]:

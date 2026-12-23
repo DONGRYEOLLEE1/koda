@@ -1446,6 +1446,50 @@ def test_status_names_the_cloud_model_that_has_taken_over(tmp_path, monkeypatch)
     asyncio.run(go())
 
 
+def test_status_names_the_local_model_while_it_answers_again(tmp_path, monkeypatch):
+    import koda.tui.app as A
+    from koda.config import ModelSettings
+    from koda.llm import Served
+    settings, go_on = ModelSettings(_env_file=None, primary="local", local_model="qwen", openai_model="deepseek-v4-flash", deepseek_api_key="dk", fallback_enabled=True), {}
+    monkeypatch.setattr(A, "select_provider", lambda s: ("local", "local healthy"))
+    monkeypatch.setattr(A, "match_local_server", lambda s: (s, Served("qwen"), ""))
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), None, auto_yes=True, run_task_fn=_held(go_on, []), settings=settings, model_name="deepseek-v4-flash")
+        async with app.run_test(size=(120, 30)) as pilot:       # the turn before had to go to the cloud
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: _static_text(app.query_one("#statusline")).startswith("qwen")) and app._active.busy
+            go_on["go"] = True
+            assert await _wait(pilot, _turn_done(app))
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("given, effort, said, status", [
+    ({}, "", "", "사고 끔"),                                                                # a cloud model does not think unless it is told to
+    ({}, "high", "사고 강도: high", "effort=high ·"),
+    ({"openai_model": "other"}, "high", "사고 강도: high", "effort=xhigh ·"),               # it has refused this one before
+    ({"reasoning_coder": "on"}, "off", "사고를 끈다", "사고 끔"),
+    ({"reasoning_style": "qwen"}, "high", "켜고 끄기만 한다", "사고 켬"),
+    ({"reasoning_style": "off"}, "high", "REASONING_STYLE=off", "모델이 정한 대로"),
+])
+def test_an_effort_somebody_names_is_used(tmp_path, given, effort, said, status):
+    import koda.llm as L
+    from koda.config import ModelSettings
+    settings = ModelSettings(_env_file=None, openai_api_key="k", **given)
+    L._efforts["other", "high"] = "xhigh"
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), None, auto_yes=True, settings=settings, model_name=settings.openai_model)
+        async with app.run_test(size=(140, 40)) as pilot:
+            if effort:
+                await _submit(pilot, f"/model effort={effort}")
+                assert await _wait(pilot, lambda: _said(app, said))
+            await _submit(pilot, "/status")
+            assert await _wait(pilot, lambda: bool(app.screen.query("#info_body"))) and status in _static_text(app.screen.query_one("#info_body"))
+            assert L.coder_thinks(app._settings, "openai") is (effort == "high" and settings.reasoning_style != "off")
+    asyncio.run(go())
+
+
 def test_window_of_the_served_model_ends_with_that_model(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

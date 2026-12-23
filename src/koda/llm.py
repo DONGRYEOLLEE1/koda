@@ -192,6 +192,11 @@ def remember_effort(model, effort: str) -> None:
     _efforts[getattr(model, "model_name", ""), getattr(model, "reasoning_effort", None) or ""] = effort
 
 
+def effort_of(model_name: str, effort: str) -> str:
+    """The effort this model is asked for when that one is set."""
+    return _efforts.get((model_name, effort), effort)
+
+
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = _status(exc)
@@ -441,7 +446,7 @@ def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engi
     """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
     params = reasoning_params(settings, enabled, budget, engine)
     if enabled and "reasoning_effort" in params:
-        params["reasoning_effort"] = _efforts.get((model.model_name, params["reasoning_effort"]), params["reasoning_effort"])
+        params["reasoning_effort"] = effort_of(model.model_name, params["reasoning_effort"])
     if not params and temperature is _SAME:
         changes = {k: v for k, v in changes.items() if getattr(model, k, v) != v}
         return model.model_copy(update=changes) if changes else model  # 미지원 엔드포인트. 바꿀 파라미터가 없으면 새 인스턴스를 만들지 않는다

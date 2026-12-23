@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import os
 import re
@@ -13,13 +14,14 @@ from typing import NamedTuple
 import regex        # like re, with a time limit
 
 from .files import project_files
-from .textfile import NotTextError, decode
+from .textfile import NotTextError, _guess, decode
 
 _SEARCH_MAX_BYTES = 2_000_000
 _SEARCH_S = 20      # nobody can stop a search, so it stops by itself
 _LINE_S = 1         # one line can keep a pattern like (a+)+b busy for ever
 _PIECE, _OVERLAP = 6000, 1000       # of a file that is one long line
 _HIT_CHARS = 300   # a hit in a minified file must not fill the whole answer
+_NOT_ASCII = bytes(range(128, 256))
 _BRACES = re.compile(r"\\(?:[pPN]\{[^}]*\}|.)|\{(?!\d*,?\d*\})", re.S)      # what a backslash belongs to, or a brace that is no number of repeats
 
 
@@ -78,22 +80,34 @@ def _as_in_re(query: str) -> str:
     return _BRACES.sub(lambda m: m[0] if m[0][0] == "\\" else r"\{", query)
 
 
+def _encoding(file: Path) -> str:
+    """The encoding of a large file as decode() would find it for the whole: by its lines that are not ASCII, wherever they begin."""
+    with open(file, "rb") as f:
+        head = f.read(8192)
+        if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            return "utf-16"
+        decode(head)        # NotTextError when it is binary
+        f.seek(0)
+        found, left, end = [], _SEARCH_MAX_BYTES, time.monotonic() + _SEARCH_S / 10
+        while left > 0 and time.monotonic() < end and (line := f.readline(_SEARCH_MAX_BYTES)):
+            if not line.isascii():
+                found.append(line.rstrip(_NOT_ASCII) if len(line) == _SEARCH_MAX_BYTES else line)       # one that is cut can end inside a letter
+                left -= len(line)
+    encoding = _guess(b"".join(found))[1]
+    return "utf-8-sig" if encoding == "utf-8" else encoding
+
+
 def _lines(file: Path, size: int) -> Iterator[tuple[int, str]]:
-    """(number, text) of every line. A large file is never in memory as a whole."""
+    """(number, text) of every line, as read_file has them. A large file is never in memory as a whole."""
     if size <= _SEARCH_MAX_BYTES:
         yield from enumerate(decode(file.read_bytes())[0].splitlines(), 1)
         return
-    with open(file, "rb") as f:
-        head = f.read(65536)
-        encoding = decode(head[:head.rfind(b"\n") + 1] or head)[1].encoding
-        if encoding.startswith("utf-16"):       # its line ends are two bytes long
-            yield from enumerate(decode(head + f.read())[0].splitlines(), 1)
-            return
-        f.seek(0)
+    with open(file, encoding=_encoding(file), errors="replace", newline="\n") as f:
         number = 1
-        while piece := f.readline(_SEARCH_MAX_BYTES):       # or a part of a line without end
-            yield number, piece.decode(encoding, "replace").rstrip("\r\n")
-            number += piece.endswith(b"\n")
+        while piece := f.read(_SEARCH_MAX_BYTES) + f.readline(_SEARCH_MAX_BYTES):       # up to the end of a line, unless it has none
+            lines = piece.splitlines()
+            yield from enumerate(lines, number)
+            number += len(lines) - (not piece.endswith(("\n", "\r")))
 
 
 class Workspace:
