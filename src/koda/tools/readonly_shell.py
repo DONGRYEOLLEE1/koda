@@ -64,15 +64,15 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
         hit = check_command(command, ws.root)  # 유한한 재앙 deny-list 만 하드 차단
         if hit is not None:
             return f"거부됨(안전 차단): {hit[1]}. 이 명령은 조사 경로에서 실행할 수 없다."
-        sealed = not is_read_only(command, ws.root)
-        prefix = sealed_prefix(ws) if sealed else readonly_prefix(ws)
+        reads = is_read_only(command, ws.root)
+        prefix = readonly_prefix(ws) if reads else sealed_prefix(ws)
         if prefix is None:
             _warn_no_sandbox_once()
         try:
-            result = await proc.run((prefix or []) + shell_argv(command), ws.root, _readonly_env(ws), timeout)
+            result = await proc.run((prefix or []) + shell_argv(command, reads), ws.root, _readonly_env(ws), timeout)
         except (OSError, ValueError) as e:
             return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
-        hint = "\n(koda: 이 명령은 네트워크와 쓰기가 막힌 곳에서 돌았다. 그 때문에 실패했을 수 있으니 '없다' 나 '로그인되지 않았다' 로 결론 내지 마라)" if sealed and prefix and result.code else ""
+        hint = "\n(koda: 이 명령은 네트워크와 쓰기가 막힌 곳에서 돌았다. 그 때문에 실패했을 수 있으니 '없다' 나 '로그인되지 않았다' 로 결론 내지 마라)" if not reads and prefix and result.code else ""
         return proc.report(result, command, timeout) + hint
 
     run_readonly_command.func = proc.sync_version(run_readonly_command.coroutine)

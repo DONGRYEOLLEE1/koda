@@ -392,6 +392,11 @@ class Jobs:
                 self.forget(job)
 
 
+def cut_by_head(code: int | None) -> str:
+    """What the exit code of a command says that wrote on after its reader had gone."""
+    return "\n(koda: 141 은 파이프 뒤의 명령(`head` 등)이 먼저 끝나 앞 명령이 도중에 끊겼다는 뜻이다. 그 뒤에 `&&` 로 이은 명령은 실행되지 않았다)" if code == 128 + signal.SIGPIPE else ""
+
+
 def report(r: Result, command: str, timeout: float) -> str:
     """What the model reads. The exit code or the error comes first, because the tool log and the verifier look there."""
     body = r.output or "(출력 없음)"
@@ -403,7 +408,7 @@ def report(r: Result, command: str, timeout: float) -> str:
     if r.reason == "output":
         return f"오류: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 중단했다: {command}\n출력을 줄여 다시 실행하라. 앞부분:\n{r.beginning}\n…\n마지막 부분:\n{body[-2000:]}"
     note = f"\n(이 명령이 띄운 프로세스가 아직 돌고 있다: 프로세스 그룹 {r.left_running}. koda 종료 시 함께 정리된다)" if r.left_running else ""
-    return f"exit_code={r.code}\n{body}{note}"
+    return f"exit_code={r.code}\n{body}{cut_by_head(r.code)}{note}"
 
 
 def sync_version(coroutine):

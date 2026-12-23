@@ -331,15 +331,24 @@ def test_run_command_reports_failure_through_pipe(make_workspace):
     # `pytest … | tail` 꼴에서 exit_code 가 tail 의 0 으로 덮이면 실패가 성공으로 보고된다 (pipefail).
     from koda.tools.shell import make_shell_tools
     run = make_shell_tools(make_workspace())[0]
-    out = run.invoke({"command": "false | tail -1"})
-    assert out.startswith("exit_code=1")
+    out = run.invoke({"command": "sh -c 'exit 3' | tail -1"})
+    assert out.startswith("exit_code=3")
     assert run.invoke({"command": "true | tail -1"}).startswith("exit_code=0")
+
+
+def test_head_does_not_end_a_line_that_reads(make_workspace):
+    ws = make_workspace({"long.log": "x\n" * 200_000})
+    run = make_shell_tools(ws)[0]
+    out = run.invoke({"command": "cat long.log | head -1 && echo next"})
+    assert out.startswith("exit_code=0") and "next" in out
+    out = run.invoke({"command": "yes | head -1 && echo next"})
+    assert out.startswith("exit_code=141") and "next" not in out and "실행되지 않았다" in out
 
 
 def test_readonly_command_reports_failure_through_pipe(make_workspace):
     from koda.tools.readonly_shell import make_readonly_shell_tools
     run = make_readonly_shell_tools(make_workspace())[0]
-    assert run.invoke({"command": "false | cat"}).startswith("exit_code=1")
+    assert run.invoke({"command": "sh -c 'exit 3' | cat"}).startswith("exit_code=3")
 
 
 # --- the format of a file survives an edit ---

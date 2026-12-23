@@ -38,9 +38,9 @@ def _workspace_env(ws: Workspace) -> dict:
     return env
 
 
-def shell_argv(command: str) -> list[str]:
-    """pipefail: 프롬프트가 권하는 `pytest … | tail` 꼴에서 exit_code 가 tail 의 0 으로 덮여 실패가 성공으로 보고되는 것을 막는다."""
-    return [_BASH, "-o", "pipefail", "-c", command]
+def shell_argv(command: str, reads: bool = False) -> list[str]:
+    """With pipefail, or the exit code of `pytest … | tail` would be the 0 of tail. Not for a line that only reads: there `grep … | head -3 && …` would end at the head, which stops the grep once it has its three lines."""
+    return [_BASH, *(() if reads else ("-o", "pipefail")), "-c", command]
 
 
 def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
@@ -61,14 +61,15 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
         기다리거나 멈춘다. 개발 서버·`--watch` 처럼 **끝나지 않는 프로세스는 `background=True`** 로 띄워라.
         바로 작업 번호를 돌려주니, 기동 여부는 포트를 두드리거나 `job(action="read")` 로 확인한다.
         """
-        argv, env = shell_argv(command), _workspace_env(ws)
+        reads = is_read_only(command, ws.root)
+        argv, env = shell_argv(command, reads), _workspace_env(ws)
         try:
             if background:
                 job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env, asked=not check_result(command))      # the result of a test run is wanted, wherever it runs
                 return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). koda 가 끝날 때 함께 정리된다. 기동은 포트로 확인하라"
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             prefix = None
-            if is_read_only(command, ws.root):      # nobody was asked, so it runs where it could not write either
+            if reads:       # nobody was asked, so it runs where it could not write either
                 prefix, env = readonly_prefix(ws), only_real_repositories(env)
             result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
         except FileNotFoundError:  # bash/bwrap 자체 부재
@@ -112,6 +113,6 @@ def job_report(jobs: proc.Jobs, job: proc.Job) -> str:
     c = job.command
     if c.running:
         return f"{job}\n지금까지의 출력:\n{c.output() or '(출력 없음)'}"
-    text = f"exit_code={c.code}\n[작업 {job.id}: {json.dumps(job.text, ensure_ascii=False)}] {c.seconds}초\n{c.output() or '(출력 없음)'}"
+    text = f"exit_code={c.code}\n[작업 {job.id}: {json.dumps(job.text, ensure_ascii=False)}] {c.seconds}초\n{c.output() or '(출력 없음)'}{proc.cut_by_head(c.code)}"
     jobs.forget(job)
     return text
