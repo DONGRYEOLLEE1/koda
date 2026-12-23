@@ -279,6 +279,12 @@ def test_call_ends_when_the_connection_of_its_session_breaks(tmp_path, monkeypat
     M.close_mcp()
 
 
+def test_error_of_a_connection_does_not_name_the_key():
+    from koda.mcp import _describe
+    said = _describe(ExceptionGroup("x", [RuntimeError("Client error '401 Unauthorized' for url 'https://mcp.tavily.com/mcp/?tavilyApiKey=tvly-1'")]))
+    assert "401" in said and "tvly-1" not in said
+
+
 def test_reload_touches_only_what_has_changed(tmp_path, monkeypatch):
     import asyncio
 

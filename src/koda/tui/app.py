@@ -712,8 +712,9 @@ class KodaTui(App):
         failed = [s.name for s in self._mcp if s.error and s.enabled]
         if failed:
             self.notify(f"MCP 연결 실패: {', '.join(failed)} (/mcp 로 확인)", severity="warning", timeout=6)
-        if isinstance(self.screen, McpScreen):
-            self.screen.refresh_servers(connecting=False, servers=self._mcp)
+        for screen in self.screen_stack:        # also below the dialog that adds a server
+            if isinstance(screen, McpScreen):
+                screen.refresh_servers(connecting=False, servers=self._mcp)
 
     def _apply_mcp(self) -> None:
         """켜져 있고 연결된 서버의 도구만 다음 턴부터 쓴다(모든 세션 공통)."""

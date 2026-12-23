@@ -391,7 +391,7 @@ async def _answer(task: asyncio.Task, request):
 
 def _has_ended(e: BaseException) -> bool:
     """Whether an error of a call means that the whole session is over: a process that is gone, a connection that broke, or an HTTP server that was started anew and does not know the session."""
-    return type(e).__name__ in ("ClosedResourceError", "BrokenResourceError") or str(e) in ("Connection closed", "Session terminated")
+    return type(e).__name__ in ("ClosedResourceError", "BrokenResourceError", "EndOfStream") or str(e) in ("Connection closed", "Session terminated")
 
 
 async def _open_again(server: McpServer, task: asyncio.Task) -> str:
@@ -483,10 +483,10 @@ async def _close_unlocked(server: McpServer) -> None:
 
 
 def _describe(e: BaseException) -> str:
-    """ExceptionGroup(anyio TaskGroup)은 안쪽 원인으로 풀어 보인다."""
+    """ExceptionGroup(anyio TaskGroup)은 안쪽 원인으로 풀어 보인다. An HTTP error names the URL, and the agent gets to read this too."""
     while isinstance(e, BaseExceptionGroup) and e.exceptions:
         e = e.exceptions[0]
-    return f"{type(e).__name__}: {e}"[:200]
+    return _SECRET_PARAM.sub(r"\1***", f"{type(e).__name__}: {e}")[:200]
 
 
 async def connect_server(server: McpServer, timeout: float = _CONNECT_S) -> McpServer:
