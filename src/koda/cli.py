@@ -179,12 +179,12 @@ class TerminalAsk:
         """What was typed before the question appeared does not answer it."""
         try:
             import termios
+        except ImportError:
+            return
+        try:
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
-        except (ImportError, OSError, ValueError, TypeError):
+        except (termios.error, OSError, ValueError, TypeError):
             pass        # not a terminal: a script answers its questions in advance
-        except Exception as e:
-            if type(e).__name__ != "error":     # termios.error, when stdin is no terminal
-                raise
 
     def _read(self) -> str:
         """One line. Waits in short steps, so that a cancelled question does not swallow the next line the user types."""
