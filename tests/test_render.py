@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import io
+
+import pytest
+
 from koda.cli import MarkdownStreamRenderer
 
 
@@ -32,7 +36,13 @@ class _FakeConsole:
 
 def _rich_renderer():
     r = MarkdownStreamRenderer(use_rich=True)
-    r._live, r._console = _FakeLive(), _FakeConsole()
+    r._console, r.regions = _FakeConsole(), []
+
+    def region(**kw):
+        r.regions.append(_FakeLive())
+        return r.regions[-1]
+
+    r._Live = region
     return r
 
 
@@ -64,7 +74,39 @@ def test_rich_mode_finalize_prints_rendered_body_exactly_once():
     body = _md_prints(r)
     assert len(body) == 1
     assert body[0][0].markup == "# 제목\n\n본문 텍스트"
-    assert r._live.stopped >= 1  # transient Live 는 중간 프레임을 지우고 종료
+    assert [live.stopped for live in r.regions] == [1]
+
+
+def test_text_of_a_turn_that_breaks_off_stays_on_the_screen():
+    r = _rich_renderer()
+    with pytest.raises(RuntimeError), r:
+        r.on_token("이미 읽고 있던 설명\n\n")
+        r.on_token("그 다음")
+        raise RuntimeError("connection lost")
+    assert [p[0].markup for p in _md_prints(r)] == ["이미 읽고 있던 설명\n\n그 다음"] and r.regions[0].stopped == 1
+
+
+def test_question_gets_a_screen_of_its_own():
+    r = _rich_renderer()
+    with r:
+        r.on_token("설치가 필요한 이유\n\n")
+        r.finalize()                    # what TerminalAsk does before it asks
+        assert r.regions[0].stopped == 1 and len(r.regions) == 1
+        r.on_token("설치했다\n\n")
+        assert len(r.regions) == 2      # the old region would be drawn over the question
+        r.finalize("설치했다")
+    assert [p[0].markup for p in _md_prints(r)] == ["설치가 필요한 이유\n\n", "설치했다"]
+
+
+def test_answer_longer_than_the_window_is_not_drawn_twice():
+    from rich.console import Console
+    r = MarkdownStreamRenderer(use_rich=True)
+    r._console = Console(file=io.StringIO(), force_terminal=True, width=100, height=24)
+    with r:
+        for i in range(40):
+            r.on_token(f"{i}번째 문단입니다.\n\n")
+        r.finalize()
+    assert r._console.file.getvalue().count("39번째") == 1      # the region shows 24 rows; the rest would stay above them for good
 
 
 # --- 재시도 버퍼 리셋(on_phase) ---
