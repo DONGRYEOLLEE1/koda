@@ -137,6 +137,14 @@ def test_edit_that_something_touches_later_can_still_be_undone(session, touch):
     assert Undo(session).run() == (["a.py"], []) and a.read_text() == "x = 1\n" and (session.root / "b.py").exists()
 
 
+@pytest.mark.parametrize("call", [("create_dir", {"path": "src/components"}), ("run_command", {"command": "mkdir -p src/components"})])
+def test_turn_that_only_makes_a_folder_is_a_turn_of_its_own(session, call):
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    run = play(session, "폴더를 만들어줘", [calls(call), says("만들었다")])
+    assert "A src/components/" in run.model.judged[0]            # with an empty list the verifier would send the agent back
+    assert Undo(session).run() == (["src/components/"], []) and not (session.root / "src").exists() and (session.root / "a.py").read_text() == "x = 2\n"
+
+
 def test_undo_stops_at_a_turn_whose_change_has_no_record(session):
     # Turn 2 deletes a file no snapshot holds. An undo that says nothing and takes back turn 1 instead would be the wrong one.
     (session.root / ".env.local").write_text("KEY=1\n")
