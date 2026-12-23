@@ -168,7 +168,7 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
 
 
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
-_efforts: dict[str, str] = {}           # model name -> the effort of thinking it takes in place of the one that is set, learnt from its refusal
+_efforts: dict[tuple[str, str], str] = {}       # (model name, an effort of thinking it has refused) -> the one it takes in its place
 
 
 def nearest_effort(wanted: str, offered) -> str:
@@ -188,7 +188,8 @@ def effort_instead(exc: BaseException, asked: str) -> str:
 
 
 def remember_effort(model, effort: str) -> None:
-    _efforts[getattr(model, "model_name", "")] = effort
+    """effort: what the model takes in place of the one this instance asks for."""
+    _efforts[getattr(model, "model_name", ""), getattr(model, "reasoning_effort", None) or ""] = effort
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -350,7 +351,7 @@ def match_local_server(settings: ModelSettings, found: Probe | None = None) -> t
     changes: dict = {"local_model": model.id} if model.id != name else {}
     if model.context and model.context < settings.context_budget_tokens:
         changes["context_budget_tokens"] = model.context
-    if settings.reasoning_effort not in model.efforts and (effort := nearest_effort(settings.reasoning_effort, model.efforts)):
+    if settings.reasoning_effort not in ("none", *model.efforts) and (effort := nearest_effort(settings.reasoning_effort, model.efforts)):      # none: no thinking at all, as koda asks for it itself
         changes["reasoning_effort"] = effort
     if 0 < model.context < _SMALL_WINDOW:
         said = ". ".join(filter(None, [said, f"서버의 컨텍스트 창이 {model.context:,}토큰뿐이라 조금만 길어져도 일을 이어 가기 어렵다. {_SMALL_WINDOW:,} 이상으로 띄우는 것을 권한다"]))
@@ -440,7 +441,7 @@ def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engi
     """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
     params = reasoning_params(settings, enabled, budget, engine)
     if enabled and "reasoning_effort" in params:
-        params["reasoning_effort"] = _efforts.get(model.model_name, params["reasoning_effort"])
+        params["reasoning_effort"] = _efforts.get((model.model_name, params["reasoning_effort"]), params["reasoning_effort"])
     if not params and temperature is _SAME:
         changes = {k: v for k, v in changes.items() if getattr(model, k, v) != v}
         return model.model_copy(update=changes) if changes else model  # 미지원 엔드포인트. 바꿀 파라미터가 없으면 새 인스턴스를 만들지 않는다
@@ -522,3 +523,9 @@ def agent_model(model, settings: ModelSettings, provider: str, think: bool, budg
 
 def coder_thinks(settings: ModelSettings, provider: str) -> bool:
     return settings.reasoning_coder == "on" or (settings.reasoning_coder == "auto" and endpoint_for(settings, provider).coder_thinks)
+
+
+def thought_limit(settings: ModelSettings, provider: str, engine: str = "") -> int:
+    """Tokens after which the server cuts a thought of the agent, 0 where koda sends it no limit: a long thought has come to its own end there."""
+    budget = settings.thinking_budget_coder if coder_thinks(settings, provider) else 0
+    return budget if budget > 0 and budget in (reasoning_params(settings, True, budget, engine).get("extra_body") or {}).values() else 0

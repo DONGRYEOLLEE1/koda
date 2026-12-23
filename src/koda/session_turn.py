@@ -49,7 +49,8 @@ class SessionTurn:
             log.note("stopped", f"(koda: 바로 앞 답은 나왔지만 확인하는 도중에 멈췄다({why}). 검증되지 않은 것으로 다뤄라.)")
             self._store(answer, "unverified" if self.log.checkpoint is not None else None)
             return did or "답변"
-        rejected = log.rejected                 # it stands on the screen too. koda was at work on what the verifier had found
+        if rejected := log.rejected:            # it stands on the screen too. koda was at work on what the verifier had found
+            first = log.answered_before(rejected.n)
         begin = f"앞 요청의 답은 나왔지만 검증에서 걸렸고, 그것을 고치던 도중에 멈췄다({why}). 그 답은 확인되지 않은 것으로 다뤄라." if rejected else f"앞 요청은 답이 나오기 전에 멈췄다({why})."
         added = rejected and any(e.kind == "user" for e in log.entries[rejected.n:])
         log.note("stopped", f"(koda: {begin} " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))

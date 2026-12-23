@@ -63,7 +63,7 @@ class Session:
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
         self.seen = Seen()              # and what the agent has read of the files
-        self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo"}]
+        self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo","request"}], request: its entry in the log
         self.reviewed = 0               # turns that have been looked through for things to remember
         self.title = ""                 # LLM 이 지은 세션 제목. langfuse trace 이름·세션 패널에 쓴다
         self.title_tries = 0            # 제목 생성 시도 횟수 (세션당 최대 2회)
@@ -93,7 +93,10 @@ class Session:
                     self.turns[:] = [t for t in self.turns if t.get("cut_off") != start]
                     self._show_cut_off(held=True)
                     self.save()
-                    self.transcript.mend()
+                    if self._stored(start):
+                        self.transcript.end()
+                    else:
+                        self.transcript.mend()
                 yield
             finally:
                 self._held = False
@@ -111,7 +114,7 @@ class Session:
     def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None, worked: list[str] = ()) -> None:
         """record: what koda saw the turn do. worked: checks that ended well. undo: what taking its edits back needs (session_turn)."""
         self.updated_at = time.time()
-        self.turns.append({"at": self.updated_at, "task": task, "answer": answer, "verdict": verdict, "record": record, "worked": list(worked), "undo": undo})
+        self.turns.append({"at": self.updated_at, "task": task, "answer": answer, "verdict": verdict, "record": record, "worked": list(worked), "undo": undo, "request": self.transcript.unfinished})
 
     def _take_over(self) -> None:
         """Another window has saved this session since: its turns come first, then the ones only this window has. A turn that was taken back stays taken back."""
@@ -196,10 +199,14 @@ class Session:
         with open(self._lock, "r+") as f:
             return not _taken(f)
 
+    def _stored(self, start: int) -> bool:
+        """Whether the turn that began at this entry is here with its end, which the log does not have when it could not be saved at once."""
+        return any(t.get("request") == start and t["at"] >= self.transcript.entries[start].at for t in self.turns)      # a log that was deleted counts its entries anew
+
     def _show_cut_off(self, held: bool) -> None:
         """A turn is stored when it ends, so one that was cut off is only in the transcript."""
         start = self.transcript.unfinished
-        if start < 0 or any(t.get("cut_off") == start for t in self.turns):
+        if start < 0 or self._stored(start) or any(t.get("cut_off") == start for t in self.turns):
             return
         steps = [c["name"] for e in self.transcript.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
         elsewhere, changed = not held and self._busy(), any(name not in SAFE_TOOLS for name in steps)

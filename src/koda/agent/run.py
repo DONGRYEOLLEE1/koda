@@ -28,6 +28,7 @@ from ..llm import (
     probe,
     reply_limit,
     set_structured_method,
+    thought_limit,
     window_of,
 )
 from ..diffscan import MAX_TOTAL_CHARS
@@ -215,6 +216,8 @@ class Agent:
         if running and not spoken:
             said += (" '실행 중' 인 것은 더 기다리지 않는다. 서버처럼 계속 돌 것이면 그대로 두고 답하라. 끝나야 하는 것이면 job(action=\"wait\") 로 더 기다리거나, "
                      "멈춘 채 아무것도 하지 않으면 job(action=\"stop\") 으로 멈추고 원인을 찾아라.")
+        if any(j.command.started < self.loop.turn.said_at for j in waiting):        # what was said before the user added something came too early as well. An answer from before the command stays
+            self.loop.turn.said = ""
         return f"(koda: {said})\n\n{self._results(waiting)}"
 
     def _results(self, jobs: list) -> str:
@@ -371,7 +374,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         head=Head(session, skills, project, memory),
         extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings))],
         store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
-        short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=settings.thinking_budget_coder * coder_thinks(settings, provider),
+        short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
         own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)

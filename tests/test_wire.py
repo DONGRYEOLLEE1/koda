@@ -10,9 +10,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.loop as loop
-from koda.agent.run import Agent, run_task
+from koda.agent.run import Agent, compact, run_task
 from koda.agent.toollog import ToolLog
 from koda.config import ModelSettings
 from koda.llm import _no_think, agent_model, build_model
@@ -134,6 +135,23 @@ def test_thinking_goes_back_with_the_call_it_led_to(play):
 def test_effort_the_model_has_no_name_for_is_asked_for_by_another(play):
     server, out, _ = play((400, "Unexpected reasoning effort medium. Supported types are xhigh (default), high, and low."), [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
     assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "high", "high"]
+
+
+def test_a_memo_the_server_refuses_for_its_effort_is_asked_for_again(tmp_path):
+    session = Session(tmp_path)         # opened again: the memo of /compact is the first thing the server is asked for
+    session.transcript.user("원인을 찾아줘")
+    for i in range(8):
+        session.transcript.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"m{i}.py"}, "id": f"c{i}"}]))
+        session.transcript.tool(ToolMessage("x = 1\n" * 900, tool_call_id=f"c{i}", name="read_file"))
+    session.transcript.note("stopped", "멈췄다")
+    server = Server([(400, "Unexpected reasoning effort low. Supported types are xhigh (default), and high."), text("알아낸 것: loader.py 412번째 줄")])
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort", reasoning_effort="low")
+    try:
+        asyncio.run(compact(session, Workspace(tmp_path), settings))
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+    assert [b["reasoning_effort"] for b in server.bodies] == ["low", "high"] and any("412번째 줄" in m.text for m in session.transcript.view())
 
 
 @pytest.mark.parametrize("finish", ["tool_calls", "stop", None])

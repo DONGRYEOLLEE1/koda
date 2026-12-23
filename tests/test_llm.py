@@ -363,6 +363,8 @@ def test_thinking_is_read_under_both_names():
 def test_thinking_limit_goes_only_where_it_is_understood(style, engine, field):
     sent = L.reasoning_params(_cfg(reasoning_style=style), True, 500, engine).get("extra_body", {})
     assert {k for k in sent if "budget" in k} == ({field} if field else set())
+    assert L.thought_limit(_cfg(reasoning_style=style, thinking_budget_coder=500), "local", engine) == (500 if field else 0)        # elsewhere a long thought is a whole one
+    assert not L.thought_limit(_cfg(reasoning_style=style, thinking_budget_coder=500, reasoning_coder="off"), "local", engine) and not L.thought_limit(_cfg(reasoning_style=style, thinking_budget_coder=-1), "local", engine)
 
 
 def test_short_calls_ask_for_little_and_fit_a_small_window():
@@ -449,6 +451,19 @@ def test_only_a_refused_effort_is_replaced():
     assert L.effort_instead(E("Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', and 'high'."), "none") == "medium"
     assert L.effort_instead(E("{'loc': ['body', 'reasoning_effort'], 'msg': \"Input should be 'low' or 'high'\"}"), "medium") == "high"
     assert not L.effort_instead(E("Unexpected reasoning effort low. Supported types are low."), "low") and not L.effort_instead(E("Supported image formats: png"), "medium")
+
+
+def test_what_was_learnt_about_one_effort_leaves_the_others_alone():
+    def asked(effort):
+        return L.agent_model(L._chat("m", "http://x/v1", "k"), _cfg(reasoning_style="effort", reasoning_effort=effort), "local", True)
+
+    L.remember_effort(asked("medium"), "high")
+    assert [asked(effort).reasoning_effort for effort in ("medium", "low", "xhigh")] == ["high", "low", "xhigh"]        # /model effort=low has to change something
+
+
+def test_thinking_that_is_switched_off_stays_off(monkeypatch):
+    _serve(monkeypatch, {"id": "chat", "reasoning": {"efforts": ["low", "high"]}})
+    assert L.match_local_server(_cfg(local_model="chat", reasoning_effort="none"))[0].reasoning_effort == "none"
 
 
 def test_names_an_app_uses_for_itself_do_not_reach_koda(monkeypatch, tmp_path):

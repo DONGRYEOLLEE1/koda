@@ -142,8 +142,9 @@ class Transcript:
     def user(self, text: str) -> Entry:
         return self.add("user", text=text)
 
-    def note(self, kind: str, text: str) -> Entry:
-        return self.add("note", note=kind, text=text)
+    def note(self, kind: str, text: str, stands: bool = False) -> Entry:
+        """stands: a check objects, but not to what was answered before the user added something."""
+        return self.add("note", note=kind, text=text, **({"stands": True} if stands else {}))
 
     def ai(self, m: AIMessage) -> Entry:
         meta = {k: v for k, v in (m.response_metadata or {}).items() if k in ("finish_reason", "status", "model_name", "id")}
@@ -193,7 +194,7 @@ class Transcript:
         return ADDED.join(e.data["text"] for e in self.entries[start:] if e.kind == "user") if start >= 0 else ""
 
     def _asked(self, before: int) -> list[tuple[int, str, str]]:
-        out, over = [], True
+        out, over, last = [], True, None
         for e in self.entries[:before]:
             if e.kind == "user":
                 if over:
@@ -204,7 +205,10 @@ class Transcript:
             elif e.kind == "end":
                 over = True
             elif e.kind == "note" and e.data["note"] in ("stopped", "limit") and out:
-                out[-1], over = (*out[-1][:2], e.data["text"]), over or e.data["note"] == "stopped"
+                if last.kind != "ai" or last.data["calls"]:         # behind an answer only its check was stopped
+                    out[-1] = *out[-1][:2], e.data["text"]
+                over = over or e.data["note"] == "stopped"
+            last = e if e.kind in MESSAGES else last
         return out
 
     def requests(self, before: int) -> list[tuple[str, str]]:
@@ -228,8 +232,14 @@ class Transcript:
     @property
     def answered(self) -> str:
         """The answer to the first part of that request, when the user then added something. One that a check has refuted since is none."""
-        start = self.unfinished
-        since = self.entries[max([start, *(e.n for e in self.entries[start:] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify"))]):] if start >= 0 else []
+        return self.answered_before(len(self.entries))
+
+    def answered_before(self, entry: int) -> str:
+        """The same as it was in front of `entry`."""
+        if (start := self.unfinished) < 0:
+            return ""
+        refuted = [e.n for e in self.entries[start:entry] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify") and not e.data.get("stands")]
+        since = self.entries[max([start, *refuted]):entry + 1]
         parts = [text_of(e.data["content"]).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
         return "\n\n".join(filter(None, parts))
 

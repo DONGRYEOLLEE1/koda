@@ -13,8 +13,10 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 import koda.agent.loop as loop
 from koda import proc
 from koda.agent.context import count_tokens
+from koda.agent.record import compose
 from koda.config import store_of
 from koda.seen import Seen
+from koda.tools.recall import make_recall_tool
 from koda.transcript import Transcript
 from koda.workspace import Workspace
 
@@ -837,6 +839,8 @@ def test_what_has_ended_since_is_told_in_the_next_turn(ws, quick):
     again = Run(ws, [says("4")], work=False, transcript=first.transcript, jobs=quick)
     again()
     assert "그 사이 끝났다" not in again.texts()[-1]        # once is enough
+    t = first.transcript                                    # the job is forgotten, so its result must outlive the next cut
+    assert "exit_code=3" in compose(t, len(t.entries), len(t.entries)) and "port taken" in make_recall_tool(t)[0].invoke({"query": "exit_code=3"})
 
 
 def test_what_the_user_says_ends_the_waiting(ws, quick):
@@ -1010,6 +1014,12 @@ def test_thinking_that_goes_on_in_the_text_is_broken_off(ws):
     assert "늘어놓았고" in told and not any("잠깐, 그게" in t for t in run.texts())
     usual = Run(ws, [calls(READ), says(long)], work=False, thinks=4096)          # a long answer, asked for or not, is one
     assert usual()["answer"] == long.strip("\n") and "retry:endless" not in usual.phases
+    script = "def step(rows):\n    return rows\n" * 500
+    wanted = Run(ws, [thought(calls(READ)), says(script)], work=False, thinks=4096, task="스크립트 전체를 답으로 보여줘")      # also behind such a thought: koda cannot tell it from the other at first
+    assert wanted()["answer"] == script.strip("\n") and wanted.phases.count("retry:endless") == 1 and "처음부터 다시 써라" in wanted.texts()[-1]
+    block = f"전체는 이렇다.\n```python\n{script}```\n끝."
+    at_once = Run(ws, [thought(calls(READ)), says(block)], work=False, thinks=4096, task="스크립트 전체를 답으로 보여줘")       # nobody thinks in a code block
+    assert at_once()["answer"] == block and "retry:endless" not in at_once.phases
 
 
 def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_written(ws):
@@ -1062,6 +1072,19 @@ def test_an_answer_that_was_refuted_is_not_shown_in_front_of_the_right_one(ws):
     assert run()["answer"] == "x 를 2 로 바꿨습니다."
     silent = Run(ws, [claims, says("네."), says("")], inbox=lambda: [waiting.pop()] if waiting else [])
     assert silent()["answer"] == ""
+
+
+def test_a_result_refutes_what_was_said_while_its_command_ran_and_nothing_older(ws):
+    waiting, slow = [], ("run_command", {"command": "sleep 1.3; echo '3 failed'; exit 1", "timeout": 1})
+
+    def then_words(text):
+        return lambda messages: waiting.append("테스트도 봐줘") or says(text)
+
+    def answer(*steps):
+        return Run(ws, [*steps, says("3개가 실패했다")], work=False, inbox=lambda: [waiting.pop()] if waiting else [])()["answer"]
+
+    assert answer(calls(READ), then_words("x 는 한도이고 1 이다"), calls(slow), says("돌려 두었다")) == "x 는 한도이고 1 이다\n\n3개가 실패했다"
+    assert answer(calls(slow), then_words("문제 없을 것이다"), says("네")) == "3개가 실패했다"
 
 
 def test_a_refusal_is_an_answer(ws):

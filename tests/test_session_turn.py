@@ -294,6 +294,20 @@ def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
     assert stored["answer"].startswith("설정이다") and "덧붙인 요청의 답은 없다" in stored["answer"] and stored["task"].endswith("README 도 고쳐줘")
 
 
+def test_first_answer_is_kept_when_the_work_on_the_second_is_stopped(session):
+    def stopped(kind, **more):
+        t, turn = session.transcript, SessionTurn(session, "a.py 가 뭐야?")
+        for asked, said in (("a.py 가 뭐야?", "설정이다"), ("테스트도 돌려줘", "돌려 두었다")):
+            t.user(asked)
+            t.ai(AIMessage(said))
+        t.note(kind, "결과나 의견", **more)
+        assert turn.interrupted("사용자가 중단함")
+        return session.turns[-1]["answer"], session.turns[-1]["verdict"]
+
+    assert stopped("job", stands=True) == ("설정이다\n\n(사용자가 중단함. 덧붙인 요청의 답은 없다.)", None)
+    assert stopped("verify") == ("설정이다\n\n돌려 두었다", "fail")          # the objection is to both, and both stand on the screen
+
+
 def test_name_given_during_a_turn_stays(session):
     turn = SessionTurn(session, "2 로")
     session.title, session.title_manual = "결제 버그", True         # /rename, while the agent answers
@@ -317,6 +331,27 @@ def test_undo_stops_at_a_turn_without_a_way_back(session, monkeypatch):
     older = Undo(Session.load(session.root, session.id))            # stays skipped after a restart
     assert older.turn["task"] == "2 로"
     assert older.run() == ([], ["a.py"]) and a.read_text() == "x = 3\n"       # changed since, by the turn that was skipped
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_turn_that_could_not_be_saved_at_once_is_there_once(session, monkeypatch, reopened):
+    save = Session.save
+    monkeypatch.setattr(Session, "save", lambda self: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    with pytest.raises(OSError):
+        play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    monkeypatch.setattr(Session, "save", save)
+    if reopened:
+        session.save()          # as koda does once more when it is closed
+        session = Session.load(session.root, session.id)
+    with session.working():
+        run = play(session, "다음", [says("응")], work=False)
+    assert "koda 가 꺼졌다" not in run.texts(0)[-1]
+    again = Session.load(session.root, session.id)
+    assert [(t["task"], t["answer"]) for t in again.turns] == [("2 로", "했다"), ("다음", "응")] and Undo(again).run() == (["a.py"], [])
+    again.transcript.path.unlink()                                  # somebody has cleaned up: a turn that is cut off now has the number of an older one
+    again = Session.load(session.root, session.id)
+    again.transcript.user("셋째")
+    assert [t["task"] for t in Session.load(session.root, session.id).turns] == ["2 로", "다음", "셋째"]
 
 
 def test_turn_that_did_nothing_is_not_kept(session):

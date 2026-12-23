@@ -152,6 +152,20 @@ def test_a_turn_is_over_when_the_log_says_so():
     assert t.unfinished < 0
 
 
+def test_a_request_is_done_when_only_its_check_was_stopped():
+    def goes_on(*steps):
+        t = Transcript()
+        t.user("전부 옮겨줘")
+        step(t, 1)
+        for s in steps:
+            t.ai(AIMessage("옮겼습니다")) if s == "answer" else t.note(s, "koda 의 말")
+        t.end()
+        return t.begun(t.user("계속해줘").n) == 0
+
+    assert not goes_on("answer", "stopped") and goes_on("stopped") and goes_on("answer", "verify", "stopped")
+    assert goes_on("limit", "answer") and goes_on("limit", "answer", "stopped")          # out of calls, so there is work left
+
+
 def test_step_that_can_not_be_written_is_not_remembered(tmp_path, monkeypatch):
     import os
 
@@ -173,5 +187,13 @@ def test_an_answer_that_was_refuted_is_none():
     t.user("존댓말로 해줘")
     assert t.answered == "추가했고 전부 통과했습니다."
     t.ai(AIMessage("네."))
+    t.note("job", "그 전에 시작한 명령의 결과", stands=False)
+    assert t.answered == ""
+    t.user("다시")
+    assert t.answered == ""
+    t.ai(AIMessage("이제 추가했습니다."))
+    t.user("이름도 알려줘")
+    t.note("job", "그 뒤에 시작한 명령의 결과", stands=True)
+    assert t.answered == "이제 추가했습니다."
     t.note("no_work", "도구를 하나도 호출하지 않았다")
     assert t.answered == ""

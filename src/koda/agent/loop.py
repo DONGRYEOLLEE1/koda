@@ -5,6 +5,7 @@ A round asks the model for a reply and runs the tools it calls. A reply without 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -67,6 +68,7 @@ class Turn:
     start: int = 0                                          # entry of the request in the transcript
     objections: list[str] = field(default_factory=list)     # checks that sent the agent back
     said: str = ""                                          # answer to the request as it was before the user added something
+    said_at: float = 0.0                                    # when it was given
     unmerged: bool = False                                  # one memo in place of all the others got too long
     verdict: str | None = None
     verify_detail: str = ""
@@ -150,9 +152,9 @@ class Loop:
 
     def _send_back(self, kind: str, text: str) -> None:
         self.turn.objections.append(kind)
-        if kind in ("job", "no_work", "verify"):        # refuted, and the note asks for the whole answer again
+        if kind in ("no_work", "verify"):       # refuted, and the note asks for the whole answer again. What the result of a command refutes is known where it is waited for
             self.turn.said = ""
-        self.transcript.note(kind, text)
+        self.transcript.note(kind, text, stands=bool(self.turn.said))
 
     @property
     def tool_calls(self) -> int:
@@ -193,7 +195,7 @@ class Loop:
                 stop = self._stop(reply)
                 if not self.heard():
                     return stop
-                self.turn.said = stop.answer        # an answer to what was asked so far. What comes now answers the words that came in between
+                self.turn.said, self.turn.said_at = stop.answer, time.time()        # an answer to what was asked so far. What comes now answers the words that came in between
 
     def heard(self) -> bool:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""
@@ -235,7 +237,8 @@ class Loop:
         while True:
             try:
                 after_a_cut = self._thought_long() and not answer_only
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=_MOST_TEXT if after_a_cut else 0)
+                most = _MOST_TEXT if after_a_cut and not self._bad else 0       # once: a second long text is what the model means to say, such as a whole script the user wants to see
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most)
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -251,11 +254,15 @@ class Loop:
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
                     remember_output_limit(self.model, limit)
                     self.context.cap_reply(limit)
-                elif effort := effort_instead(e, self._effort or getattr(self.model, "reasoning_effort", None) or ""):
-                    self._effort = effort
-                    remember_effort(self.model, effort)
-                else:
+                elif not self._other_effort(e):
                     raise
+
+    def _other_effort(self, e: Exception) -> bool:
+        """Whether the model refused only the name of the effort of thinking. Every call from now on asks for the one it has instead."""
+        if effort := effort_instead(e, self._effort or getattr(self.model, "reasoning_effort", None) or ""):
+            self._effort = effort
+            remember_effort(self.model, effort)
+        return bool(effort)
 
     def _thought_long(self) -> bool:
         """Whether the last thought ran into its limit. Its end is missing then, and the model thinks the same again from the beginning, up to eight times in a row in recorded runs. With less room it goes on from what is there."""
@@ -298,7 +305,9 @@ class Loop:
             question = load_prompt(kind).format(chars=room * 3 // 2)
             try:
                 reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside)
-            except Exception:       # a help, not a condition: the cut has to come either way
+            except Exception as e:      # a help, not a condition: the cut has to come either way
+                if self._other_effort(e):
+                    continue
                 return
             if kind == "jot" or not was_cut(reply):
                 break
