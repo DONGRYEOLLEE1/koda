@@ -49,7 +49,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import SandboxError, Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import has_chinese, in_korean, is_korean, make_title
+from .recall import about_chinese, has_chinese, in_korean, is_korean, make_title
 from .loop import Check, Loop, Stop, Turn
 from .toollog import EDIT_TOOLS, ToolLog, is_error
 from .verify import lacks_grounds, verify_edit
@@ -280,11 +280,16 @@ class Agent:
 
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
-        return "" if stop.empty or is_korean(stop.answer) or not is_korean(self.loop.turn.task) or not has_chinese(stop.answer) else load_prompt("language_retry")
+        return load_prompt("language_retry") if has_chinese(stop.answer) and not is_korean(stop.answer) and self._in_korean() else ""
+
+    def _in_korean(self) -> bool:
+        """Whether the user writes Korean and has not come to speak of another language."""
+        said = [e.data["text"] for e in self.loop.transcript.entries if e.kind == "user"]
+        return is_korean(self.loop.turn.task) and not any(map(about_chinese, [*said[-3:], self.loop.turn.task]))
 
     async def polish(self, answer: str) -> str:
         """The answer without the stray words of Chinese that are left in it. What the user or a file has used stays."""
-        if not is_korean(self.loop.turn.task) or not has_chinese(answer):
+        if not has_chinese(answer) or not self._in_korean():
             return answer
         known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data["content"]) for e in self.loop.transcript.entries if e.kind in ("user", "tool"))
         return await in_korean(answer, known, self.fast, self.aside)

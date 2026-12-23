@@ -206,6 +206,12 @@ def test_correction_that_may_be_wrong_is_dropped(corrected, answer, spot):
     assert corrected(answer, spot) == answer
 
 
+def test_chinese_that_is_meant_stays(corrected):
+    for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
+        assert corrected(text) == text and corrected.asked == []
+    assert R.about_chinese("'안녕' 을 중국어로 뭐라고 해?") and R.about_chinese("错误 가 무슨 뜻이야?") and not R.about_chinese("로그인을 고쳐줘")
+
+
 def test_words_somebody_else_has_used_are_quoted(corrected):
     assert corrected("제목은 错误 로 되어 있다", known="title: 错误") == "제목은 错误 로 되어 있다" and corrected.asked == []
     assert corrected("全部通过了。没有问题") == "全部通过了。没有问题" and corrected.asked == []      # not a Korean text with a slip in it

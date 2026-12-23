@@ -93,6 +93,8 @@ _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 _NOT = re.compile("[不无無未非没別别勿]"), re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|(?<![가-힣])[안불비무미부]")
+_GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
+_MEANT = re.compile(r"중국|일본|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)
 _MOST_SPOTS = 30
 
 
@@ -107,7 +109,7 @@ def _rest(text: str) -> str:
 
 def _spots(answer: str, known: str) -> list[tuple[int, int]]:
     """Where words of Chinese or Japanese stand that neither the user nor a file has used, each with what is written together with it."""
-    code, out = [m.span() for m in _CODE.finditer(answer)], []
+    code, out = [m.span() for pattern in (_CODE, _GLOSS) for m in pattern.finditer(answer)], []
     for m in _FOREIGN.finditer(answer):
         if m[0] in known or any(a <= m.start() < b for a, b in code):
             continue
@@ -122,6 +124,11 @@ def _spots(answer: str, known: str) -> list[tuple[int, int]]:
 
 def has_chinese(text: str) -> bool:
     return bool(_FOREIGN.search(_CODE.sub("", text)))
+
+
+def about_chinese(words: str) -> bool:
+    """Whether somebody who asks this may well want to read Chinese or Japanese."""
+    return bool(_MEANT.search(words) or _FOREIGN.search(words))
 
 
 def is_korean(text: str) -> bool:
