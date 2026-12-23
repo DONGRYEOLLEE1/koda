@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import struct
 import zlib
@@ -62,7 +63,7 @@ class _FakeVision:
         outer.methods.append(method)
 
         class _Runnable:
-            def invoke(self, messages, config=None):
+            async def ainvoke(self, messages, config=None):
                 outer.calls += 1
                 outer.messages.append(messages)
                 if outer.exc is not None:
@@ -92,7 +93,17 @@ def ws(tmp_path) -> Workspace:
 
 
 def _tools(ws, model=None, methods=None):
-    return {t.name: t for t in make_screen_tools(ws, model or _FakeVision(_out(*_TWO)), PROPS, methods)}
+    return {t.name: _Called(t) for t in make_screen_tools(ws, model or _FakeVision(_out(*_TWO)), PROPS, methods)}
+
+
+class _Called:
+    """A tool as the agent calls it, without a loop in every test."""
+
+    def __init__(self, tool):
+        self._tool = tool
+
+    def invoke(self, args):
+        return asyncio.run(self._tool.ainvoke(args))
 
 
 def _render(ws, name: str, boxes: list[DomBox], source_digest: str = "src", salt: bytes = b"") -> None:
@@ -239,9 +250,9 @@ def test_parse_screen_structured_none_and_image_rejection(ws):
 
 
 def test_parse_screen_raising_structured_is_handled(ws, monkeypatch):
-    def boom(*a, **kw):
+    async def boom(*a, **kw):
         raise RuntimeError("HTTP 400 Bad Request")
-    monkeypatch.setattr(screen_tools, "structured", boom)
+    monkeypatch.setattr(screen_tools, "astructured", boom)
     assert _tools(ws)["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
 
 

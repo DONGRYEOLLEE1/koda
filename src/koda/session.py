@@ -45,7 +45,7 @@ class Session:
         self.id = session_id or uuid.uuid4().hex[:8]
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
-        self.turns: list[dict] = []     # [{"task","answer","verdict","record","worked","undo"}]
+        self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo"}]
         self.reviewed = 0               # turns that have been looked through for things to remember
         self.title = ""                 # LLM 이 지은 세션 제목. langfuse trace 이름·세션 패널에 쓴다
         self.title_tries = 0            # 제목 생성 시도 횟수 (세션당 최대 2회)
@@ -54,6 +54,7 @@ class Session:
         self.updated_at = 0.0           # 마지막 답변을 받은 시각. 세션 목록의 시간 표시·정렬 기준이다
         self.branch = ""                # 이 세션이 작업한 git 브랜치 (턴마다 갱신, 저장소가 아니면 빈 값)
         self.base_commit = ""           # 세션 시작 시점의 HEAD. 이 세션이 만든 변경의 기준점이다
+        self._stamp = 0                 # of the .json as this process last read or wrote it
 
     @property
     def path(self) -> Path:
@@ -83,11 +84,31 @@ class Session:
 
     def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None, worked: list[str] = ()) -> None:
         """record: what koda saw the turn do. worked: checks that ended well. undo: what taking its edits back needs (session_turn)."""
-        self.turns.append({"task": task, "answer": answer, "verdict": verdict, "record": record, "worked": list(worked), "undo": undo})
         self.updated_at = time.time()
+        self.turns.append({"at": self.updated_at, "task": task, "answer": answer, "verdict": verdict, "record": record, "worked": list(worked), "undo": undo})
+
+    def _take_over(self) -> None:
+        """Another window has saved this session since: its turns come first, then the ones only this window has. A turn that was taken back stays taken back."""
+        try:
+            theirs = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        have = {t.get("at"): t for t in self.turns}
+        turns = theirs.get("turns", [])
+        for t in turns:
+            if (own := have.get(t.get("at"))) and own.get("undone"):
+                t["undone"] = True
+        known = {t.get("at") for t in turns}
+        self.turns[:] = [*turns, *(t for t in self.turns if t.get("at") not in known and "cut_off" not in t)]      # what was cut off for this window may be finished by now
+        self.reviewed = max(self.reviewed, theirs.get("reviewed", 0))
+        if not self.title or theirs.get("title_manual") and not self.title_manual:
+            self.title, self.title_manual = theirs.get("title", ""), theirs.get("title_manual", False)
+        self.updated_at = max(self.updated_at, theirs.get("updated_at") or 0.0)
 
     def save(self) -> Path:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_file() and self.path.stat().st_mtime_ns != self._stamp:
+            self._take_over()
         data = json.dumps(
             {"id": self.id, "title": self.title, "title_tries": self.title_tries,
              "title_manual": self.title_manual, "created_at": self.created_at,
@@ -98,6 +119,7 @@ class Session:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(data, encoding="utf-8")
         tmp.replace(self.path)  # 원자적 교체
+        self._stamp = self.path.stat().st_mtime_ns
         return self.path
 
     @classmethod
@@ -110,6 +132,7 @@ class Session:
             s.created_at = s.transcript.entries[0].at if s.transcript.entries else log.stat().st_mtime
             s._show_cut_off(held)
             return s
+        s._stamp = s.path.stat().st_mtime_ns
         data = json.loads(s.path.read_text(encoding="utf-8"))
         s.turns = data.get("turns", [])
         s.title = data.get("title", "")

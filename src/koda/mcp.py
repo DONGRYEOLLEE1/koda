@@ -441,9 +441,7 @@ async def connect_mcp(dirs, timeout: float = 20.0, cwd: str | Path | None = None
     """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list."""
     async def connect() -> list[McpServer]:
         servers = mcp_servers(dirs, cwd)
-        for s in servers:
-            if s.enabled:       # one that is switched off stays out of the prompt too
-                await connect_server(s, timeout)
+        await asyncio.gather(*(connect_server(s, timeout) for s in servers if s.enabled))        # one that is switched off stays out of the prompt too
         return servers
 
     return await _host.run(connect())       # reading the settings imports the adapter, and that second must not stop the loop of a screen

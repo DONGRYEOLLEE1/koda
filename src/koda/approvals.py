@@ -4,6 +4,7 @@ Only a command whose words can be read off the line is judged here. Whatever the
 """
 from __future__ import annotations
 
+import threading
 import glob
 import os
 import re
@@ -335,20 +336,27 @@ class Grants:
 
 
 class SessionApprover:
-    """approver(name, args) -> bool with a person at the keyboard. ask(name, args, offers) returns True for once, a Scope for the session, anything else for no."""
+    """approver(name, args) -> bool with a person at the keyboard. ask(name, args, offers, stop) returns True for once, a Scope for the session, anything else for no. stop: an event that takes the question back."""
 
     def __init__(self, ask, root=None):
         self._ask = ask
         self.grants = Grants(root)
+        self._one, self._stop = threading.Lock(), threading.Event()
 
     def __call__(self, name: str, args) -> bool:
+        stop = self._stop
         if self.grants.covers(name, args):
             return True
-        answer = self._ask(name, args, self.grants.offers(name, args))
-        if isinstance(answer, Scope):
-            self.grants.add(answer)
-            return True
-        return answer is True
+        with self._one:     # explorers that work side by side can ask at the same moment, and then an answer could reach the wrong question
+            if stop.is_set():
+                return False
+            if self.grants.covers(name, args):      # by the answer to the question before
+                return True
+            answer = self._ask(name, args, self.grants.offers(name, args), stop)
+            if isinstance(answer, Scope):
+                self.grants.add(answer)
+                return True
+            return answer is True
 
     @property
     def asking(self) -> bool:
@@ -356,6 +364,8 @@ class SessionApprover:
         return bool(getattr(self._ask, "asking", False))
 
     def cancel(self) -> None:
-        """The turn was cancelled while a question was open."""
-        if stop := getattr(self._ask, "cancel", None):
-            stop()
+        """The turn was stopped: takes back the open question and those that wait behind it."""
+        stop, self._stop = self._stop, threading.Event()
+        stop.set()
+        if take_back := getattr(self._ask, "cancel", None):
+            take_back()

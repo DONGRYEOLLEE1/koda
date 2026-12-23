@@ -8,7 +8,7 @@ from pathlib import Path
 from langchain.tools import tool
 from langchain_core.messages import HumanMessage
 
-from ..llm import structured
+from ..llm import astructured
 from ..prompts import load_prompt
 from ..screen import store
 from ..screen.diff import (
@@ -99,7 +99,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
     def _sandbox_error(rel: str, e: SandboxError) -> str:
         return OUTSIDE_WORKSPACE if store.is_outside(ws, rel) else f"오류: {e}"
 
-    def _parse_image(image: Path, focus: str = "") -> tuple[ScreenParse | None, str]:
+    async def _parse_image(image: Path, focus: str = "") -> tuple[ScreenParse | None, str]:
         """Parse a resolved image with the vision model and save the parse. Returns (parse, error text)."""
         rel = store.relative_path(ws, image)
         sha = store.file_sha256(image)
@@ -120,8 +120,8 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         ]
         errors: list[Exception] = []
         try:
-            out = structured(vision_model, ScreenParseOut, [HumanMessage(content=content)],
-                             remember=False, methods=methods, errors=errors)
+            out = await astructured(vision_model, ScreenParseOut, [HumanMessage(content=content)],
+                                    remember=False, methods=methods, errors=errors)
         except Exception as e:
             errors.append(e)
             out = None
@@ -183,7 +183,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         return "\n".join(lines)
 
     @tool
-    def parse_screen(path: str, focus: str = "") -> str:
+    async def parse_screen(path: str, focus: str = "") -> str:
         """워크스페이스 안 이미지(png, jpg, jpeg, webp)나 .koda/renders/ 의 렌더 PNG 를 비전 모델로 파싱해
         UI 요소 목록(타입·보이는 글자·0~1000 정규화 bbox)과 코드가 계산한 겹침·범위 이슈를 돌려준다.
         결과는 .koda/renders/<이름>.parse.json 에 저장되며 그 경로나 이미지 경로를 screen_diff 에 넘길 수 있다.
@@ -203,7 +203,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             return err
         if cached is not None:
             return _parse_text(cached, cached=True, stale=stale)
-        parse, err = _parse_image(image, focus)
+        parse, err = await _parse_image(image, focus)
         if err:
             return err
         return _parse_text(parse, cached=False)
@@ -294,7 +294,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             setattr(inp, attr, doc)
         return ""
 
-    def _parse_for(inp: _Input) -> tuple[ScreenParse | None, str]:
+    async def _parse_for(inp: _Input) -> tuple[ScreenParse | None, str]:
         if inp.parse is not None:
             return inp.parse, ""
         cached, stale, err = _cached_parse(inp.path, inp.sha)
@@ -303,10 +303,10 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         if cached is not None:
             inp.stale = inp.stale or stale
             return cached, ""
-        return _parse_image(inp.path)
+        return await _parse_image(inp.path)
 
     @tool
-    def screen_diff(before: str, after: str, tolerance: int = 0) -> str:
+    async def screen_diff(before: str, after: str, tolerance: int = 0) -> str:
         """두 화면을 비교한다. 입력은 렌더 PNG(.koda/renders/<name>.png), 워크스페이스 이미지, .koda/renders/ 의 .parse.json 경로다.
         픽셀이 같으면 바로 동등이다. 둘 다 렌더면 DOM 박스로 px 단위 비교(tolerance 는 px, 0 이면 2px),
         하나라도 워크스페이스 이미지면 비전 파싱으로 비교한다(tolerance 는 0~1000 좌표의 중심 거리, 0 이면 30).
@@ -337,10 +337,10 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         else:
             if b.kind == "dom" or a.kind == "dom":
                 return DOM_ONLY_BETWEEN_RENDERS
-            pb, err = _parse_for(b)
+            pb, err = await _parse_for(b)
             if err:
                 return err
-            pa, err = _parse_for(a)
+            pa, err = await _parse_for(a)
             if err:
                 return err
             if (pb.size.w, pb.size.h) != (pa.size.w, pa.size.h):

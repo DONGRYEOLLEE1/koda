@@ -145,7 +145,7 @@ def test_further_targets_behind_a_runner_are_not_covered(tmp_path, runner):
 @pytest.mark.parametrize("command", ["mvn test -Dtest=UserTest", "./gradlew test --tests UserTest", "make test ARGS=-v", "just test unit", "uv run make test V=1", "cd src && make test V=1", "make lint", "pytest a.py"])
 def test_what_was_allowed_for_the_session_is_not_asked_about_again(tmp_path, command):
     asked = []
-    approver = SessionApprover(lambda name, args, offers: asked.append(1) or offers[0], tmp_path)
+    approver = SessionApprover(lambda name, args, offers, stop: asked.append(1) or offers[0], tmp_path)
     assert all(approver(*run(command)) for _ in range(3)) and len(asked) == 1
 
 
@@ -199,7 +199,7 @@ def test_edits_and_tools(tmp_path):
 def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):
     answers, asked = [False, True, "scope", None], []
 
-    def ask(name, args, offers):
+    def ask(name, args, offers, stop):
         asked.append(args["command"])
         answer = answers[len(asked) - 1]
         return offers[0] if answer == "scope" else answer
@@ -208,6 +208,37 @@ def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):
     assert [approver(*run("pytest")) for _ in range(5)] == [False, True, True, True, True]
     assert len(asked) == 3
     assert approver(*run("touch x")) is False       # anything but a clear yes is a no
+
+
+def test_questions_come_one_at_a_time_and_an_answer_covers_the_next(tmp_path):
+    import threading
+    import time
+    open_now, seen, answer = [], [], []
+
+    def ask(name, args, offers, stop):
+        open_now.append(name)
+        seen.append(len(open_now))
+        while not (answer or stop.is_set()):
+            time.sleep(0.01)
+        open_now.remove(name)
+        return not stop.is_set() and (offers[0] if answer == ["session"] else True)
+
+    def together(command, during):
+        got = []
+        threads = [threading.Thread(target=lambda: got.append(approver(*run(command)))) for _ in range(2)]
+        for t in threads:
+            t.start()
+        time.sleep(0.1)
+        during()
+        for t in threads:
+            t.join(5)
+        answer.clear()
+        return got
+
+    approver = SessionApprover(ask, tmp_path)
+    assert together("make test", lambda: answer.append("once")) == [True, True] and seen == [1, 1]
+    assert together("make test", approver.cancel) == [False, False] and len(seen) == 3        # the one that waited never comes up
+    assert together("make test", lambda: answer.append("session")) == [True, True] and len(seen) == 4        # allowed by the answer in front of it
 
 
 # --- what an exit code says ---

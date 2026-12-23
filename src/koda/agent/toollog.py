@@ -248,7 +248,7 @@ class ToolLog(BaseCallbackHandler):
     def worked(self) -> list[str]:
         """Tests, linters and builds of the turn that ended well, in full: commands worth remembering."""
         return list(dict.fromkeys(self._full.get(i, arg) for i, (name, arg, _, out) in enumerate(self.calls)
-                                  if name == "run_command" and out.startswith("exit_code=0") and check_result(self._full.get(i, arg)) == "decides"))
+                                  if name == "run_command" and out.startswith("exit_code=0") and check_result(self._full.get(i, arg), 0) == "decides"))
 
     @property
     def edited(self) -> list[str]:
@@ -259,8 +259,8 @@ class ToolLog(BaseCallbackHandler):
         """The newest test, lint or build, with what its exit code and its place in the turn say. Facts for the verifier, so nothing is guessed: "" when there was none."""
         found = None
         for i, (name, arg, ok, summary) in enumerate(self.calls):
-            if name == "run_command" and (says := check_result(self._full.get(i, arg))) and (m := _EXIT_IN_SUMMARY.match(summary)):
-                found = i, arg, m.group(0) if says == "decides" else "종료코드는 뒤에 이어진 명령의 것이라 결과는 출력으로 봐야 함"
+            if name == "run_command" and (m := _EXIT_IN_SUMMARY.match(summary)) and (says := check_result(self._full.get(i, arg), int(m.group(1)))):
+                found = i, arg, m.group(0) if says == "decides" else "종료코드만으로는 결과를 알 수 없어 출력으로 봐야 함"
         if not found:
             return ""
         at, arg, outcome = found

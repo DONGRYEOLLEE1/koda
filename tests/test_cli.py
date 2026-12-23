@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -84,7 +85,7 @@ def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
 def test_questions_on_the_terminal(monkeypatch, capsys, typed, answer):
     offers = [Scope("commands", "`pytest …` 명령", (("pytest",),)), Scope("shell", "모든 셸 명령")]
     monkeypatch.setattr(sys, "stdin", io.StringIO(typed))
-    got = C.TerminalAsk()("run_command", {"command": "pytest -q"}, offers)
+    got = C.TerminalAsk()("run_command", {"command": "pytest -q"}, offers, threading.Event())
     assert got == {"first": offers[0], "second": offers[1]}.get(answer, answer)
     asked = capsys.readouterr().err
     assert "$ pytest -q" in asked and "a 이번 세션 동안 `pytest …` 명령 허용" in asked
@@ -107,7 +108,6 @@ def test_retry_says_what_went_wrong():
 def test_input_typed_before_a_question_does_not_answer_it():
     import os
     import pty
-    import threading
     import time
 
     master, slave = pty.openpty()
@@ -117,7 +117,7 @@ def test_input_typed_before_a_question_does_not_answer_it():
         try:
             os.write(master, b"y\n")                 # left over from an earlier question
             time.sleep(0.1)
-            t = threading.Thread(target=lambda: got.append(C.TerminalAsk()("run_command", {"command": "touch x"}, [])))
+            t = threading.Thread(target=lambda: got.append(C.TerminalAsk()("run_command", {"command": "touch x"}, [], threading.Event())))
             t.start()
             time.sleep(0.5)
             assert got == []                        # it still waits for an answer
@@ -308,39 +308,6 @@ def test_what_was_written_before_a_turn_broke_off_stays(cli, capsys, end, code, 
     assert cli(["run", "해줘"], [step], screen=True) == code
     out = capsys.readouterr().out
     assert out.count("이미 읽고 있던 설명") == 1 and out.index("이미 읽고") < out.index(said)
-
-
-def test_questions_are_asked_one_at_a_time():
-    import threading
-    import time
-    open_now, seen, release = [], [], threading.Event()
-
-    class Ask(C.Questions):
-        def ask(self, name, args, offers, stop):
-            open_now.append(name)
-            seen.append(list(open_now))
-            while not (release.is_set() or stop.is_set()):
-                time.sleep(0.01)
-            open_now.remove(name)
-            return not stop.is_set()
-
-    def together(ask, during):
-        got = []
-        threads = [threading.Thread(target=lambda n=n: got.append(ask(n, {}))) for n in ("a", "b")]
-        for t in threads:
-            t.start()
-        time.sleep(0.1)
-        during()
-        for t in threads:
-            t.join(5)
-        return got
-
-    ask = Ask()
-    assert together(ask, release.set) == [True, True] and [len(s) for s in seen] == [1, 1]
-    release.clear()
-    assert together(ask, ask.cancel) == [False, False] and len(seen) == 3        # the one that waited never comes up
-    release.set()
-    assert ask("c", {}) is True                                                  # the next turn can ask again
 
 
 def test_text_that_does_not_count_is_marked_in_plain_output(capsys):

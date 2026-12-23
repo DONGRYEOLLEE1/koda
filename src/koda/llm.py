@@ -402,23 +402,6 @@ async def astructured(model, schema, messages, config=None, methods=None, rememb
     return None
 
 
-def structured(model, schema, messages, config=None, methods=None, remember=True, errors=None):
-    """Sync astructured, for use inside tools. Same arguments."""
-    name = getattr(model, "model_name", "") or ""
-    methods = methods or _METHOD_OVERRIDE or STRUCTURED_METHODS
-    for method in methods:
-        if (name, method) in _UNSUPPORTED_METHODS:
-            continue
-        try:
-            return model.with_structured_output(schema, method=method).invoke(messages, config=config)
-        except Exception as e:
-            if errors is not None:
-                errors.append(e)
-            if remember:
-                _remember_if_unsupported(name, method, e)
-    return None
-
-
 def _thinking(model, settings: ModelSettings, budget_tokens: int):
     """reasoning 활성 인스턴스 + 에이전트별 예산. llama.cpp 서버가 --reasoning-budget 플래그로 뜨면 요청별 예산이 무시되니 플래그 없이(-1) 띄워야 한다."""
     return _derive(model, settings, enabled=True, budget=budget_tokens)

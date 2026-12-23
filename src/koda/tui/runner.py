@@ -6,11 +6,10 @@ import time
 
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
-from ..cli import Questions, _auto_approver
+from ..cli import _auto_approver
 from ..llm import explain
 from ..session_turn import SessionTurn
 from .model import (
-    ApprovalExpired,
     ApprovalRequest,
     CompactDone,
     Delivered,
@@ -24,7 +23,6 @@ from .model import (
 )
 from .tool_handler import ToolActivityHandler
 
-APPROVAL_TIMEOUT_S = 600.0  # modal 무응답은 deny — 위험 도구가 무기한 대기하지 않는다
 HEARTBEAT_S = 30.0
 
 
@@ -38,16 +36,14 @@ async def _heartbeat(task: asyncio.Task, on_phase, interval: float = HEARTBEAT_S
         on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
 
 
-class ApprovalBridge(Questions):
-    """Asks in the TUI. Called in a thread of the turn, where it waits for the answer from the UI. No answer in time is a no."""
+class ApprovalBridge:
+    """Asks in the TUI. Called in a thread of the turn, where it waits for the answer from the UI."""
 
-    def __init__(self, post, timeout: float = APPROVAL_TIMEOUT_S):
-        super().__init__()
+    def __init__(self, post):
         self._post = post  # runner.post (thread-safe, 세션 표시를 붙인다)
-        self._timeout = timeout
         self._resolve = None
 
-    def ask(self, name, args, offers, stop):
+    def __call__(self, name, args, offers, stop):
         answered, box = threading.Event(), []
 
         def resolve(answer) -> None:
@@ -55,14 +51,11 @@ class ApprovalBridge(Questions):
             answered.set()
 
         self._resolve = resolve
-        request = ApprovalRequest(name, args, resolve, offers)
-        self._post(request)
-        if not answered.wait(self._timeout):
-            self._post(ApprovalExpired(request))
-        return box[0] if box else False
+        self._post(ApprovalRequest(name, args, resolve, offers))
+        answered.wait()         # somebody who is away has not said no, so the work waits for them
+        return box[0]
 
     def cancel(self) -> None:
-        super().cancel()
         if self._resolve:
             self._resolve(False)
 
@@ -71,7 +64,7 @@ class TuiTurnRunner:
     """세션 하나의 턴 파이프라인(실행 → 히스토리 반영 → 압축 → 저장). 세션마다 하나씩 두어 서로 다른 세션이 동시에 돌 수 있다."""
 
     def __init__(self, app, ws, session, memory, auto_yes: bool,
-                 run_task_fn=None, approval_timeout: float = APPROVAL_TIMEOUT_S):
+                 run_task_fn=None):
         self._app = app
         self._ws = ws
         self.session = session
@@ -83,7 +76,7 @@ class TuiTurnRunner:
         self.queue: list[str] = []      # sent while a turn runs. The agent takes it at its next step; what comes too late starts the next turn
         self._taking = threading.Lock()
         self.unsaved = False            # whether a turn could not be written when it ended
-        self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post, approval_timeout), ws.root)
+        self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post), ws.root)
 
     # 모델 설정과 MCP 도구는 세션이 아니라 앱의 것이다 — /model·/mcp 변경이 모든 세션에 같이 적용된다.
     @property

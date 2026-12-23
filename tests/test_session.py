@@ -182,3 +182,22 @@ def test_two_windows_on_one_session(tmp_path):
 def test_koda_s_folder_stays_out_of_git(tmp_path):
     Session(tmp_path, "s").transcript.user("하나")
     assert (tmp_path / ".koda" / ".gitignore").read_text() == "*\n"
+
+
+def test_windows_do_not_overwrite_each_other(tmp_path):
+    one = Session(tmp_path, "s")
+    one.add_turn("하나", "답")
+    one.save()
+    two = Session.load(tmp_path, "s")
+    one.add_turn("둘", "답 2")
+    one.save()
+    two.title, two.title_manual = "내 제목", True          # a window that is behind renames the session ...
+    two.save()
+    assert [t["task"] for t in Session.load(tmp_path, "s").turns] == ["하나", "둘"]
+    one.turns[0]["undone"] = True                           # ... and the other takes a turn back
+    one.save()
+    now = Session.load(tmp_path, "s")
+    assert (now.title, now.title_manual, len(now.turns), now.turns[0].get("undone")) == ("내 제목", True, 2, True)
+    two.add_turn("셋", "답 3")
+    two.save()
+    assert [(t["task"], t.get("undone")) for t in Session.load(tmp_path, "s").turns] == [("하나", True), ("둘", None), ("셋", None)]

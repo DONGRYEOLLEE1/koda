@@ -31,7 +31,6 @@ from ..workspace import Workspace
 from .paths import index_paths, match_paths
 from .model import (
     DIFF_TOOLS,
-    ApprovalExpired,
     ApprovalRequest,
     UsageUpdate,
     CompactDone,
@@ -49,7 +48,7 @@ from .model import (
     TurnFailed,
     UndoDone,
 )
-from .runner import APPROVAL_TIMEOUT_S, TuiTurnRunner
+from .runner import TuiTurnRunner
 from .widgets import (
     ApprovalModal,
     ConfirmScreen,
@@ -125,9 +124,8 @@ class KodaScreen(Screen):
 class SessionRun:
     """세션 하나의 실행·표시 상태. 세션들이 동시에 돌아도 대화 영역·스트림·과정 그룹·토큰이 섞이지 않도록 한곳에 모은다."""
 
-    def __init__(self, app, ws, session, memory, auto_yes: bool, run_task_fn, approval_timeout: float):
-        self.runner = TuiTurnRunner(app, ws, session, memory, auto_yes,
-                                    run_task_fn=run_task_fn, approval_timeout=approval_timeout)
+    def __init__(self, app, ws, session, memory, auto_yes: bool, run_task_fn):
+        self.runner = TuiTurnRunner(app, ws, session, memory, auto_yes, run_task_fn=run_task_fn)
         self.conv = VerticalScroll(id=f"conv_{session.id}", classes="conversation")
         self.conv.display = False        # 활성 세션만 보인다. 배경 세션은 자기 컨테이너에 계속 그린다
         if not session.branch:   # 브랜치·기준 커밋을 세션에 새긴다(저장소가 아니면 빈 값)
@@ -249,8 +247,7 @@ class KodaTui(App):
     """
 
     def __init__(self, ws, session, memory, mcp_dirs: list | None, auto_yes: bool,
-                 run_task_fn=None, approval_timeout: float = APPROVAL_TIMEOUT_S,
-                 model_name: str = "", settings=None, notice: str = ""):
+                 run_task_fn=None, model_name: str = "", settings=None, notice: str = ""):
         super().__init__()
         self._notice = notice          # 화면이 뜨자마자 알릴 것 (꺼져 있는 로컬 서버 등)
         self._ws = ws
@@ -259,7 +256,6 @@ class KodaTui(App):
         self._mcp_tools: list = []     # 연결된 MCP 도구 — 모든 세션이 공유(runner.mcp_tools 로 접근)
         self._auto_yes = auto_yes
         self._run_task_fn = run_task_fn
-        self._approval_timeout = approval_timeout
         # 세션 하나 = SessionRun 하나. 여러 세션이 동시에 턴을 돌 수 있고, 화면 전환은 활성 세션 교체다.
         self._runs: dict[str, SessionRun] = {}
         self._active_id = session.id
@@ -320,8 +316,7 @@ class KodaTui(App):
         return self._active.conv
 
     def _new_run(self, session) -> SessionRun:
-        run = SessionRun(self, self._ws, session, self._memory, self._auto_yes,
-                         self._run_task_fn, self._approval_timeout)
+        run = SessionRun(self, self._ws, session, self._memory, self._auto_yes, self._run_task_fn)
         self._runs[session.id] = run
         return run
 
@@ -1495,16 +1490,6 @@ class KodaTui(App):
             # 배경 세션의 승인은 그 세션을 열 때 묻는다 — 보고 있던 대화 위로 모달이 튀어나오지 않게 한다.
             self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.",
                         severity="warning", timeout=8)
-
-    @on(ApprovalExpired)
-    def _on_approval_expired(self, msg: ApprovalExpired) -> None:
-        run = self._run_of(msg)
-        if run.approval is not msg.request:
-            return
-        run.approval = None
-        if isinstance(self.screen, ApprovalModal) and self.screen.request is msg.request:
-            self.screen.dismiss(False)
-        self.notify("승인 질문에 답이 없어 거부로 처리했습니다.", severity="warning", timeout=8)
 
     def _show_approval(self, run: SessionRun) -> None:
         msg = run.approval

@@ -8,7 +8,7 @@ from langchain.tools import tool
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
-from ..llm import structured
+from ..llm import astructured
 from ..prompts import load_prompt
 from ..workspace import SandboxError, Workspace
 
@@ -71,7 +71,7 @@ def make_vision_tools(ws: Workspace, model, props_url: str) -> list:
     """워크스페이스에 바인딩된 이미지 분석 도구 목록."""
 
     @tool
-    def analyze_image(path: str, question: str = "") -> str:
+    async def analyze_image(path: str, question: str = "") -> str:
         """워크스페이스 내 이미지 파일을 분석한다. 결과는 내부용 구조화 데이터이며,
         이 데이터를 참고해 사용자에게 자연어로 설명해야 한다. 원본 JSON 을 그대로
         출력하지 말고, summary·details·uncertain 을 바탕으로 이해하기 쉬운
@@ -104,7 +104,7 @@ def make_vision_tools(ws: Workspace, model, props_url: str) -> list:
             ]
             # remember=False: a 400 here may be about the image, not the method, and must not
             # switch the text calls off json_schema.
-            result = structured(model, VisionAnalysis, [HumanMessage(content=content)], remember=False)
+            result = await astructured(model, VisionAnalysis, [HumanMessage(content=content)], remember=False)
             if result is None:
                 return "오류: 이 엔드포인트는 구조화 출력을 지원하지 않는다. 텍스트 정보로만 진행하라."
             raw = result.model_dump_json(indent=None)

@@ -40,11 +40,10 @@ def _result(final="완료", **kw):
     return base
 
 
-def _make_app(tmp_path, run_task_fn, auto_yes=False, approval_timeout=600.0,
-              session=None, mcp_tools=None):
+def _make_app(tmp_path, run_task_fn, auto_yes=False, session=None, mcp_tools=None):
     session = session or Session(tmp_path)
     app = KodaTui(Workspace(tmp_path), session, Memory(tmp_path), None, auto_yes=auto_yes,
-                  run_task_fn=run_task_fn, approval_timeout=approval_timeout)
+                  run_task_fn=run_task_fn)
     if mcp_tools is not None:
         app.runner.mcp_tools = mcp_tools
     return app
@@ -186,7 +185,7 @@ def test_approval_approve(tmp_path):
     record = []
 
     async def go():
-        app = _make_app(tmp_path, _approval_fake(record), approval_timeout=20.0)
+        app = _make_app(tmp_path, _approval_fake(record))
         async with app.run_test() as pilot:
             await _submit(pilot, "테스트 실행해줘")
             await _asked(pilot)
@@ -205,28 +204,13 @@ def test_approval_deny_by_escape(tmp_path):
     record = []
 
     async def go():
-        app = _make_app(tmp_path, _approval_fake(record), approval_timeout=20.0)
+        app = _make_app(tmp_path, _approval_fake(record))
         async with app.run_test() as pilot:
             await _submit(pilot, "테스트 실행해줘")
             await _asked(pilot)
             await pilot.press("escape")   # modal 닫기 = deny
             assert await _wait(pilot, _turn_done(app))
             assert record == [False]
-    asyncio.run(go())
-
-
-def test_approval_timeout_denies(tmp_path):
-    record = []
-
-    async def go():
-        app = _make_app(tmp_path, _approval_fake(record), approval_timeout=0.2)
-        async with app.run_test() as pilot:
-            await _submit(pilot, "테스트 실행해줘")
-            assert await _wait(pilot, _turn_done(app))   # 무응답 → deny 로 턴이 끝난다
-            assert record == [False]
-            # 고아 modal 이 남지 않는다 — _end_turn 이 정리한다
-            assert await _wait(pilot, lambda: not isinstance(app.screen, ApprovalModal))
-            assert not app.query_one("#prompt").disabled
     asyncio.run(go())
 
 
@@ -1664,7 +1648,7 @@ def test_panel_approval_glyph_is_yellow_not_error(tmp_path):
     record = []
 
     async def go():
-        app = _make_app(tmp_path, _approval_fake(record), approval_timeout=30.0)
+        app = _make_app(tmp_path, _approval_fake(record))
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "테스트 실행해줘")
             assert await _wait(pilot, lambda: app._active.state == "approval")
@@ -1678,7 +1662,7 @@ def test_panel_approval_glyph_is_yellow_not_error(tmp_path):
             assert "승인 대기" in row.plain
             assert any("yellow" in str(sp.style) for sp in row.spans) and not any("red" in str(sp.style) for sp in row.spans)
             # 승인 버튼은 모달 안에 있다 — 모달이 실제로 떠야 클릭이 닿는다. 기다리지 않으면 클릭이
-            # 빗나가 턴이 끝나지 않고, approval_timeout 만큼 매달린 뒤에야 실패한다.
+            # 빗나가 턴이 끝나지 않는다.
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
             await _click(pilot, "#approve")
             assert await _wait(pilot, _turn_done(app))
@@ -1733,7 +1717,7 @@ def test_background_approval_waits_until_session_is_opened(tmp_path):
         return _result(final=f"approved={ok}")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=30.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 30)) as pilot:
             a = app.runner.session.id
             await _submit(pilot, "테스트 실행해줘")
@@ -2136,7 +2120,7 @@ def test_allowing_for_the_session_asks_once(tmp_path):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "테스트")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
@@ -2163,7 +2147,7 @@ def test_typing_does_not_answer_an_approval(tmp_path, monkeypatch):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "해줘")
             assert await _wait(pilot, lambda: app._active.busy)
@@ -2259,7 +2243,7 @@ def test_a_request_typed_blind_does_not_answer_an_approval(tmp_path, ending):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "해줘")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and app.screen.armed)
@@ -2280,7 +2264,7 @@ def test_question_waits_for_a_pause_after_enter_too(tmp_path):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "하나")
             assert await _wait(pilot, lambda: app._active.approval is not None)
@@ -2303,7 +2287,7 @@ def test_two_questions_at_once_come_one_after_the_other(tmp_path):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 34)) as pilot:
             await _submit(pilot, "해줘")
             for key in ("y", "n"):
@@ -2326,7 +2310,7 @@ def test_keys_typed_ahead_do_not_press_a_button(tmp_path, keys):
     async def go():
         session = Session(tmp_path)
         session.add_turn("고쳐줘", "고쳤다", undo={"why": "x"})
-        app = _make_app(tmp_path, fake, approval_timeout=20.0, session=session)
+        app = _make_app(tmp_path, fake, session=session)
         async with app.run_test(size=(120, 34)) as pilot:
             answers = []
             app.push_screen(ConfirmScreen("수정 되돌리기", "a.py (이전 내용으로)", yes="되돌리기"), answers.append)
@@ -2353,7 +2337,7 @@ def test_unanswered_approval_goes_away_with_its_question(tmp_path):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=2.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "지워줘")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
@@ -2473,7 +2457,7 @@ def test_ctrl_c_at_a_question_is_no_refusal(tmp_path):
         return _result(final="끝")
 
     async def go():
-        app = _make_app(tmp_path, fake, approval_timeout=20.0)
+        app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "지워줘")
             assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))

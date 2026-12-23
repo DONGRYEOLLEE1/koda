@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 from langchain.chat_models import init_chat_model
@@ -17,7 +19,6 @@ from koda.llm import (
     build_vision_model,
     select_provider,
     set_structured_method,
-    structured,
 )
 
 _BASE = {
@@ -110,6 +111,10 @@ def test_invalid_reasoning_style_rejected():
 
 # --- 구조화 출력: 방식 폴백 + 미지원 캐시 ---
 
+def structured(*args, **kw):
+    return asyncio.run(astructured(*args, **kw))
+
+
 class _Schema(BaseModel):
     ok: bool = True
 
@@ -187,13 +192,6 @@ def test_structured_does_not_cache_transient_errors():
     m = _Flaky(works=None)
     assert structured(m, _Schema, []) is None
     assert not _UNSUPPORTED_METHODS
-
-
-def test_astructured_shares_the_same_fallback():
-    import asyncio
-    m = _FakeModel(works="function_calling")
-    assert asyncio.run(astructured(m, _Schema, [])) is not None
-    assert m.attempts == ["json_schema", "function_calling"]
 
 
 def test_structured_method_override_skips_probing():

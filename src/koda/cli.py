@@ -158,30 +158,13 @@ class MarkdownStreamRenderer:
         self._last_flush = time.monotonic()
 
 
-class Questions:
-    """Asks a person one thing at a time. Explorers that work side by side can ask at the same moment, and then an answer could reach the wrong question."""
-
-    def __init__(self):
-        self._one, self._stop = threading.Lock(), threading.Event()
-
-    def __call__(self, name, args, offers=()):
-        stop = self._stop
-        with self._one:
-            return False if stop.is_set() else self.ask(name, args, offers, stop)
-
-    def cancel(self) -> None:
-        """The turn was stopped: takes back the open question and those that wait behind it."""
-        stop, self._stop = self._stop, threading.Event()
-        stop.set()
-
-
-class TerminalAsk(Questions):
+class TerminalAsk:
     """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
 
     asking = False
     renderer: MarkdownStreamRenderer | None = None      # writes on the same terminal
 
-    def ask(self, name, args, offers, stop):
+    def __call__(self, name, args, offers, stop):
         self.asking = True
         try:
             if self.renderer:
