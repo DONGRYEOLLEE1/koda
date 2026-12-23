@@ -102,7 +102,7 @@ _NOT = (re.compile("不(?![同过過断斷])|[无無未没勿]|非(?!常)|(?<![�
         re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|지 [마말]|(?<![가-힣])[안불비무미부]"))
 _WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]")
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
-_MEANT = re.compile(r"중국|일본|러시아|베트남|태국|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)
+_MEANT = re.compile(r"중국|일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답))|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # 일어나다 and 일어서다 are no 일어
 _MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
 
@@ -181,19 +181,20 @@ async def in_korean(answer: str, known: str, model, config=None) -> str:
             model = model.model_copy(update={"temperature": 0.7})       # at 0 the same question gets the same answer
         fixed = {n: new for part in await asyncio.gather(*(ask([i]) for i in items)) for n, new in part.items()} if again else await ask(items)
         for n, (a, b) in reversed(list(enumerate(spots, 1))):
-            if _trusted(answer[a:b], new := fixed.get(n, ""), answer[:a].split(" ")[-1], answer[b:].lstrip()[:40]):
+            if _trusted(answer[a:b], new := fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40]):
                 answer = answer[:a] + new + answer[b:]
     return answer
 
 
 def quotable(entries) -> str:
-    """What an answer may quote: the words of the user and what tools have shown, without the foreign words the agent has put there itself, with `echo` or into a file."""
+    """What an answer may quote: the words of the user and what tools have shown, without the foreign words the agent has put there itself, with `echo` or into a file. Those stand among Korean words; a line without any is meant, as in a ja.json."""
     own, out = set(), []
     for e in entries:
         if e.kind == "user":
             out.append(e.data["text"])
         elif e.kind == "ai":
-            own.update(_FOREIGN.findall(json.dumps([c["args"] for c in e.data["calls"]], ensure_ascii=False)))
+            lines = re.split(r"\n|\\n", json.dumps([c["args"] for c in e.data["calls"]], ensure_ascii=False, indent=0))
+            own.update(word for line in lines if _HANGUL.search(line) for word in _FOREIGN.findall(line))
         elif e.kind == "tool":
             out.append(_FOREIGN.sub(lambda m: "" if m[0] in own else m[0], text_of(e.data["content"])))
     return "\n".join(out)

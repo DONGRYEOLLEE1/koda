@@ -880,6 +880,28 @@ def test_stopping_the_turn_leaves_the_server_alone(ws, quick):
     assert [j.text for j in quick.running()] == [SERVER[1]["command"]]
 
 
+@pytest.mark.parametrize("answered", [False, True])
+def test_stopping_the_turn_ends_what_hangs_unless_an_answer_says_that_it_goes_on(ws, quick, monkeypatch, answered):
+    async def judge(*args, **kw):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr("koda.agent.run.verify_edit", judge)
+    hangs = ("run_command", {"command": "sleep 35.54", "timeout": 1})
+    run = Run(ws, [calls(EDIT, hangs), says("돌려 두었다"), says("작업 1 은 아직 돌고 있다") if answered else calls(("job", {"action": "wait"}))], jobs=quick)
+
+    async def stopped():
+        turn = asyncio.ensure_future(run.go())
+        while len(run.model.requests) < 3:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+    asyncio.run(stopped())
+    assert len(quick.running()) == answered
+
+
 def test_result_koda_has_waited_for_is_on_record(ws):
     slow = ("run_command", {"command": "sleep 1.3\npython3 -m py_compile a.py nothing.py", "timeout": 1})
     run = Run(ws, [calls(EDIT, slow), says("테스트가 통과했다"), says("실패했다")])

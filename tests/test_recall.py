@@ -209,6 +209,7 @@ def test_stray_words_are_put_into_korean(corrected):
     ("이전 값을返回한다고 적었다", None),
     ("이번에 만난陷阱은 둘이다", "감속은"),                          # the word in front is gone
     ("id 를 escape处理后 렌더링합니다(`x`)", "escape 처리 후 렌더링합니다"),        # the word behind would stand there twice
+    ("예상치 못한的差异은 0건이다", "예상치 못한 차이들은"), ("실패의 원인을 找到了.", "원인을 찾았다."),        # the word in front would
 ])
 def test_correction_that_may_be_wrong_is_dropped(corrected, answer, spot):
     assert corrected(answer, spot) == answer
@@ -238,12 +239,17 @@ def test_a_word_the_agent_has_brought_in_itself_is_no_quotation(tmp_path):
     t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "echo '잠금恢复正常'; cat notes.txt"}, "id": "call-1"}]))
     t.tool(ToolMessage("잠금恢复正常\n标题: 회의", tool_call_id="call-1", name="run_command"))
     assert "标题" in R.quotable(t.entries) and "恢复正常" not in R.quotable(t.entries) and "잠금을 고쳐줘" in R.quotable(t.entries)
+    t.ai(AIMessage("", tool_calls=[{"name": "write_file", "args": {"path": f"{k}.json", "content": f'{{"login": "{word}"}}'}, "id": k} for k, word in (("ko", "로그인"), ("ja", "ログイン"))]))
+    t.tool(ToolMessage('{"login": "ログイン"}', tool_call_id="ja", name="run_command"))
+    assert "ログイン" in R.quotable(t.entries)          # what stands in a file of another language is a fact
 
 
 def test_chinese_that_is_meant_stays(corrected):
     for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
         assert corrected(text) == text and corrected.asked == []
     assert R.about_foreign("'안녕' 을 중국어로 뭐라고 해?") and R.about_foreign("错误 가 무슨 뜻이야?") and not R.about_foreign("로그인을 고쳐줘")
+    assert all(map(R.about_foreign, ("화면을 다국어로 만들어줘", "일어도 넣어줘", "영문/중문 메뉴", "우크라이나어로 감사합니다가 뭐야?")))
+    assert not any(map(R.about_foreign, ("오류가 일어났어", "왜 일어납니까?", "일어서지 않아", "동일문자열을 지워줘", "이중문을 합쳐줘", "일문일답으로")))
 
 
 def test_other_languages_slip_in_as_well(corrected):

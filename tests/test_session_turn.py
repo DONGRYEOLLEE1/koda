@@ -122,6 +122,13 @@ def test_what_a_command_in_the_background_has_written_is_the_turns_work_too(sess
     assert "A gen.txt" in run.model.judged[0] and Undo(session).run() == (["gen.txt"], [])       # and not the turn before
 
 
+def test_a_job_of_an_earlier_turn_does_not_stand_in_the_way_of_undo(session):
+    play(session, "2 로 바꾸고 앱도 띄워줘", [calls(edit("x = 1", "x = 2"), ("run_command", {"command": "sleep 0.8; exit 1", "background": True})), says("했다")], jobs=session.jobs)
+    time.sleep(1)
+    play(session, "x 가 뭐야?", [says("한도다")], work=False, jobs=session.jobs)       # hears of its end, and has changed nothing
+    assert "sleep 0.8" in session.turns[-1]["record"] and Undo(session).run() == (["a.py"], [])
+
+
 def test_undo_says_where_the_replaced_files_are(session):
     play(session, "2 로", [calls(edit("x = 1", "x = 2"), ("write_file", {"path": "b.py", "content": "y\n"})), says("했다")])
     undo = Undo(session)

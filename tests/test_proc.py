@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import signal
 import socket
@@ -284,8 +285,19 @@ def test_stopping_the_turn_ends_slow_commands_but_no_servers(shell):
     use, jobs, _ = shell
     use(("run_command", {"command": "sleep 38.32", "timeout": 1}), ("run_command", {"command": "sleep 39.33", "background": True}), ("run_command", {"command": "sleep 39.34", "timeout": 1}))
     jobs.all()[-1].given_up = True          # in a turn before, whose answer says that it goes on
+    jobs.let_go()
     asyncio.run(jobs.stop_slow())
     assert not _alive("38.32") and _alive("39.33") and _alive("39.34") and len(jobs.running()) == 2
+
+
+def test_what_koda_has_given_up_on_goes_on_only_when_the_user_knows(shell):
+    use, jobs, _ = shell
+    use(("run_command", {"command": "sleep 38.35", "timeout": 1}))
+    jobs.all()[0].given_up = True
+    asyncio.run(jobs.stop_slow(answered=True))      # the answer is there, only its check was stopped
+    assert _alive("38.35")
+    asyncio.run(jobs.stop_slow())                   # the agent was still at work
+    assert not _alive("38.35") and not jobs.all()
 
 
 PORT = "import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(%s)"
@@ -304,10 +316,19 @@ def test_a_server_that_was_not_announced_is_no_slow_command(shell):
 def test_a_server_in_a_container_is_one_too(shell, monkeypatch):
     # The daemon has the port of `docker compose up`, not the command.
     use, jobs, _ = shell
-    use(("run_command", {"command": "echo 'web-1 | listening on http://localhost:3000'; sleep 38.55; true", "timeout": 1}), ("run_command", {"command": "echo pulling; sleep 38.56; true", "timeout": 1}))
+    use(("run_command", {"command": "echo 'web-1 | listening on http://localhost:3000'; sleep 38.55; true", "timeout": 1}), ("run_command", {"command": "echo pulling; sleep 38.56; true", "timeout": 1}),
+        ("run_command", {"command": "docker() { echo 'listening on port 3000'; sleep 38.57; }; docker compose exec web npm test", "timeout": 1}))        # the tests of the app name its address too
     real = proc._processes
     monkeypatch.setattr(proc, "_processes", lambda: ((*row[:4], row[4].replace("sleep", "docker")) for row in real()))
-    assert [j.runs_on() for j in jobs.all()] == [True, False]
+    assert [j.runs_on() for j in jobs.all()] == [True, False, False]
+
+
+def test_what_says_where_a_server_listens():
+    says = re.compile(proc._AT_PORT.replace("{port}", "3000"))
+    for text in ("Server running on port 3000", "Local: http://localhost:3000/", "Server is up on port 3000", "3000 번 포트에서 대기 중", "서버가 3000번 포트에서 실행 중입니다", "3000포트", "포트 번호: 3000", "서버 실행: localhost:3000"):
+        assert says.search(text), text
+    for text in ("3000 rows", "port=3000, url='tcp://127.0.0.1:3000'", "Server running on port 30001", "포트 13000", "13000번 포트", "step:3000"):       # what a script prints that has the port open for itself
+        assert not says.search(text), text
 
 
 def test_processes_of_linux_without_ps(tmp_path, monkeypatch):
@@ -361,6 +382,8 @@ def test_what_was_meant_to_run_on_is_work_when_the_agent_has_read_how_it_ended(s
     jobs.let_go()                       # the next turn begins
     use(("job", {"action": "wait", "id": 4}))
     assert len(jobs.busy()) == 1
+    use(background("sleep 0.2; exit 1"), ("job", {"action": "wait", "id": 5}))
+    assert len(jobs.busy()) == 1        # a server that has crashed looks like this
 
 
 @pytest.mark.parametrize("command, comes_back_after", [

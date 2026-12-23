@@ -314,7 +314,7 @@ class Agent:
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:
-            await self.jobs.stop_slow()
+            await self.jobs.stop_slow(answered=bool(self.loop.transcript.answer))
             raise
 
 

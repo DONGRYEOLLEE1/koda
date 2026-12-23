@@ -303,8 +303,8 @@ class ToolLog(BaseCallbackHandler):
         return any(why == DECLINED for _, _, why in self.refused)
 
     def commands_that_write(self) -> list[str]:
-        """Shell commands of the turn that may have changed files."""
-        return [arg for i, (name, arg, *_) in enumerate(self.calls) if name == "run_command" and not is_read_only(self._full.get(i, arg))]
+        """Shell commands of the turn that may have changed files. A job of an earlier turn is not its work, although its end is on record here."""
+        return [arg for i, (name, arg, *_) in enumerate(self.calls) if name == "run_command" and self._since.get(i) != -1 and not is_read_only(self._full.get(i, arg))]
 
     def worked(self) -> list[str]:
         """Tests, linters and builds of the turn that ended well, in full: commands worth remembering."""

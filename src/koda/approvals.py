@@ -69,6 +69,7 @@ _CANNOT_FAIL = {"cd", "echo", "export", "printf", "set", "source", ".", ":", "tr
 _FILTERS = {"cat", "cut", "nl", "sed", "sort", "tail", "tr", "uniq", "wc"}      # nor can these behind a pipe. head can end the check early, grep fails when it finds nothing, tee when the folder is missing
 # What is over at once wherever it stands, and the words that only hold a loop or a branch together.
 _OVER_AT_ONCE = _READERS | _WRITING_OPTIONS.keys() | _FILTERS | _CANNOT_FAIL | {"[", "[[", "awk", "case", "chmod", "cp", "done", "esac", "exit", "fi", "for", "git", "kill", "ln", "mkdir", "mv", "rm", "rsync", "tar", "tee", "touch", "zip"}
+ELSEWHERE = {"docker", "docker-compose", "podman", "ssh"}       # what they start runs, and takes its connections, in another process or on another machine
 
 
 _SECRET_KEY = re.compile(r"(?i)token|secret|key|password|authorization|credential")
@@ -316,12 +317,17 @@ def _last_first(command: str) -> Iterator[list[Word]]:
                 yield from _last_first(text)
 
 
+def _checks_elsewhere(words: list[Word]) -> bool:
+    """Whether docker or ssh has a check to run: as words of its own, as a line in one word, or as the service with whose end `docker compose up` ends."""
+    return bool(ELSEWHERE & set(words)) and any(w.startswith("--exit-code-from") or _is_check(words[i:]) or " " in w and ends_with_check(w) for i, w in enumerate(words))
+
+
 def ends_with_check(command: str) -> bool:
-    """Whether a line is over when the test run, linter or build in it is. What runs behind one can be a server, unless it is known to be over at once."""
+    """Whether a line is over when the test run, linter or build in it is, also one in a container or on another machine. What runs behind one can be a server, unless it is known to be over at once."""
     for words in _last_first(command):
         name = words[0].rsplit("/", 1)[-1]
         if name not in _OVER_AT_ONCE or name == "tail" and _has_option(words[1:], ("-f", "-F", "--follow")):
-            return _is_check(words)
+            return _is_check(words) or _checks_elsewhere(words)
     return False
 
 

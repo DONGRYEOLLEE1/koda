@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from .approvals import ends_with_check
+from .approvals import ELSEWHERE, ends_with_check
 
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024   # a runaway command must not fill the disk
 _READ_BYTES = 2 * 1024 * 1024         # as much of it as anybody reads: the newest part
@@ -28,8 +28,8 @@ _LOOK_S = 2                             # between two looks at a command that no
 _STILL_S, _STILL_SERVER_S = 60, 4       # how long it may stand still, and how long when it was meant to run on or is a server that is up
 _ENDS_BYTES = 65536                     # of its output, at the beginning and at the end, where a server says that it is up
 _ADDRESS = re.compile(r"(?i)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|\b(?:listening|serving|ready) (?:on|at)\b")
-_AT_PORT = r"(?i)(?:https?://\S{,80}:|\b(?:available|listening|ready|running|serving|started)\b.{,80}?(?<!\d)){port}(?!\d)"
-_ELSEWHERE = {"docker", "docker-compose", "podman", "ssh"}      # what they start takes its connections in another process, or on another machine
+# How a server says at which port it is up. A script that has the port open for itself may print it too, among its settings.
+_AT_PORT = r"(?i)(?:https?://\S{,80}:|(?<!/)\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0):|\bon port\W{,3}|포트\D{,8}|\b(?:available|listening|ready|running|serving|started)\b.{,80}?(?<!\d)){port}(?!\d)|(?<!\d){port} ?번? ?포트"
 _IDLE = 0.05                            # share of a processor under which it only waits
 _POLL_S = 0.1
 _GRACE_S = 0.5
@@ -270,7 +270,7 @@ class Command:
         said = "\n".join(_decode(os.pread(self._out.fileno(), _ENDS_BYTES, at)) for at in sorted({0, max(0, self._size() - _ENDS_BYTES)}))
         if any(re.search(_AT_PORT.replace("{port}", port), said) for port in _listens(self.pid)):
             return True
-        return bool(_ADDRESS.search(said)) and any(name in _ELSEWHERE for *_, name in _family(self.pid).values())
+        return bool(_ADDRESS.search(said)) and any(name in ELSEWHERE for *_, name in _family(self.pid).values())
 
     async def settled(self, seconds: float, heard=lambda: False, patience=lambda: _STILL_S) -> None:
         """Waits as long as that makes sense: until the command ends, only stands there, as a server does or a test that hangs, or heard() says that there is something else to do. patience: how long it may stand there."""
@@ -403,9 +403,9 @@ class Jobs:
             self._watcher.start()
 
     def busy(self) -> list[tuple[float, float | None]]:
-        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs. Of what was meant to run on only that counts whose end the agent has heard of in the same turn, for then it was none."""
+        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs. Of what was meant to run on only that counts which has ended well, as the agent has heard in the same turn, for then it was none. One that failed can be a server that crashed."""
         return [(j.command.started, j.let_go or (None if j.command.running else j.command.ended)) for j in self._kept
-                if not j.background or ends_with_check(j.text) or not j.let_go and j.id not in self._jobs]
+                if not j.background or ends_with_check(j.text) or not j.let_go and j.id not in self._jobs and j.command.code == 0]
 
     def let_go(self) -> None:
         """What nobody waits for any more is like a server from now on, whatever it was started as."""
@@ -464,10 +464,10 @@ class Jobs:
         await job.command.stop()
         job.let_go = job.let_go or time.time()
 
-    async def stop_slow(self) -> None:
-        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and so does what koda has given up waiting for, because the user was told that it does. The next answer does not wait for them."""
+    async def stop_slow(self, answered: bool = False) -> None:
+        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and so does what koda has given up waiting for once an answer has told the user that it does, that of an earlier turn or (answered) of this one. The next answer does not wait for them."""
         for job in self.running():
-            if job.background or job.given_up or await asyncio.to_thread(job.runs_on):
+            if job.background or job.let_go or answered and job.given_up or await asyncio.to_thread(job.runs_on):
                 job.given_up = True
             else:
                 await job.command.stop()

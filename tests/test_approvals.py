@@ -274,7 +274,9 @@ def test_commands_that_check_nothing(command):
                                            ("tsc --watch", False), ("npm run test:watch", False), ("npm run start:test", False), ("npm run dev", False), ("ls", False),
                                            ("npm test > t.log 2>&1; tail -40 t.log", True), ("npm run build && cp -r dist ../static", True), ("pytest; rc=$?; exit $rc", True), ("for i in 1 2; do pytest; done", True), ("if pytest; then echo ok; fi", True),
                                            ("make test; (cd out; ls)", True), ("npm run build; [ -d dist ] && ls dist", True), ("yes | npm run build", True), ("ls | xargs pytest", True), ("X=$(pytest); echo $X", True),
-                                           ("npm run build; tail -f log", False), ("npm run build && if true; then npm start; fi", False), ("npm run build | npx serve; ./server", False), ("make build && (cd dist && python3 -m http.server)", False)])
+                                           ("npm run build; tail -f log", False), ("npm run build && if true; then npm start; fi", False), ("npm run build | npx serve; ./server", False), ("make build && (cd dist && python3 -m http.server)", False),
+                                           ("docker compose exec web npm test", True), ("docker exec web sh -c 'cd app && pytest -q'", True), ("ssh box make test 2>&1 | tail", True), ("docker compose up --exit-code-from=tests", True), ("docker compose up", False), ("docker compose exec web jest --watch", False),
+                                           ("docker run -p 80:80 img sh -c 'npm run build && npm start'", False), ("npx concurrently 'npm run build' 'npm run dev'", False)])
 def test_whether_a_line_is_over_with_its_check(command, ends):
     assert ends_with_check(command) is ends
 
