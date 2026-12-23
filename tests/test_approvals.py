@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from koda.approvals import Grants, Scope, SessionApprover, is_read_only, simple_commands
+from koda.approvals import Grants, Scope, SessionApprover, is_read_only
 
 READS = [
     "ls -al", "ls | head", "cat a.py", "grep -rn 'def test_' tests | head -50", "find . -name '*.py' -not -path './.venv/*' | sort",
@@ -48,12 +48,6 @@ def test_cd_through_a_link_out_of_the_workspace_is_asked_about(tmp_path):
     root.mkdir()
     (root / "out").symlink_to(tmp_path)
     assert not is_read_only("cd out && ls", root)
-
-
-def test_words_are_read_like_the_shell_reads_them():
-    assert simple_commands("""a 'b c' "d e"f\\ g; h|i && j""") == [["a", "b c", "d ef g"], ["h"], ["i"], ["j"]]
-    assert simple_commands("a 2>&1 | b >/dev/null\nc") == [["a"], ["b"], ["c"]]
-    assert simple_commands("a2>/dev/null") is None or simple_commands("a2>/dev/null") == [["a2"]]
 
 
 # --- what a session allows ---

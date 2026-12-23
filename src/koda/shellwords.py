@@ -1,0 +1,246 @@
+"""A shell line read as words: which programs it starts, with which arguments and into which files. The deny gate and the approval rules both build on it.
+
+It does not have to understand all of bash. Whatever the words do not show (a variable, a substitution, a group, a heredoc, a background job) clears Line.plain, and a caller that needs certainty then asks a person.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+_NAME = re.compile(r"\$(\w+|[@*#!$-])|\$\{(\w+)\}|\$\{[^}]*\}")
+_REDIRECT = re.compile(r"&>>?|>>|>\||>&|<&|<>|<<<|<<-?|>|<")
+_HEREDOC_WORD = re.compile(r"[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([\w.-]+))")
+# White space to Python but part of a word to the shell, or characters that have no business in a command.
+_DESCRIPTOR = re.compile(r"[ \t]*(\d+|-)(?=[ \t\n;|&<>()]|$)")      # 2>&1. With anything else attached it is a file name
+_ODD = re.compile(r"[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f]")
+
+
+class Word(str):
+    """One argument, without its quotes. glob: it starts with an unquoted wildcard and can turn into any file name, one that looks like an option included."""
+
+    glob = False
+
+
+@dataclass
+class Command:
+    words: list[Word] = field(default_factory=list)
+    writes: list[Word] = field(default_factory=list)        # files its output goes to
+    piped: bool = False                                     # it reads the output of the command before it
+
+
+@dataclass
+class Line:
+    commands: list[Command]
+    nested: list[str]           # command text the shell runs along the way: $(...), `...`, <(...)
+    plain: bool                 # the words above are all there is to it
+
+
+def _closing(text: str, i: int) -> int:
+    """Index of the parenthesis that closes the one just before i, or the end."""
+    depth, quote = 1, ""
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 1
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if not depth:
+                return i
+        i += 1
+    return len(text)
+
+
+class _Reader:
+    def __init__(self, text: str):
+        self.text, self.i = text, 0
+        self.line = Line([Command()], [], not _ODD.search(text))
+        self.word: str | None = None
+        self.glob = self.quoted = False
+        self.into = ""                      # where the next word goes: "" arguments, ">" a file written, "<" a file read
+        self.heredocs: list[tuple[str, bool]] = []
+
+    # --- pieces ---
+
+    def add(self, text: str) -> None:
+        self.word = (self.word or "") + text
+
+    def end_word(self) -> None:
+        if self.word is None:
+            return
+        word = Word(self.word)
+        word.glob = self.glob
+        command = self.line.commands[-1]
+        if self.into == ">":
+            command.writes.append(word)
+        elif not self.into:
+            command.words.append(word)
+        self.word, self.glob, self.quoted, self.into = None, False, False, ""
+
+    def end_command(self, piped: bool = False) -> None:
+        self.end_word()
+        self.into = ""
+        self.line.commands.append(Command(piped=piped))
+
+    def nest(self, text: str) -> None:
+        self.line.nested.append(text)
+        self.line.plain = False
+
+    def expansion(self) -> None:
+        """At a $ or a backtick, inside double quotes or outside of quotes."""
+        text, i = self.text, self.i
+        self.quoted = True          # digits that come out of an expansion are never a file descriptor
+        if text.startswith("$?", i):
+            self.add("0")
+            self.i += 2
+        elif text.startswith("$(", i):
+            end = _closing(text, i + 2)
+            inner = text[i + 2:end]
+            self.nest(inner)
+            self.add(f"$({' '.join(inner.split())})")
+            self.i = end + 1
+        elif text[i] == "`":
+            end = text.find("`", i + 1)
+            end = len(text) if end < 0 else end
+            self.nest(text[i + 1:end])
+            self.add(text[i:end + 1])
+            self.i = end + 1
+        else:
+            self.line.plain = False
+            m = _NAME.match(text, i)
+            self.add(f"${m.group(1) or m.group(2)}" if m and (m.group(1) or m.group(2)) else m.group(0) if m else "$")
+            self.i = m.end() if m else i + 1
+
+    def double_quoted(self) -> None:
+        self.i += 1
+        self.add("")
+        while self.i < len(self.text) and self.text[self.i] != '"':
+            ch = self.text[self.i]
+            if ch in "$`":
+                self.expansion()
+                continue
+            if ch == "\\" and self.text[self.i + 1:self.i + 2] in ('"', "\\", "$", "`", "\n"):
+                self.i += 1
+                ch = "" if self.text[self.i] == "\n" else self.text[self.i]
+            self.add(ch)
+            self.i += 1
+        self.line.plain &= self.i < len(self.text)
+        self.i += 1
+
+    def redirect(self, op: str) -> None:
+        if self.word is not None and self.word.isdigit() and not self.quoted:
+            self.word = None                # the file descriptor of 2>
+        self.end_word()
+        self.i += len(op)
+        if op in (">&", "<&") and (m := _DESCRIPTOR.match(self.text, self.i)):
+            self.i = m.end()
+        elif op in ("<<", "<<-"):
+            self.line.plain = False
+            if m := _HEREDOC_WORD.match(self.text, self.i):
+                self.i = m.end()
+                self.heredocs.append((m.group(1) or m.group(2) or m.group(3) or "", m.group(3) is not None and "\\" not in m.group(0)))
+        else:
+            self.into = ">" if ">" in op else "<"
+            self.line.plain &= self.into == ">"
+
+    def bodies(self) -> None:
+        """The heredocs that start after this line end. A body is data, unless a shell reads it."""
+        for end, expands in self.heredocs:
+            m = re.compile(rf"(.*?)(?:^[\t]*{re.escape(end)}[ \t]*$|\Z)", re.S | re.M).match(self.text, self.i)
+            body, self.i = m.group(1), m.end()
+            reader = next((c for c in reversed(self.line.commands) if c.words), None)
+            if reader and any(w.rsplit("/", 1)[-1] in SHELLS for w in reader.words):
+                self.nest(body)
+            elif expands:
+                for k in range(len(body)):
+                    if body.startswith("$(", k) and body[k - 1:k] != "\\":
+                        self.nest(body[k + 2:_closing(body, k + 2)])
+        self.heredocs = []
+
+    # --- the loop ---
+
+    def read(self) -> Line:
+        text, n, line = self.text, len(self.text), self.line
+        while self.i < n:
+            ch = text[self.i]
+            if ch == "'" or text.startswith("$'", self.i):
+                start = self.i + (2 if ch == "$" else 1)
+                end = start
+                while end < n and text[end] != "'":
+                    end += 2 if ch == "$" and text[end] == "\\" else 1
+                body = text[start:end]
+                if ch == "$":
+                    line.plain = False
+                    try:
+                        body = body.encode("latin-1", "backslashreplace").decode("unicode_escape")
+                    except UnicodeDecodeError:
+                        pass
+                line.plain &= end < n
+                self.add(body)
+                self.quoted, self.i = True, end + 1
+            elif ch == '"':
+                self.double_quoted()
+                self.quoted = True
+            elif ch == "\\":
+                if text[self.i + 1:self.i + 2] != "\n":
+                    self.add(text[self.i + 1:self.i + 2])
+                    self.quoted = True
+                line.plain &= self.i + 1 < n
+                self.i += 2
+            elif ch in "$`":
+                self.expansion()
+            elif ch in "<>" and text[self.i + 1:self.i + 2] == "(":
+                end = _closing(text, self.i + 2)
+                self.nest(text[self.i + 2:end])
+                self.add(text[self.i:end + 1])
+                self.i = end + 1
+            elif m := _REDIRECT.match(text, self.i):
+                self.redirect(m.group(0))
+            elif ch in "|&;\n":
+                two = text[self.i:self.i + 2]
+                line.plain &= ch != "&" or two == "&&"
+                self.i += 2 if two in ("||", "&&", "|&", ";;") else 1
+                self.end_command(piped=ch == "|" and two != "||")
+                if ch == "\n" and self.heredocs:
+                    self.bodies()
+            elif ch in " \t":
+                self.end_word()
+                self.i += 1
+            elif ch in "()":
+                line.plain = False
+                self.i += 1
+                self.end_command()
+            elif ch in "{}":
+                if self.word is None and text[self.i:self.i + 2] != "{}" and (text[self.i + 1:self.i + 2] or " ") in " \t\n;|&)":
+                    self.end_command()      # { a group; }
+                    line.plain = False
+                    self.i += 1
+                else:
+                    pair = text.startswith("{}", self.i)
+                    line.plain &= pair      # {a,b} makes several words
+                    self.add("{}" if pair else ch)
+                    self.i += 2 if pair else 1
+            elif ch == "#" and self.word is None:
+                end = text.find("\n", self.i)
+                self.i = n if end < 0 else end
+            else:
+                if self.word is None and ch in "*?[":
+                    self.glob = True
+                self.add(ch)
+                self.i += 1
+        self.end_word()
+        line.plain &= not self.into         # a redirect without a file
+        line.commands = [c for c in line.commands if c.words or c.writes]
+        return line
+
+
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+
+
+def read_line(text: str) -> Line:
+    return _Reader(text).read()

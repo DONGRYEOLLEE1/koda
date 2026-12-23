@@ -10,12 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .denygate import check_command
+from .shellwords import Word, read_line
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "patch_file", "create_dir"})      # delete_path is asked about every time
 
-_QUIET = re.compile(r"(?:[12]?>&[12]|(?:[12]|&)?>[ \t]*/dev/null)(?=[ \t\n;|&]|$)")      # 2>&1, 2>/dev/null, &>/dev/null
-_ODD_SPACE = re.compile(r"[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f]")      # white space to Python, part of a word to the shell
-_GLOB = "\0"        # marks a word that starts with an unquoted wildcard: it can expand to an option
 _ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=")
 _HARMLESS_ENV = {"LC_ALL", "LANG", "TZ", "COLUMNS", "NO_COLOR", "FORCE_COLOR", "CI", "NODE_ENV", "RUST_BACKTRACE",
                  "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "PYTHONWARNINGS"}
@@ -78,84 +76,28 @@ def preview(name: str, args) -> str:
     return text if len(text) <= limit else text[:limit] + " …(생략)"
 
 
-def simple_commands(line: str) -> list[list[str]] | None:
-    """The words of each command of a shell line, split at | && || ; and line ends. None when the words alone do not say what will run."""
-    if _ODD_SPACE.search(line):
+def simple_commands(text: str) -> list[list[Word]] | None:
+    """The words of each command of a shell line, assignments in front removed. None when the words alone do not say what will run or when output goes to a file."""
+    line = read_line(text)
+    if not line.plain:
         return None
-    commands: list[list[str]] = [[]]
-    word: str | None = None
-    i, n = 0, len(line)
-
-    def end_word() -> None:
-        nonlocal word
-        if word is not None:
-            commands[-1].append(word)
-            word = None
-
-    while i < n:
-        ch = line[i]
-        if ch == "'":
-            end = line.find("'", i + 1)
-            if end < 0:
-                return None
-            word, i = (word or "") + line[i + 1:end], end + 1
-        elif ch == '"':
-            text, i = "", i + 1
-            while i < n and line[i] != '"':
-                if line.startswith("$?", i):
-                    text, i = text + "0", i + 2
-                    continue
-                if line[i] in "$`":
-                    return None
-                if line[i] == "\\" and line[i + 1:i + 2] in ('"', "\\", "$", "`"):
-                    i += 1
-                text, i = text + line[i], i + 1
-            if i >= n:
-                return None
-            word, i = (word or "") + text, i + 1
-        elif ch == "\\":
-            if i + 1 >= n:
-                return None
-            if line[i + 1] != "\n":
-                word = (word or "") + line[i + 1]
-            i += 2
-        elif line.startswith("$?", i):
-            word, i = (word or "") + "0", i + 2
-        elif (quiet := _QUIET.match(line, i)) and (word is None or ch in ">&"):
-            end_word()
-            i = quiet.end()
-        elif ch in "$`(){}<>":
-            return None
-        elif ch == "&" and not line.startswith("&&", i):
-            return None                                     # a background job
-        elif ch in "|&;\n":
-            end_word()
-            commands.append([])
-            i += 2 if line[i:i + 2] in ("||", "&&") else 1
-        elif ch.isspace():
-            end_word()
-            i += 1
-        elif ch == "#" and word is None:
-            i = line.find("\n", i) if "\n" in line[i:] else n
-        else:
-            if word is None and ch in "*?[":
-                word = _GLOB
-            word, i = (word or "") + ch, i + 1
-    end_word()
     out = []
-    for words in filter(None, commands):
+    for command in line.commands:
+        words = command.words
         while words and (m := _ASSIGNMENT.match(words[0])):
             if m.group(1) not in _HARMLESS_ENV:
                 return None
             words = words[1:]
+        if any(target != "/dev/null" for target in command.writes) or (command.writes and not words):
+            return None
         if words:
             out.append(words)
     return out
 
 
-def _has_option(args: list[str], options: tuple[str, ...]) -> bool:
+def _has_option(args: list[Word], options: tuple[str, ...]) -> bool:
     # -o also hides in -no and in -ofile, and a leading wildcard can turn into any option.
-    return any(a.startswith((_GLOB, *options)) or (a[:1] == "-" and a[:2] != "--" and any(len(o) == 2 and o[1] in a[1:] for o in options)) for a in args)
+    return any(a.glob or a.startswith(options) or (a[:1] == "-" and a[:2] != "--" and any(len(o) == 2 and o[1] in a[1:] for o in options)) for a in args)
 
 
 def _git_reads(args: list[str]) -> bool:
@@ -170,7 +112,7 @@ def _reads_only(words: list[str], root) -> bool:
     if root is not None and (Path(root) / ".venv" / "bin" / name).exists() and name not in _VERSIONED:
         return False        # the project's own program of that name would run instead
     if name == "cd":        # what runs next is judged as running inside the workspace
-        target = os.path.normpath(os.path.join(root, args[0])) if root is not None and len(args) == 1 and not args[0].startswith(("~", "-", _GLOB)) else ""
+        target = os.path.normpath(os.path.join(root, args[0])) if root is not None and len(args) == 1 and not args[0].glob and not args[0].startswith(("~", "-")) else ""
         return bool(target) and Path(target).resolve().is_relative_to(Path(root).resolve())
     if name in _VERSIONED and args in (["--version"], ["-V"], ["version"]):
         return True
@@ -181,7 +123,7 @@ def _reads_only(words: list[str], root) -> bool:
     if name == "uniq":      # a second name is its output file, and on macOS anything after the first name is a name
         return all(re.fullmatch(r"-[cdiu]+", a) for a in args[:-1])
     if name in _WRITING_OPTIONS:
-        return not _has_option(args, _WRITING_OPTIONS[name]) if name != "find" else not any(a.startswith((_GLOB, *_WRITING_OPTIONS["find"])) for a in args)
+        return not _has_option(args, _WRITING_OPTIONS[name]) if name != "find" else not any(a.glob or a.startswith(_WRITING_OPTIONS["find"]) for a in args)
     return name in _READERS
 
 

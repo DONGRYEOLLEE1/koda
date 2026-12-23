@@ -1,116 +1,265 @@
+"""Commands no approval lets through, and commands that always need a person. The floor under --yolo.
+
+The gate judges what a line starts (see shellwords.py), so quotes, groups and wrappers do not hide a command and a dangerous word inside a commit message is not one.
+"""
 from __future__ import annotations
 
 import os
 import re
+from pathlib import PurePosixPath
 
-# (패턴, 사유). deny = 무조건 차단, confirm = 대화형 사용자 승인 필수(--yolo 자동승인 무효).
-_DENY = [
-    (re.compile(r"(^|[;&|]\s*)sudo\b"), "권한 상승(sudo)"),
-    (re.compile(r"(^|[;&|]\s*)(env|nohup|nice|setsid|command|xargs|timeout\s+\S+)\s+sudo\b"),
-     "권한 상승(래퍼 경유 sudo)"),
-    (re.compile(r"\|\s*(env\s+|xargs\s+)?sudo\b"), "권한 상승(파이프 경유 sudo)"),
-    (re.compile(r"(^|[;&|]\s*)su\b\s"), "권한 상승(su)"),
-    (re.compile(r"\b(curl|wget)\b[^|;&]*\|\s*(env\s+)?(ba|z|da)?sh\b"), "원격 스크립트 파이프 실행"),
-    (re.compile(r"\bgit\s+reset\s+--hard\b"), "비가역 git 조작(reset --hard)"),
-    (re.compile(r"\bgit\s+clean\s+-\w*f"), "비가역 git 조작(clean -f)"),
-    (re.compile(r"\bchmod\s+(-\w+\s+)*0?777\b"), "전체 권한 개방(chmod 777)"),
-    (re.compile(r"\bmkfs\b|\bdd\s+[^|]*of=/dev/"), "디스크 파괴 명령"),
-    (re.compile(r"(^|\s)(:\(\)\s*\{.*\};\s*:)"), "포크 폭탄"),
-]
-_CONFIRM = [
-    (re.compile(r"(^|[\s;&|/])\.(ssh|aws|gnupg|kube)(/|\b)"), "자격증명 디렉터리 접근"),
+from .shellwords import SHELLS, Command, read_line
+
+Hit = tuple[str, str]      # ("deny" | "confirm", reason). deny = 무조건 차단, confirm = 대화형 사용자 승인 필수(--yolo 자동승인 무효)
+
+_FORK_BOMB = re.compile(r"(^|\s)(:\(\)\s*\{.*\};\s*:)")
+_SECRETS = [
+    (re.compile(r"(^|[\s;&|/'\"=(])\.(ssh|aws|gnupg|kube)(/|\b)"), "자격증명 디렉터리 접근"),
     (re.compile(r"\bid_(rsa|ed25519)\b|\bcredentials\b|\.pem\b"), "개인키/자격증명 파일 접근"),
-    (re.compile(r"(^|[\s;&|/])\.env(\.\w+)?\b"), "환경 비밀 파일 접근"),
-    (re.compile(r"\bgit\s+push\s+.*--force\b|\bgit\s+push\s+-f\b"), "원격 히스토리 강제 덮어쓰기"),
-    # Throws away every uncommitted change, the user's own included.
-    (re.compile(r"\bgit\s+(checkout|restore)\s+([^;&|]*\s)?(\.|:/|\*)(\s|$)"), "커밋하지 않은 변경 전체 폐기(git)"),
+    (re.compile(r"(^|[\s;&|/'\"=(])\.env(?!\.(example|sample|template|dist)\b)(\.\w+)?\b"), "환경 비밀 파일 접근"),
 ]
 
-_FIND_DELETE = re.compile(r"\bfind\b[^|;&]*?(\s-delete\b|\s-exec\s+rm\b)")
-_FIND_EXEC = re.compile(r"\bfind\b[^|;&]*\s-exec\b")
-_FIND_NAME = re.compile(r"\s-i?name\s+(\S+)")
+# Words in front of the program that runs, with their options that take a value.
+_WRAPPERS = {"env": {"-u", "-C", "-S"}, "nohup": set(), "nice": {"-n"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": set(), "stdbuf": {"-i", "-o", "-e"},
+             "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"}, "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R"}}
+_RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+_ASSIGNMENT = re.compile(r"(\w+)\+?=")
+_ELEVATE = {"sudo", "su", "doas"}
+_FETCH = {"curl", "wget"}
+_INTERPRETER = re.compile(r"(python|ruby|perl|node|php)[\d.]*")
+_WRITERS = {"cp", "mv", "tee", "dd", "install", "ln", "rsync"}
+_LAST_IS_TARGET = {"cp", "install", "ln", "rsync"}       # the other names are only read
+
 # Rebuilt on demand, so deleting them by name loses nothing.
 _CACHE_NAMES = {"__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store"}
-
-_RM_SEG = re.compile(r"\brm\b([^|;&]*)")
-_RM_RECURSIVE = re.compile(r"(^|\s)-\w*[rR]|\s--recursive\b")
-_WRITE_SEG = re.compile(r"\b(cp|mv|tee|dd)\b([^|;&]*)")
-_SHELL_ARG = re.compile(r"\b(?:(?:ba|z|da|k)?sh|eval)\b(?:\s+-\w+)*\s+(['\"])(.*?)(?<!\\)\1")
-_TMP_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "$TMPDIR/", "/dev/null")
+_TMP_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "$TMPDIR/")
+_DEVICES = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
 _WHOLE_TREE = {"*", "./*", ".*", "./.*", "$PWD", "$(pwd)", "`pwd`"}
 _PROTECTED = {".", ".git", ".koda"}
+_KNOWN_VARIABLES = {"HOME", "PWD", "TMPDIR"}
 
 
-def _bare(text: str) -> str:
-    """Quotes, backslashes and ${VAR} braces removed, so "$HOME", ${HOME} and '~' read like the bare form."""
-    return re.sub(r"\$\{(\w+)\}", r"$\1", re.sub(r"[\"'\\]", "", text))
+def _flags(args: list[str]) -> str:
+    """The letters of all short options, so that -rf, -fr and -r -f read the same."""
+    return "".join(a[1:] for a in args if re.fullmatch(r"-[A-Za-z]+", a))
 
 
-def _targets(args: str) -> list[str]:
-    return [t for t in _bare(args).split() if not t.startswith("-") or t == "--no-preserve-root"]
+def _targets(args: list[str]) -> list[str]:
+    return [a for a in args if not a.startswith("-")]
 
 
-def _reach(target: str, root: str | None) -> str:
-    """Where a target points: "inside" the workspace, "outside" it, or "protected" (the whole tree, .git, koda's own data)."""
-    if target == "--no-preserve-root" or target in _WHOLE_TREE:
-        return "protected"
-    t = target.rstrip("/") or "/"
-    if ".." not in t and any(t.startswith(p) and (len(t) > len(p) or p == "/dev/null") for p in _TMP_DIRS):
-        return "inside"
-    if t.startswith(("~", "$HOME")):
-        return "outside"
-    if t.startswith("/"):
-        if root is None:
+class _Gate:
+    """One command line. cwd follows its cd commands, because rm -rf build means something else after cd ~."""
+
+    def __init__(self, root: str | None, cwd: str = "", known: frozenset[str] = frozenset()):
+        self.root = root
+        self.cwd = cwd                  # "" is the workspace, otherwise the place as it was written
+        self.known = set(known)         # variables the line itself has set
+        self.hits: list[Hit] = []
+
+    def deny(self, why: str) -> None:
+        self.hits.append(("deny", why))
+
+    def confirm(self, why: str) -> None:
+        self.hits.append(("confirm", why))
+
+    # --- where a path points ---
+
+    def reach(self, target: str) -> str:
+        """"inside" the workspace, "outside" it, "protected" (the whole tree, .git, koda's own data) or "unknown" (starts with a variable nobody set)."""
+        if target in _DEVICES:
+            return "inside"
+        if target in _WHOLE_TREE and not self.cwd:
+            return "protected"
+        t = target.rstrip("/") or "/"
+        if m := re.match(r"\$(\w+)(/|$)", t):
+            if m.group(1) not in _KNOWN_VARIABLES | self.known:
+                return "unknown"
+        if self.cwd and not t.startswith(("/", "~", "$")):
+            t = f"{self.cwd.rstrip('/')}/{t}"
+        if ".." not in t and any(t.startswith(p) and len(t) > len(p) for p in _TMP_DIRS):
+            return "inside"
+        if t.startswith(("~", "$HOME")):
             return "outside"
-        t = os.path.relpath(t, root)
-    t = os.path.normpath(t)
-    if t == ".." or t.startswith("../"):
-        return "outside"
-    return "protected" if t in _PROTECTED else "inside"
+        if t.startswith("$PWD"):
+            t = "." + t[4:]
+        if t.startswith("/"):
+            if self.root is None:
+                return "outside"
+            t = os.path.relpath(t, self.root)
+        t = os.path.normpath(t)
+        if t == ".." or t.startswith("../"):
+            return "outside"
+        return "protected" if t in _PROTECTED else "inside"
 
+    def moved(self, args: list[str]) -> None:
+        target = (_targets(args) or ["~"])[0]
+        where = self.reach(target)
+        if where == "protected" and target in (".", "$PWD", "$(pwd)", "`pwd`", self.root):
+            self.cwd = ""
+        elif where == "inside" and not target.startswith(_TMP_DIRS) and not self.cwd.startswith(("/", "~", "$")):
+            self.cwd = os.path.normpath(os.path.join(self.cwd, os.path.relpath(target, self.root) if target.startswith("/") and self.root else target))
+            self.cwd = "" if self.cwd == "." else self.cwd
+        else:
+            self.cwd = target if target.startswith(("/", "~", "$")) else f"{self.cwd or '.'}/{target}"
 
-def _rm_hit(cmd: str, root: str | None) -> tuple[str, str] | None:
-    hit = None
-    for m in _RM_SEG.finditer(cmd):
-        args = m.group(1)
-        reach = {_reach(t, root) for t in _targets(args)}
-        if _RM_RECURSIVE.search(_bare(args)) or "--no-preserve-root" in args:
-            if reach & {"outside", "protected"}:
-                return "deny", "워크스페이스 밖/대량 삭제(rm)"
+    # --- the rules ---
+
+    def check(self, text: str) -> list[Hit]:
+        line = read_line(text)
+        for inner in line.nested:
+            self.hits += _Gate(self.root, self.cwd, frozenset(self.known)).check(inner)
+        pipeline: list[Command] = []
+        for command in line.commands:
+            pipeline = [*pipeline, command] if command.piped else [command]
+            self.command(command.words, pipeline[:-1], line.nested)
+            for target in command.writes:
+                if self.reach(target) == "outside":
+                    self.confirm("워크스페이스 밖 파일에 쓰기(>)")
+        return self.hits
+
+    def program(self, words: list[str]) -> tuple[list[str], bool]:
+        """(the words of the program that really runs, whether xargs feeds it more arguments)"""
+        words, fed = list(words), False
+        while words:
+            name = PurePosixPath(words[0]).name
+            if words[0] in _RESERVED:
+                words = words[1:]
+            elif m := _ASSIGNMENT.match(words[0]):
+                self.known.add(m.group(1))
+                words = words[1:]
+            elif name in _WRAPPERS:
+                fed |= name == "xargs"
+                words = words[1:]
+                while words and words[0].startswith("-"):
+                    words = words[2 if words[0] in _WRAPPERS[name] else 1:]
+                if name in ("timeout", "gtimeout"):
+                    words = words[1:]
+            else:
+                break
+        return words, fed
+
+    def command(self, words: list[str], before: list[Command], nested: list[str]) -> None:
+        words, fed = self.program(words)
+        if not words:
+            return
+        name, args = PurePosixPath(words[0]).name, words[1:]
+        rule = getattr(self, f"_{name}", None) if re.fullmatch(r"[a-z]+", name) else None
+        if name in _ELEVATE:
+            self.deny(f"권한 상승({name})")
+        elif name in SHELLS or name == "eval":
+            self.shell(name, args, before, nested)
+        elif _INTERPRETER.fullmatch(name) and args in ([], ["-"]) and self.fetched(before):
+            self.deny("원격 스크립트 파이프 실행")
+        elif name.startswith(("mkfs", "newfs")) or (name == "diskutil" and args and args[0].lower().startswith(("erase", "partition", "zero", "random"))):
+            self.deny("디스크 파괴 명령")
+        elif name in ("for", "select"):
+            self.known.update(args[:1])
+        elif name in ("read", "export", "local", "declare"):
+            self.known.update(re.split(r"\+?=", a)[0] for a in _targets(args))
+        elif name == "rm":
+            self.remove(args, before if fed else None)
+        elif rule:
+            rule(args)
+        if name in _WRITERS:
+            self.writes(name, args)
+
+    def fetched(self, before: list[Command]) -> bool:
+        return any(PurePosixPath(w).name in _FETCH for c in before for w in self.program(c.words)[0][:1])
+
+    def shell(self, name: str, args: list[str], before: list[Command], nested: list[str]) -> None:
+        script = None
+        if name == "eval":
+            script = " ".join(args)
+        elif (at := next((i for i, a in enumerate(args) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None)) is not None:
+            script = args[at + 1] if at + 1 < len(args) else ""
+        if script is not None:
+            self.hits += _Gate(self.root, self.cwd, frozenset(self.known)).check(script)
+        if (script is None and self.fetched(before)) or (any(re.match(r"\s*(curl|wget)\b", t) for t in nested) and any(a.startswith(("$(", "`", "<(")) for a in args)):
+            self.deny("원격 스크립트 파이프 실행")
+
+    def remove(self, args: list[str], source: list[Command] | None = None) -> None:
+        """rm. source: the commands whose output names the targets (xargs)."""
+        recursive = bool(set("rR") & set(_flags(args))) or "--recursive" in args
+        reach = {self.reach(t) for t in _targets(args)}
+        if "--no-preserve-root" in args:
+            reach.add("protected")
+        if recursive and reach & {"outside", "protected"}:
+            self.deny("워크스페이스 밖/대량 삭제(rm)")
         elif "outside" in reach:
-            hit = "confirm", "워크스페이스 밖 파일 삭제(rm)"
-    return hit
+            self.confirm("워크스페이스 밖 파일 삭제(rm)")
+        elif recursive and "unknown" in reach:
+            self.confirm("값을 알 수 없는 변수로 시작하는 경로 삭제(rm)")
+        elif recursive and any(PurePosixPath(t).name == ".git" for t in _targets(args)):
+            self.confirm("저장소 기록 삭제(.git)")
+        elif source is not None and recursive and not any(c.words[:1] == ["find"] and self.only_caches(c.words[1:]) for c in source):
+            self.confirm("다른 명령이 준 목록을 삭제(xargs rm)")
+
+    @staticmethod
+    def only_caches(find_args: list[str]) -> bool:
+        names = {str(find_args[i + 1]) for i, a in enumerate(find_args[:-1]) if a in ("-name", "-iname")}
+        return bool(names) and names <= _CACHE_NAMES
+
+    def _find(self, args: list[str]) -> None:
+        runs = [PurePosixPath(self.program(args[i + 1:])[0][0]).name for i, a in enumerate(args[:-1]) if a in ("-exec", "-execdir", "-ok", "-okdir") and self.program(args[i + 1:])[0]]
+        if "-delete" in args or "rm" in runs:
+            if not self.only_caches(args):
+                self.deny("find 기반 대량 삭제")
+        elif any(r in _ELEVATE for r in runs):
+            self.deny("권한 상승(find -exec)")
+        elif runs:
+            self.confirm("find -exec 임의 명령 실행")
+
+    def _git(self, args: list[str]) -> None:
+        while args and args[0].startswith("-"):
+            args = args[2 if args[0] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1:]
+        if not args:
+            return
+        sub, rest = args[0], args[1:]
+        flags = _flags(rest)
+        everything = bool({".", ":/", "*", "./"} & set(rest))
+        if sub == "reset" and "--hard" in rest:
+            self.deny("비가역 git 조작(reset --hard)")
+        elif sub == "clean" and ("f" in flags or "--force" in rest) and not ("n" in flags or "--dry-run" in rest):
+            self.deny("비가역 git 조작(clean -f)")
+        elif sub == "push" and ("f" in flags or any(a.startswith(("--force", "--mirror", "--delete", "+", ":")) for a in rest)):
+            self.confirm("원격 히스토리 강제 덮어쓰기")
+        elif (sub in ("checkout", "restore") and everything) or (sub in ("checkout", "switch") and ("f" in flags or "--force" in rest or "--discard-changes" in rest)):
+            self.confirm("커밋하지 않은 변경 전체 폐기(git)")     # the user's own changes included
+        elif sub == "stash" and rest[:1] in (["drop"], ["clear"]):
+            self.confirm("임시 보관한 변경 폐기(git stash)")
+
+    def _chmod(self, args: list[str]) -> None:
+        if any(re.fullmatch(r"0?777|[ugo]*a?\+rwx", a) for a in args):
+            self.deny("전체 권한 개방(chmod 777)")
+
+    def _kill(self, args: list[str]) -> None:
+        if "-1" in args[1:]:
+            self.deny("모든 프로세스 종료(kill -1)")
+
+    def _cd(self, args: list[str]) -> None:
+        self.moved(args)
+
+    _pushd = _cd
+
+    def writes(self, name: str, args: list[str]) -> None:
+        """Programs that write outside the workspace. The first line of defence where no OS sandbox exists."""
+        targets = _targets(args)
+        if name == "dd":
+            targets = [t[3:] for t in targets if t.startswith("of=")]
+            if any(t.startswith("/dev/") and t not in _DEVICES for t in targets):
+                return self.deny("디스크 파괴 명령")
+        elif name in _LAST_IS_TARGET:
+            targets = targets[-1:]
+        if any(self.reach(t) == "outside" for t in targets):
+            self.confirm("워크스페이스 밖 경로 대상 쓰기성 명령")
 
 
-def _find_hit(cmd: str) -> tuple[str, str] | None:
-    if m := _FIND_DELETE.search(cmd):
-        names = {_bare(n) for n in _FIND_NAME.findall(m.group(0))}
-        if not names or not names <= _CACHE_NAMES:
-            return "deny", "find 기반 대량 삭제"
-        return None
-    return ("confirm", "find -exec 임의 명령 실행") if _FIND_EXEC.search(cmd) else None
-
-
-def _write_hit(cmd: str, root: str | None) -> tuple[str, str] | None:
-    """cp, mv, tee and dd that write outside the workspace. The first line of defence where no OS sandbox exists."""
-    for m in _WRITE_SEG.finditer(cmd):
-        name, args = m.group(1), _targets(m.group(2))
-        if name == "cp":
-            args = args[-1:]          # sources are only read
-        elif name == "dd":
-            args = [t[3:] for t in args if t.startswith("of=")]
-        if any(t.startswith(("/", "~", "$HOME", "..")) and _reach(t, root) == "outside" for t in args):
-            return "confirm", "워크스페이스 밖 경로 대상 쓰기성 명령"
-    return None
-
-
-def check_command(command: str, root: str | os.PathLike | None = None) -> tuple[str, str] | None:
+def check_command(command: str, root: str | os.PathLike | None = None) -> Hit | None:
     """셸 명령을 검사해 ("deny"|"confirm", 사유) 또는 통과 시 None 을 반환한다. root 를 주면 그 안의 절대경로는 워크스페이스 안으로 본다."""
-    cmd = " ".join(command.split())  # 공백 정규화 (개행·탭 우회 방지)
-    root = str(root) if root is not None else None
-    hits = [check_command(m.group(2), root) for m in _SHELL_ARG.finditer(cmd)]   # bash -c '...', eval "..."
-    hits += [_rm_hit(cmd, root), _find_hit(cmd), _write_hit(cmd, root)]
-    hits += [("deny", why) for pat, why in _DENY if pat.search(cmd)]
-    hits += [("confirm", why) for pat, why in _CONFIRM if pat.search(cmd)]
-    found = [h for h in hits if h]
-    return next((h for h in found if h[0] == "deny"), found[0] if found else None)
+    hits = _Gate(str(root) if root is not None else None).check(command)
+    flat = " ".join(command.split())
+    if _FORK_BOMB.search(flat):
+        hits.append(("deny", "포크 폭탄"))
+    hits += [("confirm", why) for pattern, why in _SECRETS if pattern.search(flat)]
+    return next((h for h in hits if h[0] == "deny"), hits[0] if hits else None)
