@@ -205,6 +205,10 @@ def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
         r.on_phase("retry:job")                     # and then the server is gone, so there is no other answer
         r.finalize("테스트를 돌리고 있습니다.")
     assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n테스트를 돌리고 있습니다."
+    with MarkdownStreamRenderer(use_rich=False) as r:
+        r.on_token("원인을找到了")
+        r.finalize("원인을 찾았다", "원인을找到了")          # it stands there already, but for a word
+    assert capsys.readouterr().out == "원인을找到了"
 
 
 def test_finalize_answer_overrides_buffer():

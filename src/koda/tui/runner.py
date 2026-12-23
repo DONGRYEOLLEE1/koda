@@ -9,6 +9,7 @@ from ..approvals import SessionApprover
 from ..cli import _auto_approver
 from ..gitinfo import git_ref
 from ..llm import explain
+from ..notes import MEMOS
 from ..session import SessionBusy
 from ..session_turn import SessionTurn
 from .model import (
@@ -174,7 +175,7 @@ class TuiTurnRunner:
         for i, e in enumerate(entries[start:], start):
             if e.kind == "user":
                 asked.append(e.data["text"])
-            elif e.kind == "ai" and not e.data["calls"] and note(i - 1) != "jot" and note(i + 1) not in ("cut", "no_work", "job"):      # no memo, and nothing that was cut short or that koda has taken back
+            elif e.kind == "ai" and not e.data["calls"] and note(i - 1) not in MEMOS and note(i + 1) not in ("cut", "no_work", "language", "job"):      # no memo, and nothing that was cut short or that koda has taken back
                 asked = []
         return asked
 

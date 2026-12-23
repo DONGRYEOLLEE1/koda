@@ -1365,6 +1365,8 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
         for n, used in enumerate((20_000, 60_000), 1):
             reply(used)
             await look(n)
+        on_phase("context:앞부분을 줄이기 전에 알아낸 것을 적는 중")
+        await look(2.5)
         on_phase("context:오래된 도구 결과를 줄임")
         transcript.add("short", limits={})
         await look(3)
@@ -1390,7 +1392,7 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
                 return lambda: bar in _static_text(app.query_one("#activity")) and _static_text(app.query_one("#statusline")).endswith(gauge)
 
             await _submit(pilot, "로그를 다 읽어줘")
-            for n, seen in enumerate((shows("작업 중", " 20%"), shows("작업 중", " 60%"), shows("오래된 도구 결과를 줄임"), shows("작업 중", " 30%")), 1):
+            for n, seen in ((1, shows("작업 중", " 20%")), (2, shows("작업 중", " 60%")), (2.5, shows("적는 중")), (3, lambda: _said(app, "오래된 도구 결과를 줄임")), (4, shows("작업 중", " 30%"))):
                 assert await _wait(pilot, seen), n
                 state["step"] = n
             assert await _wait(pilot, lambda: bool(app.query(StepLine)))
@@ -2302,6 +2304,7 @@ def test_failed_turn_in_the_background_keeps_the_text_of_its_prompt(tmp_path, di
     (["read", "gone"], "하나\n둘"),                      # 둘 came in the middle of 하나
     (["read", "answer", "wait"], ""),                    # one answer to both, and the judge at work when the user stopped it
     (["claim", "gone"], "하나"),                         # an answer koda has rejected is none
+    (["chinese", "wait"], "하나"),
 ])
 def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
     from harness import Run, calls, says
@@ -2316,7 +2319,7 @@ def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
                 if step == "wait":
                     state["waiting"] = True
                     time.sleep(1.5)
-                return {"read": calls(("read_file", {"path": "a.py"})), "gone": RuntimeError("server gone")}.get(step) or says("답")
+                return {"read": calls(("read_file", {"path": "a.py"})), "gone": RuntimeError("server gone"), "chinese": says("文件已经读完了，没有问题。")}.get(step) or says("답")
             return reply
 
         run = Run(ws.root, [play(s) for s in steps], work="claim" in steps, transcript=kw["session"].transcript, log=kw["tool_log"], inbox=kw["inbox"], task=task)
@@ -2334,7 +2337,7 @@ def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "하나")
             assert await _wait(pilot, lambda: app.runner._turn_task is not None)
-            if "claim" not in steps:
+            if left != "하나":
                 await _submit(pilot, "둘")
                 assert await _wait(pilot, lambda: app._active.queue == ["둘"])
             state["sent"] = True
@@ -2840,6 +2843,22 @@ def test_a_claim_that_koda_rejects_leaves_the_screen(tmp_path):
     finally:
         server.http.shutdown()
         server.http.server_close()
+
+
+def test_words_koda_corrects_after_the_answer_are_corrected_on_the_screen(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("원인을找到了.\n\n- `a.py` 를 봤다")
+        kw["extra_callbacks"][0].on_tool_start({"name": "run_command"}, "", run_id="1", inputs={"command": "x"})
+        on_token("고쳤다")
+        return _result(final="원인을 찾았다.\n\n- `a.py` 를 봤다\n\n고쳤다", written="원인을找到了.\n\n- `a.py` 를 봤다\n\n고쳤다")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "왜 안 돼?")
+            assert await _wait(pilot, _turn_done(app))
+            assert [m.source for m in app.conv.query("Markdown")] == ["원인을 찾았다.\n\n- `a.py` 를 봤다", "고쳤다"]
+    asyncio.run(go())
 
 
 def test_a_judge_shows_nothing_and_its_tokens_count():

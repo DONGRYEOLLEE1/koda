@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections import Counter
 from functools import partial
@@ -626,10 +627,19 @@ class KodaTui(App):
         self._settings = new
         self._model_name, self._window = new.local_model if new.primary == "local" else new.openai_model, 0
         self._refresh_statusline()
-        self.run_worker(partial(self._check_model, new), thread=True, group="model")
+        self._look_at_model(switched=True)
 
-    def _check_model(self, settings, switched: bool = True) -> None:
-        """In a thread: the model and the window that the server in use really has. switched: the user waits for a word about it. Otherwise a turn is over, and a local server may have been started or changed since the last look."""
+    def _look_at_model(self, switched: bool = False) -> None:
+        """Asks the server in use for its model and its window. switched: the user waits for a word about it. Otherwise a turn is over, and a local server may have been started or changed since the last look. No worker, because koda would have to wait for a server that is busy when it closes."""
+        def look(settings) -> None:
+            try:
+                self._check_model(settings, switched)
+            except Exception:       # koda is being closed, and there is no screen left to tell
+                pass
+
+        threading.Thread(target=look, args=(self._settings,), daemon=True, name="koda-model").start()
+
+    def _check_model(self, settings, switched: bool) -> None:
         said = ""
         try:
             provider, reason = select_provider(settings) if switched else ("local", "")
@@ -966,6 +976,8 @@ class KodaTui(App):
         return f"{secs // 3600}h {secs % 3600 // 60:02d}m {secs % 60:02d}s"
 
     def _tick_activity(self) -> None:
+        if not self.is_running:     # closing takes the widgets away one after the other
+            return
         self._spin_i = (self._spin_i + 1) % len(_SPINNER)
         run = self._active
         if run.busy:
@@ -1314,7 +1326,7 @@ class KodaTui(App):
         if self._mcp_left:
             self._mcp_work(self._close_left)
         if self._settings is not None and self._settings.primary == "local":
-            self.run_worker(partial(self._check_model, self._settings, False), thread=True, group="model")
+            self._look_at_model()
 
     # --- worker 메시지 핸들러 ---
 
@@ -1402,8 +1414,10 @@ class KodaTui(App):
             self.notify(phase[7:], title="기억함 (/memory 로 보기)", timeout=5)
             return
         if phase.startswith("context:"):
-            run.label = phase[8:]
-            self._refresh_statusline()
+            if phase.endswith("중"):
+                run.label = phase[8:]
+            else:                       # it has happened, and the next step already says something else in the bar
+                self.notify(phase[8:], timeout=8)
             return
         # 자유 형식 (문맥 압축 중…, 메모리 갱신 중… 등)
         run.label = phase
@@ -1430,6 +1444,7 @@ class KodaTui(App):
         for w in run.turn_widgets:
             if isinstance(w, ProcessGroup):
                 w.summarize()
+        await self._correct(run, result.get("written") or "", result.get("final") or "")
         # 스트림 전면 유실일 때만 정본을 산문 세그먼트로 폴백 mount — 스트림된 세그먼트가 있으면
         # 통째 교체 시 멀티툴 턴의 중간 산문이 소실되므로 그대로 둔다.
         if final and not run.draft.strip():
@@ -1465,6 +1480,14 @@ class KodaTui(App):
         await self._start_queued(run)
         if not run.busy:
             self._review_when_quiet(run)
+
+    async def _correct(self, run: SessionRun, written: str, final: str) -> None:
+        """koda puts stray words of another language right after the answer was streamed. The screen says then what the session keeps."""
+        old, new = written.split("\n"), final.split("\n")
+        changed = {a: b for a, b in zip(old, new) if a != b} if len(old) == len(new) else {}
+        for md in run.turn_widgets if changed else ():
+            if isinstance(md, Markdown) and any(line in changed for line in md.source.split("\n")):
+                await md.update("\n".join(changed.get(line, line) for line in md.source.split("\n")))
 
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:

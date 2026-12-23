@@ -29,18 +29,20 @@ from .workspace import Workspace
 
 _PHASE = {"verify": "🔍 검증 중", "edit": "검증에서 걸린 것을 고치는 중"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
-_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함"}
+_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함"}
 
 
 def server_lost(reason: str) -> bool:
-    """Whether koda tries again because it could not reach the model server. The reason is the name of the error then."""
-    return reason not in _SENT_BACK and reason not in ("no_content", "length_truncation", "unknown", "empty")
+    """Whether koda tries again because it could not reach the model server. The reason is the name of an exception then, such as APIConnectionError."""
+    return reason.isascii() and reason[:1].isupper()
 
 
 def retry_text(reason: str) -> str:
     if server_lost(reason):
         return f"모델 연결 오류({reason}), 그 호출만 다시 시도함"
-    return _SENT_BACK.get(reason) or f"빈 응답({reason}), 이어서 다시 요청함"
+    if reason in ("no_content", "length_truncation", "unknown", "empty"):
+        return f"빈 응답({reason}), 이어서 다시 요청함"
+    return _SENT_BACK.get(reason) or f"답을 받지 않고 다시 요청함({reason})"
 
 
 def _use_rich_renderer() -> bool:
@@ -168,10 +170,10 @@ class MarkdownStreamRenderer:
             sys.stderr.write(f"{prefix}{label}\n")
             sys.stderr.flush()
 
-    def finalize(self, answer: str | None = None):
-        """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one."""
+    def finalize(self, answer: str | None = None, written: str | None = None):
+        """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one. written: the answer as it was streamed, when koda has corrected words in it since."""
         if not self._rich:
-            if answer and answer.strip() and not self._buffer.rstrip().endswith(answer.strip()):       # koda fell back on an answer it had already taken back
+            if answer and answer.strip() and not self._buffer.rstrip().endswith((written or answer).strip()):       # koda fell back on an answer it had already taken back
                 self._over = True
                 self.on_token(answer)
             return
@@ -326,7 +328,7 @@ def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, fail
                 renderer.on_phase, approver,
             ))
             with _undisturbed():
-                renderer.finalize(result["final"])
+                renderer.finalize(result["final"], result.get("written"))
     except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
         _err(f"\n{e}")
         return None, False, None

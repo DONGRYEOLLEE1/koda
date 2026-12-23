@@ -149,7 +149,8 @@ def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
 def test_retry_says_what_went_wrong():
     assert "연결 오류(RemoteProtocolError)" in C._format_phase("retry:RemoteProtocolError")
     assert "빈 응답" in C._format_phase("retry:no_content") and "도구를 쓰지 않고" in C._format_phase("retry:도구 미사용")
-    assert "뒤에서 돌린 명령" in C._format_phase("retry:job") and "오류" not in C._format_phase("retry:job")       # nothing went wrong
+    assert "뒤에서 돌린 명령" in C._format_phase("retry:job") and "한국어가 아닌" in C._format_phase("retry:다른 언어")
+    assert not any("오류" in C._format_phase(f"retry:{reason}") for reason in ("job", "다른 언어", "some check to come"))       # nothing went wrong
 
 
 def test_input_typed_before_a_question_does_not_answer_it():
