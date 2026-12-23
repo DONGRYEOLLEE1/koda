@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import re
@@ -11,7 +12,7 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-# 실효 컨텍스트 예산 기본값. koda 의 구조적 천장(시스템·도구 스키마 약 17k + 압축 후 이력 약 12k + 턴 내부 도구 출력 약 93k)에 맞춘 값이다.
+# Prompt and reply together. A window of 128K, which most models have, less a margin for estimates that are too low.
 DEFAULT_CONTEXT_BUDGET = 122_000
 
 # Upper limit of one reply. A file of a few hundred lines does not fit in 4,096 tokens, and thinking counts too.
@@ -39,11 +40,25 @@ def koda_home() -> Path | None:
     return legacy if not new.is_dir() and legacy.is_dir() else new
 
 
+def _as_on_disk(folder: Path) -> str:
+    """The path in the letters the disk has it in. On a Mac ~/repo and ~/Repo are one folder, and a project must not get two memories."""
+    if not hasattr(fcntl, "F_GETPATH"):
+        return str(folder)
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+        finally:
+            os.close(fd)
+    except OSError:
+        return str(folder)
+
+
 def store_of(root: str | Path) -> Path:
     """Where koda keeps what belongs to this folder: sessions, stored outputs, snapshots. Not in the folder itself: `grep -r` would read the conversation back to the agent there, `git clean` would delete it, and a folder that cannot be written could not hold it. Without a home folder there is no other place."""
     if (home := koda_home()) is None:
         return Path(root) / KODA_HOME
-    root = unicodedata.normalize("NFC", str(Path(root).resolve()))
+    root = unicodedata.normalize("NFC", _as_on_disk(Path(root).resolve()))
     name = re.sub(r"[^\w.-]+", "-", Path(root).name)[:40] or "root"
     return home / "projects" / f"{name}-{hashlib.sha256(root.encode('utf-8', 'surrogateescape')).hexdigest()[:10]}"
 

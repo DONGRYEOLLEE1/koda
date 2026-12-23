@@ -5,7 +5,7 @@ from langchain_core.tools import tool
 from ..textfile import NotTextError, decode, printable
 from ..workspace import SandboxError, Workspace
 
-_MAX_LINES = 400        # 범위 미지정 시 한 응답 최대 줄 수 (hard cap). 문자 수 상한은 ToolOutputTrimMiddleware 가 줄 단위로 집행한다
+_MAX_LINES = 400        # 범위 미지정 시 한 응답 최대 줄 수 (hard cap). 문자 수 상한은 agent/calls.py 의 Output 이 줄 단위로 집행한다
 MAX_LINE_CHARS = 2_000
 CUT_MARK = "…(긴 줄 생략: "
 _MAX_HITS = 200         # search_text 반환 히트 하드 상한 (인자로도 못 넘김)

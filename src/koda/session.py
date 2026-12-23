@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import json
 import re
+import shutil
 import time
 import uuid
 from contextlib import contextmanager
@@ -23,7 +24,7 @@ def _older(root: Path) -> Path:
 
 def _files(ws_root: str | Path) -> list[Path]:
     root = Path(ws_root).resolve()
-    return [p for d in (store_of(root) / "sessions", _older(root)) if d.is_dir() for p in d.glob("*.json*") if p.suffix in (".json", ".jsonl")]
+    return [p for d, kinds in ((store_of(root) / "sessions", (".json", ".jsonl")), (_older(root), (".json",))) if d.is_dir() for p in d.glob("*.json*") if p.suffix in kinds]
 
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
@@ -76,7 +77,7 @@ class Session:
         """Holds the session for one turn. Two windows can have the same one open: the second waits its turn with an error, and what the other has added meanwhile is read first."""
         self._lock.parent.mkdir(parents=True, exist_ok=True)
         with open(self._lock, "w") as f:
-            if not _taken(f):
+            if not (_taken(f) or time.sleep(0.05) or _taken(f)):        # who only asks whether somebody is at work holds it for a moment too
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
             if self.transcript.outdated:
                 self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "_held")})
@@ -222,6 +223,7 @@ class Session:
         files = [p for p in (s.path, s.path.with_suffix(".jsonl"), _older(s.root) / s.path.name) if p.is_file()]
         for p in [*files, s._lock]:
             p.unlink(missing_ok=True)
+        shutil.rmtree(store_of(s.root) / "artifacts" / session_id, ignore_errors=True)
         return bool(files)
 
     @classmethod

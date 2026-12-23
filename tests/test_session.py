@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
+from koda.artifacts import ArtifactStore
 from koda.config import store_of
 from koda.session import Session
 
@@ -267,3 +269,19 @@ def test_stand_in_for_the_turn_of_another_window_is_not_stored(tmp_path):
     a.save()
     a.transcript.end()
     assert [t["task"] for t in Session.load(tmp_path, "s").turns] == ["첫째", "둘째"] and Session.load(tmp_path, "s").title == "이름"
+
+
+def test_deleted_session_leaves_no_outputs_behind(tmp_path):
+    s = Session(tmp_path, "s")
+    s.add_turn("질문", "답")
+    s.save()
+    ArtifactStore(tmp_path, "s").save("run", "secret output")
+    assert Session.delete(tmp_path, "s") and not [p for p in store_of(tmp_path).rglob("*") if p.is_file()]
+
+
+def test_one_folder_has_one_place_however_it_is_written(tmp_path):
+    folder = tmp_path / "Repo"
+    folder.mkdir()
+    if not (tmp_path / "repo").exists():
+        pytest.skip("this file system tells upper and lower case apart")
+    assert store_of(tmp_path / "repo") == store_of(folder)

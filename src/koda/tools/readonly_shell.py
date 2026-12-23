@@ -41,7 +41,7 @@ def _readonly_env(ws: Workspace) -> dict:
 
 
 def make_readonly_shell_tools(ws: Workspace) -> list:
-    """조사용 셸 도구 (investigator). denygate 재앙-플로어 + 자유 실행."""
+    """The shell of an explorer. What does more than read runs sealed off (sandbox.sealed_prefix)."""
 
     @tool
     async def run_readonly_command(command: str, timeout: int = 60) -> str:

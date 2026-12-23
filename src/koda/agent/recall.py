@@ -77,7 +77,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
     words, saved = _flat("\n".join(told)), []
     for f in review.found[:_MAX_KEPT]:
         proof = _flat(f.evidence)
-        if len(proof) < 4 or not (proof in words or proof in map(_flat, commands)):
+        if len(proof) < 4 or not (proof in words or f.scope == "project" and proof in map(_flat, commands)):
             continue
         try:
             if memory.remember(f.text, f.scope, f.replaces):
