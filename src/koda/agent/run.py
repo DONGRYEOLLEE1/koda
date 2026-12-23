@@ -417,6 +417,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         "title": title,
         "verdict": turn.verdict,
         "verify_detail": turn.verify_detail,
+        "taken_back": stop.taken_back,      # the answer is one koda fell back on, and the screen no longer shows it
         "empty_final": stop.empty,
         "empty_reason": stop.empty_reason,
         "empty_retries": turn.objections.count("empty"),

@@ -140,7 +140,6 @@ class SessionRun:
         self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
         self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
         self.reply_at = self.reply_draft_at = 0
-        self.took_back = False           # 이번 턴에 화면에서 지운 산문이 있다. koda may still fall back on it
         self.prose_text = ""             # 열려 있는 산문 세그먼트의 원문
         self.prose_stream = None
         self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
@@ -269,7 +268,7 @@ class KodaTui(App):
         self._mode = "yolo" if auto_yes else "manual"   # 승인 모드 뱃지(statusline) — --yolo 자동 승인
         self._ctrl_c_at = 0.0                          # 마지막 Ctrl+C 시각(연타 판정)
         self._last_key: Key | None = None
-        self.last_key_at = 0.0         # when the last key was pressed, wherever it went: letters of a text are no answer to a question that comes up meanwhile
+        self.last_key_at = 0.0         # when the last key was pressed, wherever it went. Every key is told the time of the one before it: letters of a text are no answer to a question that comes up meanwhile
         # MCP 는 화면이 뜬 뒤 백그라운드로 붙는다(None 이면 --no-mcp). 결과는 /mcp 화면과 상태줄에 보인다.
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
@@ -340,7 +339,7 @@ class KodaTui(App):
     async def on_event(self, event) -> None:
         if isinstance(event, Key) and event is not self._last_key:      # a key that nobody took bubbles up here a second time
             self._last_key = event
-            self.last_key_at = time.monotonic()
+            event.before, self.last_key_at = self.last_key_at, event.time
         await super().on_event(event)
 
     # --- 레이아웃 ---
@@ -650,7 +649,7 @@ class KodaTui(App):
     def _check_model(self, settings, switched: bool) -> None:
         said = ""
         try:
-            provider, reason = select_provider(settings) if switched else ("local", "")
+            provider, reason = select_provider(settings)       # as the agent asks at every turn, so a fallback on the cloud model shows too
             if provider == "local":
                 fitted, served, said = match_local_server(settings)
                 name, base, window, effort = fitted.local_model, settings.local_base_url, fitted.context_budget_tokens, fitted.reasoning_effort
@@ -1295,7 +1294,6 @@ class KodaTui(App):
         run.busy = True
         run.failed = False
         run.draft = run.prose_text = ""
-        run.took_back = False
         run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
         run.prose_stream = None
         run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
@@ -1401,6 +1399,7 @@ class KodaTui(App):
             return
         if phase.startswith("model:"):
             self.notify(phase[6:], severity="warning", timeout=8)
+            self._look_at_model()       # the agent works with another model than was known
             return
         if phase == "edit":
             self.notify("검증에서 걸린 것이 있어 이어서 고칩니다.", timeout=4)
@@ -1435,7 +1434,6 @@ class KodaTui(App):
         """The text of the reply that does not count (a cut connection, a claim without any work) goes away, and nothing else: an earlier part of the answer stays, and so do the steps, because the tools did run."""
         await self._close_prose(run)
         md, run.reply_md = run.reply_md, None
-        run.took_back = run.took_back or len(run.draft) > run.reply_draft_at
         run.draft = run.draft[:run.reply_draft_at]
         if md is None or md not in run.turn_widgets:
             return
@@ -1450,8 +1448,6 @@ class KodaTui(App):
         run = self._run_of(msg)
         result = msg.result
         final = (result.get("final") or "").strip()
-        if result.get("model") and result.get("provider") != "local":       # also when the local server went away and a cloud model took over
-            self._model_name, self._window = result["model"], 0
         await self._close_prose(run)
         for w in run.turn_widgets:
             if isinstance(w, ProcessGroup):
@@ -1459,8 +1455,7 @@ class KodaTui(App):
         await self._correct(run, result.get("corrected") or {})
         # 스트림 전면 유실일 때만 정본을 산문 세그먼트로 폴백 mount — 스트림된 세그먼트가 있으면
         # 통째 교체 시 멀티툴 턴의 중간 산문이 소실되므로 그대로 둔다.
-        gone = run.took_back and "".join((result.get("written") or final).split()) not in "".join(run.draft.split())        # koda fell back on an answer it had taken back
-        if final and (gone or not run.draft.strip()):
+        if final and (result.get("taken_back") or not run.draft.strip()):
             md = Markdown(final, classes="answer")
             await run.conv.mount(md)
             run.turn_widgets.append(md)

@@ -31,10 +31,11 @@ REPORT = "report"               # kind of the note that asks for the answer alon
 
 @dataclass
 class Stop:
-    """Where the agent stopped. answer is what the user gets; empty_reason says why there is none."""
+    """Where the agent stopped. answer is what the user gets; empty_reason says why there is none. taken_back: koda has sent the agent on from this answer and told the screen that it does not count."""
 
     answer: str = ""
     finish: str = "unknown"
+    taken_back: bool = False
 
     @property
     def empty(self) -> bool:
@@ -122,7 +123,7 @@ class Loop:
             best = best or (Stop(turn.said) if turn.said else None)
             silent = stop.empty and best is not None and "empty" in turn.objections
             if silent:      # not before it was asked: the older answer can be the one that was refused
-                stop.answer = best.answer
+                stop.answer, stop.taken_back = best.answer, best.taken_back
             elif stop.empty and "empty" in turn.objections and REPORT not in turn.objections:
                 # The work may be done and only the report missing. The same agent writes it, without further tool calls.
                 self._send_back(REPORT, load_prompt("empty_recover"))
@@ -136,7 +137,9 @@ class Loop:
                         best = None
                     if check.name != "empty":       # new instructions, so what the agent was stuck in before does not count against it
                         self.calls.limits.forgive()
-                    self.on_phase(check.phase or f"retry:{stop.empty_reason or check.name}")
+                    phase = check.phase or f"retry:{stop.empty_reason or check.name}"
+                    stop.taken_back = stop.taken_back or phase.startswith("retry:")
+                    self.on_phase(phase)
                     self._send_back(check.name, text)
                     break
             else:

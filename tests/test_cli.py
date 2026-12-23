@@ -87,7 +87,7 @@ def test_a_batch_without_end_does_not_keep_koda(monkeypatch):
             return "계속해줘\n"
 
     monkeypatch.setattr(sys, "stdin", Yes())
-    assert 50 < len(C._never_read()) < 10_000
+    assert 1500 < len(C._never_read()) < 1_000_000
 
 
 def test_a_batch_that_breaks_names_the_requests_it_left_out(cli, capsys):

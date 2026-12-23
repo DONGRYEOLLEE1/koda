@@ -470,7 +470,7 @@ def _undo(session, arg: str = "") -> None:
         _err("되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip")
 
 
-_NAMED = 1000       # requests koda reads only to say that it will not run them
+_MOST_LEFT = 100_000        # requests of a batch koda counts when it ends early
 
 
 def _never_read() -> list[str]:
@@ -483,7 +483,7 @@ def _never_read() -> list[str]:
     except (OSError, ValueError, TypeError, AttributeError):        # no file behind it, so nothing to wait for
         pass
     try:
-        while len(lines) < _NAMED and (line := sys.stdin.readline()):       # `yes 계속` never ends
+        while len(lines) < _MOST_LEFT and (line := sys.stdin.readline()):       # `yes` never comes to an end
             lines.append(line.strip())
     except (OSError, ValueError, TypeError):        # nothing more for now
         pass

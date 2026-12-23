@@ -270,7 +270,7 @@ class Question(ModalScreen[object]):
         super().__init__()
         self._title, self._body, self._note = title, body, note
         self._answers = answers
-        self._opened_at = self._last_at = time.monotonic()
+        self._opened_at = time.monotonic()
         self._line, self._meant = "", False     # typed since the last Enter, and whether that began after a pause
         self._astray: list[str] = []            # lines that were meant for the prompt
 
@@ -298,7 +298,6 @@ class Question(ModalScreen[object]):
         self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
 
     def on_key(self, event: Key) -> None:
-        pause, self._last_at = event.time - self._last_at, event.time       # by the keys themselves: several can arrive at once
         if event.key == "enter":
             line, self._line = self._line, ""
             for letter, *_, value in self._answers:
@@ -312,7 +311,7 @@ class Question(ModalScreen[object]):
         elif event.key == "backspace":
             self._line = self._line[:-1]
         elif event.is_printable:
-            self._meant = self._meant if self._line else pause >= self.QUIET_S
+            self._meant = self._meant if self._line else event.time - max(self._opened_at, event.before) >= self.QUIET_S       # the pause before this very key. Those behind it may have reached the app already
             self._line += event.character
 
     def dismiss(self, result=None):

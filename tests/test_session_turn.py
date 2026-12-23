@@ -264,7 +264,7 @@ def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
 
     asyncio.run(asyncio.wait_for(main(), 20))
     assert turn.interrupted("사용자가 중단함")
-    assert session.turns[-1]["answer"].startswith("2 로 바꿨다") and session.turns[-1]["verdict"] == "fail"
+    assert (session.turns[-1]["answer"], session.turns[-1]["verdict"]) == ("2 로 바꿨다", "fail")
     assert "검증에서 걸렸고" in play(session, "다음", [says("응")], work=False).texts(0)[-1]
 
 

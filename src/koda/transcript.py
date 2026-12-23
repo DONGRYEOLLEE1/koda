@@ -226,21 +226,19 @@ class Transcript:
         return text_of(last.data["content"]).strip() if last and last.n > self.unfinished >= 0 and last.kind == "ai" and not last.data["calls"] else ""
 
     @property
-    def refused(self) -> str:
-        """The last answer to that request when the verifier has sent it back, and nothing has taken its place."""
-        found = ""
-        for e, after in zip(self.entries[self.unfinished:], self.entries[self.unfinished + 1:]) if self.unfinished >= 0 else ():
-            if e.kind == "ai" and not e.data["calls"]:
-                found = text_of(e.data["content"]).strip() if after.kind == "note" and after.data["note"] == "verify" else ""
-        return found
-
-    @property
     def answered(self) -> str:
         """The answer to the first part of that request, when the user then added something. One that a check has refuted since is none."""
         start = self.unfinished
         since = self.entries[max([start, *(e.n for e in self.entries[start:] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify"))]):] if start >= 0 else []
         parts = [text_of(e.data["content"]).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
         return "\n\n".join(filter(None, parts))
+
+    @property
+    def rejected(self) -> Entry | None:
+        """The answer to that request the verifier has objected to, when no other has taken its place."""
+        since = self.entries[self.unfinished:] if self.unfinished >= 0 else []
+        stood = [(e, after) for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and (after.kind == "user" or after.kind == "note" and after.data["note"] == "verify")]
+        return stood[-1][0] if stood and stood[-1][1].kind == "note" else None
 
     def mend(self) -> None:
         """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""

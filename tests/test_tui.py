@@ -180,7 +180,7 @@ def test_answer_koda_falls_back_on_is_on_the_screen(tmp_path):
         kw["extra_callbacks"][0].on_chat_model_start({}, [[]], run_id="2")
         on_token("빌드가 끝났으니 확인하겠습니다.")
         on_phase("tool:run_command")
-        return _result(final="빌드를 고쳤습니다.", verdict="unverified")          # and then the server was gone
+        return _result(final="빌드를 고쳤습니다.", verdict="unverified", taken_back=True)          # and then the server was gone
 
     async def go():
         app = _make_app(tmp_path, fake)
@@ -1425,6 +1425,24 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
             assert await _wait(pilot, shows("작업 중"))
             state["step"] = 7
             assert await _wait(pilot, _turn_done(app))
+    asyncio.run(go())
+
+
+def test_status_names_the_cloud_model_that_has_taken_over(tmp_path, monkeypatch):
+    import koda.tui.app as A
+    from koda.config import ModelSettings
+    settings = ModelSettings(_env_file=None, primary="local", local_model="qwen", openai_model="deepseek-v4-flash", deepseek_api_key="dk", fallback_enabled=True)
+    monkeypatch.setattr(A, "select_provider", lambda s: ("openai", "local unavailable -> openai fallback"))
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_phase("model:로컬 서버가 응답하지 않아 클라우드 모델 deepseek-v4-flash 로 보낸다")
+        return _result(final="답")
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), None, auto_yes=True, run_task_fn=fake, settings=settings, model_name="qwen")
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: _static_text(app.query_one("#statusline")).startswith("deepseek-v4-flash"))
     asyncio.run(go())
 
 
@@ -2685,11 +2703,12 @@ def test_an_answer_and_enter_that_arrive_at_once_are_an_answer(tmp_path):
             question = app.screen
             for early in (0.05, question.QUIET_S + 1):
                 keys = [Key("y", "y"), Key("enter", None)]
-                for k in keys:
-                    k.time = question._last_at + early if k is keys[0] else keys[0].time
-                app.last_key_at = time.monotonic()           # the app has taken both before the question sees the first
+                for k in keys:                      # the app takes both before the question sees the first
+                    k.time = question._opened_at + early
+                    k.before, app.last_key_at = app.last_key_at, k.time
                 for k in keys:
                     question.on_key(k)
+                app.last_key_at = 0.0
             assert await _wait(pilot, _turn_done(app)) and app._active.draft in ("", "approved=True") and any("approved=True" in md.source for md in app.query("Markdown.answer"))
     asyncio.run(go())
 
