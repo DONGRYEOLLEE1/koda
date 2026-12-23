@@ -79,6 +79,19 @@ def test_a_session_gets_its_title_once_and_every_turn_a_trace(run):
     assert run.tracer.turns == [{"name": "세션 제목", "task": "첫 질의", "session_id": "s1", "answer": "답"}, {"name": "세션 제목", "task": "둘째 질의", "session_id": "s1", "answer": "답 2"}]
 
 
+def test_stray_words_are_corrected_in_what_is_stored_not_in_the_conversation(run, monkeypatch):
+    async def judge(model, schema, messages, config=None):
+        return schema(spots=["원인을 찾았다."]) if "spots" in schema.model_fields else None
+
+    monkeypatch.setattr("koda.agent.recall.astructured", judge)
+    session = Session(run.root)
+    r = run(calls(("read_file", {"path": "a.py"})), says("원인을找到了. 설정이 틀렸다"), session=session, task="원인이 뭐야?")
+    assert (r["final"], r["written"]) == ("원인을 찾았다. 설정이 틀렸다", "원인을找到了. 설정이 틀렸다")
+    assert session.transcript.last("ai").data["content"] == r["written"]         # the log is what the server has in its cache
+    r = run(says("원인을找到了. 설정이 틀렸다"), session=session, task="Why?")
+    assert r["final"] == r["written"]
+
+
 def test_title_is_tried_twice_at_most(run, monkeypatch):
     async def none(*a, **k):
         run.titles.append(1)

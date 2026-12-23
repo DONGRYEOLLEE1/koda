@@ -338,7 +338,7 @@ class Jobs:
         return list(self._jobs.values())
 
     def running(self) -> list[Job]:
-        return [j for j in self._jobs.values() if j.command.running]
+        return [j for j in list(self._jobs.values()) if j.command.running]      # a copy: the thread that looks after the logs asks too
 
     def get(self, id: int) -> Job | None:
         return self._jobs.get(id)

@@ -389,6 +389,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
         title = session.title
         turn, stop = await agent.run(task)
+        written = stop.answer
         try:
             stop.answer = await agent.polish(stop.answer)
             if not title and session.title_tries < _TITLE_TRIES:
@@ -402,6 +403,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
     return {
         "task": turn.task,          # with what the user has added meanwhile
         "final": stop.answer,
+        "written": written,         # the same as it was streamed, before stray words were corrected
         "stopped": stopped,
         "title": title,
         "verdict": turn.verdict,
