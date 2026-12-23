@@ -47,8 +47,7 @@ def _brief(name: str, args) -> str:
     """One-line argument summary. It is verification evidence, so the target must survive uncut."""
     args = args if isinstance(args, dict) else {}
     if name in ("run_command", "run_readonly_command"):
-        argv = args.get("argv")
-        cmd = args.get("command") or (" ".join(map(str, argv)) if isinstance(argv, list) else "")
+        cmd = args.get("command") or ""
         return _cut(" ".join(str(cmd).split()), _ARG_LIMIT)
     target = ""
     for key in ("path", "target", "query", "question"):

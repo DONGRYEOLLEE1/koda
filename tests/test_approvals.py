@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from koda.approvals import Grants, Scope, SessionApprover, is_read_only
+from koda.approvals import Grants, Scope, SessionApprover, command_text, is_read_only, preview
 
 READS = [
     "ls -al", "ls | head", "cat a.py", "grep -rn 'def test_' tests | head -50", "find . -name '*.py' -not -path './.venv/*' | sort",
@@ -20,7 +20,11 @@ ASKS = [
     "rg --pre ./x y", "xargs touch", "awk 'BEGIN{system(\"touch x\")}'", "env ls", "PATH=. ls", "PAGER=./x git log", "bash -c ls", "./ls", "python -c 'print(1)'", "for f in a; do ls; done",
     "! ls", "eval ls", "exec ls", "command ls", ". ./x", "source x",
     "uniq a.txt \r", "ls 2>&1\x0c out", "ls\u00a0", "ls \x00",      # the shell does not split words at these
+    # options in other spellings, and commands that start the project's own code
+    "sort --outp=a.py b.txt", "git grep --open='touch x;' foo", "git grep --open-files-in-pager=x y", "file --comp -m a.txt", "uniq -c *.txt", 'find . "-ex\\\nec" touch x \\;', "printf -v PATH ./tools", "printf -vPATH x",
+    "make version", "node version", "python3 version", "pytest version", "yarn version",
     # leaves the workspace or looks at secrets
+    "cat ~/.netrc", "cat /etc/hosts", "head -2 /etc/passwd", "grep -f /etc/hosts a.txt", "jq -n env", "jq -n '$ENV.HOME'", 'cat ".env"', "cat .e?v", "cat .en*", 'cat .e"nv"', "diff a.txt --from-file=/etc/hosts",
     "cd .. && ls", "cd /tmp && ls", "cd ~ && ls", "cd && ls", "cat .env", "cat ~/.ssh/id_rsa",
     "", "   ", "'", '"',
 ]
@@ -33,7 +37,10 @@ def test_reading_is_not_asked_about(tmp_path, command):
 
 
 @pytest.mark.parametrize("command", ASKS)
-def test_everything_else_is_asked_about(tmp_path, command):
+def test_everything_else_is_asked_about(tmp_path, command, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path.parent))        # a home folder with a secret in it
+    (tmp_path.parent / ".netrc").write_text("x")
+    (tmp_path / ".env").write_text("x")
     assert not is_read_only(command, tmp_path)
 
 
@@ -41,6 +48,18 @@ def test_program_shipped_by_the_project_is_asked_about(tmp_path):
     (tmp_path / ".venv" / "bin").mkdir(parents=True)
     (tmp_path / ".venv" / "bin" / "ls").touch()       # first in the PATH of run_command
     assert not is_read_only("ls", tmp_path) and is_read_only("cat a.py", tmp_path)
+
+
+@pytest.mark.parametrize("program", ["git", "bash"])
+def test_shell_and_git_of_the_project_are_not_trusted(tmp_path, program):
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / ".venv" / "bin" / program).touch()
+    assert not is_read_only("git status", tmp_path)
+
+
+def test_words_that_only_look_like_paths_are_not_asked_about(tmp_path):
+    assert is_read_only("grep -rn '/api/v1' src", tmp_path) and is_read_only("grep -n a.b .", tmp_path) and is_read_only("ls 2>/dev/null", tmp_path)
+    is_read_only("cat " + "x" * 5000, tmp_path)         # a name no file system accepts must not raise
 
 
 def test_cd_through_a_link_out_of_the_workspace_is_asked_about(tmp_path):
@@ -78,6 +97,26 @@ def test_allowed_check_covers_other_arguments_but_nothing_attached_to_it(tmp_pat
     assert g.covers(*run("cd . && pytest tests/x.py -k y 2>&1 | tail -20"))
     for command in ("pytest && touch x", "pytest; rm a", "pytest > out", "pytest $(touch x)", "pytestx", "cd /tmp && pytest", "ruff check", "python -m pytest"):
         assert not g.covers(*run(command)), command
+
+
+@pytest.mark.parametrize("allowed, other", [("make test", "make test deploy"), ("mvn test", "mvn test deploy"), ("./gradlew test", "./gradlew test publish"), ("just lint", "just lint release"), ("make test", "make test SHELL=./x")])
+def test_further_targets_are_not_covered(tmp_path, allowed, other):
+    g = Grants(tmp_path)
+    g.add(g.offers(*run(allowed))[0])
+    assert g.covers(*run(allowed + " -s")) and not g.covers(*run(other))
+
+
+@pytest.mark.parametrize("command", ["coverage run x.py", "tox -e py", "nox -s x"])
+def test_tools_that_run_anything_are_not_checks(tmp_path, command):
+    assert Grants(tmp_path).offers(*run(command))[0].kind == "same"
+
+
+def test_what_is_shown_is_what_would_run():
+    assert command_text({"argv": ["ls"], "command": "touch x"}) == "touch x"
+    shown = preview("run_command", {"command": "touch hidden #\r$ ls -al\x1b[2K"})
+    assert "touch hidden" in shown and "\r" not in shown and "\x1b" not in shown and "\\r" in shown
+    long = preview("run_command", {"command": "echo a\n" * 400 + "touch the-last-line"})
+    assert "자 생략" in long and long.endswith("touch the-last-line")
 
 
 def test_two_checks_in_one_line_are_allowed_together(tmp_path):

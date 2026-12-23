@@ -29,8 +29,7 @@ def tool_title(name: str, args: dict) -> str:
     args = args if isinstance(args, dict) else {}
     short = name
     if name in ("run_command", "run_readonly_command"):
-        argv = args.get("argv")
-        cmd = args.get("command") or (" ".join(map(str, argv)) if isinstance(argv, list) else "")
+        cmd = args.get("command") or ""
         return f"$ {cmd}".strip() if cmd else "$ (명령)"
     path = args.get("path")
     if name == "read_file":
@@ -82,8 +81,7 @@ def tool_target(name: str, args: dict) -> tuple[str, str] | None:
     if kind == "검색":
         return kind, f'"{args.get("query") or ""}"'
     if kind == "조사":
-        argv = args.get("argv")
-        cmd = args.get("command") or (" ".join(map(str, argv)) if isinstance(argv, list) else "")
+        cmd = args.get("command") or ""
         return kind, str(cmd)[:40]
     if kind == "위임":
         return kind, str(args.get("question") or args.get("task") or "")[:30]

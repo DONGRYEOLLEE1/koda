@@ -160,7 +160,7 @@ def test_events_routed(tmp_path):
 
 def _approval_fake(record):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        ok = approver("run_command", {"argv": ["pytest", "-q"]})
+        ok = approver("run_command", {"command": "pytest -q"})
         record.append(ok)
         return _result(final=f"approved={ok}")
     return fake
@@ -378,9 +378,9 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
 # --- 승인 args 미리보기 — 길이 제한 + run_command 명령 표시 + secret redaction ---
 
 def test_args_preview():
-    assert _args_preview("run_command", {"argv": ["rm", "-rf", "x"]}) == "$ rm -rf x"
+    assert _args_preview("run_command", {"command": "make build"}) == "$ make build"
     long = _args_preview("write_file", {"content": "x" * 2000})
-    assert len(long) <= 500 + len(" …(생략)") and long.endswith(" …(생략)")
+    assert len(long) < 540 and "자 생략" in long
     # secret 성 키는 값이 노출되지 않는다(redaction)
     masked = _args_preview("some_mcp_tool", {"api_key": "sk-live-123", "path": "a.py"})
     assert "sk-live-123" not in masked and "[REDACTED]" in masked and "a.py" in masked
@@ -471,7 +471,7 @@ def test_slash_clear_starts_new_thread(tmp_path):
 def test_tool_title_templates():
     # 별도 LLM 호출 없이 도구+완성 args → 표시용 제목. 빈 args 는 도구 이름으로 폴백.
     assert tool_title("run_command", {"command": "pytest -q"}) == "$ pytest -q"
-    assert tool_title("run_readonly_command", {"argv": ["ls", "-al"]}) == "$ ls -al"
+    assert tool_title("run_readonly_command", {"command": "ls -al"}) == "$ ls -al"
     assert tool_title("read_file", {"path": "a.py"}) == "읽기 · a.py"
     assert tool_title("search_text", {"query": "foo"}) == "검색 · foo"
     assert tool_title("edit_file", {"path": "b.py"}) == "수정 · b.py"
@@ -1559,7 +1559,7 @@ def test_background_approval_waits_until_session_is_opened(tmp_path):
         on_token("시작")
         while not go_on["go"]:
             await asyncio.sleep(0.02)
-        ok = approver("run_command", {"argv": ["pytest", "-q"]})
+        ok = approver("run_command", {"command": "pytest -q"})
         record.append(ok)
         return _result(final=f"approved={ok}")
 

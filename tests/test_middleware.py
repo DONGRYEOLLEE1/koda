@@ -46,7 +46,7 @@ def test_allows_safe_tool():
 def test_allows_dangerous_when_approved():
     ran = {"called": False}
     mw = PermissionMiddleware(approver=lambda n, a: True)
-    mw.wrap_tool_call(_req("run_command", {"argv": ["pytest"]}), _handler(ran))
+    mw.wrap_tool_call(_req("run_command", {"command": "pytest"}), _handler(ran))
     assert ran["called"] is True
 
 
@@ -94,7 +94,7 @@ def test_denygate_blocks_even_with_auto_yes():
     ran = {"called": False}
     mw = PermissionMiddleware(approver=_auto)
     result = mw.wrap_tool_call(
-        _req("run_command", {"argv": ["sudo", "rm", "-rf", "/"]}), _handler(ran)
+        _req("run_command", {"command": "sudo -n true"}), _handler(ran)
     )
     assert ran["called"] is False and "정적 차단" in result.content
 
@@ -114,7 +114,7 @@ def test_denygate_confirm_requires_interactive():
     ran = {"called": False}
     mw = PermissionMiddleware(approver=_auto)
     result = mw.wrap_tool_call(
-        _req("run_command", {"argv": ["cat", "~/.ssh/id_rsa"]}), _handler(ran)
+        _req("run_command", {"command": "cat ~/.ssh/id_rsa"}), _handler(ran)
     )
     assert ran["called"] is False and "HITL 필수" in result.content
 
@@ -123,7 +123,7 @@ def test_denygate_confirm_allows_interactive_approval():
     # 대화형 approver 가 승인하면 confirm 등급은 실행된다
     ran = {"called": False}
     mw = PermissionMiddleware(approver=lambda n, a: True)  # .auto 없음 = 대화형 취급
-    mw.wrap_tool_call(_req("run_command", {"argv": ["cat", ".env"]}), _handler(ran))
+    mw.wrap_tool_call(_req("run_command", {"command": "cat .env"}), _handler(ran))
     assert ran["called"] is True
 
 

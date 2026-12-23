@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, ToolMessage
@@ -41,6 +42,9 @@ def normalize_args(call: dict) -> dict:
     if call.get("name") not in _OWN_TOOLS or not isinstance(args, dict):
         return call
     args = _rename(args)
+    if call["name"] in ("run_command", "run_readonly_command") and "argv" in args:      # one command only, so that what the gates read is what runs
+        argv = args.pop("argv")
+        args.setdefault("command", shlex.join(map(str, argv)) if isinstance(argv, list) else str(argv))
     edits = args.get("edits")
     if isinstance(edits, str):
         try:

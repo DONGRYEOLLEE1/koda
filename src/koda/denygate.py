@@ -35,7 +35,8 @@ _CACHE_NAMES = {"__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".mypy_cache",
 _TMP_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "$TMPDIR/")
 _DEVICES = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
 _WHOLE_TREE = {"*", "./*", ".*", "./.*", "$PWD", "$(pwd)", "`pwd`"}
-_PROTECTED = {".", ".git", ".koda"}
+_WILDCARDS = set("*?.")
+_OWN_FOLDERS = {".git", ".koda"}
 _KNOWN_VARIABLES = {"HOME", "PWD", "TMPDIR"}
 
 
@@ -69,7 +70,7 @@ class _Gate:
         """"inside" the workspace, "outside" it, "protected" (the whole tree, .git, koda's own data) or "unknown" (starts with a variable nobody set)."""
         if target in _DEVICES:
             return "inside"
-        if target in _WHOLE_TREE and not self.cwd:
+        if target.rstrip("/") in _WHOLE_TREE and not self.cwd:
             return "protected"
         t = target.rstrip("/") or "/"
         if m := re.match(r"\$(\w+)(/|$)", t):
@@ -77,20 +78,24 @@ class _Gate:
                 return "unknown"
         if self.cwd and not t.startswith(("/", "~", "$")):
             t = f"{self.cwd.rstrip('/')}/{t}"
-        if ".." not in t and any(t.startswith(p) and len(t) > len(p) for p in _TMP_DIRS):
-            return "inside"
         if t.startswith(("~", "$HOME")):
             return "outside"
         if t.startswith("$PWD"):
             t = "." + t[4:]
-        if t.startswith("/"):
+        if self.root and os.path.normpath(t).startswith(self.root.rstrip("/") + "/") or t == self.root:     # first: a workspace can lie in a temp folder
+            t = os.path.relpath(t, self.root)
+        elif temp := next((p for p in _TMP_DIRS if t.startswith(p)), ""):
+            # One program's own folder there is fair game, everybody's (/tmp/*) is not.
+            return "outside" if ".." in t or set(t[len(temp):].split("/")[0]) <= _WILDCARDS else "inside"
+        elif t.startswith("/"):
             if self.root is None:
                 return "outside"
             t = os.path.relpath(t, self.root)
         t = os.path.normpath(t)
-        if t == ".." or t.startswith("../"):
+        first = t.split("/")[0]
+        if first == "..":
             return "outside"
-        return "protected" if t in _PROTECTED else "inside"
+        return "protected" if t == "." or first in _OWN_FOLDERS or set(t) <= _WILDCARDS else "inside"
 
     def moved(self, args: list[str]) -> None:
         target = (_targets(args) or ["~"])[0]
@@ -197,8 +202,9 @@ class _Gate:
 
     @staticmethod
     def only_caches(find_args: list[str]) -> bool:
+        """Whether a find can only match caches. With "not" or "or" in it the names no longer limit what it finds."""
         names = {str(find_args[i + 1]) for i, a in enumerate(find_args[:-1]) if a in ("-name", "-iname")}
-        return bool(names) and names <= _CACHE_NAMES
+        return bool(names) and names <= _CACHE_NAMES and not {"!", "-not", "-o", "-or", ",", "("} & set(find_args)
 
     def _find(self, args: list[str]) -> None:
         runs = [PurePosixPath(self.program(args[i + 1:])[0][0]).name for i, a in enumerate(args[:-1]) if a in ("-exec", "-execdir", "-ok", "-okdir") and self.program(args[i + 1:])[0]]
@@ -224,7 +230,7 @@ class _Gate:
             self.deny("비가역 git 조작(clean -f)")
         elif sub == "push" and ("f" in flags or any(a.startswith(("--force", "--mirror", "--delete", "+", ":")) for a in rest)):
             self.confirm("원격 히스토리 강제 덮어쓰기")
-        elif (sub in ("checkout", "restore") and everything) or (sub in ("checkout", "switch") and ("f" in flags or "--force" in rest or "--discard-changes" in rest)):
+        elif (sub in ("checkout", "restore") and everything and not ({"--staged", "-S"} & set(rest) and not {"--worktree", "-W"} & set(rest))) or (sub in ("checkout", "switch") and ("f" in flags or "--force" in rest or "--discard-changes" in rest)):
             self.confirm("커밋하지 않은 변경 전체 폐기(git)")     # the user's own changes included
         elif sub == "stash" and rest[:1] in (["drop"], ["clear"]):
             self.confirm("임시 보관한 변경 폐기(git stash)")
@@ -250,7 +256,8 @@ class _Gate:
             if any(t.startswith("/dev/") and t not in _DEVICES for t in targets):
                 return self.deny("디스크 파괴 명령")
         elif name in _LAST_IS_TARGET:
-            targets = targets[-1:]
+            named = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-t", "--target-directory")] + [a.split("=", 1)[1] for a in args if a.startswith("--target-directory=")]
+            targets = named or targets[-1:]
         if any(self.reach(t) == "outside" for t in targets):
             self.confirm("워크스페이스 밖 경로 대상 쓰기성 명령")
 

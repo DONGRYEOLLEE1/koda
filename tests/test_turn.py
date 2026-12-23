@@ -11,6 +11,7 @@ from langchain.agents.middleware import ModelRetryMiddleware
 from langchain_core.messages import AIMessage
 
 import koda.agents.specs as S
+from koda.workspace import Workspace
 
 EDIT = ("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"})
 TEST = ("run_command", {"command": "grep -c 'x = 2' a.py"})
@@ -199,6 +200,23 @@ def test_argument_names_of_other_harnesses_are_understood_before_the_gates_look(
     run()
     assert (ws / "a.py").read_text() == "x = 2\n"
     assert "거부됨(정적 차단)" in run.model.requests[1][-1].text
+
+
+def test_gates_judge_the_argument_that_runs(ws):
+    # "argv" is no argument of the tool. Next to "command" it could show the gates and the person another command than the one that runs.
+    asked = []
+    run = Run(ws, [calls(("run_command", {"argv": ["ls"], "command": "touch made.txt"}), ("run_command", {"argv": ["sudo", "-n", "true"]})), says("끝")], approver=lambda n, a: asked.append(a) or False)
+    run()
+    assert asked == [{"command": "touch made.txt"}] and "정적 차단" in run.texts(1)[-1]
+
+
+def test_command_nobody_was_asked_about_cannot_write(ws, monkeypatch):
+    import koda.tools.shell as shell
+    if not shell.readonly_prefix(Workspace(ws)):
+        pytest.skip("no sandbox on this system")
+    monkeypatch.setattr(shell, "is_read_only", lambda c, r: True)       # as if the rules had a gap
+    out = asyncio.run(shell.make_shell_tools(Workspace(ws))[0].ainvoke({"command": "touch gap.txt; ls; ps -p $$ -o pid="}))
+    assert not (ws / "gap.txt").exists() and "a.py" in out and "not permitted" in out
 
 
 # --- limits that end a run ---

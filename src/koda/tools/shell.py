@@ -8,7 +8,9 @@ from pathlib import Path
 from langchain.tools import tool
 
 from .. import proc
+from ..approvals import is_read_only
 from ..workspace import Workspace
+from .sandbox import readonly_prefix
 
 # 실행 전 승인이 필요한 도구 이름 (Permission middleware 가 참조)
 DANGEROUS_TOOLS = {"run_command"}
@@ -44,8 +46,9 @@ def _bwrap_prefix(ws: Workspace) -> list[str]:
     return prefix + ["--"]
 
 
-# Nobody can answer a prompt or save an editor buffer behind a tool call.
-NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
+# Nobody can answer a prompt or save an editor buffer behind a tool call. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start.
+NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.bareRepository", "GIT_CONFIG_VALUE_0": "explicit"}
+_BASH = shutil.which("bash") or "bash"      # found once in koda's own PATH, not in a project's .venv/bin
 
 
 def _workspace_env(ws: Workspace) -> dict:
@@ -60,7 +63,7 @@ def _workspace_env(ws: Workspace) -> dict:
 
 def shell_argv(command: str) -> list[str]:
     """pipefail: 프롬프트가 권하는 `pytest … | tail` 꼴에서 exit_code 가 tail 의 0 으로 덮여 실패가 성공으로 보고되는 것을 막는다."""
-    return ["bash", "-o", "pipefail", "-c", command]
+    return [_BASH, "-o", "pipefail", "-c", command]
 
 
 def _run_background(ws: Workspace, command: str) -> str:
@@ -96,7 +99,9 @@ def make_shell_tools(ws: Workspace) -> list:
         try:
             if background:
                 return _run_background(ws, command)
-            result = await proc.run(_bwrap_prefix(ws) + shell_argv(command), ws.root, _workspace_env(ws), timeout)
+            # Nobody was asked about a command that only reads, so it runs where it could not write either.
+            prefix = (readonly_prefix(ws) if is_read_only(command, ws.root) else None) or _bwrap_prefix(ws)
+            result = await proc.run(prefix + shell_argv(command), ws.root, _workspace_env(ws), timeout)
         except FileNotFoundError:  # bash/bwrap 자체 부재
             return (
                 "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "

@@ -3,7 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from koda.tools.readonly_shell import _readonly_env, _ro_binds, make_readonly_shell_tools
+from koda.tools.readonly_shell import _readonly_env, make_readonly_shell_tools
+from koda.tools.sandbox import _ro_binds
 
 
 def _run(ws, command):

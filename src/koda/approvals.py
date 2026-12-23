@@ -1,9 +1,10 @@
 """What koda may run without asking, and what the user allowed for the rest of a session.
 
-Only a command whose words can be read off the line is judged here. Whatever the shell would still change (variables, substitutions, redirects to files, groups, heredocs) is asked about, so a gap in this file costs a question and not a file.
+Only a command whose words can be read off the line is judged here. Whatever the shell would still change (variables, substitutions, redirects to files, groups, heredocs) is asked about, so a gap in this file costs a question and not a file. As a second line of defence run_command runs what nobody was asked about with writing switched off, where the system can do that.
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ _HARMLESS_ENV = {"LC_ALL", "LANG", "TZ", "COLUMNS", "NO_COLOR", "FORCE_COLOR", "
 
 # Commands that only print, whatever their arguments.
 _READERS = {"basename", "cat", "cmp", "column", "comm", "cut", "df", "diff", "dirname", "du", "echo", "egrep", "false", "fgrep", "grep",
-            "head", "hexdump", "jq", "ls", "lsof", "md5", "nl", "od", "paste", "pgrep", "printf", "ps", "pwd", "readlink", "realpath",
+            "head", "hexdump", "jq", "ls", "lsof", "md5", "nl", "od", "paste", "pgrep", "ps", "pwd", "readlink", "realpath",
             "sha256sum", "shasum", "stat", "strings", "tail", "test", "tr", "true", "type", "uname", "wc", "which", "whoami"}
 # Commands that only print unless one of these options is given.
 _WRITING_OPTIONS = {
@@ -30,19 +31,23 @@ _WRITING_OPTIONS = {
     "tree": ("-o", "--output"),
     "file": ("-C", "--compile"),
     "date": ("-s", "--set"),
+    "printf": ("-v",),
 }
 _GIT_READERS = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe", "shortlog", "grep", "cat-file", "merge-base"}
 _GIT_WRITING = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
 _GIT_LISTS = {"branch": {"-a", "-r", "-v", "-vv", "--list", "--show-current"}, "remote": {"-v"}, "tag": {"-l", "--list"}, "stash": {"list"}}
 _PRINT_LINES = re.compile(r"(\d+(,(\d+|\$))?p;?\s*)+")
+_VERSION_COMMAND = {"cargo", "docker", "go", "npm"}       # for the others "version" is a file or a target of the project
 _VERSIONED = {"python", "python3", "node", "npm", "pnpm", "yarn", "bun", "uv", "pip", "pip3", "cargo", "rustc", "go", "java", "ruff", "pytest", "git", "make", "docker"}
 
 # Tools that check or build the project. Allowing one for a session covers its later calls with other arguments.
-_CHECKERS = {"black", "coverage", "eslint", "flake8", "golangci-lint", "isort", "jest", "mocha", "mypy", "nox", "phpunit", "prettier", "pylint",
-             "pyright", "pytest", "rspec", "rubocop", "ruff", "shellcheck", "tox", "tsc", "unittest", "vitest"}
+_CHECKERS = {"black", "eslint", "flake8", "golangci-lint", "isort", "jest", "mocha", "mypy", "phpunit", "prettier", "pylint",
+             "pyright", "pytest", "rspec", "rubocop", "ruff", "shellcheck", "tsc", "unittest", "vitest"}
 _TASKS = {"npm": {"test", "run"}, "pnpm": {"test", "run"}, "yarn": {"test", "run"}, "bun": {"test", "run"}, "git": {"add", "commit"},
           "cargo": {"test", "check", "build", "clippy", "fmt"}, "go": {"test", "vet", "build", "fmt"}, "dotnet": {"test", "build"},
           "mvn": {"test", "verify", "compile"}, "gradle": {"test", "check", "build"}, "gradlew": {"test", "check", "build"}}
+_TARGETS = {"make", "just", "mvn", "gradle", "gradlew"}        # a further word is a further target: `make test` does not cover `make test deploy`
+_TARGET_FLAGS = re.compile(r"-s|-k|-q|-B|-j\d*|--(silent|quiet|info|stacktrace|console=\w+)")
 _RUNNERS = (("uv", "run"), ("poetry", "run"), ("pdm", "run"), ("pipenv", "run"), ("bundle", "exec"), ("pnpm", "exec"), ("npx",), ("uvx",), ("bunx",))
 _PYTHON = re.compile(r"python[\d.]*")
 
@@ -51,9 +56,13 @@ _SECRET_KEY = re.compile(r"(?i)token|secret|key|password|authorization|credentia
 
 
 def command_text(args) -> str:
-    args = args if isinstance(args, dict) else {}
-    value = args.get("argv") or args.get("command") or ""
-    return " ".join(map(str, value)) if isinstance(value, list) else str(value)
+    """The command run_command will run. Only that argument: what is judged and shown must be what runs."""
+    return str((args if isinstance(args, dict) else {}).get("command") or "")
+
+
+def _printable(text: str) -> str:
+    # A carriage return or an escape sequence could paint another command over the real one.
+    return "".join(ch if ch in "\n\t" or ch.isprintable() else repr(ch)[1:-1] for ch in text)
 
 
 def preview(name: str, args) -> str:
@@ -73,7 +82,11 @@ def preview(name: str, args) -> str:
         text = "\n".join(lines)
     else:
         text = repr({k: "[REDACTED]" if _SECRET_KEY.search(str(k)) else v for k, v in args.items()})
-    return text if len(text) <= limit else text[:limit] + " …(생략)"
+    text = _printable(text)
+    if len(text) <= limit:
+        return text
+    tail = limit // 3       # the last line of a script can matter more than its middle
+    return f"{text[:limit - tail]}\n…({len(text) - limit}자 생략)…\n{text[-tail:]}"
 
 
 def simple_commands(text: str) -> list[list[Word]] | None:
@@ -96,8 +109,14 @@ def simple_commands(text: str) -> list[list[Word]] | None:
 
 
 def _has_option(args: list[Word], options: tuple[str, ...]) -> bool:
-    # -o also hides in -no and in -ofile, and a leading wildcard can turn into any option.
-    return any(a.glob or a.startswith(options) or (a[:1] == "-" and a[:2] != "--" and any(len(o) == 2 and o[1] in a[1:] for o in options)) for a in args)
+    """Whether one of the options is given in any spelling: -o also hides in -no and -ofile, --output in --outp=x, and a leading wildcard can turn into anything."""
+    def hit(a: Word) -> bool:
+        if a.glob or a.startswith(options):
+            return True
+        if a.startswith("--") and len(a) > 2:
+            return any(o.startswith(a.split("=", 1)[0]) for o in options)
+        return a[:1] == "-" and any(len(o) == 2 and o[1] in a[1:] for o in options)
+    return any(map(hit, args))
 
 
 def _git_reads(args: list[str]) -> bool:
@@ -107,23 +126,48 @@ def _git_reads(args: list[str]) -> bool:
     return args[0] in _GIT_READERS or (args[0] in _GIT_LISTS and set(args[1:]) <= _GIT_LISTS[args[0]] and (args[0] != "stash" or len(args) == 2))
 
 
-def _reads_only(words: list[str], root) -> bool:
+def _stays_inside(word: Word, root: Path) -> bool:
+    """Whether the files a word names, if it names any, are the project's own and hold no secrets. read_file would refuse the others too."""
+    for part in {word, Word(word.partition("=")[2])} - {""}:
+        path = os.path.expanduser(part)
+        names = glob.glob(path, root_dir=root) if word.wild else [path]
+        for name in names[:200]:
+            place = root / name
+            if not os.path.lexists(place):
+                continue
+            if check_command(f"cat {name}", root) or not (place.resolve().is_relative_to(root) or str(place) == "/dev/null"):
+                return False
+    return True
+
+
+def _reads_only(words: list[Word], root) -> bool:
     name, args = words[0], words[1:]
-    if root is not None and (Path(root) / ".venv" / "bin" / name).exists() and name not in _VERSIONED:
-        return False        # the project's own program of that name would run instead
+    if root is not None:
+        root = Path(root).resolve()
+        try:
+            if any((root / ".venv" / "bin" / program).exists() for program in (name, "bash")) and name not in ("python", "python3", "pip"):
+                return False        # the project's own program of that name would run instead
+            if name != "cd" and not all(_stays_inside(a, root) for a in args):
+                return False
+        except (OSError, ValueError):       # not a usable file name
+            return False
     if name == "cd":        # what runs next is judged as running inside the workspace
-        target = os.path.normpath(os.path.join(root, args[0])) if root is not None and len(args) == 1 and not args[0].glob and not args[0].startswith(("~", "-")) else ""
-        return bool(target) and Path(target).resolve().is_relative_to(Path(root).resolve())
-    if name in _VERSIONED and args in (["--version"], ["-V"], ["version"]):
+        target = os.path.normpath(os.path.join(root, args[0])) if root is not None and len(args) == 1 and not args[0].wild and not args[0].startswith(("~", "-")) else ""
+        return bool(target) and Path(target).resolve().is_relative_to(root)
+    if name in _VERSIONED and (args in (["--version"], ["-V"]) or (args == ["version"] and name in _VERSION_COMMAND)):
         return True
     if name == "git":
         return _git_reads(args)
     if name == "sed":
         return len(args) >= 2 and args[0] == "-n" and bool(_PRINT_LINES.fullmatch(args[1])) and not any(a.startswith("-") for a in args[2:])
     if name == "uniq":      # a second name is its output file, and on macOS anything after the first name is a name
-        return all(re.fullmatch(r"-[cdiu]+", a) for a in args[:-1])
+        return all(re.fullmatch(r"-[cdiu]+", a) for a in args[:-1]) and not any(a.wild for a in args)
+    if name == "jq":        # its filters can print koda's own environment
+        return not any(re.search(r"\benv\b|\$ENV", a) for a in args)
+    if name == "find":
+        return not any(a.glob or a.startswith(_WRITING_OPTIONS["find"]) for a in args)
     if name in _WRITING_OPTIONS:
-        return not _has_option(args, _WRITING_OPTIONS[name]) if name != "find" else not any(a.glob or a.startswith(_WRITING_OPTIONS["find"]) for a in args)
+        return not _has_option(args, _WRITING_OPTIONS[name])
     return name in _READERS
 
 
@@ -153,6 +197,12 @@ def _prefix(words: list[str]) -> tuple[str, ...] | None:
     if name in ("make", "just") and re.fullmatch(r"\w[\w.-]*", sub):
         return tuple(words[:2])
     return None
+
+
+def _same_check(words: list[str], prefix: tuple[str, ...]) -> bool:
+    if tuple(words[:len(prefix)]) != prefix:
+        return False
+    return prefix[0].rsplit("/", 1)[-1] not in _TARGETS or all(_TARGET_FLAGS.fullmatch(w) for w in words[len(prefix):])
 
 
 @dataclass(frozen=True)
@@ -190,7 +240,7 @@ class Grants:
             return True
         prefixes = [p for value in self._allowed("commands") for p in value]
         parts = simple_commands(command)
-        return bool(parts) and all(_reads_only(w, self._root) or any(tuple(w[:len(p)]) == p for p in prefixes) for w in parts)
+        return bool(parts) and all(_reads_only(w, self._root) or any(_same_check(w, p) for p in prefixes) for w in parts)
 
     def offers(self, name: str, args) -> list[Scope]:
         """What a person may allow beyond this one call, narrowest first."""

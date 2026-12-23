@@ -16,9 +16,9 @@ _ODD = re.compile(r"[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f]")
 
 
 class Word(str):
-    """One argument, without its quotes. glob: it starts with an unquoted wildcard and can turn into any file name, one that looks like an option included."""
+    """One argument, without its quotes. wild: it holds an unquoted wildcard and can become several file names. glob: it starts with one, so a name it becomes can look like an option."""
 
-    glob = False
+    glob = wild = False
 
 
 @dataclass
@@ -61,7 +61,7 @@ class _Reader:
         self.text, self.i = text, 0
         self.line = Line([Command()], [], not _ODD.search(text))
         self.word: str | None = None
-        self.glob = self.quoted = False
+        self.glob = self.wild = self.quoted = False
         self.into = ""                      # where the next word goes: "" arguments, ">" a file written, "<" a file read
         self.heredocs: list[tuple[str, bool]] = []
 
@@ -74,13 +74,14 @@ class _Reader:
         if self.word is None:
             return
         word = Word(self.word)
-        word.glob = self.glob
+        word.glob, word.wild = self.glob, self.wild
         command = self.line.commands[-1]
         if self.into == ">":
             command.writes.append(word)
         elif not self.into:
             command.words.append(word)
-        self.word, self.glob, self.quoted, self.into = None, False, False, ""
+        self.word, self.into = None, ""
+        self.glob = self.wild = self.quoted = False
 
     def end_command(self, piped: bool = False) -> None:
         self.end_word()
@@ -229,8 +230,9 @@ class _Reader:
                 end = text.find("\n", self.i)
                 self.i = n if end < 0 else end
             else:
-                if self.word is None and ch in "*?[":
-                    self.glob = True
+                if ch in "*?[":
+                    self.glob |= self.word is None
+                    self.wild = True
                 self.add(ch)
                 self.i += 1
         self.end_word()

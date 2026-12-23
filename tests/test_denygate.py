@@ -168,3 +168,32 @@ def test_words_that_only_look_dangerous_pass(cmd):
 def test_cd_back_into_the_workspace_counts_as_inside():
     assert check_command("cd /tmp && ls && cd /work/repo && rm -rf build", root="/work/repo") is None
     assert check_command("cd src && cd .. && rm -rf .", root="/work/repo")[0] == "deny"
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf /work/repo/*", "rm -rf ./*/", "rm -rf /tmp/*", "rm -rf /var/folders/*", "rm -rf .git/*", "rm -rf .git/objects", "rm -rf /work/repo/.git/refs", "rm -rf ?*",
+    "find . -type f ! -name '*.pyc' -delete", "find . -name '*.pyc' -o -type f -delete", "find . -name '*.pyc' -delete; find . -name '*.log' -delete",
+])
+def test_wide_deletes_are_denied(cmd):
+    got = check_command(cmd, root="/work/repo")
+    assert got is not None and got[0] == "deny", cmd
+
+
+def test_a_workspace_in_a_temp_folder_is_protected_like_any_other():
+    root = "/private/tmp/work/repo"
+    for cmd in (f"rm -rf {root}", f"rm -rf {root}/.git", f"rm -rf {root}/*"):
+        assert check_command(cmd, root=root)[0] == "deny", cmd
+    assert check_command(f"rm -rf {root}/build", root=root) is None
+
+
+@pytest.mark.parametrize("cmd", ["cp a.py /usr/local/bin/tool 2>&1", "cp a.py /etc/x > /dev/null", "cp a.py /etc/x\necho done", "cp -t /etc a.py", "cp --target-directory=/etc a.py", "git restore --staged --worktree ."])
+def test_the_target_of_a_copy_is_found(cmd):
+    assert check_command(cmd, root="/work/repo")[0] == "confirm", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    'docker run --rm -v "$PWD":/app -w /app node:20 npm test', "docker compose run --rm web python /app/manage.py test", "git restore --staged .", "git checkout -b fix\ngit add .",
+    "rm old.txt\ncat /etc/hosts", "rm .git/index.lock", "cp -t build a.py",
+])
+def test_ordinary_docker_and_git_lines_pass(cmd):
+    assert check_command(cmd, root="/work/repo") is None, cmd
