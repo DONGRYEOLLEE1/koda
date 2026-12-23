@@ -2465,7 +2465,7 @@ def test_a_second_window_leaves_the_session_of_the_one_at_work_alone(tmp_path):
                     app.clear_notifications()
                 assert (other.transcript.path.read_bytes(), other.path.read_bytes()) == before and (tmp_path / "a.py").read_text() == "x = 2\n"
             await _submit(pilot, "이제 어때?")
-            assert await _wait(pilot, lambda: [t["task"] for t in session.turns if "cut_off" not in t] == ["고쳐줘", "이제 어때?"])
+            assert await _wait(pilot, lambda: [t["task"] for t in session.turns] == ["고쳐줘", "한 시간 걸리는 일", "이제 어때?"])        # what the other window did not finish stays too
     asyncio.run(go())
 
 
