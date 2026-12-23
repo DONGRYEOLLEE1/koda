@@ -26,7 +26,7 @@ How the profile is picked, local fallback with `PRIMARY=local`, and switching pr
 - `KODA_MAX_OUTPUT_TOKENS` (32768): upper limit of one reply, thinking included. koda asks for less when the prompt leaves less room. When a server refuses it as too large, koda reads the allowed limit from the refusal, repeats the call and keeps that limit until it exits.
 - `FALLBACK_ENABLED` (unset): whether koda may move to the other side when the preferred one can't be used. Unset, a missing cloud key falls back to a running local server, but `PRIMARY=local` never moves to a cloud model. `true` allows both directions, `false` neither.
 - `LOCAL_MODEL_NAME`: when it names something the server doesn't have and the server serves exactly one model, koda uses that one and says so.
-- `CONTEXT_BUDGET_TOKENS` (122000): the prompt and the reply together, see [features.md → Context window](features.md#context-window). A local server that reports a smaller window lowers it, and so does a server that names its window when it refuses a prompt.
+- `CONTEXT_BUDGET_TOKENS` (122000): the prompt and the reply together, see [features.md → Context window](features.md#context-window). A local server that reports a smaller window lowers it, and so does a server that names its window when it refuses a prompt. koda says so when a local server has a window under 32,000 tokens; start it with a larger one.
 - `KODA_MCP_AUTO_APPROVE`: [safety.md](safety.md) (layer 2) and [mcp/](mcp/README.md) (Korean).
 - `LANGFUSE_*`: [features.md → Tracing](features.md#tracing-langfuse).
 

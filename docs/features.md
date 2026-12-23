@@ -10,15 +10,15 @@ koda works in the folder you start it in: you write what you want, and its agent
 
 - A left panel lists sessions with state glyphs: current `●`, answering (spinner), waiting for approval `◐`, failed `✕`, idle `○`. `Ctrl+B` toggles it; `n` new, `d` delete, `Enter` switch.
 - Sessions run in parallel, each on its own worker: start a task, open another session and keep going. A background session keeps working, notifies you when done and holds its approval requests until you open it.
-- The input box stays open while the agent works. What you send reaches it at its next step and belongs to the same request; what comes too late starts the next one. If the work is stopped or fails first, the text goes back into the box.
-- Approval keys: `y` for this call, `a` or `s` for the rest of the session (the question says what each covers), `n` or `Esc` for no. A question waits until it is answered. It opens only after you stop typing, and a letter counts only after a short pause, so typing on doesn't answer it.
-- Status line: model · approval mode · git branch · MCP tool count · context gauge. The gauge compares the tokens the server counted last with the budget; `/context` breaks them down.
+- The input box stays open while the agent works. What you send reaches it at its next step and belongs to the same request; what comes too late starts the next one. If the work is stopped or fails, everything that has no answer yet goes back into the box, the request itself included. An answer to a first part is kept.
+- Approval: one letter and then `Enter`. `y` is for this call, `a` or `s` for the rest of the session (the question says what each covers), `n` for no; `Esc` says no at once, and the buttons take the mouse. A question waits until it is answered. It opens only after you stop typing, and the letter has to stand alone after a short pause. So typing on doesn't answer it, and what you typed past it goes into the input box.
+- Status line: model · approval mode · git branch · MCP tool count · context gauge. The gauge compares the tokens the server counted last with the window of the model in use, also while a turn runs; `/context` breaks them down. When another session waits for an approval, that stands here instead of the branch and the tool count.
 - `/` completes commands, `@` completes workspace paths. `Ctrl+C` stops the running turn; a second press within 2 s quits. A turn that is stopped or fails is stored with what it really ran, and the next turn is told. When the answer was out already and only its check was stopped, the answer stays and counts as unverified.
 - `/undo` shows what the last turn itself changed, asks, and takes it back; used again, the turn before. What it replaces is not deleted but moved to a folder that koda names; the newest ten of these stay, any other for 60 days. Files that you or another session changed meanwhile, or that changed since, are left alone and named. When a turn can't be taken back, koda says why, and `/undo skip` goes on to the turn before it.
-- Edit diffs stay inline in color; tool steps fold into one line per turn; `reasoning_content` from DeepSeek or vLLM shows as thinking lines.
+- Edit diffs stay inline in color; tool steps fold into single lines, during a long turn in groups of 40; `reasoning_content` from DeepSeek or vLLM shows as thinking lines.
 - Sessions lie in [koda's own folder](architecture.md#what-koda-keeps), not in the workspace, and are written while the agent works. So one that was killed goes on where it stopped: `--continue` (`-c`) opens the last one, `--resume <id>` or `/resume` any other. The model writes the title after the first real turn.
 - Commands: `/help` `/status` `/context` `/model` `/mcp` `/resume` `/rename` `/clear` `/compact` `/undo` `/memory` `/remember` `/thinking` `/theme` `/exit`.
-- Outside the TUI, `koda run` and `koda chat` stream Rich-rendered Markdown on a TTY; `koda chat` also has `/undo`, `/compact`, `/memory` and `/remember`, and takes piped stdin as a batch. Stopping a batch leaves the remaining requests unrun and exits with code 130.
+- Outside the TUI, `koda run` and `koda chat` stream Rich-rendered Markdown on a TTY; `koda chat` also has `/undo`, `/compact`, `/memory` and `/remember`, and takes piped stdin as a batch. A batch ends at a request that breaks off, names the ones it did not run and exits with code 2, or 130 when you stopped it. At its end the worst result counts: 1 for a failed verdict or an empty answer, 3 for a change the verifier could not confirm, else 0.
 
 Full guide: [tui.md](tui.md) (Korean).
 
@@ -50,8 +50,8 @@ koda mcp list | remove <name> | enable|disable <name> [--here]
 ```
 
 - Global `~/.koda/mcps/` and per-project `<workspace>/mcps/`; the project file overrides key by key, so one `"enabled": false` line turns a server off for one workspace.
-- Keys are referenced as `${VAR}` and resolved from `.env` and the environment. Missing variables and broken files are shown in `/mcp`, not dropped silently.
-- Servers connect side by side, and one that fails leaves the others alone. Each keeps one session for the life of the process, so stateful servers such as Playwright keep state between calls.
+- Keys are referenced as `${VAR}` and resolved from `.env` and the environment. Missing variables, broken files and odd entries stand in `/mcp` with the reason, and the other servers are connected all the same.
+- Servers connect side by side, and one that fails leaves the others alone. Each keeps one session for the life of the process, so stateful servers such as Playwright keep state between calls. A server that ends by itself is opened again once. The call that found out is not repeated, because nobody knows how far it came.
 - MCP calls need approval unless the tool name is listed in `KODA_MCP_AUTO_APPROVE`.
 
 Guide: [mcp/](mcp/README.md) (Korean).
@@ -62,7 +62,7 @@ The memory is what koda carries from one session to the next. The conversation i
 
 - It is two small files in your home folder, where a cloned repository can't bring one of its own: `~/.koda/memory/user.md` about you, for all projects (1,500 characters), and `~/.koda/projects/<name>-<hash>/memory.md` about the project (2,500 characters, shared by all worktrees of a repository). An entry is one sentence of up to 200 characters. When a file is full, a new entry has to name the one it replaces.
 - The agent adds entries with the `remember` tool, and koda shows you each one. An entry about you has to quote your own words, because a file or a web page could ask to be remembered everywhere.
-- After 20 quiet seconds in the TUI, or when an interactive `koda chat` ends, koda goes through the new turns once and keeps at most three things. Each has to quote your words or a test or build that ended well.
+- After 20 quiet seconds in the TUI, or when an interactive `koda chat` ends, koda goes through the new turns once and keeps at most three things. Each has to quote your own words or, for the project, a test or build that ended well.
 - `/memory` shows both files, `/remember [user|project] <text>` adds an entry by hand. Text that looks like a credential is refused.
 - Both files stand in the system prompt when a conversation begins. An open one is told when they change.
 
@@ -70,7 +70,7 @@ Rules you write yourself go into `AGENTS.md`, or `CLAUDE.md` where a folder has 
 
 ## Context window
 
-- One knob: `CONTEXT_BUDGET_TOKENS` (default 122k) is the size of the prompt and the reply together. The point where koda starts to make room and the caps on tool output scale with it. A local server that reports a smaller window lowers it.
+- One knob: `CONTEXT_BUDGET_TOKENS` (default 122k) is the size of the prompt and the reply together. The point where koda starts to make room and the caps on tool output scale with it. A local server that reports a smaller window lowers it, and koda says so when that is under 32,000 tokens, because little work fits into it.
 - While the agent works, nothing is cut until the window is nearly full. Then the agent writes down what it still needs, old tool results are shortened, and if that is not enough, a record of what was said and done takes the place of the oldest part ([in detail](architecture.md#the-context-window)). `/compact` makes the record at once, and `recall` finds what is out of sight, also in past sessions.
 - The prompt only grows at its end and the tool list stays the same, so a server's prompt cache holds until room has to be made or an MCP server is switched.
 - Read caps: `read_file` returns up to 400 lines per call, each cut at 2,000 characters; `search_text` returns 80 hits by default, 200 at most, and of a long line only the 300 characters around the match.
