@@ -151,16 +151,6 @@ def _bad_request():
     return e
 
 
-@pytest.fixture(autouse=True)
-def _clear_unsupported():
-    # 전역 상태라 테스트 간 오염을 막는다
-    _UNSUPPORTED_METHODS.clear()
-    set_structured_method("")
-    yield
-    _UNSUPPORTED_METHODS.clear()
-    set_structured_method("")
-
-
 def test_structured_falls_back_to_function_calling():
     # json_schema 미지원 엔드포인트에서도 구조화 출력이 유지된다 — 텍스트 폴백으로 떨어지면
     # router 의 plan_needed 판단이 통째로 죽는다.

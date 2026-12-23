@@ -75,13 +75,11 @@ class _FakeVision:
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch):
-    # No HTTP probe: behave like a non-llama.cpp gateway. Registry and method cache start empty.
+    # No HTTP probe: behave like a non-llama.cpp gateway. The registry starts empty.
     monkeypatch.setitem(vision._VISION_SUPPORT_CACHE, PROPS, None)
     store.clear_registry()
-    _UNSUPPORTED_METHODS.clear()
     yield
     store.clear_registry()
-    _UNSUPPORTED_METHODS.clear()
 
 
 @pytest.fixture
