@@ -1915,6 +1915,21 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path):
     asyncio.run(go())
 
 
+def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 30)) as pilot:
+            app._active.session.add_turn("하나", "답", "edit", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
+            await _submit(pilot, "/undo")
+            assert await _wait(pilot, lambda: any("읽을 수 없다" in n.message and "/undo skip" in n.message for n in app._notifications))
+            assert not app.screen.query("#confirm_body")
+            await _submit(pilot, "/undo skip")
+            assert await _wait(pilot, lambda: app._active.session.turns[0].get("undone"))
+            await _submit(pilot, "/undo")
+            assert await _wait(pilot, lambda: any("되돌릴 수정이 없습니다" in n.message for n in app._notifications))
+    asyncio.run(go())
+
+
 # --- 승인: 세션 동안 허용, 타이핑 보호 ---
 
 def test_allowing_for_the_session_asks_once(tmp_path):

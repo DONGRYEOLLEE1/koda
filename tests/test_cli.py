@@ -201,3 +201,15 @@ def test_text_that_does_not_count_is_marked_in_plain_output(capsys):
     r.on_token("온전한 답")
     out = capsys.readouterr().out
     assert out.index("절반만") < out.index("버리고 다시") < out.index("온전한 답")
+
+
+def test_chat_undo_names_the_way_on(tmp_path, capsys):
+    from koda.session import Session
+    session = Session(tmp_path)
+    session.add_turn("하나", "답", "edit", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
+    C._undo(session)
+    said = capsys.readouterr().err
+    assert "스냅샷 저장소를 읽을 수 없다" in said and "/undo skip" in said
+    C._undo(session, "skip")
+    C._undo(session)
+    assert "되돌릴 수정이 없습니다" in capsys.readouterr().err

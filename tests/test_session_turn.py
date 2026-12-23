@@ -97,6 +97,24 @@ def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
     assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n"
 
 
+def test_undo_stops_at_a_turn_without_a_way_back(session, monkeypatch):
+    # Going on to the turn before it would put old contents over edits that are still there.
+    a = session.root / "a.py"
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    monkeypatch.setattr("koda.checkpoint.Checkpoints._take", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")])
+    monkeypatch.undo()
+    session = Session.load(session.root, session.id)
+    for ask in (Undo(session).plan, Undo(session).run):
+        with pytest.raises(OSError):
+            ask()
+    assert a.read_text() == "x = 3\n" and not session.turns[-1].get("undone")
+    Undo(session).skip()
+    older = Undo(Session.load(session.root, session.id))            # stays skipped after a restart
+    assert older.turn["task"] == "2 로"
+    assert older.run() == ([], ["a.py"]) and a.read_text() == "x = 3\n"       # changed since, by the turn that was skipped
+
+
 def test_turn_that_did_nothing_leaves_no_trace(session):
     turn = SessionTurn(session, "질문")
     assert turn.interrupted("사용자가 중단함") == ""
