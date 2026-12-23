@@ -96,27 +96,32 @@ class Checkpoints:
         fields = self._git("diff-tree", "-r", "-z", "--no-renames", "--name-status", before, after).decode("utf-8", "surrogateescape").split("\0")
         return [("M" if mark == "T" else mark, path) for mark, path in zip(fields[0::2], fields[1::2]) if path]
 
-    def evidence(self, before, after) -> tuple[list[str], str]:
-        """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones."""
+    def evidence(self, before, after, own=lambda path: True) -> tuple[list[str], str]:
+        """(changed files, diff) for the verifier, limited to the files that own() claims. A long diff gives every file a share instead of showing only the first ones."""
         if isinstance(before, dict):
             return diff_report(before, after)
-        changed = self.changes(before, after)
-        text = self._git("diff-tree", "-r", "-p", "--no-renames", "--no-color", "--no-ext-diff", "-U3", before, after).decode("utf-8", "replace")
+        changed = [(mark, path) for mark, path in self.changes(before, after) if own(self.root / path)]
+        if not changed:
+            return [], ""
+        text = self._git("--literal-pathspecs", "diff-tree", "-r", "-p", "--no-renames", "--no-color", "--no-ext-diff", "-U3", before, after,
+                         "--", *([path for _, path in changed] if len(changed) <= 200 else [])).decode("utf-8", "replace")
         return [f"{mark} {path}" for mark, path in changed], fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()])
 
     # --- undo ---
 
-    def plan(self, before, after) -> tuple[list[tuple[str, str]], list[str]]:
-        """([(mark, path)] an undo would put back, paths it would leave alone). A file that changed again since the turn is left alone, because that change is not the turn's."""
+    def plan(self, before, after, paths=None) -> tuple[list[tuple[str, str]], list[str]]:
+        """([(mark, path)] an undo would put back, paths it would leave alone). Left alone is what the turn did not change itself (paths: what it did) and what changed again since."""
         if not isinstance(before, str) or not isinstance(after, str):
             raise OSError("이 턴은 되돌릴 수 있는 기록이 없다")
-        moved_on = {path for _, path in self.changes(after, self.take(like=after))}
         changed = self.changes(before, after)
-        return [(mark, path) for mark, path in changed if path not in moved_on], [path for _, path in changed if path in moved_on]
+        keep = {path for _, path in self.changes(after, self.take(like=after))}
+        if paths is not None:
+            keep |= {path for _, path in changed} - set(paths)
+        return [(mark, path) for mark, path in changed if path not in keep], [path for _, path in changed if path in keep]
 
-    def undo(self, before, after) -> tuple[list[str], list[str]]:
+    def undo(self, before, after, paths=None) -> tuple[list[str], list[str]]:
         """Put the files of a turn back. (restored, left alone)"""
-        todo, skipped = self.plan(before, after)
+        todo, skipped = self.plan(before, after, paths)
         for mark, path in todo:
             target = self.root / path
             if mark == "A":

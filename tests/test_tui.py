@@ -1893,8 +1893,10 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path):
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         kw["tool_log"].checkpoint = Checkpoints(tmp_path).take()
+        kw["tool_log"].on_tool_start({"name": "run_command"}, "", run_id="1", inputs={"command": "x"})
         (tmp_path / "a.py").write_text("x = 2\n")
         (tmp_path / "b.py").write_text("new\n")
+        kw["tool_log"].on_tool_end("exit_code=0", run_id="1")
         return _result(final="고침", route="edit", verdict="pass")
 
     async def go():

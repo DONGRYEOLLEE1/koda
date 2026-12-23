@@ -46,15 +46,18 @@ class SessionTurn:
         self.session.add_turn(self.task, answer, route, verdict, record=self.log.digest(), undo=self._checkpoints())
         self.session.save()
 
-    def _checkpoints(self) -> list[str] | None:
+    def _checkpoints(self) -> list | None:
+        """[before, after, files this turn changed], or None when there is nothing to take back."""
         before = self.log.checkpoint
         if not isinstance(before, str):
             return None
         try:
-            after = Checkpoints(self.session.root).take(like=before)
+            checkpoints = Checkpoints(self.session.root)
+            after = checkpoints.take(like=before)
+            mine = [path for _, path in checkpoints.changes(before, after) if self.log.changed_it(checkpoints.root / path)]
         except OSError:
             return None
-        return [before, after] if after != before else None
+        return [before, after, mine] if mine else None
 
     async def afterwards(self, memory, result: dict, settings, budget: int, on_memory, on_status) -> None:
         """Memory and the size of the history, once the answer is stored. A failure here must not make a finished turn look failed."""

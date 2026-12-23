@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import time
+from pathlib import Path
 from typing import NamedTuple
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -14,6 +16,7 @@ _SHELL_OUT_LIMIT = 280
 _BLOCK_LIMIT = 9000   # evidence block, newest calls first
 _LOOKUP_LIMIT = 3000  # share of the block that reads and searches may take from edits and commands
 _DIGEST_LIMIT = 900
+_CLOCK_SLACK_S = 0.05         # between the clock and the file system's time stamps
 _HEAD_LIMIT = 200             # first output line of a screen tool call in the timeline
 _SCREEN_OUT_LIMIT = 600       # the last screen_diff output is kept whole for the verifier
 _SCREEN_TIMELINE_LIMIT = 30
@@ -125,17 +128,34 @@ class ToolLog(BaseCallbackHandler):
         self.screen_calls: list[ScreenCall] = []
         self.checkpoint = None      # the workspace before the turn (Checkpoints.take), set by an edit turn
         self._pending: dict[str, tuple[str, str]] = {}
+        self._busy: dict[str, tuple[float, float | None]] = {}      # when a tool that can change files was running
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
         name = (serialized or {}).get("name") or "tool"
         self._pending[str(run_id)] = (name, _brief(name, inputs))
+        if name not in _LOOKUP_TOOLS:
+            self._busy[str(run_id)] = (time.time(), None)
+
+    def _idle(self, run_id) -> None:
+        if span := self._busy.get(str(run_id)):
+            self._busy[str(run_id)] = (span[0], time.time())
+
+    def changed_it(self, path: Path) -> bool:
+        """Whether a tool of this turn was running when the file last changed. Anything else that changed during the turn was the user or another session, and is not this turn's work. A command that was cancelled counts until now."""
+        try:
+            at = path.lstat().st_ctime
+        except OSError:
+            return True         # it is gone, and nothing can be lost by taking that back
+        return any(start - _CLOCK_SLACK_S <= at <= (time.time() if end is None else end) + _CLOCK_SLACK_S for start, end in self._busy.values())
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
+        self._idle(run_id)
         if entry := self._pending.pop(str(run_id), None):
             text = _text(output)
             self._record(entry, not _is_error(text), _outcome(text, entry[0]), text)
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
+        self._idle(run_id)
         if entry := self._pending.pop(str(run_id), None):
             message = f"{type(error).__name__}: {error}"
             self._record(entry, False, message[:_OUT_LIMIT], message)

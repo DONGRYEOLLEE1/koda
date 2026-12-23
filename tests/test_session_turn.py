@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from harness import Run, calls, says
@@ -55,6 +56,27 @@ def test_undo_leaves_later_edits_of_the_user_alone(session):
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
     (session.root / "a.py").write_text("x = 2  # mine\n")
     assert Undo(session).run() == ([], ["a.py"]) and "mine" in (session.root / "a.py").read_text()
+
+
+def test_undo_does_not_touch_what_others_changed_while_the_turn_ran(session):
+    # The user keeps typing in an editor, and another session works in the same folder.
+    root = session.root
+    (root / "notes.md").write_text("before\n")
+    (root / "shared.py").write_text("s = 1\n")
+
+    def meanwhile(messages):
+        time.sleep(0.15)
+        (root / "notes.md").write_text("my own notes\n")
+        (root / "new_idea.md").write_text("mine\n")
+        (root / "shared.py").write_text("s = 2  # edited by the agent, then by me\n")
+        time.sleep(0.15)
+        return says("했다")
+
+    run = play(session, "2 로", [calls(edit("x = 1", "x = 2"), edit("s = 1", "s = 2", "shared.py"), ("run_command", {"command": "echo made > out.txt"})), meanwhile])
+    assert "my own notes" not in run.model.judged[0] and "+x = 2" in run.model.judged[0]        # nor is it held against the agent
+    restored, kept = Undo(session).run()
+    assert restored == ["a.py", "out.txt"] and kept == ["new_idea.md", "notes.md", "shared.py"]
+    assert (root / "notes.md").read_text() == "my own notes\n" and (root / "new_idea.md").exists() and "then by me" in (root / "shared.py").read_text()
 
 
 def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
