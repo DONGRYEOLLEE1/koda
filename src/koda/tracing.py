@@ -4,7 +4,7 @@ import base64
 import json
 import os
 import urllib.request
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -43,23 +43,30 @@ class Tracer:
     @contextmanager
     def turn(self, name: str, task: str, session_id: str = ""):
         """한 턴을 trace 하나로 감싼다. 이름은 세션 제목(턴 끝에 확정되면 done 이 새 이름을 준다), 입력은 질의 원문, session_id 는 langfuse Sessions 묶음 키다."""
+        turn = Turn()
         if not self._client:
-            yield Turn()
+            yield turn
             return
-        started = datetime.now(timezone.utc)
-        with self._propagate(session_id):
-            with self._client.start_as_current_observation(name=name, as_type="span", input=task, end_on_exit=False) as span:
+        started, trace_id, around = datetime.now(timezone.utc), "", ExitStack()
+        with suppress(Exception):       # a turn goes on without its trace, also when another version of langfuse works in another way
+            around.enter_context(self._propagate(session_id))
+            span = around.enter_context(self._client.start_as_current_observation(name=name, as_type="span", input=task, end_on_exit=False))
+            if hasattr(span, "set_trace_io"):       # not since langfuse 5. _upsert_trace() says the same at the end
                 span.set_trace_io(input=task)
-                # root 를 자식보다 먼저 서버에 보낸다. 자식이 먼저 닿으면 langfuse 워커가 이름 없는 임시 trace 레코드를
-                # 만들고, 그 병합이 root 의 병합보다 늦게 끝나면 이름·입출력이 빈 값으로 덮인다.
-                span.end()
-                self._client.flush()
-                trace_id = self._client.get_current_trace_id()
-                self._url = self._client.get_trace_url(trace_id=trace_id)
-                turn = Turn()
-                yield turn
-        self._client.flush()
-        self._upsert_trace(trace_id, started, turn.name or name, task, turn.answer, session_id)
+            # root 를 자식보다 먼저 서버에 보낸다. 자식이 먼저 닿으면 langfuse 워커가 이름 없는 임시 trace 레코드를
+            # 만들고, 그 병합이 root 의 병합보다 늦게 끝나면 이름·입출력이 빈 값으로 덮인다.
+            span.end()
+            self._client.flush()
+            trace_id = self._client.get_current_trace_id()
+            self._url = self._client.get_trace_url(trace_id=trace_id)
+        try:
+            yield turn
+        finally:
+            with suppress(Exception):
+                around.close()
+        self.flush()
+        if trace_id:
+            self._upsert_trace(trace_id, started, turn.name or name, task, turn.answer, session_id)
 
     @staticmethod
     def _propagate(session_id: str):

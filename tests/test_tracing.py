@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from koda.tracing import Tracer, get_tracer
 
 _KEYS = ["LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"]
@@ -71,3 +73,30 @@ def test_turn_sends_root_first_then_upserts_trace_io(monkeypatch):
     with t.turn("세션 제목", "질의2") as turn:
         turn.done("답변2")
     assert log[-1] == ("upsert", "t" * 32, "세션 제목", "질의2", "답변2", "")
+
+
+@pytest.mark.parametrize("missing", ["set_trace_io", "end", "start_as_current_observation", "get_trace_url"])
+def test_another_version_of_langfuse_does_not_fail_a_turn(monkeypatch, missing):
+    # langfuse 5 has no set_trace_io any more, and with it every turn failed.
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    open_, sent = [], []
+
+    @contextmanager
+    def start(**kw):
+        open_.append(1)
+        try:
+            yield SimpleNamespace(**{k: v for k, v in {"set_trace_io": lambda **kw: None, "end": lambda: None}.items() if k != missing})
+        finally:
+            open_.pop()
+
+    client = SimpleNamespace(**{k: v for k, v in {"start_as_current_observation": start, "flush": lambda: None, "get_current_trace_id": lambda: "t", "get_trace_url": lambda trace_id: "http://lf/t"}.items() if k != missing})
+    t = Tracer(handler=object(), client=client, host="http://lf")
+    monkeypatch.setattr(t, "_upsert_trace", lambda *a: sent.append(a[0]))
+    with t.turn("제목", "질의", session_id="s1") as turn:
+        turn.done("답변")
+    assert open_ == [] and sent == (["t"] if missing in ("set_trace_io", "get_trace_url") else [])
+    with pytest.raises(KeyError, match="of the turn"):
+        with t.turn("제목", "질의"):
+            raise KeyError("of the turn")
+    assert open_ == [] and len(sent) <= 1

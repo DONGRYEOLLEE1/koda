@@ -106,9 +106,19 @@ def endpoint_for(settings: ModelSettings, provider: str) -> Endpoint:
 _OVERFLOW = re.compile(r"context[ _](length|window|size)|maximum context|too many tokens|(prompt|input) is too long|exceed_context", re.I)
 
 
+def _kinds(exc: BaseException) -> set[str]:
+    """The names of all its classes. langchain-openai raises those of the openai package, in newer versions its own that are built on them."""
+    return {c.__name__ for c in type(exc).__mro__}
+
+
+def _in_stream(exc: BaseException) -> bool:
+    """Whether the server reported a failure inside a stream that had begun well. It has no status then."""
+    return "APIError" in (kinds := _kinds(exc)) and not kinds & {"APIStatusError", "APIConnectionError"}
+
+
 def is_overflow(exc: BaseException) -> bool:
     """The prompt did not fit. The same request can succeed after it is shortened."""
-    return isinstance(exc, ContextOverflowError) or (_status(exc) in (400, 413) or type(exc).__name__ == "APIError") and bool(_OVERFLOW.search(str(exc)))
+    return isinstance(exc, ContextOverflowError) or (_status(exc) in (400, 413) or _in_stream(exc)) and bool(_OVERFLOW.search(str(exc)))
 
 
 def _status(exc: BaseException) -> int | None:
@@ -205,12 +215,12 @@ def is_transient(exc: BaseException) -> bool:
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
     return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))
-            or type(exc).__name__ in ("APIConnectionError", "APITimeoutError", "APIError"))     # APIError: the server reported a failure inside the stream
+            or bool(_kinds(exc) & {"APIConnectionError", "ModelAPIError"}) or _in_stream(exc))
 
 
 def explain(exc: BaseException, settings: ModelSettings | None = None) -> str:
     """The line the user reads when a turn fails."""
-    if type(exc).__name__ == "APIConnectionError" or isinstance(exc, httpx.ConnectError):
+    if "APIConnectionError" in (kinds := _kinds(exc)) and "APITimeoutError" not in kinds or isinstance(exc, httpx.ConnectError):
         local = settings is not None and settings.primary == "local"
         where = f" ({settings.local_base_url if local else settings.openai_base_url})" if settings else ""
         return f"모델 서버에 연결하지 못했습니다{where}. " + ("서버가 떠 있는지 확인하세요." if local else "네트워크와 주소를 확인하세요.")

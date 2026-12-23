@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -133,7 +134,8 @@ class ToolActivityHandler(BaseCallbackHandler):
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
         name = self._names.pop(str(run_id), "")
-        self._post(ToolEnd(str(run_id), f"오류: {type(error).__name__}: {error}", ok=False, name=name))
+        if not isinstance(error, asyncio.CancelledError):       # the user stopped the turn, and the screen says so itself
+            self._post(ToolEnd(str(run_id), f"오류: {type(error).__name__}: {error}", ok=False, name=name))
 
 
 def _to_text(output) -> str:

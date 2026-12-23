@@ -453,6 +453,36 @@ def test_only_a_refused_effort_is_replaced():
     assert not L.effort_instead(E("Unexpected reasoning effort low. Supported types are low."), "low") and not L.effort_instead(E("Supported image formats: png"), "medium")
 
 
+def test_errors_are_known_by_the_classes_they_are_built_on():
+    # Newer versions of langchain-openai raise classes of their own.
+    import httpx
+    import openai
+    request = httpx.Request("POST", "http://h/v1")
+    answer = lambda status: httpx.Response(status, request=request)
+
+    class OpenAIConnectionError(openai.APIConnectionError):
+        pass
+
+    class OpenAITimeoutError(openai.APITimeoutError):
+        pass
+
+    class OpenAIStreamServerError(openai.APIError):
+        pass
+
+    class OpenAIInvalidRequestError(openai.BadRequestError):
+        pass
+
+    class OpenAIRateLimitError(openai.RateLimitError):
+        pass
+
+    lost, busy = OpenAIConnectionError(message="Connection error.", request=request), OpenAIRateLimitError("slow down", response=answer(429), body=None)
+    for e in (lost, OpenAITimeoutError(request), OpenAIStreamServerError("The server had an error", request=request, body=None), openai.APIError("overloaded", request=request, body=None), busy):
+        assert L.is_transient(e), type(e)
+    assert not L.is_transient(OpenAIInvalidRequestError("no such field", response=answer(400), body=None)) and not L.is_transient(ValueError("x"))
+    assert "연결하지 못했습니다" in L.explain(lost) and "연결하지 못했습니다" not in L.explain(busy)
+    assert L.is_overflow(OpenAIStreamServerError("This model's maximum context length is 32768 tokens", request=request, body=None)) and not L.is_overflow(lost)
+
+
 def test_what_was_learnt_about_one_effort_leaves_the_others_alone():
     def asked(effort):
         return L.agent_model(L._chat("m", "http://x/v1", "k"), _cfg(reasoning_style="effort", reasoning_effort=effort), "local", True)

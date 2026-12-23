@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -278,6 +279,8 @@ class ToolLog(BaseCallbackHandler):
         return True
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
+        if isinstance(error, asyncio.CancelledError):
+            return          # it stays among those that were stopped halfway. Older versions of langchain-core do not tell of it
         self._done(run_id, False)
         if entry := self._pending.pop(str(run_id), None):
             message = f"{type(error).__name__}: {error}"

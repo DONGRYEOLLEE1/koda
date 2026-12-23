@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 
@@ -71,6 +72,14 @@ def test_ordinals_count_every_call_in_completion_order():
     assert ev.startswith("- #1 read_file(a.py)\n  → 성공: x")
     assert "- #2 edit_file(a.py)\n  → 실패: RuntimeError: boom" in ev
     assert "- #3 write_file(b.py)\n  → 성공: wrote" in ev
+
+
+def test_a_cancelled_call_stays_open():
+    # Newer versions of langchain-core tell of a cancelled tool as of one that has failed, older ones say nothing.
+    log = ToolLog()
+    log.on_tool_start({"name": "run_command"}, "", run_id="r1", inputs={"command": "make deploy"})
+    log.on_tool_error(asyncio.CancelledError(), run_id="r1")
+    assert log.calls == [] and "도중에 멈춘 호출" in log.digest() and "make deploy" in log.digest()
 
 
 def test_screen_evidence_block_is_always_appended():
