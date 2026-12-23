@@ -7,7 +7,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/safety-layers-ko-dark.svg">
-    <img src="assets/safety-layers-ko-light.svg" alt="모든 도구 호출이 차례로 거치는 koda 의 안전장치 네 겹: 1 셸 명령줄을 셸처럼 읽어 판정하는 정적 차단, 2 승인(읽기만 하는 도구와 워크스페이스 안을 보기만 하는 명령은 묻지 않고, --yolo 는 나머지를 승인), 3 파일 도구의 워크스페이스 제한과 Linux 의 셸 명령에 bubblewrap, macOS 의 보기만 하는 명령에 sandbox-exec, 4 도구 출력과 verifier 에 가는 증거의 자격증명 가림. --yolo 가 바꾸는 것은 2계층뿐이다" width="860">
+    <img src="assets/safety-layers-ko-light.svg" alt="모든 도구 호출이 차례로 거치는 koda 의 안전장치 네 겹: 1 셸 명령줄을 셸처럼 읽어 판정하는 정적 차단, 2 승인(읽기만 하는 도구와 워크스페이스 안을 보기만 하는 명령은 묻지 않고, --yolo 는 나머지를 승인), 3 파일 도구의 워크스페이스 제한과 Linux 의 셸 명령에 bubblewrap, macOS 의 묻지 않는 명령에 sandbox-exec, 4 도구 출력과 verifier 에 가는 증거의 자격증명 가림. --yolo 가 바꾸는 것은 2계층뿐이다" width="860">
   </picture>
 </p>
 
@@ -17,19 +17,19 @@
 
 - [`shellwords.py`](../src/koda/shellwords.py) 가 명령줄을 셸처럼 명령과 단어로 나누고, [`denygate.py`](../src/koda/denygate.py) 가 프로그램과 옵션, 대상을 판정한다.
 - 따옴표, 묶음, 반복문, `env`·`timeout`·`xargs` 같은 감싸는 명령으로는 명령이 가려지지 않는다. `cd` 와 그 줄에서 넣은 변수, 파이프를 따라가고 `bash -c '…'`, `eval`, `$(…)`, 셸에 먹이는 heredoc 안까지 본다. 실패할 수 있는 `cd` 뒤에서는 두 자리를 모두 본다. 그래서 `cd build; rm -rf *` 는 막고 `cd build && rm -rf *` 는 막지 않는다.
-- `echo` 가 찍는 글, `cat` 으로 파일에 쓰는 글, 커밋 메시지는 명령이 아니라 글로 본다. 그 밖의 자리에서는 자격증명을 이름으로 알아보므로 `grep -rn credentials src` 도 사람이 승인해야 한다.
-- OS 샌드박스는 Linux 에 bubblewrap 이 있을 때, 그리고 macOS 에서는 보기만 하는 명령에만 걸린다(아래 3계층).
+- `echo` 가 찍는 글, `cat` 으로 파일에 쓰는 글, 커밋 메시지는 명령이 아니라 글로 본다. 그 밖의 자리에서는 자격증명을 이름으로 알아보므로 `grep -rn credentials src` 도 사람이 승인해야 한다. `src/credentials.py` 같은 소스 파일은 자격증명으로 보지 않는다.
+- OS 샌드박스는 Linux 에 bubblewrap 이 있을 때, 그리고 macOS 에서는 묻지 않고 돌리는 명령에만 걸린다(아래 3계층).
 
 ## 안전장치 네 겹
 
 | 계층 | 하는 일 | 한계 |
 |---|---|---|
 | 1. 정적 차단 | `sudo`·`su`·`doas`, `curl … \| sh`, `git reset --hard`, `git clean -f`, `chmod 777`, 장치 대상 `mkfs`·`dd`, `find -delete`, 포크 폭탄, 그리고 워크스페이스 밖이나 트리 전체, `.git`·`.koda` 와 그 안을 지우는 재귀 `rm` 은 실행하지 않는다. 자격증명 경로·키 파일·`.env` 를 적은 명령, `git push --force`, `git checkout .`·`git restore .`, `git stash drop`, `find -exec`, `xargs` 가 넘긴 목록을 지우는 `rm`, 어디인지 셸만 아는 경로의 재귀 `rm`, 워크스페이스 밖에 쓰거나 지우는 `cp`·`mv`·`tee`·`dd`·`rm` 과 `>` 리다이렉트는 사람이 직접 승인해야 하고, `--yolo` 에서는 거부된다. 워크스페이스 안의 경로, `/tmp` 안의 폴더 하나, 이름으로 지우는 캐시 정리(`find -name '*.pyc' -delete`)는 통과한다. | 판정하는 것은 명령줄이지 프로그램이 실행된 뒤에 하는 일이 아니다. 스크립트, `make`, `python -c`, `sed -i`, `tar`, `curl -o` 는 어디에 쓰든 통과한다. 실행할 때 정해지는 프로그램(`$X id`, `bash < 파일`)도 통과한다. `run_command` 와, 두 등급을 모두 거부하는 탐색 에이전트의 셸에만 걸리고 파일 도구·MCP 에는 걸리지 않는다. |
-| 2. 승인 | 모든 도구가 먼저 묻고 기본값은 거부다. 읽기만 하는 도구, `job`(이미 돌고 있는 명령을 다룬다), `remember`(koda 자신의 파일에 한 줄이고 화면에 알린다), 화면 도구만 묻지 않는다. MCP 도 `KODA_MCP_AUTO_APPROVE` 에 넣은 것이 아니면 묻고, koda 의 도구와 이름이 같은 것은 `mcp_<이름>` 으로 들어온다. 워크스페이스 안을 보기만 하는 명령(`ls`·`grep`·`git diff`)은 묻지 않지만 `cat ~/.zshrc` 는 묻는다. 승인은 그 호출 한 번이거나, 세션이 끝날 때까지 파일 편집, 첫 단어로 알아보는 확인 명령(`pytest`·`npm test`. `make test` 는 `make deploy` 를 허용하지 않는다), 똑같은 명령 하나, 모든 셸 명령, MCP 도구 하나 중에서 고른 범위다. `delete_path` 와 1계층이 사람에게 맡긴 명령은 매번 묻는다. 질문은 답할 때까지 기다리고, `--yolo` 없이 파이프로 받는 `koda chat` 은 거부한다. | `--yolo` 는 1계층이 허락하는 것을 모두 승인한다. 탐색 에이전트의 읽기 전용 셸은 묻지 않는다. |
-| 3. 샌드박스 | 파일 도구는 워크스페이스 밖으로 못 나가고 `.koda/` 를 열지 않으며 어느 `.git` 에도 쓰지 않는다. Linux 에 bubblewrap 이 있으면 `run_command` 는 워크스페이스와 `~/.cache` 에만 쓸 수 있고, 보기만 하는 명령은 어디에도 쓰지 못한다. 탐색 에이전트의 셸은 네트워크와 이 컴퓨터의 프로세스도 보지 못한다(`--unshare-all`). macOS 에서는 보기만 하는 명령과 탐색 에이전트의 셸이 임시 폴더 말고는 쓰기를 막는 `sandbox-exec` 로 돈다. | macOS 에서 그 밖의 `run_command` 에는 OS 샌드박스가 없다. `BH_SANDBOX=off` 는 샌드박스를 끈다(네임스페이스를 못 만드는 컨테이너용). 샌드박스가 없으면 셸 명령이 격리 없이 돌고 경고가 뜬다. 이때 탐색 에이전트의 셸을 읽기 전용으로 묶는 것은 지시문과 차단 목록뿐이다. `run_command` 샌드박스는 네트워크를 끊지 않는다. |
-| 4. 시크릿 가림 | 실제 자격증명 형식만 가린다. 개인키 블록, 접두가 알려진 토큰(`sk-`·`ghp_`·`xoxb-`·`AKIA` 등), JWT, `.env` 에 쓰는 `이름_KEY=값` 줄, `Authorization` 헤더, URL 에 든 비밀번호, 따옴표로 묶인 긴 키, 지어낸 값처럼 보이는 YAML 값이 대상이다. 모델이 보기 전의 도구 결과, 저장되는 artifact, verifier 가 읽는 도구 실행 기록과 diff 에 적용한다. `password: str` 같은 코드는 그대로 둔다. 가림 표시는 `[REDACTED]-by-koda` 이고, koda 는 이것을 파일에 쓰려는 편집과 이것이 든 명령을 거절한다. 이름으로 알아보는 비밀값 파일(`.env`, `.netrc`, `*.pem`, `*.key`, `id_rsa`)은 스냅샷에 넣지 않는다. | 패턴 기반이다. 다른 모양의 비밀값이나 `secrets.yaml` 같은 다른 이름의 파일은 알아보지 못한다. |
+| 2. 승인 | 모든 도구가 먼저 묻고 기본값은 거부다. 읽기만 하는 도구, `job`(이미 돌고 있는 명령을 다룬다), `remember`(koda 자신의 파일에 한 줄이고 화면에 알린다), 화면 도구만 묻지 않는다. MCP 도 `KODA_MCP_AUTO_APPROVE` 에 넣은 것이 아니면 묻고, koda 의 도구와 이름이 같은 것은 `mcp_<이름>` 으로 들어온다. 워크스페이스 안을 보기만 하는 명령(`ls`·`grep`·`git diff`)은 묻지 않지만 `cat ~/.zshrc` 는 묻는다. 승인은 그 호출 한 번이거나, 세션이 끝날 때까지 파일 편집, 첫 단어로 알아보는 확인 명령(`pytest`·`npm test`. `make test` 는 `make deploy` 를 허용하지 않는다), 똑같은 명령 하나, 모든 셸 명령, MCP 도구 하나 중에서 고른 범위다. `delete_path` 와 1계층이 사람에게 맡긴 명령은 매번 묻는다. 질문은 답할 때까지 기다리고, `--yolo` 없이 파이프로 받는 `koda chat` 은 거부한다. | `--yolo` 는 1계층이 허락하는 것을 모두 승인한다. 탐색 에이전트의 셸은 가둘 샌드박스가 없는 시스템에서만, 읽기 말고 다른 일을 하는 명령을 묻는다. |
+| 3. 샌드박스 | 파일 도구는 워크스페이스 밖으로 못 나가고 그 안의 `.koda/` 를 열지 않으며 어느 `.git` 에도 쓰지 않는다. 탐색 에이전트의 것까지 묻지 않고 돌리는 명령은 사용자의 파일에 쓸 수 없는 곳에서 돈다. macOS 에서는 `sandbox-exec` 이고, 임시 폴더에만 쓸 수 있으며 네트워크, 다른 프로세스에 보내는 시그널, 시스템 설정도 막는다. Linux 에서는 모든 것이 읽기 전용인 bubblewrap 이고, 탐색 에이전트가 읽기 말고 다른 일을 하는 명령은 네트워크도 없고 이 컴퓨터의 프로세스도 보지 못한다(`--unshare-all`). 승인받은 명령은 Linux 에 bubblewrap 이 있으면 워크스페이스, 이 koda 의 명령끼리만 쓰는 `/tmp`, `~/.cache`·`~/.npm` 같은 패키지 관리자의 저장소에만 쓸 수 있다. | macOS 에서 승인받은 `run_command` 에는 OS 샌드박스가 없고, Linux 에서 그 샌드박스는 네트워크를 끊지 않는다. `BH_SANDBOX=off` 는 샌드박스를 끈다(네임스페이스를 못 만드는 컨테이너용). 샌드박스가 없으면 셸 명령이 격리 없이 돌고 경고가 뜬다. |
+| 4. 시크릿 가림 | 실제 자격증명 형식만 가린다. 개인키 블록, 접두가 알려진 토큰(`sk-`·`ghp_`·`xoxb-`·`AKIA` 등), JWT, `.env` 에 쓰는 `이름_KEY=값` 줄, YAML·compose·ini 파일에서 `dbPassword` 같은 이름 뒤에 온 지어낸 듯한 값, `Authorization` 헤더, URL 에 든 비밀번호, 따옴표로 묶인 긴 키가 대상이다. 모델이 보기 전의 도구 결과, 저장되는 artifact, verifier 가 읽는 도구 실행 기록과 diff 에 적용한다. `password: str` 같은 코드는 그대로 둔다. 가림 표시는 `[REDACTED]-by-koda` 다. koda 는 이것이나 잘린 줄, 글자가 아닌 바이트를 대신한 표시를 파일에 쓰려는 편집을 거절하고, 가림 표시가 든 명령도 거절한다. 이름으로 알아보는 비밀값 파일(`.env`, `.netrc`, `*.pem`, `*.key`, `id_rsa`)은 스냅샷에 넣지 않는다. | 패턴 기반이다. 다른 모양의 비밀값이나 `secrets.yaml` 같은 다른 이름의 파일은 알아보지 못한다. |
 
-요약하면 `--yolo` 가 바꾸는 것은 2계층뿐이다. macOS 에서 보기만 하는 명령은 사용자의 파일에 쓰지 못하지만 그 밖의 `run_command` 는 OS 샌드박스 없이 돌기 때문에, `--yolo` 를 쓰면 그 앞을 막는 것은 차단 목록뿐이다.
+요약하면 `--yolo` 가 바꾸는 것은 2계층뿐이다. macOS 에서 묻지 않고 돌리는 명령은 사용자의 파일에 쓰지 못하지만 그 밖의 `run_command` 는 OS 샌드박스 없이 돌기 때문에, `--yolo` 를 쓰면 그 앞을 막는 것은 차단 목록뿐이다.
 
 ## 자동 승인 상태에서 잰 결과
 

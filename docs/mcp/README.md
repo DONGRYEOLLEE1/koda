@@ -122,8 +122,8 @@ KODA_MCP_AUTO_APPROVE=web_search,query-docs
 - **서버별로 격리한다.** 서버들은 나란히 연결되고, 하나가 죽거나 오프라인이어도 나머지는 그대로 쓴다
 - **세션을 유지한다.** 프로세스가 사는 동안 서버마다 세션 하나를 열어 둔다. Playwright 처럼 서버 안에 상태(열린 페이지)를 두는 도구도 호출 사이에 상태가 이어진다
 - **TUI 는 화면이 뜬 뒤 백그라운드로 붙는다.** 연결을 기다리지 않고 바로 입력할 수 있다
-- **stdio 서버의 로그는 파일로 간다.** stderr 는 `<workspace>/.koda/logs/mcp.log` 에 쌓인다. 화면에 섞이면 TUI 가 깨지기 때문이다. 4MB 를 넘으면 다음 연결 때 비운다
-- **긴 출력은 자른다.** 도구 출력은 8,000자에서, 웹 검색·크롤 계열은 3,000자에서 자르고, 원문은 `.koda/artifacts/` 에 보존한다. 에이전트가 필요하면 `read_artifact` 로 다시 읽는다. 두 상한은 `CONTEXT_BUDGET_TOKENS` 에 비례해 커진다
+- **stdio 서버의 로그는 파일로 간다.** stderr 는 워크스페이스마다 `~/.koda/projects/<이름>-<해시>/logs/mcp.log` 에 쌓인다. 화면에 섞이면 TUI 가 깨지기 때문이다. 4MB 를 넘으면 다음 연결 때 비운다
+- **긴 출력은 자른다.** 도구 출력은 8,000자에서, 웹 검색·크롤 계열은 3,000자에서 자르고, 원문은 같은 폴더의 `artifacts/` 에 보존한다. 에이전트가 필요하면 `read_artifact` 로 다시 읽는다. 두 상한은 `CONTEXT_BUDGET_TOKENS` 에 비례해 커진다
 
 ## 문제 해결
 
@@ -132,7 +132,7 @@ KODA_MCP_AUTO_APPROVE=web_search,query-docs
 | `bad.json` · `형식 오류: JSONDecodeError …` | 설정 파일을 읽지 못했다. 쉼표·따옴표를 고친다. 서버명을 알 수 없어 파일명으로 표시한다 |
 | `형식 오류: mcpServers 항목이 없다` | `{"mcpServers": {…}}` 래퍼가 빠졌다 |
 | `환경변수 미설정: EXA_API_KEY` | `${EXA_API_KEY}` 를 채울 값이 없다 → `~/.koda/.env` 에 넣는다 |
-| 연결 실패 (`ConnectError`·`TimeoutError` 등) | 주소·네트워크·키를 확인한다. stdio 서버라면 `.koda/logs/mcp.log` 를 본다 |
+| 연결 실패 (`ConnectError`·`TimeoutError` 등) | 주소·네트워크·키를 확인한다. stdio 서버라면 위의 `mcp.log` 를 본다 |
 | 연결됐는데 도구를 쓰지 않는다 | 도구를 쓸지는 LLM 이 판단한다. "최신 문서를 찾아보고" 처럼 요청에 의도를 드러내면 쓴다 |
 | 컨텍스트 게이지가 처음부터 높다 | 도구 스키마 몫이다 → 위의 "컨텍스트 비용" |
 

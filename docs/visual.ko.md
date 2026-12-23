@@ -47,7 +47,7 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 ## 파일
 
-모두 `<workspace>/.koda/renders/` 아래다: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json`(워크스페이스 이미지는 `src__<경로>.parse.json`), `<before>__<after>.diff.json`. `.koda` 는 verifier 가 보는 워크스페이스 diff 에서 빠지고, `read_file` 로는 이 파일들을 열 수 없다. 에이전트는 도구가 돌려준 경로를 다음 도구에 그대로 넘긴다.
+모두 `<workspace>/.koda/renders/` 아래다: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json`(워크스페이스 이미지는 `src__<경로>.parse.json`), `<before>__<after>.diff.json`. koda 가 그 옆에 `.gitignore` 를 두어 git 에는 보이지 않는다. `.koda` 는 verifier 가 보는 워크스페이스 diff 에서 빠지고, `read_file` 로는 이 파일들을 열 수 없다. 에이전트는 도구가 돌려준 경로를 다음 도구에 그대로 넘긴다.
 
 ## 설치
 

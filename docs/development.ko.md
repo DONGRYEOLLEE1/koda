@@ -10,7 +10,7 @@ uv run python -m pytest --ignore=tests/test_live_llm.py -q   # `uv run pytest` �
 ```
 
 - CI 워크플로는 `main` push 와 PR 마다 `ubuntu-latest` 의 Python 3.14(`.python-version`)로 같은 테스트를 돌린다. `tests/test_live_llm.py` 는 실제 엔드포인트를 불러서 뺀다.
-- 파이썬 약 14k줄(그중 TUI 3k), 테스트 13k줄.
+- 파이썬 약 15k줄(그중 TUI 3k), 테스트 14k줄.
 - `uv tool install --python 3.13 -e ".[tui]" --force` 로 설치하면 PATH 의 `koda` 가 작업 트리의 코드로 돈다.
 
 에이전트의 동작을 바꾸거나 도구를 더하는 방법은 [architecture.ko.md 의 구성 요소](architecture.ko.md#구성-요소)(**프롬프트** 항목), 벤치마크 재현은 [benchmarks/README.md 의 Reproduce](../benchmarks/README.md#reproduce)(영문), 셸에 export 한 설정 변수를 테스트가 걷어내는 방식(격리), 로컬 Langfuse, 문제 해결은 [onboarding.md 11절](onboarding.md#11-개발-환경).
