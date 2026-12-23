@@ -63,6 +63,7 @@ class Turn:
     task: str
     start: int = 0                                          # entry of the request in the transcript
     objections: list[str] = field(default_factory=list)     # checks that sent the agent back
+    said: str = ""                                          # answer to the request as it was before the user added something
     verdict: str | None = None
     verify_detail: str = ""
 
@@ -109,6 +110,8 @@ class Loop:
                 if best is None:
                     raise
                 self.on_phase(f"이어서 진행하지 못함({type(e).__name__}). 앞의 답을 쓴다")
+                if turn.verdict != "fail":      # the answer was sent back for a reason, so it is not shown as if all were well
+                    turn.verdict, turn.verify_detail = "unverified", f"답을 고치던 중 모델 호출이 실패해({type(e).__name__}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다."
                 return best
             if stop.empty and best is not None and "empty" in turn.objections:      # not before it was asked: the older answer can be the one that was refused
                 stop.answer = best.answer
@@ -168,8 +171,11 @@ class Loop:
                 await self.calls.run(got.calls, self.transcript.tool)
             if stuck or ignored > _IGNORED:
                 return self._stop(reply)
-            if not got.calls and not got.bad and not self.heard():
-                return self._stop(reply)
+            if not got.calls and not got.bad:
+                stop = self._stop(reply)
+                if not self.heard():
+                    return stop
+                self.turn.said = stop.answer        # an answer to what was asked so far. What comes now answers the words that came in between
 
     def heard(self) -> bool:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""
@@ -181,7 +187,7 @@ class Loop:
 
     def _stop(self, reply) -> Stop:
         meta = reply.response_metadata or {}
-        return Stop(self._answer().lstrip("\n"), meta.get("finish_reason") or "unknown")
+        return Stop("\n\n".join(filter(None, [self.turn.said, self._answer().strip("\n")])), meta.get("finish_reason") or "unknown")
 
     def _answer(self) -> str:
         """The text of the last reply. One that was cut by the output limit and continued is a single answer; words in front of a call are none."""

@@ -324,9 +324,20 @@ def test_waiting_ends_when_there_is_something_else_to_do(shell, monkeypatch):
 
 def test_newest_output_of_a_job_that_never_stops_printing(shell, monkeypatch):
     monkeypatch.setattr(proc, "MAX_OUTPUT_BYTES", 50)
+    monkeypatch.setattr(proc, "_READ_BYTES", 50)
     use, jobs, _ = shell
     out = use(("run_command", {"command": "seq 1 500; sleep 36.64", "background": True}), 0.4, ("job", {"action": "read"}), ("job", {"action": "wait", "seconds": 1}))
-    assert out[2].endswith("499\n500") and "앞부분은 버렸다" in out[2] and "실행 중" in out[3]
+    assert out[2].endswith("499\n500") and "앞부분은 빼고" in out[2] and "실행 중" in out[3]
+
+
+def test_log_of_a_program_that_prints_for_days_does_not_fill_the_disk(shell, monkeypatch):
+    monkeypatch.setattr(proc, "_LOG_BYTES", 20_000)
+    monkeypatch.setattr(proc, "_READ_BYTES", 2000)
+    monkeypatch.setattr(proc, "_LOG_LOOK_S", 0.05)
+    use, jobs, _ = shell
+    use(("run_command", {"command": "i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done; echo last; sleep 36.66", "background": True}), 2.5)
+    command = jobs.all()[0].command
+    assert command._size() < 60_000 and command.trimmed and command.output().endswith("last") and "앞부분은 빼고" in command.output()
 
 
 def test_python_prints_at_once_although_nobody_looks(shell):

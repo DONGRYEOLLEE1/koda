@@ -207,13 +207,19 @@ class Probe:
     models: tuple[Served, ...] = ()
 
 
+_BUSY_S = 10            # how long a server that computes may take to say what it serves
+_probed: dict[str, Probe] = {}      # what each server said last
+
+
 def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
     """로컬 엔드포인트가 살아 있는지 확인하고 서빙 중인 모델을 읽는다. 인증이 있는 게이트웨이(LiteLLM 등)는 키 없이 401 이라 키를 실어 보낸다. A server without a model list, or a slow one, is still up."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=timeout)
+        resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=httpx.Timeout(timeout, read=_BUSY_S))
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.InvalidURL):
         return Probe(up=False)
+    except httpx.ReadTimeout:       # it is there and has its hands full. That is no reason to send the conversation to another provider
+        return _probed.get(base_url, Probe(up=True, healthy=True))
     except httpx.HTTPError:
         return Probe(up=True)
     if resp.status_code != 200:
@@ -225,7 +231,8 @@ def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
             models.append(Served(str(row.get("id") or ""), int(context), str(row.get("owned_by") or "").lower(), str(row.get("root") or "")))
     except (ValueError, AttributeError, TypeError):
         pass
-    return Probe(up=True, healthy=True, models=tuple(m for m in models if m.id))
+    _probed[base_url] = Probe(up=True, healthy=True, models=tuple(m for m in models if m.id))
+    return _probed[base_url]
 
 
 def _health(base_url: str, api_key: str = "", timeout: float = 3.0) -> bool:

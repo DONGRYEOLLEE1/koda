@@ -364,6 +364,13 @@ def test_failed_continuation_keeps_the_first_answer(ws, no_wait):
     assert (r["answer"], r["verdict"]) == ("고쳤다", "fail")
 
 
+def test_answer_whose_correction_broke_off_is_in_doubt(ws, no_wait):
+    slow = ("run_command", {"command": "sleep 1.3; echo '3 failed'; exit 1", "timeout": 1})
+    run = Run(ws, [calls(slow), says("곧 끝난다"), Dropped("down")])
+    r = run()
+    assert (r["answer"], r["verdict"]) == ("곧 끝난다", "unverified") and "그 전의 답" in r["verify_detail"]
+
+
 def test_empty_continuation_keeps_the_first_answer(ws):
     run = Run(ws, [calls(EDIT), says("고쳤다"), says("")], verdicts=["fail"])
     assert run()["answer"] == "고쳤다"
@@ -552,7 +559,7 @@ def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
         return says("끝")
 
     run = Run(ws, [calls(EDIT), last, says("알겠다")], inbox=lambda: [waiting.pop()] if waiting else [])
-    assert run()["answer"] == "알겠다" and run.texts(2)[-1] == "이름은 c.py 로"
+    assert run()["answer"] == "끝\n\n알겠다" and run.texts(2)[-1] == "이름은 c.py 로"      # the first answer stays an answer
 
 
 # --- a conversation that outgrows the window ---
