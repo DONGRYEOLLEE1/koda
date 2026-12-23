@@ -10,8 +10,8 @@ New to koda: [install](install.md), then the README [quick start](../README.md#q
 |---|---|
 | [install.md](install.md) | One-line installer, its options, other ways to install, uninstalling |
 | [onboarding.md](onboarding.md) (Korean) | Install → first run → settings → workspace files → safety → development → troubleshooting |
-| [features.md](features.md) | TUI and sessions, tools, MCP, memory, context budget and prompt cache, providers, tracing |
-| [architecture.md](architecture.md) | Routing, the agent graph (diagram and Mermaid), components, how an edit is judged |
+| [features.md](features.md) | TUI and sessions, tools, MCP, memory, context window, providers, tracing |
+| [architecture.md](architecture.md) | A turn step by step (diagram and Mermaid), the context window, how a change is judged, components |
 | [safety.md](safety.md) | The four safety layers, their limits, guardrail results under auto-approve |
 | [visual.md](visual.md) | Screen evidence: the three scenarios, the three screen tools, where results are stored, install, settings, limits |
 | [configuration.md](configuration.md) | Settings order, provider table, tuning variables |
@@ -31,8 +31,8 @@ Overview (install, demo, why koda, benchmark summary): the root README ([English
 |---|---|---|
 | [onboarding.md](onboarding.md) | 설치 → 첫 실행 → 설정 → 워크스페이스 파일 → 안전 → 개발 → 문제 해결 | 처음 쓸 때, 새 머신에 설치할 때 |
 | [install.ko.md](install.ko.md) | 한 줄 설치 스크립트와 옵션, 다른 설치 방법, 제거 | 버전을 고정하거나 클론에서 설치할 때 |
-| [features.ko.md](features.ko.md) | TUI 와 세션, 도구, MCP, 메모리, 컨텍스트 예산과 프롬프트 캐시, provider, 추적 | koda 가 무엇을 할 수 있는지 한눈에 볼 때 |
-| [architecture.ko.md](architecture.ko.md) | 라우팅, 에이전트 그래프(다이어그램·Mermaid), 구성 요소, 편집을 판정하는 방식 | 내부 동작을 이해하거나 에이전트를 붙일 때 |
+| [features.ko.md](features.ko.md) | TUI 와 세션, 도구, MCP, 메모리, 컨텍스트 창, provider, 추적 | koda 가 무엇을 할 수 있는지 한눈에 볼 때 |
+| [architecture.ko.md](architecture.ko.md) | 턴 하나의 흐름(다이어그램·Mermaid), 컨텍스트 창, 바꾼 것을 판정하는 방식, 구성 요소 | 내부 동작을 이해하거나 고칠 때 |
 | [safety.ko.md](safety.ko.md) | 안전장치 네 겹과 한계, 자동 승인 상태의 가드레일 결과 | `--yolo` 를 쓰기 전에 |
 | [visual.ko.md](visual.ko.md) | 화면 증거: 시나리오 세 가지, 화면 도구 세 개, 저장 위치, 설치, 설정, 한계 | 캡처나 시안을 들고 화면을 고치게 하거나, 화면을 그대로 두는 리팩토링을 시킬 때 |
 | [configuration.ko.md](configuration.ko.md) | 설정이 읽히는 순서, provider 표, 튜닝 항목 | 모델·키·예산을 바꿀 때 |

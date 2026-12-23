@@ -18,15 +18,15 @@ How the profile is picked, local fallback with `PRIMARY=local`, and switching pr
 
 ## Tuning
 
-`REASONING_STYLE`, `REASONING_EFFORT`, `REASONING_CODER`, `THINKING_BUDGET_READER`/`_EXPLORE`/`_CODER`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `FALLBACK_ENABLED`, `KODA_MCP_AUTO_APPROVE`, `LANGFUSE_*`. Leave out or leave empty what you don't need.
+`REASONING_STYLE`, `REASONING_EFFORT`, `REASONING_CODER`, `THINKING_BUDGET_CODER`, `THINKING_BUDGET_EXPLORE`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `FALLBACK_ENABLED`, `KODA_MCP_AUTO_APPROVE`, `LANGFUSE_*`. Leave out or leave empty what you don't need.
 
-- `REASONING_CODER` (`auto`): whether the coder thinks, `on`, `off` or `auto`. `auto` is on for a local model and off elsewhere.
-- `THINKING_BUDGET_READER` (1024), `_EXPLORE` (512), `_CODER` (8192): thinking tokens per reply; answer and investigator use the reader's. Sent only where the server reads it: llama.cpp and Splash, and with `REASONING_STYLE=qwen` any server but vLLM.
-- `KODA_TEMPERATURE` (unset): sampling of the agents. Unset, a local server uses its own default and other providers get 0. Routing, verdicts and titles always run at 0. Like the next one it carries koda's name, because koda also reads your project's `.env` and an app there may set `TEMPERATURE` for itself.
+- `REASONING_CODER` (`auto`): whether the agent thinks, `on`, `off` or `auto`. `auto` is on for a local model and off elsewhere. The explorer always thinks.
+- `THINKING_BUDGET_CODER` (4096), `THINKING_BUDGET_EXPLORE` (512): thinking tokens per reply, for the agent and for the explorer. Sent only where the server reads it: llama.cpp and Splash, and with `REASONING_STYLE=qwen` any server but vLLM.
+- `KODA_TEMPERATURE` (unset): sampling of the agent and the explorer. Unset, a local server uses its own default and other providers get 0. Verdicts, titles and other small judgements always run at 0. Like the next one it carries koda's name, because koda also reads your project's `.env` and an app there may set `TEMPERATURE` for itself.
 - `KODA_MAX_OUTPUT_TOKENS` (32768): upper limit of one reply, thinking included. koda asks for less when the prompt leaves less room. When a server refuses it as too large, koda reads the allowed limit from the refusal, repeats the call and keeps that limit until it exits.
 - `FALLBACK_ENABLED` (unset): whether koda may move to the other side when the preferred one can't be used. Unset, a missing cloud key falls back to a running local server, but `PRIMARY=local` never moves to a cloud model. `true` allows both directions, `false` neither.
 - `LOCAL_MODEL_NAME`: when it names something the server doesn't have and the server serves exactly one model, koda uses that one and says so.
-- `CONTEXT_BUDGET_TOKENS` (122000): [features.md → Context budget and prompt cache](features.md#context-budget-and-prompt-cache). A local server that reports a smaller window lowers it.
+- `CONTEXT_BUDGET_TOKENS` (122000): the prompt and the reply together, see [features.md → Context window](features.md#context-window). A local server that reports a smaller window lowers it, and so does a server that names its window when it refuses a prompt.
 - `KODA_MCP_AUTO_APPROVE`: [safety.md](safety.md) (layer 2) and [mcp/](mcp/README.md) (Korean).
 - `LANGFUSE_*`: [features.md → Tracing](features.md#tracing-langfuse).
 
