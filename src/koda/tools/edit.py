@@ -57,7 +57,9 @@ def _first_match_line(text: str, sub: str) -> int:
 
 
 def _no_match_help(text: str, old: str, path: str) -> str:
-    """old 미일치 시 근접한 실제 줄을 제시 — 로컬 모델이 공백/개행 오차로 무한 재시도하는 것 방지."""
+    """The nearest real lines when old does not match, or a local model tries again without end over a blank."""
+    if MASK in old:
+        return f"실패: old 에 든 {MASK} 는 koda 가 비밀값을 가린 표시라 {path} 에는 없는 글자다. 그 부분이 없는 줄만 old 로 잡아라."
     lines = text.splitlines()
     needle = next((ln for ln in old.splitlines() if ln.strip()), old).strip()
     scored = sorted(
@@ -113,11 +115,11 @@ def _patch_success(path: str, text: str, new_text: str, start: int, end: int, re
 
 
 def _mask_error(path: str, before: str, after: str) -> str:
-    """Refuse to write the mask koda puts over secrets in tool output: the file would lose the real value."""
-    if after.count(MASK) <= before.count(MASK) or not redact(before)[1]:
-        return ""       # koda hid nothing in this file, so these are the user's own words
+    """Refuse to write the mark koda puts over secrets in tool output: the file would hold it in place of the real value."""
+    if after.count(MASK) <= before.count(MASK):
+        return ""
     return (f"실패: {path} 에 {MASK} 를 쓰려고 했다. 이것은 koda 가 비밀값을 가린 표시이지 파일의 실제 내용이 아니다. "
-            f"그 줄은 건드리지 말고, 값이 필요 없는 더 좁은 범위만 수정하라.")
+            f"그 줄은 건드리지 말고 더 좁은 범위만 수정하라. 값이 든 줄을 다른 파일로 옮길 때는 원래 줄을 지우기 전에 셸 명령으로 옮겨라(예: `sed -n '5,9p' a.yml >> b.yml`).")
 
 
 def _parse_error(path: str, text: str) -> str:
@@ -156,9 +158,12 @@ def make_editor_tools(ws: Workspace) -> list:
     """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험)."""
 
     def _guarded(p: Path, path: str) -> Path:
-        """.git holds the user's history, in the workspace and in every repository below it, so no tool writes there."""
-        if any(part.lower() == ".git" for part in p.relative_to(ws.root).parts):
+        """.git holds the user's history, in the workspace and in every repository below it, and .koda the sessions and what /undo needs, so no tool writes there."""
+        parts = [part.lower() for part in p.relative_to(ws.root).parts]
+        if ".git" in parts:
             raise PermissionError(f"'{path}' 는 git 저장소 내부라 수정하지 않는다")
+        if parts[:1] == [".koda"]:
+            raise PermissionError(f"'{path}' 는 koda 의 세션과 되돌리기 기록이 있는 곳이라 수정하지 않는다")
         return p
 
     def _target(path: str) -> Path:
@@ -287,7 +292,7 @@ def make_editor_tools(ws: Workspace) -> list:
                     f"(파일 {total}줄; 1<=start<=end<=총줄수, 삽입은 start=end+1).")
         if expected_head is not None:  # 삽입 포함. 삽입 지점(밀려날 줄)도 검증한다(드리프트 미검출 방지)
             actual = lines[start_line - 1].rstrip("\r\n") if start_line - 1 < total else None
-            if actual != expected_head.rstrip("\r\n"):
+            if actual is None or expected_head.rstrip("\r\n") not in (actual, redact(actual)[0]):      # the model has only seen the masked line
                 shown = actual if actual is not None else "(EOF · 해당 줄 없음)"
                 return (f"실패(앵커 불일치): {path}:{start_line} 이 expected_head 와 다르다. "
                         f"파일이 밀렸을 수 있다(드리프트).\n  기대: {expected_head.rstrip(chr(10))}\n"
@@ -305,7 +310,7 @@ def make_editor_tools(ws: Workspace) -> list:
 
     @tool
     def delete_path(path: str) -> str:
-        """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음). 링크는 링크만 지운다. 워크스페이스 루트와 .git 은 지울 수 없다."""
+        """파일 또는 디렉토리를 삭제한다(되돌릴 수 없음). 링크는 링크만 지운다. 워크스페이스 루트와 .git, .koda 는 지울 수 없다."""
         named = ws.root / path
         # Only the folder it lies in is resolved. Resolving the name itself would delete what a link points to and leave the link.
         p = _target(path) if named.name in ("", "..") or named == ws.root else _guarded(ws.resolve(str(named.parent)) / named.name, path)

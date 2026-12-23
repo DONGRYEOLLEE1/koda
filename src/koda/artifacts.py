@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 파일당 hard cap
-MASK = "[REDACTED]"
+MASK = "[REDACTED]-by-koda"        # nobody else writes this, so an edit that would put it into a file can be told from the user's own "[REDACTED]"
 
 # Only shapes real credentials have. The model copies tool output back into edits, so ordinary code such as `password: str` must come through unchanged.
 _TOKENS = re.compile(
@@ -38,7 +38,7 @@ _ASSIGNED = [
 
 
 def redact(text: str) -> tuple[str, int]:
-    """실제 자격증명 형식만 [REDACTED] 로 치환. (치환 결과, 치환 횟수)."""
+    """(text with MASK over what has the shape of a real credential, how many were masked)."""
     text, total = _TOKENS.subn(MASK, text)
     for pat in _ASSIGNED:
         text, n = pat.subn(lambda m: m.group(1) + MASK, text)
@@ -65,7 +65,7 @@ class ArtifactStore:
         if key in self._saved:
             return self._saved[key]
         self._seq += 1
-        aid = f"{self._seq:03d}-{tool_name}"
+        aid = f"{self._seq:03d}-{re.sub(r'[^\w.-]', '_', tool_name)}"      # a tool of a server can have any name
         self.dir.mkdir(parents=True, exist_ok=True)
         path = self.dir / f"{aid}.txt"
         path.write_bytes(data)
@@ -79,12 +79,11 @@ class ArtifactStore:
         return self._saved[key]
 
     def read_range(self, artifact_id: str, start: int = 1, end: int = 200) -> str:
-        """artifact 의 [start, end] 줄 범위를 반환 (1-기반). 없으면 에러 문자열."""
-        path = self.dir / f"{artifact_id}.txt"
-        if not path.is_file():
-            have = sorted(p.stem for p in self.dir.glob("*.txt")) if self.dir.is_dir() else []
+        """Lines start to end of an artifact, counted from 1, or an error text. The id comes from the model and nobody is asked, so it is looked up and never becomes part of a path."""
+        have = {p.stem: p for p in sorted(self.dir.glob("*.txt"))}
+        if artifact_id not in have:
             return f"오류: artifact '{artifact_id}' 없음. 사용 가능: {', '.join(have) or '(없음)'}"
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = have[artifact_id].read_text(encoding="utf-8", errors="replace").splitlines()
         start, end = max(1, start), min(len(lines), end)
         if start > len(lines):
             return f"오류: 시작 줄 {start} 이 총 {len(lines)}줄을 벗어남"
