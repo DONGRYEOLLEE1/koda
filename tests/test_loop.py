@@ -990,6 +990,21 @@ def test_a_thought_that_ran_into_its_limit_is_not_thought_twice(ws):
     assert asked == ["usual", "short", "usual", "short"]
 
 
+def test_thinking_that_goes_on_in_the_text_is_broken_off(ws):
+    """Seen once in 2,000 recorded replies: a thought was cut, and the model went on with it in the text, 56,000 characters long."""
+    def thought(message):
+        message.usage_metadata = {"input_tokens": 5000, "output_tokens": 4146, "total_tokens": 9146, "output_token_details": {"reasoning": 4096}}
+        return message
+
+    long = "잠깐, 그게 아니라. " * 2000
+    run = Run(ws, [thought(calls(READ)), says(long), calls(READ), says("찾았다")], work=False, thinks=4096)
+    assert run()["answer"] == "찾았다" and "retry:endless" in run.phases
+    told = run.texts(2)[-1]
+    assert "늘어놓았고" in told and not any("잠깐, 그게" in t for t in run.texts())
+    usual = Run(ws, [calls(READ), says(long)], work=False, thinks=4096)          # a long answer, asked for or not, is one
+    assert usual()["answer"] == long.strip("\n") and "retry:endless" not in usual.phases
+
+
 def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_written(ws):
     """Half of it must not replace them, and what is new has to be written down all the same."""
     window, asked = 32_768, []

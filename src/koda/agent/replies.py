@@ -20,21 +20,29 @@ _CUT_CALL = ("오류: 응답이 출력 한도에서 잘려 이 도구 호출은 
 _BAD_JSON = "오류: 도구 인자가 올바른 JSON 이 아니라 실행하지 않았다({error}). 따옴표와 역슬래시를 이스케이프해 같은 호출을 다시 하라."
 _GO_ON = "(koda: 답이 출력 한도에서 잘렸다. 같은 내용을 되풀이하지 말고 끊긴 자리부터 이어서 써라.)"
 _THOUGHT_TOO_LONG = "(koda: 생각이 출력 한도를 다 써서 답도 도구 호출도 나오지 않았다. 다음 한 단계만 짧게 정하고 바로 도구를 호출하거나 답하라.)"
+_ENDLESS = "endless"        # as the finish reason of a reply that koda has broken off
+_TOO_MUCH_TEXT = "(koda: 방금 응답은 버렸다. 생각을 답에 길게 늘어놓았고 끝날 기미가 없었다. 더 따지지 말고, 지금 아는 것으로 다음 한 단계를 정해 바로 도구를 호출하라. 정말 할 수 없는 일이면 무엇이 왜 안 되는지 짧게 답하라.)"
 _KEPT_ARG_CHARS = 400
 _NO_NAME = re.compile(r"[^A-Za-z0-9_-]+")
 
 
-async def receive(stream, on_token, on_phase) -> AIMessage:
-    """One reply from the model, passed on piece by piece while it arrives."""
+async def receive(stream, on_token, on_phase, most: int = 0) -> AIMessage:
+    """One reply from the model, passed on piece by piece while it arrives. most: characters of text it may have before a call. A longer one is broken off, see endless()."""
     chunks: list = []
-    thinking, told = 0, 0.0
+    thinking, told, written, called = 0, 0.0, 0, False
     async for chunk in stream:
         chunks.append(chunk)
         for call in getattr(chunk, "tool_call_chunks", None) or []:
+            called = True
             if name := call.get("name"):
                 on_phase(f"tool:{name}")
         if text := text_of(chunk.content):
             on_token(text)
+            written += len(text)
+            if most and written > most and not called and not getattr(chunk, "tool_calls", None):
+                if close := getattr(stream, "aclose", None):
+                    await close()       # or the server would write on
+                return AIMessage("", response_metadata={"finish_reason": _ENDLESS})
         elif isinstance(chunk, AIMessageChunk) and chunk.chunk_position != "last":      # thinking, or arguments of a call: a sign of life once a second
             thinking += 1
             if (now := time.monotonic()) - told >= 1.0:
@@ -54,6 +62,11 @@ def broken_off(message, ends_well: bool = False) -> bool:
         return not meta.get("status") or meta["status"] == "failed"
     finish = meta.get("finish_reason")
     return finish in ("insufficient_system_resource", "error") or ends_well and not finish
+
+
+def endless(message) -> bool:
+    """Whether koda has broken the reply off. A model whose thought ran into its limit can go on thinking in the text, page after page, until the output limit ends it."""
+    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") == _ENDLESS
 
 
 def was_cut(message) -> bool:
@@ -106,6 +119,8 @@ def _own_ids(calls: list[dict]) -> list[dict]:
 
 def sort_out(reply: AIMessage, tools=()) -> Sorted:
     """tools: the names there are."""
+    if endless(reply):
+        return Sorted(None, note=_TOO_MUCH_TEXT, bad=True)
     reply = _names(reply, tools)
     if (said := text_of(reply.content)) != reply.text:      # a refusal. Its block comes without the id the Responses API expects back, and other servers do not know it, so it stays as plain words
         reply = reply.model_copy(update={"content": said})

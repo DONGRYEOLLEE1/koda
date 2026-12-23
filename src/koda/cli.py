@@ -30,7 +30,7 @@ from .workspace import Workspace
 
 _PHASE = {"verify": "🔍 검증 중", "edit": "검증에서 걸린 것을 고치는 중"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
-_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함"}
+_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함", "endless": "생각을 끝없이 늘어놓아 끊고 다시 요청함"}
 
 
 def server_lost(reason: str) -> bool:

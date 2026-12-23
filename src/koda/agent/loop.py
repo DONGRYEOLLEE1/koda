@@ -17,13 +17,14 @@ from ..transcript import ADDED, INTERRUPTED, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
-from .replies import broken_off, receive, sort_out, was_cut
+from .replies import broken_off, endless, receive, sort_out, was_cut
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
+_MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
@@ -172,6 +173,8 @@ class Loop:
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
             got = sort_out(reply, self.calls.tools)
+            if endless(reply):
+                self.on_phase("retry:endless")
             if got.keep is not None:
                 self.transcript.ai(got.keep)
             for answer in got.answers:
@@ -231,7 +234,8 @@ class Loop:
         refused = 0
         while True:
             try:
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if self._thought_long() and not answer_only else None)
+                after_a_cut = self._thought_long() and not answer_only
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=_MOST_TEXT if after_a_cut else 0)
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -259,13 +263,13 @@ class Loop:
         used = ((last.data.get("usage") or {}).get("output_token_details") or {}).get("reasoning") if last else 0
         return bool(self._thinks) and (used or 0) >= self._thinks * 0.99
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None):
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, most: int = 0):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase)
+                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, most)
                 if broken_off(reply, self._ends_well and not no_end):
                     no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")
