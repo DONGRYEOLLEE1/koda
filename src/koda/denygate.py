@@ -11,6 +11,7 @@ import re
 
 from .shellwords import SHELLS, Command, Walk, program, read_line
 
+SET_ASIDE = "커밋하지 않은 변경을 모두 치움(git stash)"        # with the user's own work. A command line that is stopped before its pop leaves the folder without it
 Hit = tuple[str, str]      # ("deny" | "confirm", reason). deny = 무조건 차단, confirm = 대화형 사용자 승인 필수(--yolo 자동승인 무효)
 
 _FORK_BOMB = re.compile(r"(^|\s)(:\(\)\s*\{.*\};\s*:)")
@@ -341,6 +342,8 @@ class _Gate:
             self.confirm("커밋하지 않은 변경 전체 폐기(git)")     # the user's own changes included
         elif sub == "stash" and rest[:1] in (["drop"], ["clear"]):
             self.confirm("임시 보관한 변경 폐기(git stash)")
+        elif sub == "stash" and (not rest or rest[0] in ("push", "save") or rest[0].startswith("-")):
+            self.confirm(SET_ASIDE)
 
     def _chmod(self, args: list[str]) -> None:
         if any(re.fullmatch(r"0?777|(.*,)?[ug]*[oa][ugoa]*[+=]rwx(,.*)?", a) for a in args):

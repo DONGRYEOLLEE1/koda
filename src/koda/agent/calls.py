@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from ..approvals import command_text, is_read_only
 from ..artifacts import MASK, redact
 from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
-from ..denygate import check_command
+from ..denygate import SET_ASIDE, check_command
 from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import OWN_TOOLS, SAFE_TOOLS
@@ -158,7 +158,8 @@ class Gate:
         if tier == "deny":
             return self._refuse(call, f"거부됨(정적 차단): {reason}. 이 명령은 승인 여부와 무관하게 실행할 수 없다.", "안전 규칙이 막음")
         if getattr(self._approver, "auto", False):
-            return self._refuse(call, f"거부됨(HITL 필수): {reason}. 자동 승인(--yolo)으로는 실행할 수 없다.", "안전 규칙이 막음")
+            instead = " 고치기 전 코드와 비교하려던 것이면 임시 폴더를 만들어 `git archive HEAD | tar -x -C <폴더>` 로 원본을 꺼내 거기서 실행해라." if reason == SET_ASIDE else ""
+            return self._refuse(call, f"거부됨(HITL 필수): {reason}. 자동 승인(--yolo)으로는 실행할 수 없다.{instead}", "안전 규칙이 막음")
         return None
 
     def asks(self, call: dict) -> bool:

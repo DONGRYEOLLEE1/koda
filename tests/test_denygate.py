@@ -155,7 +155,7 @@ def test_no_way_of_writing_it_hides_a_denied_command(cmd):
 
 @pytest.mark.parametrize("cmd", [
     "echo x >> ~/.zshrc", "cat a > /etc/hosts", 'rm -rf "$BUILD_DIR/"*', "git ls-files -o | xargs rm -rf", "git stash clear", "git push origin +main", "git push --delete origin x", "git checkout -f main",
-    "git switch --discard-changes main", "rm -rf vendor/lib/.git", "ln -s a ~/bin/a", "cat '.env'", "cp x=$HOME/.ssh/config .", "find . -name x -exec touch {} +",
+    "git switch --discard-changes main", "git stash", "git stash -q && pytest -q; git stash pop -q", "git stash push a.py -m x", "git -C sub stash save", "git stash -u", "rm -rf vendor/lib/.git", "ln -s a ~/bin/a", "cat '.env'", "cp x=$HOME/.ssh/config .", "find . -name x -exec touch {} +",
 ])
 def test_more_that_needs_a_person(cmd):
     got = check_command(cmd, root="/work/repo")
@@ -166,7 +166,7 @@ def test_more_that_needs_a_person(cmd):
     "echo 'sudo is not needed'", 'git commit -m "undo the git reset --hard; sudo rm -rf /"', "grep -rn 'rm -rf /' scripts", "git log --grep='reset --hard'", "python3 - <<'EOF'\nsu = 3\nsudo = 1\nEOF",
     "cat .env.example", "cp .env.example .env.sample", "T=$(mktemp -d) && cp a.py $T/ && rm -rf \"$T\"", "for d in build dist; do rm -rf $d; done", "cd build && rm -rf cache", "cd /work/repo && rm -rf build",
     "cd /work/repo/src && rm -rf ../build", "find . -name '__pycache__' | xargs rm -rf", "curl -s http://x/a.json | python3 -m json.tool", "curl -s http://x | jq .name", "echo x > /tmp/a.log 2>&1", "echo x > out.txt",
-    "git clean -nfd", "git checkout -b fix/sudo", "kill -1 123", "chmod +x run.sh", "su_count=1; echo $su_count", "pytest -k 'su and not sudo'", "rm -rf node_modules/.cache",
+    "git clean -nfd", "git stash pop", "git stash list", "git stash show -p", "git checkout -b fix/sudo", "kill -1 123", "chmod +x run.sh", "su_count=1; echo $su_count", "pytest -k 'su and not sudo'", "rm -rf node_modules/.cache",
 ])
 def test_words_that_only_look_dangerous_pass(cmd):
     assert check_command(cmd, root="/work/repo") is None, cmd

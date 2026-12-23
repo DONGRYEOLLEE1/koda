@@ -51,6 +51,7 @@ def refused(gate: Gate, c: dict) -> str:
     (call("run_command", command="sudo ls"), yes, "정적 차단"),
     (call("run_command", command="sudo ls"), auto, "정적 차단"),
     (call("run_command", command="git push --force"), auto, "HITL 필수"),
+    (call("run_command", command="git stash -q && pytest -q; git stash pop -q"), auto, "git archive HEAD"),
     (call("run_command", command="git push --force"), yes, ""),
 ])
 def test_who_decides(c, approver, says):
