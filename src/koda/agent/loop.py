@@ -87,6 +87,7 @@ class Loop:
     # --- a request ---
 
     async def run(self, turn: Turn, checks: list[Check]) -> Stop:
+        self.context.tidy()
         turn.start = self.transcript.user(turn.task).n
         self.turn = turn
         try:

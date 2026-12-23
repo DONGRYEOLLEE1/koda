@@ -140,6 +140,47 @@ def test_first_request_alone_can_not_be_cut():
     assert not c.shorten() and c.recent() == 0
 
 
+def finished(turns: int, thought: int = 3000, result: int = 2000) -> Transcript:
+    t = Transcript()
+    for i in range(turns):
+        t.user(f"요청 {i}")
+        for j in range(4):
+            t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"{i}-{j}"}, "id": f"{i}-{j}"}], additional_kwargs={"reasoning_content": "think about it " * (thought // 15)}))
+            t.tool(ToolMessage(f"{i}-{j} " + "line of code\n" * (result // 13), tool_call_id=f"{i}-{j}", name="read_file"))
+        t.ai(AIMessage(f"{i}번을 끝냈다", additional_kwargs={"reasoning_content": "summing up " * 50}))
+    return t
+
+
+def test_thoughts_of_finished_work_go_before_the_next_request():
+    t = finished(3)
+    c = Context(t, "system", [], 32_000)
+    before = c.size()[0]
+    assert c.limit * 0.4 < before < c.limit and c.tidy()
+    after = c.size()[0]
+    assert after < before * 0.75
+    view = t.view()
+    assert all(len(m.additional_kwargs.get("reasoning_content") or "") <= 500 for m in view if m.type == "ai")
+    assert all("자리를 아끼려고" not in m.content for m in view if m.type == "tool")          # results stay whole while there is room for them
+    assert not c.tidy()                                                                     # and nothing is done twice
+
+
+def test_little_is_not_worth_reading_everything_again():
+    t = finished(3, thought=100)
+    assert not Context(t, "system", [], 20_000).tidy()          # no thoughts to speak of
+    assert not Context(finished(3), "system", [], 122_000).tidy()               # plenty of room
+
+
+def test_results_go_too_when_thoughts_are_not_enough():
+    t = finished(6, thought=1500, result=6000)
+    c = Context(t, "system", [], 48_000)
+    assert c.size()[0] > c.limit * 0.7 and c.tidy()
+    tools = [m.content for m in t.view() if m.type == "tool"]
+    assert "자리를 아끼려고" in tools[0] and len(tools[0]) < len(tools[-1])
+    kept = dict(t.limits)
+    t.user("다음")
+    assert not c.shorten() or all(t.limits.get(n, 0) <= c_ for n, c_ in kept.items())         # what is short never grows again
+
+
 def test_reply_gets_what_the_prompt_leaves():
     t = filled(36)
     c = Context(t, "system", [], 32_000)

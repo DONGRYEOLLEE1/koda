@@ -1,6 +1,6 @@
 """The context window: how full it is, what makes room when it is full, and how long a reply may be.
 
-A prompt that only grows at its end costs nothing to repeat, because the server has the rest in its cache. So nothing is touched until the window is nearly full, and then deep enough to last: first old tool results are shortened, the older the more, and when that no longer helps, a record takes the place of everything but the newest steps (record.py).
+A prompt that only grows at its end costs nothing to repeat, because the server has the rest in its cache. So nothing is touched while the agent is at work until the window is nearly full, and then deep enough to last: first old tool results are shortened, the older the more, and when that no longer helps, a record takes the place of everything but the newest steps (record.py). Between two requests the thoughts behind finished work go: they were a third of a full window in recorded sessions, and nobody comes back to them.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from ..transcript import Transcript, shortened, text_of
 _RECENT, _RECENT_MAX = 0.15, 16_000        # what stays word for word, as a share of the window and in tokens
 _STEP, _STEP_MAX = 0.15, 18_000            # kept free for the next step: one reply and its results took up to 17,963 tokens in recorded runs
 _ENOUGH = 0.55              # below this share of the limit, shortening old results was enough
+_TIDY_FROM, _TIDY_GAIN = 0.4, 0.15          # shares of the limit: how full it is before anything goes between two requests, and what that has to bring to be worth reading the rest again
 _BY_AGE = ((4, 4096), (12, 2048), (28, 1024), (60, 512), (10**9, 256))         # (results newer than the n-th before the kept steps, characters they keep)
 _SHORTEST = 256
 _AT_ONCE = (12_000, 8000, 6000, 4096, 3000, 2048, 1024, 512, 256)       # characters per result of a step that is too large as a whole
@@ -116,6 +117,22 @@ class Context:
         """Whether anything the model still sees lies before entry `first`."""
         return any(e.n < first for e in self.transcript.steps())
 
+    def tidy(self) -> bool:
+        """Before a new request: the thoughts of the finished ones go, and when that is not enough, their results are shortened by age."""
+        now, old = self.size()[0], self.transcript.limits
+        if now < self.limit * _TIDY_FROM:
+            return False
+        steps = self.transcript.steps()
+        saves = lambda limits: sum(count_tokens([e.message]) - count_tokens([shortened(e.message, limits[e.n], e.n)]) for e in steps if e.n in limits and old.get(e.n) != limits[e.n]) * self._ratio
+        limits = {**old, **{e.n: 0 for e in steps if e.kind == "ai"}}
+        if now - saves(limits) > self.limit * _ENOUGH:
+            for age, e in enumerate(e for e in reversed(steps) if e.kind == "tool"):
+                limits[e.n] = min(old.get(e.n, _BY_AGE[0][1]), next(c for a, c in _BY_AGE if age < a))
+        if saves(limits) < self.limit * _TIDY_GAIN:
+            return False
+        self.transcript.add("short", limits=limits)
+        return True
+
     def shorten(self) -> bool:
         """Old results shortened by age, a little at first and more if it has to be. False when even that would not make enough room, or not enough to be worth reading the conversation again."""
         first, old = self.recent(), self.transcript.limits
@@ -134,7 +151,7 @@ class Context:
                     limits[e.n] = 0
             size = now + sum(count_tokens([shortened(e.message, limits[e.n], e.n)]) - shown[e.n] for e in steps if e.n in limits)
             if size * self._ratio <= self.limit * _ENOUGH:
-                self.transcript.add("short", limits=limits)
+                self.transcript.add("short", limits={**{n: c for n, c in old.items() if n >= first}, **limits})
                 return True
         return False
 
@@ -153,7 +170,7 @@ class Context:
             if size * max(1.0, self._ratio) <= fits:
                 break
         if limits:
-            self.transcript.add("short", limits=limits)
+            self.transcript.add("short", limits={**old, **limits})
         return bool(limits)
 
     def replace(self, text: str, first: int) -> None:
