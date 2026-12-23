@@ -109,8 +109,9 @@ class Context:
     def record_room(self) -> int:
         return int(max(self.space * _RECORD, min(self.space * _RECORD_SMALL, _RECORD_LEAST)))
 
-    def fits_record(self, text: str) -> bool:
-        return count_tokens([note("record", text)]) * self._ratio <= self.record_room
+    def fits_record(self, text: str, request: str = "") -> bool:
+        """request: the running one, when the text holds it. It stays whole, so what else is told must not have to make room for it."""
+        return (count_tokens([note("record", text)]) - text_tokens(request)) * self._ratio <= self.record_room
 
     # --- making room ---
 

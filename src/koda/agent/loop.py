@@ -24,6 +24,7 @@ _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts h
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
+_LETTERS, _MERGE_AGAIN = 1.2, 1.5       # characters a token stands for at least in such a memo; how much longer the memos have to be before another one is tried after one that did not end in time
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
@@ -82,6 +83,7 @@ class Loop:
         self.local = False          # the model runs on the user's own server, which is worth waiting for
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
+        self._merge_from = 0.0      # memos of the running request are not merged below this size
         self._ends_well = any(e.kind == "ai" and (e.data.get("meta") or {}).get("finish_reason") for e in transcript.entries[-50:])
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
@@ -93,7 +95,10 @@ class Loop:
     # --- a request ---
 
     async def run(self, turn: Turn, checks: list[Check]) -> Stop:
-        self.context.tidy()
+        asked = self.transcript.requests(len(self.transcript.entries))
+        if not (asked and asked[-1][1]):        # what a request that was broken off has found out is still needed
+            self.context.tidy()
+        self._merge_from = 0.0
         turn.start = self.context.request = self.transcript.user(turn.task).n
         self.turn = turn
         try:
@@ -143,6 +148,8 @@ class Loop:
 
     def _send_back(self, kind: str, text: str) -> None:
         self.turn.objections.append(kind)
+        if kind not in ("empty", REPORT):       # the answer was refused as it is, with the part before the added words
+            self.turn.said = ""
         self.transcript.note(kind, text)
 
     @property
@@ -275,19 +282,21 @@ class Loop:
         """Before old results go out of sight the agent writes down what it still needs of them. A record keeps what was said, and what a file told the agent it has often only thought: without this step it read the same notes three times in tests. The whole conversation is in the server's cache at this moment, so it costs the writing and nothing else."""
         entries = self.transcript.entries
         last = next((e.n for e in reversed(entries) if e.kind == "note" and e.data["note"] in MEMOS), -1)
-        kind = "merge" if self._memos() > self.context.record_room * _MERGE_FROM else "jot"
+        size = self._memos()
+        kind = "merge" if size > max(self.context.record_room * _MERGE_FROM, self._merge_from) else "jot"
         room = max(_JOT_TOKENS, int(self.context.record_room * _MERGED)) if kind == "merge" else _JOT_TOKENS
         room = min(room, self.context.reply_limit() or room)
         if sum(e.kind == "tool" for e in entries[last + 1:]) < _JOT_FROM or room < 1024:
             return
         self.on_phase("context:앞부분을 줄이기 전에 알아낸 것을 적는 중")
-        question = load_prompt(kind)
+        question = load_prompt(kind).replace("{limit}", f"{int(room * _LETTERS) // 1000 * 1000:,}")
         try:
             reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside)
+            if was_cut(reply) and kind == "merge":      # half of it must not replace the others. What is new is noted all the same
+                self._merge_from, kind, question = size * _MERGE_AGAIN, "jot", load_prompt("jot")
+                reply = await self._ask(self.transcript.view(note(kind, question)), True, min(room, _JOT_TOKENS), self._brief, lambda text: None, self._aside)
         except Exception:       # a help, not a condition: the cut has to come either way
             return
-        if was_cut(reply) and kind == "merge":
-            return              # half of it must not replace the others
         if text := text_of(reply.content).strip():
             self.transcript.note(kind, question)
             self.transcript.ai(AIMessage(text, usage_metadata=reply.usage_metadata))
@@ -316,7 +325,8 @@ class Loop:
 
     def start_over(self, first: int, current: int) -> None:
         """A record in place of everything before entry `first`. The server has to read much of the conversation again now, so this is the time for a new system prompt too. current: entry of the running request."""
-        text = compose(self.transcript, first, current, self.facts(), self.context.fits_record)
+        request = self.transcript.entries[current].data["text"] if current < first else ""
+        text = compose(self.transcript, first, current, self.facts(), lambda text: self.context.fits_record(text, request))
         self.context.replace(text, first)
         if self._new_head:
             self.system = SystemMessage(self._new_head())

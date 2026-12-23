@@ -147,6 +147,46 @@ def test_a_request_that_was_broken_off_goes_on_with_what_was_found_out():
     assert text.count("limit=30") == 200 and "read_file(big.py)" in text and "read_file(m1.py)" not in text
 
 
+def test_words_added_to_a_request_do_not_end_it():
+    t = long_session(3)
+    t.user("큰 일을 해줘")
+    memo(t, "알아낸 것: " + "limit=30 " * 200)
+    t.user("아, 주석은 한국어로 달아줘")
+    step(t, "read_file", {"path": "big.py"}, "x\n")
+    t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
+    t.user("계속해줘")
+    text = compose(t, len(t.entries), len(t.entries) - 1, fits=lambda x: "고친다." not in x and len(x) < 9000)
+    assert text.count("limit=30") == 200 and "read_file(m1.py)" not in text
+
+
+def test_memos_of_the_running_job_outlive_old_requests():
+    t = Transcript()
+    t.add("head", system="x")           # a real log begins with it
+    t.user("커밋은 절대 하지 마.")
+    t.ai(AIMessage("알겠습니다"))
+    for i in range(40):
+        t.user(f"질문 {i}")
+        t.ai(AIMessage(f"답 {i} " * 60))
+    now = t.user("전부 옮겨줘").n
+    for i in range(6):
+        memo(t, f"메모{i}. " * 100)
+        step(t, "read_file", {"path": f"m{i}.py"}, "x\n")
+    text = compose(t, len(t.entries), now, fits=lambda x: len(x) < 9000)
+    assert [text.count(f"메모{i}.") for i in range(6)] == [100] * 6 and "커밋은 절대" in text and "질문 5\n" not in text and "질문 39" in text
+    least = compose(t, len(t.entries), now, fits=lambda x: len(x) < 2500)
+    assert least.count("메모5.") == 100 and least.count("메모0.") < 100 and "커밋은 절대" in least
+
+
+def test_a_paste_that_was_refused_is_not_carried_along():
+    t = Transcript()
+    t.user("이 로그를 봐줘\n" + "ERROR worker\n" * 20_000)
+    t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
+    now = t.user("파일로 저장했어. 그걸 봐줘").n
+    step(t, "read_file", {"path": "log.txt"}, "x\n")
+    text = compose(t, len(t.entries), now, fits=lambda x: len(x) < 9000)
+    assert len(text) < 9000 and "이 로그를 봐줘" in text and "recall(step=0)" in text
+
+
 def test_what_the_user_wrote_outlives_the_list_of_calls():
     t = Transcript()
     t.user("규칙 " * 1500)

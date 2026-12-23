@@ -114,9 +114,9 @@ def sort_out(reply: AIMessage, tools=()) -> Sorted:
         calls = _own_ids(reply.tool_calls)
         if calls != reply.tool_calls:
             reply = reply.model_copy(update={"tool_calls": calls})
-        return Sorted(reply if calls or reply.text.strip() else None, calls=calls)
+        return Sorted(reply if calls or text_of(reply.content).strip() else None, calls=calls)
     if not reply.tool_calls and not broken:
-        return Sorted(reply, note=_GO_ON, bad=True) if reply.text.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
+        return Sorted(reply, note=_GO_ON, bad=True) if text_of(reply.content).strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
     names = _own_ids([*reply.tool_calls, *broken])
     whole, broken = names[:len(reply.tool_calls)], names[len(reply.tool_calls):]
     refused_at = {i for i, c in enumerate(reply.tool_calls) if c in refused}

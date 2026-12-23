@@ -713,6 +713,58 @@ def test_one_request_of_very_many_steps(ws):
     assert "merge" in asked and len(records) < 15 and len(asked) < 15
 
 
+def test_a_memo_that_was_to_replace_the_others_and_did_not_end_costs_no_facts(ws):
+    window, asked = 32_768, []
+
+    def server(messages):
+        refused, reply = counted(run, messages, window)
+        if refused:
+            return refused
+        if run.model.options[-1].get("tool_choice") == "none":
+            merge = "메모 하나로" in messages[-1].text[-900:]
+            asked.append("merge" if merge else "jot")
+            assert not merge or "자 안으로" in messages[-1].text and "{limit}" not in messages[-1].text
+            return reply(says(words(800, len(asked)), finish="length" if merge else "stop"))
+        done = sum(e.kind == "tool" for e in run.transcript.entries)
+        (ws / "f.txt").write_text(words(500, done) + "끝\n")
+        return reply(calls(("run_command", {"command": f"cat f.txt # {done}"}), text=words(30, done)) if done < 90 else says("다 했다"))
+
+    run = Run(ws, [server], work=False, window=window)
+    assert run()["answer"] == "다 했다"
+    kinds = [e.data["note"] for e in run.transcript.entries if e.kind == "note"]
+    assert "merge" in asked and "merge" not in kinds and kinds.count("jot") == asked.count("jot") and asked.count("merge") < asked.count("jot") / 2
+
+
+def test_what_a_broken_off_request_has_found_out_is_still_there_when_it_goes_on(ws):
+    def server(messages):
+        refused, reply = counted(run, messages, 32_768)
+        done = sum(e.kind == "tool" for e in run.transcript.entries)
+        if done == 9:
+            return RuntimeError("the server is gone")
+        (ws / "f.txt").write_text(words(1200, done) + "끝\n")
+        return refused or reply(calls(("run_command", {"command": f"cat f.txt # {done}"}), text=f"찾은 것 {done}"))
+
+    run = Run(ws, [server], work=False, window=32_768)
+    with pytest.raises(RuntimeError):
+        run()
+    run.transcript.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다)")
+    before = [m.text for m in run.model.requests[-1] if m.type == "tool"]
+    again = Run(ws, [says("이어서 했다")], work=False, window=32_768, transcript=run.transcript, task="계속해줘")
+    again()
+    assert [m.text for m in again.model.requests[0] if m.type == "tool"] == before and len(before) > 3
+
+
+def test_an_answer_that_was_refused_does_not_come_back_with_the_added_words(ws):
+    waiting = []
+
+    def claims(messages):
+        waiting.append("앞으로 존댓말로 답해줘")
+        return says("테스트 10건을 추가했고 전부 통과했습니다.")
+
+    run = Run(ws, [claims, says("x 를 바꿨고 테스트도 통과했습니다."), calls(EDIT), says("x 만 바꿨습니다. 테스트는 없습니다.")], inbox=lambda: [waiting.pop()] if waiting else [])
+    assert run()["answer"] == "x 만 바꿨습니다. 테스트는 없습니다."
+
+
 def test_a_long_talk_after_one_look_at_a_file(ws):
     window, t = 32_768, Transcript()
 
