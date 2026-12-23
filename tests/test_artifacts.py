@@ -119,20 +119,29 @@ def test_excerpt_short_passthrough_and_long_ref():
 
 
 @pytest.mark.parametrize("line", ["1| API_KEY=9f8e7d6c5b4a39281706", ".env:3:TOKEN=9f8e7d6c5b4a39281706", "+PASSWORD=Sup3rS3cret!pw", "export API_KEY=9f8e7d6c5b4a39281706", "2| SECRET_KEY=k3j4h5k3j4h5k3j4h5k3",
-                                  "  password: Sup3rS3cretPw", "db_password: 'a8f5f167f44f49'", '"client_secret": "a8f5f167f44f4964e6c998dee827110c"'])
+                                  "  password: Sup3rS3cretPw", "db_password: 'a8f5f167f44f49'", '"client_secret": "a8f5f167f44f4964e6c998dee827110c"',
+                                  '      - "POSTGRES_PASSWORD=k3Vb9xQ2mZ7t"', "      POSTGRES_PASSWORD: k3Vb9xQ2mZ7t", '12|       MYSQL_ROOT_PASSWORD: "k3Vb9xQ2mZ7t"  # local', "+  API_KEY: 9f8e7d6c5b4a39281706", "  apiKey: 9f8e7d6c5b4a39281706", "  dbPassword: k3Vb9xQ2mZ7t", "  client-secret: k3Vb9xQ2mZ7t", "aws_secret_access_key: wJ4lrXUtn7FEMI/K7MDENG",
+                                  "password = k3Vb9xQ2mZ7t", "app.ini:7:SECRET_KEY = k3Vb9xQ2mZ7t", "spring.datasource.password=k3Vb9xQ2mZ7t"])
 def test_common_credential_lines_are_masked(line):
     assert MASK in redact(line)[0]
 
 
 @pytest.mark.parametrize("line", ["TOKEN_LIMIT=8192", "SECRET_BACKEND=/run/vault", "password: string", "password: Optional[str] = None", "token: str", "secretName: app-tls-v1", "token: ${{ secrets.TOKEN }}",
-                                  "max_tokens: 4096", "password: changeme", "api_key: os.environ['API_KEY']"])
+                                  "max_tokens: 4096", "password: changeme", "api_key: os.environ['API_KEY']",
+                                  "POSTGRES_PASSWORD: postgres", "OPENAI_API_KEY: SecretStr", "POSTGRES_PASSWORD_FILE: /run/secrets/pg2024", "secret: Uint8Array", "private_key: x25519.X25519PrivateKey", "accessToken: OAuth2Token",
+                                  "token = self.oauth2Client.token", "secret = hmacSha256Digest", "PrivateKey = hpke.MLKEM768X25519PrivateKey", 'password = "testpass123"', "secret = /etc/app2/key1"])
 def test_ordinary_lines_are_not_masked(line):
     assert redact(line)[0] == line
+
+
+def test_value_is_judged_without_the_lines_below_it():
+    text = "password: changeme\nport: 5432\ntoken = tokenizer\n# 2024-01-02\n"
+    assert redact(text) == (text, 0)
 
 
 def test_long_lines_do_not_take_quadratic_time():
     import time
     t0 = time.monotonic()
-    for text in ("deadbeef" * 60000, "a" * 400000, "key " * 60000, "x:" * 100000, "http://" * 40000, "password: " * 20000):
+    for text in ("deadbeef" * 60000, "a" * 400000, "key " * 60000, "x:" * 100000, "http://" * 40000, "password: " * 20000, "-" * 200000, "a-" * 100000, "password: " + "aB1" * 60000, "password = " + "a1" * 90000):
         redact(text)
     assert time.monotonic() - t0 < 5

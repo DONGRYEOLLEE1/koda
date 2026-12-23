@@ -19,16 +19,21 @@ _TOKENS = re.compile(
     r"|\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", re.S)
 
 _SECRET_NAME = r"(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|SECRET_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL)"
-_LINE_START = r"(?m)^((?:\S+:\d+:|[ \t]*\d+[|:])?[ \t+\-]*"      # also behind a line number, a grep prefix or a diff mark
+_NAME = r"(?:[\w.][\w.\-]*)?(?i:(?:api|access|private|secret)[_-]?key|secret|token|password|passwd)"      # also dbPassword, POSTGRES_PASSWORD and spring.datasource.password
+_LINE_START = r"(?m)^((?:\S+:\d+:|[ \t]*\d+[|:])?[ \t+\-]*[\"']?"      # also behind a line number, a grep prefix, a diff mark or the quote of a YAML list
 _LINE_END = r"(?=[\"']?\s*(?:#.*)?$)"
+_NO_TYPE = r"(?![\w.]+(?:Array|Hash|Key|String|Token)(?:\s|$))"     # `secret: Uint8Array` is code
 # In these the value is masked and group 1, the name before it, is kept.
 _ASSIGNED = [
     # NAME=value without spaces, as in .env files and `env` output.
     re.compile(rf"{_LINE_START}(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]*{_SECRET_NAME}[A-Z0-9_]*|{_SECRET_NAME})=[\"']?)"
                r"(?!\d+[\"']?$)[^\s\"'$<(\[{/~.][^\s\"'(\[{]{7,}" + _LINE_END),
     # password: value in YAML. Only values that look made up, because `password: string` is code.
-    re.compile(rf"{_LINE_START}[\w.]*(?:password|passwd|secret|token|api[_-]?key):[ \t]+[\"']?)"
-               r"(?=(?:\D{0,40}\d){3}|(?=\S*[a-z])(?=\S*[A-Z])\S*\d)[^\s\"'$<(\[{,;]{8,}" + _LINE_END),
+    re.compile(rf"{_LINE_START}{_NAME}:[ \t]+[\"']?){_NO_TYPE}"
+               r"(?=(?:[^\s\d]{0,40}\d){3}|(?=\S*[a-z])(?=\S*[A-Z])\S*\d)[^\s\"'$<(\[{,;]{8,}" + _LINE_END),
+    # password = value in an ini or properties file. In code a name stands there, and hardly one with digits in two places.
+    re.compile(rf"{_LINE_START}{_NAME}[ \t]*=[ \t]*){_NO_TYPE}"
+               r"(?=[^\s\d]*\d+[^\s\d]+\d)[^\s\"'$<(\[{,;/~.][^\s\"'$<(\[{,;]{7,}" + _LINE_END),
     re.compile(r"(?i)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=\-]{16,}"),
     re.compile(r"(\b\w{1,20}://[^\s:/@\"']{1,200}:)(?!(?:password|passwd|secret|changeme|example|postgres)@)[^\s:/@\"'{}$<>]{6,}(?=@)"),
     # "client_secret": "a8f5f167f44f4964e6c998dee827110c": long, quoted, letters and digits mixed. It starts at the key word: a run of any length in front of it would make every long line quadratic.
