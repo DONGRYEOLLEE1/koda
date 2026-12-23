@@ -30,7 +30,7 @@ The sections follow the picture from top to bottom. Its second row, what every t
 | no work | no tool was used, although the request wanted work or the answer states facts of the workspace nobody has looked at. Or the agent has only read, and the answer says that work was done | once |
 | verifier | the turn has changed or run something, or should have, and the evidence shows a gap ([next section](#how-a-change-is-judged)) | once |
 
-The last two ask the model in a call of its own, the others are plain code. When you wrote in Korean, stray Chinese words in the answer are put into Korean at the very end by one more short call; a correction that would change anything else is dropped. Words in brackets or quotes, and words that you or a file have used, are meant and stay.
+The last two ask the model in a call of its own, the others are plain code. When you wrote in Korean, stray Chinese words in the answer and in what the agent said on its way are put into Korean at the very end by one more short call; a correction that would change anything else is dropped. Words in brackets or quotes, and words that you or a file have used, are meant and stay.
 
 Neighbouring calls of read-only tools run side by side, every other call alone and in the order written. In the TUI, what you send while the agent works reaches it before its next reply and belongs to the same request.
 
