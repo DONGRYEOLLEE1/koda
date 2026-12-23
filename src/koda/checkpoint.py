@@ -425,8 +425,8 @@ class Checkpoints:
                 lines.append(f"{c.mark} {path}{note}")
         return lines
 
-    def evidence(self, before, after, log) -> tuple[list[str], str]:
-        """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones."""
+    def evidence(self, before, after, log, room: int = 0) -> tuple[list[str], str]:
+        """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones. room: characters the diff may have."""
         nothing = {"left_out": set(), "unheld": {}}
         if before == TOO_SLOW:      # an empty list would say that nothing was done
             lines, diff = ["(폴더가 너무 커서 변경 목록을 만들지 못했다. 수정 도구가 바꾼 파일만 적으니, 여기 없다고 바뀌지 않은 것은 아니다)"], ""
@@ -436,10 +436,10 @@ class Checkpoints:
             lines, lost = self._listed(work), work.lost
             if paths := [c.path for c in work.own + work.shared if not c.unshown]:
                 text = decode_lines(self._git("diff-tree", "-r", "-p", "-M", "-l200", "--no-color", "--no-ext-diff", "-U3", f"{before}:files", f"{after}:files", "--", *paths[:200]))
-            diff = fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()])
+            diff = fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()], room)
         else:
             sights, ours = set(map(fold, log.sights)), self._clock(log)
-            lines, diff = diff_report(before, after, lambda path: fold(path) in sights or not os.path.lexists(self.root / path) or ours(trail(self.root, path)))
+            lines, diff = diff_report(before, after, lambda path: fold(path) in sights or not os.path.lexists(self.root / path) or ours(trail(self.root, path)), room)
             lost = self._lost(log, {fold(line[2:]) for line in lines}, nothing, nothing, ours)
         lines += [f"{mark} {path}{_NOT_KEPT}" for mark, path in lost]
         if len(lines) > _MAX_LISTED:

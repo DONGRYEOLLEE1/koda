@@ -11,9 +11,8 @@ from .textfile import NotTextError, decode
 
 EXCLUDE_DIRS = {".git", ".venv", ".koda", "node_modules", "__pycache__"}
 KEEP_TEXT_BYTES = 256 * 1024  # 이하 텍스트 파일만 원문 보관 (diff 생성용)
-MAX_DIFF_LINES_PER_FILE = 200
-MAX_TOTAL_CHARS = 24_000
-_MIN_SHARE_CHARS = 1500
+MAX_TOTAL_CHARS = 48_000
+_LEAST_CHARS = 300          # of every file, however many there are
 
 
 def snapshot(root: Path) -> dict:
@@ -44,16 +43,21 @@ def snapshot(root: Path) -> dict:
 
 
 def fair_share(chunks: list[str], limit: int = 0) -> str:
-    """One diff text from per-file diffs. Cutting at the end would hide every file after the first large one."""
-    limit = limit or MAX_TOTAL_CHARS
-    if sum(map(len, chunks)) <= limit:
+    """One diff text from per-file diffs. Cutting at the end would hide every file after the first large one, so small ones stay whole and the large ones share what is left."""
+    room = limit or MAX_TOTAL_CHARS
+    if sum(map(len, chunks)) <= room:
         return "".join(chunks)
-    share = max(_MIN_SHARE_CHARS, limit // max(1, len(chunks)))
-    text = "".join(c if len(c) <= share else c[:share] + "\n... (이 파일의 나머지 diff 생략)\n" for c in chunks)
-    return text if len(text) <= limit else text[:limit] + "\n... (전체 diff 상한 절단)"
+    share = 0
+    for i, size in enumerate(sorted(map(len, chunks))):
+        share = room // (len(chunks) - i)
+        if size > share:
+            break
+        room -= size
+    share = max(_LEAST_CHARS, share)
+    return "".join(c if len(c) <= share else f"{c[:share * 2 // 3]}\n... (이 파일의 diff 가운데 {len(c) - share}자 생략)\n{c[-(share // 3):]}" for c in chunks)
 
 
-def diff_report(before: dict, after: dict, own=lambda rel: True) -> tuple[list[str], str]:
+def diff_report(before: dict, after: dict, own=lambda rel: True, limit: int = 0) -> tuple[list[str], str]:
     """(변경 목록, unified diff). 신규(A)·삭제(D) 파일도 보관 원문 기준으로 diff 를 만든다 — git diff 가 untracked 를 못 보는 구멍을 막는다. own 이 거짓인 파일은 이 턴의 변경이 아니라 뺀다."""
     changed: list[str] = []
     chunks: list[str] = []
@@ -71,12 +75,5 @@ def diff_report(before: dict, after: dict, own=lambda rel: True) -> tuple[list[s
             continue
         old = b["text"] if b else ""
         new = a["text"] if a else ""
-        lines = list(difflib.unified_diff(
-            old.splitlines(keepends=True), new.splitlines(keepends=True),
-            fromfile=f"a/{rel}", tofile=f"b/{rel}", n=3,
-        ))
-        if len(lines) > MAX_DIFF_LINES_PER_FILE:
-            omitted = len(lines) - MAX_DIFF_LINES_PER_FILE
-            lines = lines[:MAX_DIFF_LINES_PER_FILE] + [f"... ({rel}: {omitted}줄 절단)\n"]
-        chunks.append("".join(lines))
-    return changed, fair_share(chunks)
+        chunks.append("".join(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True), fromfile=f"a/{rel}", tofile=f"b/{rel}", n=3)))
+    return changed, fair_share(chunks, limit)

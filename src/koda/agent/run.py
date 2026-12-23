@@ -27,6 +27,7 @@ from ..llm import (
     set_structured_method,
     window_of,
 )
+from ..diffscan import MAX_TOTAL_CHARS
 from ..mcp import load_mcp_tools
 from ..notes import ASIDE
 from ..memory import SCOPES, Memory
@@ -294,7 +295,7 @@ class Agent:
             return ""           # nothing was changed or run, and nobody asked for it
         self.on_phase("verify")
         try:
-            changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log))
+            changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log, min(MAX_TOTAL_CHARS, self.window)))
         except OSError as e:
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
             return ""
