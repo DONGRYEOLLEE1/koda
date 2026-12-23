@@ -1,6 +1,8 @@
-"""Small jobs beside the work itself: a title for a session, and what of it is worth keeping."""
+"""Small jobs beside the work itself: a title for a session, what of it is worth keeping, and an answer in one language."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -83,3 +85,62 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
         except ValueError:
             continue
     return saved
+
+
+# --- words of another language in an answer ---
+
+_FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
+_HANGUL = re.compile("[가-힣]")
+_CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+_NOT = re.compile("[不无無未非没別别勿]"), re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|(?<![가-힣])[안불비무미부]")
+_MOST_SPOTS = 30
+
+
+class _Spots(BaseModel):
+    spots: list[str] = Field(description="고친 말. 받은 항목과 같은 수, 같은 순서")
+
+
+def _rest(text: str) -> str:
+    """What a correction has to leave alone: everything but words."""
+    return re.sub(r"[가-힣\s]", "", _FOREIGN.sub("", text))
+
+
+def _spots(answer: str, known: str) -> list[tuple[int, int]]:
+    """Where words of Chinese or Japanese stand that neither the user nor a file has used, each with what is written together with it."""
+    code, out = [m.span() for m in _CODE.finditer(answer)], []
+    for m in _FOREIGN.finditer(answer):
+        if m[0] in known or any(a <= m.start() < b for a, b in code):
+            continue
+        start = max(answer.rfind(c, 0, m.start()) for c in " \n\t") + 1
+        end = min((i for c in " \n\t" if (i := answer.find(c, m.end())) >= 0), default=len(answer))
+        if out and start <= out[-1][1]:
+            out[-1] = out[-1][0], max(end, out[-1][1])
+        else:
+            out.append((start, end))
+    return out[:_MOST_SPOTS]
+
+
+def has_chinese(text: str) -> bool:
+    return bool(_FOREIGN.search(_CODE.sub("", text)))
+
+
+def is_korean(text: str) -> bool:
+    """Whether a text is Korean, stray words of another language or not."""
+    return len(_HANGUL.findall(text)) > sum(map(len, _FOREIGN.findall(text)))
+
+
+async def in_korean(answer: str, known: str, model, config=None) -> str:
+    """The answer with stray words of Chinese put into Korean. Qwen models mix them into a third of their Korean answers, whatever the prompt says. A correction that touches anything else, or loses a "not", is dropped: a foreign word is better than a wrong one. known: what was said and read, which an answer may quote."""
+    spots = _spots(answer, known) if is_korean(answer) else []
+    if not spots:
+        return answer
+    items = [{"line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b]} for a, b in spots]
+    got = await astructured(model, _Spots, [SystemMessage(load_prompt("wording")), HumanMessage(json.dumps(items, ensure_ascii=False, indent=0))], config)
+    if got is None or len(got.spots) != len(spots):
+        return answer
+    for (a, b), new in reversed(list(zip(spots, got.spots))):
+        old, new = answer[a:b], new.strip()
+        lost = _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new)
+        if new and not lost and not _FOREIGN.search(new) and _rest(new) == _rest(old) and len(new) <= 3 * len(old) + 10:
+            answer = answer[:a] + new + answer[b:]
+    return answer

@@ -867,3 +867,11 @@ def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(
     later = Run(ws, [calls(("write_file", {"path": "b.py", "content": "4"})), says("끝")], transcript=first.transcript)         # known in the next turn too
     later()
     assert "마지막으로 본 뒤에 바뀌었다" in [m.text for m in later.model.requests[-1] if m.type == "tool"][-1]
+
+
+def test_answer_in_chinese_is_written_again(ws):
+    run = Run(ws, [calls(EDIT), says("已经修改了 a.py，所有测试都通过。"), says("a.py 를 고쳤다")])
+    r = run()
+    assert r["answer"] == "a.py 를 고쳤다" and run.notes() == ["language"] and len(run.model.judged) == 1
+    asked_for = Run(ws, [calls(EDIT), says("已经修改了 a.py，所有测试都通过。")], task="把 a.py 改成 2")
+    assert asked_for()["answer"].startswith("已经")

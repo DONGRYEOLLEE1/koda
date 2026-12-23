@@ -47,7 +47,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import SandboxError, Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import make_title
+from .recall import has_chinese, in_korean, is_korean, make_title
 from .loop import Check, Loop, Stop, Turn
 from .toollog import EDIT_TOOLS, ToolLog, is_error
 from .verify import lacks_grounds, verify_edit
@@ -254,6 +254,17 @@ class Agent:
         self._work_wanted = bool(grounds and grounds.work)
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
 
+    async def _readable(self, stop: Stop) -> str:
+        """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
+        return "" if stop.empty or is_korean(stop.answer) or not is_korean(self.loop.turn.task) or not has_chinese(stop.answer) else load_prompt("language_retry")
+
+    async def polish(self, answer: str) -> str:
+        """The answer without the stray words of Chinese that are left in it. What the user or a file has used stays."""
+        if not is_korean(self.loop.turn.task) or not has_chinese(answer):
+            return answer
+        known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data["content"]) for e in self.loop.transcript.entries if e.kind in ("user", "tool"))
+        return await in_korean(answer, known, self.fast, self.aside)
+
     async def _verified(self, stop: Stop) -> str:
         turn, log, before = self.loop.turn, self.log, self.log.checkpoint
         if before is None and not self._work_wanted and not log.refused:
@@ -272,7 +283,7 @@ class Agent:
 
     async def run(self, task: str) -> tuple[Turn, Stop]:
         turn = Turn(task)
-        checks = [Check("empty", _answered), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
+        checks = [Check("empty", _answered), Check("language", self._readable, "retry:다른 언어"), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:
@@ -352,13 +363,14 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         agent, about = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, [*tracer.callbacks, log, *(extra_callbacks or [])], log, inbox)
         title = session.title
         turn, stop = await agent.run(task)
-        if not title and session.title_tries < _TITLE_TRIES:
-            session.title_tries += 1
-            try:
+        try:
+            stop.answer = await agent.polish(stop.answer)
+            if not title and session.title_tries < _TITLE_TRIES:
+                session.title_tries += 1
                 title = await make_title(task, stop.answer, settings)
-            except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
-                asyncio.current_task().uncancel()
-                stopped = True
+        except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its words and its title
+            asyncio.current_task().uncancel()
+            stopped = True
         span.done(stop.answer, name=title or first_words)
     tracer.flush()
     return {

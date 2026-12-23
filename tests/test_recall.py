@@ -166,3 +166,42 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
     assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session
+
+
+# --- one language ---
+
+@pytest.fixture
+def corrected(monkeypatch):
+    """corrected(answer, *spots, known="") with what the model writes for each spot. go.asked: what it was given."""
+    async def judge(model, schema, messages, config=None):
+        go.asked = [i["spot"] for i in json.loads(messages[-1].content)]
+        return None if go.spots is None else schema(spots=go.spots)
+
+    def go(answer, *spots, known=""):
+        go.asked, go.spots = [], None if spots == (None,) else list(spots)
+        return asyncio.run(R.in_korean(answer, known, None))
+
+    monkeypatch.setattr(R, "astructured", judge)
+    return go
+
+
+def test_stray_words_are_put_into_korean(corrected):
+    text = "원인을找到了. `git diff`에插入된 2줄.\n\n- **순서**: 설정后面의 값\n```\n错误 = 1\n```"
+    assert corrected(text, "원인을 찾았다.", "diff`에 삽입된", "설정 뒤의") == "원인을 찾았다. `git diff`에 삽입된 2줄.\n\n- **순서**: 설정 뒤의 값\n```\n错误 = 1\n```"
+    assert corrected.asked == ["원인을找到了.", "diff`에插入된", "설정后面의"]
+
+
+@pytest.mark.parametrize("answer, spot", [
+    ("이 함수는 음수不允许 수량용이다", "음수 허용"),               # the opposite
+    ("기존 테스트无任何 깨짐", "테스트에 아무것도"),
+    ("기본값은 1000进制(decimal)이다", "2000진법(decimal)이다"),      # another number
+    ("이전 값을返回한다고 적었다", "값을返回한다고"),                 # nothing done
+    ("이전 값을返回한다고 적었다", None),
+])
+def test_correction_that_may_be_wrong_is_dropped(corrected, answer, spot):
+    assert corrected(answer, spot) == answer
+
+
+def test_words_somebody_else_has_used_are_quoted(corrected):
+    assert corrected("제목은 错误 로 되어 있다", known="title: 错误") == "제목은 错误 로 되어 있다" and corrected.asked == []
+    assert corrected("全部通过了。没有问题") == "全部通过了。没有问题" and corrected.asked == []      # not a Korean text with a slip in it
