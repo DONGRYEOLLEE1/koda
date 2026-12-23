@@ -2,25 +2,25 @@
 
 **English** · [한국어](visual.ko.md) · back to the [README](../README.md)
 
-koda can use the screen as evidence while it codes. The coder renders a page headless, parses a capture or a render with a vision model, and compares two screens in code; the verifier reads those results before the coder's own claims. There is no GUI-driving agent: the three tools only read the workspace and write under `.koda/renders/`.
+koda can use the screen as evidence while it codes. The agent renders a page headless, parses a capture or a render with a vision model, and compares two screens in code; the verifier reads those results before the agent's own claims. There is no GUI-driving agent: the three tools only read the workspace and write under `.koda/renders/`.
 
 [Scenarios](#scenarios) · [Tools](#tools) · [Files](#files) · [Install](#install) · [Settings](#settings) · [Limits](#limits)
 
 ## Scenarios
 
-Requests go through the TUI or `koda chat` as usual. The router sends them down the edit path because they change code; an analysis-only question such as "what is broken in this capture?" goes to the read path, where `parse_screen` is available too.
+Requests go through the TUI, `koda chat` or `koda run` as usual. An analysis-only question such as "what is broken in this capture?" works too, and changes nothing.
 
-| | Request | What the coder does |
+| | Request | What the agent does |
 |---|---|---|
-| Screenshot bug fix | "The title overlaps the menu like in bug.png. Find the cause, fix it and render again to check." | `parse_screen(bug.png)` lists the elements and the overlap issue. The coder finds the source by the element's text, edits it, then `render_page` and `parse_screen` on the render confirm the issue is gone. |
+| Screenshot bug fix | "The title overlaps the menu like in bug.png. Find the cause, fix it and render again to check." | `parse_screen(bug.png)` lists the elements and the overlap issue. The agent finds the source by the element's text, edits it, then `render_page` and `parse_screen` on the render confirm the issue is gone. |
 | Refactor that must not change the screen | "The four cards are copy-pasted. Pull them into a data array and one template function. The screen must stay exactly the same." | `render_page(..., name="before")` before any edit, `render_page(..., name="after")` after it, then `screen_diff` must say `동등` (equal). A baseline taken after the first edit does not count. |
-| Design gap | "Match design.png. Add the missing section and fix the text that differs." | `parse_screen(design.png)` gives the design's size, the coder renders the page at that viewport, and `screen_diff(design.png, render)` lists missing elements and text mismatches. What remains is reported, not hidden. |
+| Design gap | "Match design.png. Add the missing section and fix the text that differs." | `parse_screen(design.png)` gives the design's size, the agent renders the page at that viewport, and `screen_diff(design.png, render)` lists missing elements and text mismatches. What remains is reported, not hidden. |
 
-How the verifier reads this evidence: [architecture.md](architecture.md#how-an-edit-is-judged).
+How the verifier reads this evidence: [architecture.md](architecture.md#how-a-change-is-judged).
 
 ## Tools
 
-All three are read-only tools with no approval gate, given to every agent like `analyze_image`. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
+All three run without approval, like `analyze_image`, and the explorer has them too. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False)`
 
@@ -47,7 +47,7 @@ All three are read-only tools with no approval gate, given to every agent like `
 
 ## Files
 
-Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json` (a workspace image is saved as `src__<path>.parse.json`) and `<before>__<after>.diff.json`. `.koda` is excluded from the workspace diff the verifier reads, and `read_file` cannot open these files; agents pass the paths from one tool to the next.
+Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json` (a workspace image is saved as `src__<path>.parse.json`) and `<before>__<after>.diff.json`. `.koda` is excluded from the workspace diff the verifier reads, and `read_file` cannot open these files; the agent passes the paths from one tool to the next.
 
 ## Install
 
