@@ -60,7 +60,7 @@ EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 JOB_NOTES = 3               # how often in a request
-_EARLIER, _WHOLE, _OTHERS = 12_000, 6000, 500       # characters of the earlier requests the verifier reads: together, of the first one, of any other
+_EARLIER, _WHOLE, _OTHERS = 9000, 6000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other
 _CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
@@ -262,7 +262,7 @@ class Agent:
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
 
     def _earlier(self) -> str:
-        """The requests before this one, for the verifier: a rule of the first one holds to the last, and "go on" means the one that was broken off. The first and those broken off as a whole, the others as long as there is room, the newest first."""
+        """The requests before this one, so that the verifier knows what "that function" and "go on" mean. One that was broken off as a whole, the first one and the others in short, the newest first."""
         asked = self.loop.transcript.requests(self.loop.turn.start)
         if not asked:
             return ""
@@ -270,9 +270,9 @@ class Agent:
         while broken and asked[broken - 1][1]:
             broken -= 1
         out, room = {}, _EARLIER
-        for i in dict.fromkeys([0, *range(len(asked) - 1, 0, -1)]):
+        for i in range(len(asked) - 1, -1, -1):
             text, note = asked[i]
-            text = _both_ends(text, _WHOLE if not i or i >= broken else _OTHERS)
+            text = _both_ends(text, _WHOLE if i >= broken else _OTHERS)
             if room < len(text):
                 break
             out[i], room = f"{i + 1}번째{' (중단됨)' if note else ''}: {text}" + (f"\n{note}" if note and i >= broken else ""), room - len(text)

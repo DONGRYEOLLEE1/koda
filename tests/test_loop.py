@@ -905,7 +905,7 @@ def test_verifier_knows_what_was_asked_before(ws):
         run()
         t.end()
     seen = run.model.judged[0].split("원 사용자 요청")[0]
-    assert "1번째: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and "2번째: 규칙" in seen and "자 생략" in seen and "지금 요청은 3번째다" in seen and len(seen) < 2000
+    assert "1번째: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and "2번째: 규칙" in seen and "자 생략" in seen and "지금 요청은 3번째다" in seen and len(seen) < 1000
 
 
 def test_verifier_knows_the_request_that_was_broken_off(ws):
