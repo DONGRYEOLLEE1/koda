@@ -60,7 +60,10 @@ def run(monkeypatch, tmp_path):
 
     def go(*steps, task="질의", work=False, provider="openai", **kw):
         script(*steps, work=work, provider=provider)
-        return asyncio.run(R.run_task(task, Workspace(tmp_path), lambda n, a: True, lambda t: None, settings=kw.pop("settings", settings()), **kw))
+        result = asyncio.run(R.run_task(task, Workspace(tmp_path), lambda n, a: True, lambda t: None, settings=kw.pop("settings", settings()), **kw))
+        if session := kw.get("session"):
+            session.transcript.end()        # SessionTurn does this when it has stored the turn
+        return result
 
     go.tracer, go.titles, go.root, go.script = tracer, titles, tmp_path, script
     return go

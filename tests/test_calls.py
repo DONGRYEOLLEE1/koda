@@ -188,7 +188,7 @@ def test_page_of_a_stored_output_says_where_to_go_on(tmp_path):
     page = Output(store, max_chars=1000).fit(result(store.read_range("001-run_command", 1, 200), "read_artifact")).content
     last = int(page.rsplit("start_line=", 1)[1].split(")")[0])
     assert f"{last - 1}: line {last - 2} " in page and f"\n{last}: " not in page and "총 300줄" in page
-    assert len(list((tmp_path / ".koda").rglob("*.txt"))) == 1          # and is not stored once more
+    assert len(list(store.dir.glob("*.txt"))) == 1          # and is not stored once more
 
 
 def test_list_of_blocks_is_cut_and_masked():

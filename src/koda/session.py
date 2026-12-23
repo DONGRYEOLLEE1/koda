@@ -10,11 +10,23 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage
 
+from .config import store_of
 from .proc import Jobs
 from .tools import SAFE_TOOLS
 from .transcript import Transcript
 
-KODA_DIR = ".koda"
+
+
+def _older(root: Path) -> Path:
+    """Where a koda before this one kept its sessions. They can still be opened and go on in the new place."""
+    return root / ".koda" / "sessions"
+
+
+def _files(ws_root: str | Path) -> list[Path]:
+    root = Path(ws_root).resolve()
+    return [p for d in (store_of(root) / "sessions", _older(root)) if d.is_dir() for p in d.glob("*.json*") if p.suffix in (".json", ".jsonl")]
+
+
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _DOUBT = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}
 
@@ -40,11 +52,12 @@ class SessionBusy(RuntimeError):
 
 
 class Session:
-    """A conversation in a workspace. <id>.jsonl is the transcript, written as it happens; <id>.json holds what lists and screens need: title, times, and each turn's request, answer and way back."""
+    """A conversation in a workspace, kept in koda's own store (config.store_of). <id>.jsonl is the transcript, written as it happens; <id>.json holds what lists and screens need: title, times, and each turn's request, answer and way back."""
 
     def __init__(self, ws_root: str | Path, session_id: str | None = None):
         self.root = Path(ws_root).resolve()
         self.id = session_id or uuid.uuid4().hex[:8]
+        self.path = store_of(self.root) / "sessions" / f"{self.id}.json"
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
         self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo"}]
@@ -57,10 +70,6 @@ class Session:
         self.branch = ""                # 이 세션이 작업한 git 브랜치 (턴마다 갱신, 저장소가 아니면 빈 값)
         self.base_commit = ""           # 세션 시작 시점의 HEAD. 이 세션이 만든 변경의 기준점이다
         self._stamp = 0                 # of the .json as this process last read or wrote it
-
-    @property
-    def path(self) -> Path:
-        return self.root / KODA_DIR / "sessions" / f"{self.id}.json"
 
     @contextmanager
     def working(self):
@@ -121,6 +130,7 @@ class Session:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(_SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04x}", data), encoding="utf-8")      # half a character, as from a file name of another system, is valid in JSON only when it is written out
         tmp.replace(self.path)  # 원자적 교체
+        self.transcript.keep()
         self._stamp = self.path.stat().st_mtime_ns
         return self.path
 
@@ -128,26 +138,28 @@ class Session:
     def load(cls, ws_root: str | Path, session_id: str, held: bool = False) -> "Session":
         """FileNotFoundError when there is no such session. A session whose first turn was cut off has a transcript only. held: this process is at work in it."""
         s = cls(ws_root, session_id)
-        log = s.path.with_suffix(".jsonl")
-        if not s.path.is_file() and log.is_file():
+        log, meta = s.path.with_suffix(".jsonl"), s.path
+        if not meta.is_file():
+            meta = _older(s.root) / meta.name
+        if not meta.is_file() and log.is_file():
             s.transcript = Transcript.load(log)
             s.created_at = s.transcript.entries[0].at if s.transcript.entries else log.stat().st_mtime
             s._show_cut_off(held)
             return s
-        s._stamp = s.path.stat().st_mtime_ns
-        data = json.loads(s.path.read_text(encoding="utf-8"))
+        s._stamp = meta.stat().st_mtime_ns if meta == s.path else 0
+        data = json.loads(meta.read_text(encoding="utf-8"))
         s.turns = data.get("turns", [])
         s.title = data.get("title", "")
         s.title_tries = data.get("title_tries", 0)
         s.title_manual = data.get("title_manual", False)
-        s.created_at = data.get("created_at") or s.path.stat().st_mtime
-        s.updated_at = data.get("updated_at") or (s.path.stat().st_mtime if s.turns else 0.0)
+        s.created_at = data.get("created_at") or meta.stat().st_mtime
+        s.updated_at = data.get("updated_at") or (meta.stat().st_mtime if s.turns else 0.0)
         s.branch = data.get("branch", "")
         s.base_commit = data.get("base_commit", "")
         s.reviewed = data.get("reviewed", len(s.turns))     # an older koda looked through every turn at once
         if log.is_file():
             s.transcript = Transcript.load(log)
-        elif data.get("history"):
+        if data.get("history"):
             s._from_history(data["history"])
         s._show_cut_off(held)
         return s
@@ -165,21 +177,26 @@ class Session:
 
     def _show_cut_off(self, held: bool) -> None:
         """A turn is stored when it ends, so one that was cut off is only in the transcript."""
-        last = self.transcript.last("user")
-        if not self.transcript.cut_off or last is None or any(t.get("cut_off") == last.n for t in self.turns):
+        start = self.transcript.unfinished
+        if start < 0 or any(t.get("cut_off") == start for t in self.turns):
             return
-        steps = [e for e in self.transcript.entries[last.n:] if e.kind == "tool"]
+        request = self.transcript.entries[start]
+        steps = [c["name"] for e in self.transcript.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
         answer = "(다른 koda 창에서 작업 중이다.)" if not held and self._busy() else f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
-        self.turns.append({"task": last.data["text"], "answer": answer, "verdict": None, "record": "", "worked": [], "cut_off": last.n,
-                           "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if any(e.data["name"] not in SAFE_TOOLS for e in steps) else None})
+        self.turns.append({"task": request.data["text"], "answer": answer, "verdict": None, "record": "", "worked": [], "cut_off": start,
+                           "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if any(name not in SAFE_TOOLS for name in steps) else None})
         self.updated_at = self.transcript.entries[-1].at or self.updated_at
 
     def _from_history(self, history: list[dict]) -> None:
-        """A session of an older koda, which kept only questions and answers."""
+        """A session of an older koda, which kept only questions and answers. Nothing is written until it goes on."""
         pairs = [(q["content"], a["content"]) for q, a in zip(history[::2], history[1::2])]
-        for question, answer in pairs:
-            self.transcript.user(question)
-            self.transcript.ai(AIMessage(answer))
+        if not self.transcript.entries:
+            old = Transcript()
+            for question, answer in pairs:
+                old.user(question)
+                old.ai(AIMessage(answer))
+                old.end()
+            self.transcript.entries = old.entries
         asked = [t["task"] for t in self.turns]
         if asked[-len(pairs):] == [q for q, _ in pairs]:
             for t, (_, answer) in zip(self.turns[-len(pairs):], pairs):
@@ -189,18 +206,19 @@ class Session:
 
     @classmethod
     def delete(cls, ws_root: str | Path, session_id: str) -> bool:
-        """저장된 세션 파일을 삭제한다. 있었으면 True."""
-        path = cls(ws_root, session_id).path
-        files = [p for p in (path, path.with_suffix(".jsonl")) if p.is_file()]
-        for p in [*files, path.with_suffix(".lock")]:
+        """저장된 세션 파일을 삭제한다. 있었으면 True. SessionBusy: another koda is at work in it."""
+        s = cls(ws_root, session_id)
+        if s._busy():
+            raise SessionBusy(f"세션 {session_id} 은(는) 다른 koda 창에서 작업 중이라 지우지 않았습니다")
+        files = [p for p in (s.path, s.path.with_suffix(".jsonl"), _older(s.root) / s.path.name) if p.is_file()]
+        for p in [*files, s._lock]:
             p.unlink(missing_ok=True)
         return bool(files)
 
     @classmethod
     def newest(cls, ws_root: str | Path) -> str:
         """The id of the session that was worked in last, or ""."""
-        d = Path(ws_root).resolve() / KODA_DIR / "sessions"
-        files = [p for p in d.glob("*.json*") if p.suffix in (".json", ".jsonl")] if d.is_dir() else []
+        files = _files(ws_root)
         return max(files, key=lambda p: p.stat().st_mtime_ns).stem if files else ""
 
     @classmethod
@@ -214,28 +232,27 @@ class Session:
             return ""
         if s._busy():
             return ""
-        return (s.title or " ".join(s.transcript.last("user").data["text"].split())[:40]) if s.transcript.cut_off else ""
+        return (s.title or " ".join(s.transcript.entries[start].data["text"].split())[:40]) if (start := s.transcript.unfinished) >= 0 else ""
 
     @classmethod
     def list_ids(cls, ws_root: str | Path) -> list[str]:
-        d = Path(ws_root).resolve() / KODA_DIR / "sessions"
-        return sorted({p.stem for p in d.glob("*.json*") if p.suffix in (".json", ".jsonl")}) if d.is_dir() else []
+        return sorted({p.stem for p in _files(ws_root)})
 
     @classmethod
     def summaries(cls, ws_root: str | Path) -> list[dict]:
         """세션 목록용 요약 [{id, title, turns, first_task, branch, answered, updated}], 마지막 답변순. answered 는 마지막 답변 시각(없으면 0), updated 는 정렬 기준이다. 깨진 파일은 건너뛴다."""
-        d = Path(ws_root).resolve() / KODA_DIR / "sessions"
-        if not d.is_dir():
-            return []
+        files = {}
+        for p in _files(ws_root):       # koda's own store comes first, and the .json before the log
+            if p.stem not in files or files[p.stem].suffix == ".jsonl" and p.suffix == ".json":
+                files[p.stem] = p
         out = []
-        for session_id in cls.list_ids(ws_root):
-            p = d / f"{session_id}.json"
+        for p in files.values():
             try:
-                data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else _first_turn_cut_off(p.with_suffix(".jsonl"))
+                data = json.loads(p.read_text(encoding="utf-8")) if p.suffix == ".json" else _first_turn_cut_off(p)
+                mtime = p.stat().st_mtime
             except (OSError, ValueError):
                 continue
             turns = data.get("turns") or []
-            mtime = (p if p.is_file() else p.with_suffix(".jsonl")).stat().st_mtime
             answered = data.get("updated_at") or (mtime if turns else 0.0)   # 구버전 파일은 mtime 으로 대신한다
             out.append({"id": p.stem, "title": data.get("title", ""), "turns": len(turns),
                         "first_task": (turns[0].get("task") if turns else "") or "",

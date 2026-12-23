@@ -1,6 +1,8 @@
 """A turn of a saved session, shared by `koda chat` and the TUI: what the agent is given, what is stored afterwards, and how its edits are taken back."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
 from .files import readable
@@ -25,6 +27,7 @@ class SessionTurn:
         answer = result["final"]
         if result.get("empty_final"):
             if not result.get("tool_calls"):
+                s.transcript.end()
                 return False
             answer = f"(응답 없음 · 이 턴에서 실행: {result.get('tool_summary') or '도구'})"
         if result.get("verdict") == "fail":     # an answer alone can claim work that is not there
@@ -43,6 +46,7 @@ class SessionTurn:
     def _store(self, answer: str, verdict: str | None) -> None:
         self.session.add_turn(self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())
         self.session.save()
+        self.session.transcript.end()
 
     def _checkpoints(self) -> dict | None:
         """What /undo needs, or None when the turn changed nothing. {"why": ...} when it did but there is no way back: /undo has to say so instead of taking back an older turn."""
@@ -66,8 +70,21 @@ class Undo:
 
     def __init__(self, session: Session):
         self.session = session
-        self.turn = next((t for t in reversed(session.turns) if t.get("undo") and not t.get("undone")), None)
+        self.turn = self._newest()
         self.aside = ""         # after run(): the folder that holds the files as they were until then
+
+    def _newest(self) -> dict | None:
+        return next((t for t in reversed(self.session.turns) if t.get("undo") and not t.get("undone")), None)
+
+    @contextmanager
+    def _held(self):
+        """The session for this window alone, as it is now. OSError when another window has gone on in it since the user was asked."""
+        asked = self.turn.get("at")
+        with self.session.working():
+            self.turn = self._newest()
+            if self.turn is None or self.turn.get("at") != asked:
+                raise OSError("그 사이에 다른 창에서 이 세션이 이어졌다. 다시 확인하고 /undo 하라")
+            yield
 
     def _record(self) -> str:
         """OSError when this turn has no way back."""
@@ -83,16 +100,18 @@ class Undo:
         return [(mark, readable(path)) for mark, path in todo], list(map(readable, left))
 
     def run(self) -> tuple[list[str], list[str]]:
-        restored, left, self.aside = Checkpoints(self.session.root).undo(self._record())
-        restored, left = list(map(readable, restored)), list(map(readable, left))
-        if restored:        # the next turn would otherwise count on edits that are gone
-            self.turn["undone"] = True
-            names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
-            self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
-            self.session.save()
-        return restored, left
+        with self._held():
+            restored, left, self.aside = Checkpoints(self.session.root).undo(self._record())
+            restored, left = list(map(readable, restored)), list(map(readable, left))
+            if restored:        # the next turn would otherwise count on edits that are gone
+                self.turn["undone"] = True
+                names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
+                self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
+                self.session.save()
+            return restored, left
 
     def skip(self) -> None:
         """Leave this turn as it is, so that the next /undo looks at the one before it."""
-        self.turn["undone"] = True
-        self.session.save()
+        with self._held():
+            self.turn["undone"] = True
+            self.session.save()

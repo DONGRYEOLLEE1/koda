@@ -11,7 +11,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import _env_files, koda_home
+from .config import _env_files, koda_home, store_of
 
 # 설정 값의 ${VAR} 는 .env·환경변수로 치환한다. API 키를 JSON 에 평문으로 두지 않기 위한 것.
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -24,9 +24,8 @@ _patched_stdio = False
 
 
 def child_log_path(cwd: str | Path | None) -> Path:
-    """stdio MCP 서버의 stderr 를 모을 파일. 서버의 작업 디렉터리(=워크스페이스) 아래에 둔다."""
-    base = Path(cwd) if cwd else (koda_home() or Path.home())
-    return base / ".koda" / "logs" / "mcp.log"
+    """stdio MCP 서버의 stderr 를 모을 파일. 서버의 작업 디렉터리(=워크스페이스)마다 하나다."""
+    return store_of(cwd or Path.home()) / "logs" / "mcp.log"
 
 
 def _patch_stdio_errlog() -> None:

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -34,6 +37,15 @@ def koda_home() -> Path | None:
     new = home / KODA_HOME
     legacy = home / ".config" / "koda"
     return legacy if not new.is_dir() and legacy.is_dir() else new
+
+
+def store_of(root: str | Path) -> Path:
+    """Where koda keeps what belongs to this folder: sessions, stored outputs, snapshots. Not in the folder itself: `grep -r` would read the conversation back to the agent there, `git clean` would delete it, and a folder that cannot be written could not hold it. Without a home folder there is no other place."""
+    if (home := koda_home()) is None:
+        return Path(root) / KODA_HOME
+    root = unicodedata.normalize("NFC", str(Path(root).resolve()))
+    name = re.sub(r"[^\w.-]+", "-", Path(root).name)[:40] or "root"
+    return home / "projects" / f"{name}-{hashlib.sha256(root.encode('utf-8', 'surrogateescape')).hexdigest()[:10]}"
 
 
 def _env_files(env_file: str | None = None) -> tuple[str, ...]:

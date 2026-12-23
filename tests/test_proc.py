@@ -167,7 +167,7 @@ from pathlib import Path
 from koda import proc
 from koda.tools.shell import shell_argv
 how, here, env, jobs = sys.argv[1], Path(sys.argv[2]), dict(os.environ), proc.Jobs()
-jobs.start("a server that does not listen", shell_argv("sleep 46.41 & trap '' TERM; sleep 46.42; sleep 46.42"), here, env, here)
+jobs.start("a server that does not listen", shell_argv("sleep 46.41 & trap '' TERM; sleep 46.42; sleep 46.42"), here, env)
 if how == "exit":
     time.sleep(0.4)
 else:
@@ -219,7 +219,7 @@ def test_slow_command_goes_on_and_gives_its_result_later(shell):
     first, waited = use(("run_command", {"command": "echo start; sleep 1.6; echo end; exit 3", "timeout": 1}), ("job", {"action": "wait", "seconds": 10}))
     assert first.startswith("아직 실행 중이다(작업 1") and "start" in first and "다시 실행하지 마라" in first
     assert waited.startswith("exit_code=3\n[작업 1: echo start; sleep 1.6; echo end; exit 3]") and waited.endswith("start\nend")
-    assert not jobs.all() and not list((ws.root / ".koda" / "run").glob("*.log"))
+    assert not jobs.all() and not (ws.root / ".koda").exists()
 
 
 def test_job_outlives_the_turn_that_started_it(shell):

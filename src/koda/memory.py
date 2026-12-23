@@ -5,7 +5,6 @@ They lie in the home folder and not in the workspace, so a cloned repository can
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import re
 import subprocess
 from contextlib import contextmanager
@@ -13,7 +12,7 @@ from datetime import date
 from pathlib import Path
 
 from .artifacts import redact
-from .config import koda_home
+from .config import koda_home, store_of
 
 SCOPES = ("user", "project")
 _TITLES = {"user": "사용자", "project": "이 프로젝트"}
@@ -37,12 +36,10 @@ def _git(root: Path, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def project_folder(root: Path, home: Path) -> Path:
-    """Where koda keeps what belongs to this project. All worktrees of a repository share one place. The hash of the whole path keeps two projects of the same name apart."""
-    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    place = Path(common).parent if common else root
-    name = re.sub(r"[^\w.-]+", "-", place.name)[:40] or "root"
-    return home / "projects" / f"{name}-{hashlib.sha256(str(place).encode()).hexdigest()[:10]}"
+def project_of(root: Path) -> Path:
+    """The folder that stands for the project: all worktrees of a repository are one. The common directory of a submodule or a bare clone is not called .git and stands for itself, because the folder above it holds others too."""
+    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir") or root)
+    return common.parent if common.name == ".git" else common
 
 
 def _age(day: str) -> str:
@@ -54,10 +51,10 @@ def _age(day: str) -> str:
 
 
 class Memory:
-    def __init__(self, ws_root: str | Path, home: Path | None = None):
+    def __init__(self, ws_root: str | Path):
         self._root = Path(ws_root).resolve()
-        home = home or koda_home()
-        self._files = {"user": home / "memory" / "user.md", "project": project_folder(self._root, home) / "memory.md"} if home else {}
+        home = koda_home()
+        self._files = {"user": home / "memory" / "user.md", "project": store_of(project_of(self._root)) / "memory.md"} if home else {}
 
     def _file(self, scope: str) -> Path | None:
         if scope not in SCOPES:

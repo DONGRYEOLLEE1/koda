@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage
 
 import koda.agent.loop as loop
 from koda.agent.context import count_tokens
+from koda.config import store_of
 from koda.transcript import Transcript
 from koda.workspace import Workspace
 
@@ -315,7 +316,7 @@ def test_repeated_long_output_counts_as_the_same_result(ws):
     (ws / "big.txt").write_text("".join(f"{i:06d}\n" for i in range(9000)))
     run = Run(ws, [lambda m: calls(("run_command", {"command": "cat big.txt"}))], store=ArtifactStore(ws, "t"))
     run()
-    assert len([c for c in run.log.calls if c[0] == "run_command"]) == 5 and len(list((ws / ".koda").rglob("*-run_command.txt"))) == 1
+    assert len([c for c in run.log.calls if c[0] == "run_command"]) == 5 and len(list(store_of(ws).rglob("*-run_command.txt"))) == 1
 
 
 def test_model_that_repeats_one_call_for_ever_is_wound_up_early(ws):
@@ -522,7 +523,7 @@ def test_question_of_general_knowledge_is_just_answered(ws):
 
 def test_reading_alone_is_not_judged_and_costs_no_snapshot(ws):
     run = Run(ws, [calls(("read_file", {"path": "a.py"}), ("run_command", {"command": "ls"})), says("x 는 1 이다")])
-    assert run()["verdict"] is None and not (ws / ".koda" / "checkpoints").exists()
+    assert run()["verdict"] is None and not (store_of(ws) / "checkpoints").exists()
 
 
 # --- what the user says meanwhile ---

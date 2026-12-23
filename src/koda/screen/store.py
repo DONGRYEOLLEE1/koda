@@ -41,6 +41,8 @@ def renders_dir(ws: Workspace) -> Path:
     d.mkdir(parents=True, exist_ok=True)
     if ws.root not in d.resolve().parents:
         raise SandboxError(f"{RENDERS_DIR} 가 워크스페이스 밖을 가리킨다")
+    if not (ignore := d.parent / ".gitignore").exists():
+        ignore.write_text("*\n")        # what koda draws never shows up in the user's git status
     return d
 
 

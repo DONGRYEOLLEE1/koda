@@ -24,11 +24,12 @@ def _isolate_settings_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_memory(monkeypatch, tmp_path_factory):
-    """What koda remembers lies in the home folder. Tests neither read nor change the developer's."""
-    import koda.memory
-    home = tmp_path_factory.mktemp("koda-home")
-    monkeypatch.setattr(koda.memory, "koda_home", lambda: home)
+def home(tmp_path_factory):
+    """Sessions, snapshots and what koda remembers lie in the home folder. Tests neither read nor change the developer's. A patch of its own, because a test may undo the shared one half way."""
+    folder = tmp_path_factory.mktemp("home")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HOME", str(folder))
+        yield folder
 
 
 @pytest.fixture

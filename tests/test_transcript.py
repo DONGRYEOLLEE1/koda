@@ -47,11 +47,11 @@ def test_killed_in_the_middle_of_a_call(tmp_path):
         f.write('{"n": 3, "kind": "tool", "call": "b", "cont')           # the line that was being written
     before = t.path.read_bytes()
     back = Transcript.load(t.path)
-    assert back.cut_off and t.path.read_bytes() == before           # another koda may still be at work in it
+    assert back.unfinished == 0 and t.path.read_bytes() == before           # another koda may still be at work in it
     back.mend()
     results = [m for m in back.view() if m.type == "tool"]
     assert [m.tool_call_id for m in results] == ["a", "b"] and "어디까지 됐는지 모르니" in results[1].content
-    assert not back.cut_off and "koda 가 꺼졌다" in back.view()[-1].content
+    assert back.unfinished < 0 and "koda 가 꺼졌다" in back.view()[-1].content
     back.mend()
     back.user("계속")
     again = Transcript.load(t.path)
@@ -115,3 +115,31 @@ def test_text_with_unusual_line_ends_comes_back_whole(tmp_path):
     t.ai(AIMessage("답"))
     back = Transcript.load(t.path)
     assert len(back.entries) == 4 and shape(back.view()) == shape(t.view())
+
+
+def test_a_turn_is_over_when_the_log_says_so():
+    t = Transcript()
+    t.user("하나")
+    t.ai(AIMessage("답"))
+    assert t.unfinished == 0            # koda can be killed while the verifier reads this answer
+    t.end()
+    assert t.unfinished < 0
+    t.user("둘")
+    t.user("그리고 셋")                 # sent during the work
+    assert t.unfinished == 3
+    t.note("stopped", "멈췄다")
+    assert t.unfinished < 0
+
+
+def test_step_that_can_not_be_written_is_not_remembered(tmp_path, monkeypatch):
+    import os
+
+    import pytest
+    t = Transcript(tmp_path / "a.jsonl")
+    t.user("하나")
+    real = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    with pytest.raises(OSError):
+        t.ai(AIMessage("답"))
+    monkeypatch.setattr(os, "write", real)
+    assert len(t.entries) == 1 and len(Transcript.load(t.path).entries) == 1

@@ -12,6 +12,7 @@ from textual.widgets.text_area import Selection
 import koda.tui.runner as turn_mod
 import koda.tui.runner as runner_mod
 from koda.memory import Memory
+from koda.config import store_of
 from koda.session import Session
 from koda.tui.app import KodaTui
 from koda.tui.model import PhaseEvent, ReasoningEnd, TokenChunk, ToolEnd, ToolStart
@@ -1422,12 +1423,12 @@ def test_panel_resume_and_delete_with_confirm(tmp_path):
             lst.highlighted = _panel_ids(app).index("old1")
             await pilot.press("d")                                       # 현재 세션 삭제는 거부
             await pilot.pause()
-            assert (tmp_path / ".koda" / "sessions" / "old1.json").exists()
+            assert (store_of(tmp_path) / "sessions" / "old1.json").exists()
             lst.highlighted = _panel_ids(app).index("old2")
             await pilot.press("d")                                       # 다른 세션은 확인 모달 뒤 삭제
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "ConfirmScreen")
             await _click(pilot, "#confirm_yes")
-            assert await _wait(pilot, lambda: not (tmp_path / ".koda" / "sessions" / "old2.json").exists())
+            assert await _wait(pilot, lambda: not (store_of(tmp_path) / "sessions" / "old2.json").exists())
             assert "old2" not in _panel_ids(app)
     asyncio.run(go())
 

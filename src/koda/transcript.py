@@ -98,26 +98,32 @@ class Transcript:
 
     def add(self, kind: str, message: BaseMessage | None = None, **data) -> Entry:
         entry = Entry(len(self.entries), kind, data, _message=message)
+        self.keep(entry)            # first, so that memory never holds a step the file does not have
         self.entries.append(entry)
-        self._write(entry)
         return entry
 
-    def _write(self, entry: Entry) -> None:
+    def keep(self, *entries: Entry) -> None:
+        """Writes the new entries, and all of them when there is no file: a new session, one of an older koda, or somebody has cleaned up under an open one."""
         if self.path is None:
             return
-        new = not self.path.exists()
-        if new:
+        if not self.path.exists():
+            entries = [*self.entries, *entries]
+            if not entries:
+                return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             hide(self.path.parent.parent)
-        # One write per line: a killed koda leaves whole lines, and at most the last one broken.
-        line = (json.dumps({"n": entry.n, "at": round(entry.at, 3), "kind": entry.kind, **entry.data}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
-        line, self._torn = b"\n" * self._torn + line, False
+            self._size, self._torn = 0, False
+        # One write per step: a killed koda leaves whole lines, and at most the last one broken.
+        lines = "".join(json.dumps({"n": e.n, "at": round(e.at, 3), "kind": e.kind, **e.data}, ensure_ascii=False) + "\n" for e in entries).encode("utf-8", "replace")
+        lines = b"\n" * self._torn + lines
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)      # tool results can hold what only the user may read
         try:
-            os.write(fd, line)
+            written = os.write(fd, lines)
+            while written < len(lines):
+                written += os.write(fd, lines[written:])
         finally:
             os.close(fd)
-        self._size += len(line)
+        self._size, self._torn = self._size + len(lines), False
 
     @property
     def outdated(self) -> bool:
@@ -156,15 +162,24 @@ class Transcript:
         t._torn = bool(text) and not text.endswith("\n")
         return t
 
+    def end(self) -> None:
+        """The turn is over and stored. Whatever follows a request without this mark was cut off."""
+        self.add("end")
+
     @property
-    def cut_off(self) -> bool:
-        """Whether the last request never came to an end: koda was killed, or another koda is still at it."""
-        last = next((e for e in reversed(self.entries) if e.kind in ("user", "ai", "tool") or e.kind == "note" and e.data["note"] == "stopped"), None)
-        return last is not None and (last.kind in ("user", "tool") or last.kind == "ai" and bool(last.data["calls"]))
+    def unfinished(self) -> int:
+        """Entry of the last request when it never came to an end: koda was killed, or another koda is still at it. -1 when there is none."""
+        found = -1
+        for e in reversed(self.entries):
+            if e.kind == "end" or e.kind == "note" and e.data["note"] == "stopped":
+                break
+            if e.kind == "user":        # the first one after the last end; those behind it were sent during the work
+                found = e.n
+        return found
 
     def mend(self) -> None:
         """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""
-        if not self.cut_off:
+        if self.unfinished < 0:
             return
         for call in self.open_calls():
             self.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))

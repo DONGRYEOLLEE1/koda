@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from .artifacts import redact
 from .denygate import names_secret
+from .config import store_of
 from .diffscan import diff_report, fair_share, snapshot
 from .files import LARGE_BYTES, content_id, fold, is_ignored_dir, list_project, readable, trail
 from .textfile import printable, write_atomic
@@ -36,7 +37,7 @@ _PAUSE_S = 600                          # before a folder that is too large is t
 _MAX_IGNORED_BYTES, _MAX_IGNORED = 1024 * 1024, 2000    # files git ignores one by one: only small ones, and not when there are masses of them
 _MAX_STORE_KB = 1024 * 1024
 _MAX_LISTED = 60                        # changed files named to the verifier
-_KEPT_UNDONE = 10                       # folders with the files that undos took away
+_KEPT_UNDONE, _KEEP_UNDONE_S = 10, 60 * 86400        # folders with the files that undos took away: the newest ones always, any other for two months
 _CLOCK_SLACK_S = 0.05                   # between our clock and the time stamps of a local disk
 _NOISE = (".pyc", ".DS_Store")
 _PLAIN_MODES = (0o644, 0o755)
@@ -80,6 +81,10 @@ class Work(NamedTuple):
     along: dict[str, str]               # new name -> old name of what no snapshot has but went along with its folder: caches, credentials, large files
 
 
+def _on_local_disk(root: Path) -> bool:
+    return root.stat().st_dev == os.stat(tempfile.gettempdir()).st_dev
+
+
 def _covers(left_out: set[str], path: str) -> bool:
     """Whether path, or a folder above it, was left out of a snapshot."""
     parts = path.split("/")
@@ -89,7 +94,7 @@ def _covers(left_out: set[str], path: str) -> bool:
 class Checkpoints:
     def __init__(self, root: str | Path):
         self.root = Path(root)
-        self.dir = self.root / ".koda" / "checkpoints"
+        self.dir = store_of(self.root) / "checkpoints"
         self._lock = _locks[str(self.root)]
         self._borrowed = self._project_objects()
         self._about = lru_cache(maxsize=8)(self._read_about)
@@ -139,9 +144,6 @@ class Checkpoints:
                 return
             shutil.rmtree(self.dir)
         self.dir.mkdir(parents=True, exist_ok=True)
-        ignore = self.root / ".koda" / ".gitignore"
-        if not ignore.exists():
-            ignore.write_text("*\n")        # koda's own data never shows up in the user's git status
         self._git("init", "-q")
         (self.dir / "info").mkdir(exist_ok=True)
         # No line-ending conversion, LFS or other filter of the project's .gitattributes.
@@ -266,8 +268,10 @@ class Checkpoints:
 
     def _clock(self, log):
         """A test for the times of a path (files.trail): was the turn at work when it got its content or its place? The clock of a network drive or of a container's volume is not ours, and some file systems count in whole seconds."""
-        start, probe = time.time(), self.root / ".koda" / f"clock-{uuid4().hex[:8]}"
+        start, probe = time.time(), self.root / f".koda-clock-{uuid4().hex[:8]}"
         try:
+            if _on_local_disk(self.root):
+                raise OSError
             probe.write_bytes(b"")
             stamp = probe.stat().st_ctime
             probe.unlink()
@@ -445,7 +449,7 @@ class Checkpoints:
         """Put the files of a turn back. (restored, left alone, the folder where the replaced files are now). What was added goes first: on a file system that ignores case, or where a file became a folder, the old file needs its place."""
         todo, left, kept = self._open(record)
         todo.sort(key=lambda c: c.old != "")
-        restored, aside = [], self.root / ".koda" / "undone" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:4]}"
+        restored, aside = [], self.dir.parent / "undone" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:4]}"
         with tempfile.TemporaryFile() as contents:
             if any(c.old for c in todo):
                 self._git("cat-file", "--batch", stdin=b"".join(c.old.encode() + b"\n" for c in todo if c.old), stdout=contents)
@@ -464,9 +468,11 @@ class Checkpoints:
             if self._at(old) == "" and self._at(new) not in ("", "link") and (self.root / old).parent.is_dir():
                 shutil.move(self.root / new, self.root / old)
                 self._prune((self.root / new).parent)
+        old = time.strftime("%Y%m%d", time.localtime(time.time() - _KEEP_UNDONE_S))
         for folder in sorted(aside.parent.glob("????????-??????-????"))[:-_KEPT_UNDONE]:
-            shutil.rmtree(folder, ignore_errors=True)
-        return sorted(restored), sorted(left), str(aside.relative_to(self.root)) if aside.exists() else ""
+            if folder.name < old:       # what lies there was moved and not copied, so it may be the user's only one
+                shutil.rmtree(folder, ignore_errors=True)
+        return sorted(restored), sorted(left), str(aside) if aside.exists() else ""
 
     def _put_back(self, c: Change, data: bytes | None, aside: Path, mode: int | None) -> None:
         target, place = self.root / c.path, aside / c.path

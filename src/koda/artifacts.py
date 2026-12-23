@@ -4,6 +4,9 @@ import hashlib
 import re
 from pathlib import Path
 
+from .config import store_of
+
+_LONGEST_LINE = 2000        # a page of an output is a range of lines, so one endless line could not be read on
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 파일당 hard cap
 MASK = "[REDACTED]-by-koda"        # nobody else writes this, so an edit that would put it into a file can be told from the user's own "[REDACTED]"
 
@@ -50,7 +53,7 @@ class ArtifactStore:
     """세션(또는 run) 단위 artifact 저장소. 저장 전 redaction·size cap 을 집행한다."""
 
     def __init__(self, ws_root: Path, run_id: str):
-        self.dir = Path(ws_root) / ".koda" / "artifacts" / run_id
+        self.dir = store_of(ws_root) / "artifacts" / run_id
         # 같은 세션의 다음 턴이 같은 디렉터리를 이어 쓴다 — 기존 최대 번호+1 로 이어 충돌 방지.
         nums = [int(p.name[:3]) for p in self.dir.glob("*.txt") if p.name[:3].isdigit()] \
             if self.dir.is_dir() else []
@@ -60,6 +63,7 @@ class ArtifactStore:
     def save(self, tool_name: str, content: str) -> dict:
         """원문 저장 후 참조 메타데이터를 반환: {id, path, sha256, lines, redacted}. The same output again is the same artifact, so a repeated call can be recognised by its result."""
         content, redacted = redact(content)
+        content = "\n".join(line[i:i + _LONGEST_LINE] for line in content.split("\n") for i in range(0, max(1, len(line)), _LONGEST_LINE))
         data = content.encode("utf-8")[:MAX_ARTIFACT_BYTES]
         key = tool_name, hashlib.sha256(data).hexdigest()
         if key in self._saved:

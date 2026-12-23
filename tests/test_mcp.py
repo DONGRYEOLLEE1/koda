@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from koda.config import store_of
 from koda.mcp import connect_mcp, load_mcp_configs, mcp_dirs, mcp_servers
 
 
@@ -346,7 +347,7 @@ def test_stdio_child_stderr_goes_to_log_not_terminal(tmp_path, monkeypatch):
 def test_child_log_path_and_rotation(tmp_path):
     from koda.mcp import _CHILD_LOG_MAX, child_log_path
 
-    assert child_log_path(tmp_path) == tmp_path / ".koda" / "logs" / "mcp.log"
+    assert child_log_path(tmp_path) == store_of(tmp_path) / "logs" / "mcp.log"
     assert _CHILD_LOG_MAX > 0                                  # 열 때 이 크기를 넘으면 비운다
 
 

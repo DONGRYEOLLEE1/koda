@@ -4,16 +4,23 @@ import pytest
 
 from koda import artifacts
 from koda.artifacts import MASK, ArtifactStore, excerpt, redact
+from koda.config import store_of
 
 
 def test_save_and_read_range(tmp_path):
     store = ArtifactStore(tmp_path, "run1")
     content = "\n".join(f"line{i}" for i in range(1, 51))
     ref = store.save("run_command", content)
-    assert ref["lines"] == 50 and (tmp_path / ".koda" / "artifacts" / "run1").is_dir()
+    assert ref["lines"] == 50 and store.dir == store_of(tmp_path) / "artifacts" / "run1" and not (tmp_path / ".koda").exists()
 
     out = store.read_range(ref["id"], 10, 12)
     assert "10: line10" in out and "12: line12" in out and "13:" not in out
+
+
+def test_one_endless_line_can_be_read_page_by_page(tmp_path):
+    store = ArtifactStore(tmp_path, "run1")
+    ref = store.save("fetch", "{" + "x" * 9000 + "the end}")
+    assert ref["lines"] == 5 and "the end" in store.read_range(ref["id"], 5, 5) and "the end" not in store.read_range(ref["id"], 1, 4)
 
 
 def test_read_range_errors(tmp_path):

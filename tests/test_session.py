@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from langchain_core.messages import AIMessage, ToolMessage
 
+from koda.config import store_of
 from koda.session import Session
 
 
@@ -9,7 +10,7 @@ def test_save_load_roundtrip(tmp_path):
     s = Session(tmp_path, session_id="abc123")
     s.add_turn("q1", "a1")
     p = s.save()
-    assert p.name == "abc123.json" and ".koda/sessions" in str(p)
+    assert p.name == "abc123.json" and p.parent == store_of(tmp_path) / "sessions" and not (tmp_path / ".koda").exists()
 
     loaded = Session.load(tmp_path, "abc123")
     assert loaded.history == s.history and loaded.turns == s.turns
@@ -47,7 +48,7 @@ def test_summaries_orders_by_last_answer_not_mtime(tmp_path):
     b = Session(tmp_path, session_id="bbb"); b.add_turn("첫 질문 B", "답")
     b.updated_at = a.updated_at - 100                          # b 가 더 오래 전에 답변받음
     b.save()
-    (tmp_path / ".koda" / "sessions" / "broken.json").write_text("{not json", encoding="utf-8")
+    (store_of(tmp_path) / "sessions" / "broken.json").write_text("{not json", encoding="utf-8")
     os.utime(b.path, (time.time() + 10, time.time() + 10))     # b 를 나중에 저장(파일 mtime 만 최신)
     out = Session.summaries(tmp_path)
     assert [s["id"] for s in out] == ["aaa", "bbb"]             # mtime 이 아니라 답변 시각 순, 깨진 파일 제외
@@ -67,7 +68,7 @@ def test_updated_at_tracks_answers_and_legacy_falls_back(tmp_path):
     s.save()
     assert Session.load(tmp_path, "u1").updated_at == s.updated_at
     # 구버전 파일(시각 필드 없음)은 파일 mtime 으로 대신한다
-    (tmp_path / ".koda" / "sessions" / "old.json").write_text(
+    (store_of(tmp_path) / "sessions" / "old.json").write_text(
         json.dumps({"id": "old", "history": [], "turns": [{"task": "q", "route": "read"}]}), encoding="utf-8")
     legacy = next(x for x in Session.summaries(tmp_path) if x["id"] == "old")
     assert legacy["answered"] > 0
@@ -114,10 +115,14 @@ def test_session_of_an_older_koda_goes_on(tmp_path):
     (folder / "cut.json").write_text(json.dumps({"id": "cut", "history": summary + pairs, "turns": turns}))
     full, cut = Session.load(tmp_path, "full"), Session.load(tmp_path, "cut")
     assert [m.content for m in full.transcript.view()] == ["q4", "a4", "q5", "a5"] and full.history[-1]["content"] == "a5" and full.turns[0]["task"] == "q4"
+    assert not list(store_of(tmp_path).glob("sessions/*"))         # looking changes nothing
     assert "넷을 했다" in cut.transcript.view()[0].content and [t["answer"] for t in cut.turns] == ["확인했다.", "a4", "a5"]
     cut.save()
     again = Session.load(tmp_path, "cut")
     assert again.history == cut.history and len(again.transcript.entries) == len(cut.transcript.entries)
+    assert again.path.parent == store_of(tmp_path) / "sessions" and Session.list_ids(tmp_path) == ["cut", "full"] and len(Session.summaries(tmp_path)) == 2
+    full.transcript.user("더")             # a log alone does not take the answers away
+    assert [t["answer"] for t in Session.load(tmp_path, "full").turns][:2] == ["a4", "a5"]
 
 
 def test_session_whose_first_turn_was_cut_off_can_be_opened(tmp_path):
@@ -151,6 +156,7 @@ def test_opening_a_session_that_is_at_work_changes_nothing(tmp_path):
         one.transcript.ai(AIMessage("다 했다"))
         one.add_turn("긴 일을 해줘", "다 했다")
         one.save()
+        one.transcript.end()
     with two.working():
         assert [t["answer"] for t in two.turns] == ["다 했다"] and two.transcript.view()[-1].content == "다 했다"
 
@@ -164,6 +170,7 @@ def test_two_windows_on_one_session(tmp_path):
     one.transcript.ai(AIMessage("답"))
     one.add_turn("하나", "답")
     one.save()
+    one.transcript.end()
     two = Session.load(tmp_path, "s")
     with one.working():
         with pytest.raises(SessionBusy, match="다른 koda 창"):
@@ -173,15 +180,40 @@ def test_two_windows_on_one_session(tmp_path):
         one.transcript.ai(AIMessage("답 2"))
         one.add_turn("둘", "답 2")
         one.save()
+        one.transcript.end()
     with two.working():
-        assert [t["task"] for t in two.turns] == ["하나", "둘"] and len(two.transcript.entries) == 4      # nothing the other window did is lost
+        assert [t["task"] for t in two.turns] == ["하나", "둘"] and len(two.transcript.entries) == 6      # nothing the other window did is lost
         two.transcript.user("셋")
     assert one.transcript.outdated and not two.transcript.outdated
 
 
-def test_koda_s_folder_stays_out_of_git(tmp_path):
-    Session(tmp_path, "s").transcript.user("하나")
-    assert (tmp_path / ".koda" / ".gitignore").read_text() == "*\n"
+def test_without_a_home_folder_the_workspace_has_to_do(tmp_path, monkeypatch):
+    import koda.config
+    monkeypatch.setattr(koda.config, "koda_home", lambda: None)
+    s = Session(tmp_path, "s")
+    s.transcript.user("하나")
+    assert s.path.parent == tmp_path / ".koda" / "sessions" and (tmp_path / ".koda" / ".gitignore").read_text() == "*\n"
+
+
+def test_log_that_vanishes_under_an_open_session_is_written_anew(tmp_path):
+    s = Session(tmp_path, "s")
+    s.transcript.user("하나")
+    s.transcript.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": "a"}]))
+    s.transcript.path.unlink()
+    with s.working():
+        s.transcript.user("둘")
+    assert [e.kind for e in Session.load(tmp_path, "s").transcript.entries] == ["user", "ai", "tool", "note", "user"]
+
+
+def test_session_at_work_is_not_deleted(tmp_path):
+    import pytest
+
+    from koda.session import SessionBusy
+    s = Session(tmp_path, "s")
+    s.transcript.user("하나")
+    with s.working(), pytest.raises(SessionBusy):
+        Session.delete(tmp_path, "s")
+    assert Session.delete(tmp_path, "s")
 
 
 def test_windows_do_not_overwrite_each_other(tmp_path):

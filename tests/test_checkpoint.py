@@ -12,6 +12,7 @@ import pytest
 from koda import checkpoint
 from koda.agent.toollog import ToolLog
 from koda.checkpoint import TOO_SLOW, Checkpoints
+from koda.config import store_of
 from koda.files import project_files
 from koda.workspace import Workspace
 
@@ -405,6 +406,7 @@ def test_file_system_with_a_clock_of_its_own(tmp_path, monkeypatch, ahead):
     fake = SimpleNamespace(time=lambda: time.time() - ahead, monotonic=time.monotonic, strftime=time.strftime)
     monkeypatch.setattr(checkpoint, "time", fake)
     monkeypatch.setattr("koda.agent.toollog.time", fake)
+    monkeypatch.setattr(checkpoint, "_on_local_disk", lambda root: False)
     _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n", "c.py": "1\n"})
     turn = Turn(tmp_path).edit("a.py", "2\n").writes({"b.py": "2\n"}).somebody(lambda: _write(tmp_path, {"c.py": "2\n"})).end()
     assert turn.told == ["M a.py", "M b.py"]
@@ -413,8 +415,9 @@ def test_file_system_with_a_clock_of_its_own(tmp_path, monkeypatch, ahead):
 def test_file_system_that_counts_in_seconds(tmp_path, monkeypatch):
     whole = lambda times: [(float(int(m)), float(int(c))) for m, c in times]
     real, stat_of = checkpoint.trail, checkpoint.Path.stat
+    monkeypatch.setattr(checkpoint, "_on_local_disk", lambda root: False)
     monkeypatch.setattr(checkpoint, "trail", lambda *a: whole(real(*a)))
-    monkeypatch.setattr(checkpoint.Path, "stat", lambda self, **k: SimpleNamespace(st_ctime=float(int(stat_of(self, **k).st_ctime))) if self.name.startswith("clock-") else stat_of(self, **k))
+    monkeypatch.setattr(checkpoint.Path, "stat", lambda self, **k: SimpleNamespace(st_ctime=float(int(stat_of(self, **k).st_ctime))) if self.name.startswith(".koda-clock-") else stat_of(self, **k))
     _repo(tmp_path, {"b.py": "1\n"})
     assert Turn(tmp_path).writes({"b.py": "2\n"}).end().told == ["M b.py"]
 
@@ -570,10 +573,15 @@ def test_one_path_that_cannot_go_back_does_not_stop_the_others(tmp_path, monkeyp
 
 def test_only_the_newest_folders_of_undone_files_are_kept(tmp_path, monkeypatch):
     monkeypatch.setattr(checkpoint, "_KEPT_UNDONE", 2)
-    _write(tmp_path, {"a.py": "0\n", ".koda/undone/20200101-000000-aaaa/a.py": "oldest\n", ".koda/undone/20210101-000000-aaaa/a.py": "older\n", ".koda/undone/mine/a.py": "not koda's\n"})
+    undone, lately = store_of(tmp_path) / "undone", time.strftime("%Y%m%d") + "-000000-aaaa"
+    _write(tmp_path, {"a.py": "0\n"})
+    _write(undone, {"20200101-000000-aaaa/a.py": "oldest\n", "20210101-000000-aaaa/a.py": "older\n", f"{lately}/a.py": "of today\n", "mine/a.py": "not koda's\n"})
     turn = Turn(tmp_path).writes({"a.py": "1\n"}).end()
     turn.undo()
-    assert sorted(os.listdir(tmp_path / ".koda/undone")) == ["20210101-000000-aaaa", turn.aside.rpartition("/")[2], "mine"]
+    assert sorted(os.listdir(undone)) == sorted([lately, turn.aside.rpartition("/")[2], "mine"])
+    monkeypatch.setattr(checkpoint, "_KEPT_UNDONE", 1)
+    Turn(tmp_path).writes({"a.py": "2\n"}).end().undo()
+    assert lately in os.listdir(undone)                      # what was put aside may be the only copy, so it stays for two months
 
 
 # --- odd workspaces ---

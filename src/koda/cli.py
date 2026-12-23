@@ -277,7 +277,12 @@ def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, fail
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():
             _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, load_model_settings())}")
-            if did := turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}"):
+            try:
+                did = turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}")
+            except OSError as full:         # the disk may be why the turn broke off
+                did = turn.log.digest()
+                _err(f"세션에 기록하지 못했습니다: {full}")
+            if did:
                 _err(f"그때까지 한 일: {did}")
         return None, stopped
     with _undisturbed():
@@ -352,11 +357,11 @@ def _undo(session, arg: str = "") -> None:
         _err("되돌릴 수정이 없습니다.")
         return
     task = " ".join(undo.turn["task"].split())[:40]
-    if arg == "skip":
-        undo.skip()
-        _err(f"이 턴은 그대로 둡니다 ({task}). 다시 /undo 하면 그 앞 턴을 되돌립니다.")
-        return
     try:
+        if arg == "skip":
+            undo.skip()
+            _err(f"이 턴은 그대로 둡니다 ({task}). 다시 /undo 하면 그 앞 턴을 되돌립니다.")
+            return
         todo, skipped = undo.plan()
         if todo and sys.stdin.isatty():
             _err(f"되돌릴 요청: {task}\n" + "\n".join(f"  {path} ({UNDO_MARKS[mark]})" for mark, path in todo[:20]) + (f"\n  외 {len(todo) - 20}개" if len(todo) > 20 else ""))
@@ -366,6 +371,9 @@ def _undo(session, arg: str = "") -> None:
                 _err("그대로 둡니다.")
                 return
         restored, skipped = undo.run()
+    except SessionBusy as e:
+        _err(str(e))
+        return
     except OSError as e:
         restored, skipped = [], []
         _err(f"되돌릴 수 없는 턴입니다 ({task}): {e}")

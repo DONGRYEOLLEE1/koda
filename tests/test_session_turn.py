@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from pathlib import Path
 
 import pytest
 from harness import Run, calls, says
 
 from koda.checkpoint import Checkpoints
-from koda.session import Session
+from koda.config import store_of
+from koda.session import Session, SessionBusy
 from koda.session_turn import SessionTurn, Undo
 
 
@@ -116,8 +118,24 @@ def test_undo_says_where_the_replaced_files_are(session):
     play(session, "2 로", [calls(edit("x = 1", "x = 2"), ("write_file", {"path": "b.py", "content": "y\n"})), says("했다")])
     undo = Undo(session)
     assert undo.run() == (["a.py", "b.py"], [])
-    assert (session.root / undo.aside / "a.py").read_text() == "x = 2\n" and (session.root / undo.aside / "b.py").read_text() == "y\n"
-    assert undo.aside.startswith(".koda/undone/") and undo.aside in session.transcript.view()[-1].text
+    aside = Path(undo.aside)
+    assert (aside / "a.py").read_text() == "x = 2\n" and (aside / "b.py").read_text() == "y\n"
+    assert aside.parent == store_of(session.root) / "undone" and undo.aside in session.transcript.view()[-1].text
+
+
+def test_undo_waits_for_the_koda_that_is_at_work_in_the_session(session):
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    other = Session.load(session.root, session.id)
+    undo = Undo(other)
+    with session.working():
+        before = session.transcript.path.read_bytes()
+        with pytest.raises(SessionBusy):
+            undo.run()
+        assert session.transcript.path.read_bytes() == before
+    play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")])
+    with pytest.raises(OSError, match="다른 창에서"):              # not the turn the user was shown
+        undo.run()
+    assert (session.root / "a.py").read_text() == "x = 3\n" and Undo(other).run() == (["a.py"], [])
 
 
 @pytest.mark.parametrize("touch", [True, False])

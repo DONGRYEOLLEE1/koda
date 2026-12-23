@@ -8,6 +8,7 @@ import asyncio
 import atexit
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -223,6 +224,20 @@ class Job:
         return f"작업 {self.id} · {'실행 중' if c.running else f'끝남(exit_code={c.code})'} · {c.seconds}초 · {' '.join(self.text.split())[:160]}"
 
 
+_logs: Path | None = None
+
+
+def _new_log() -> Path:
+    """A file for the output of a command. Not in the workspace: `grep -r` would read its own output there, and grow until it is stopped. Only the user can read it, because it may hold secrets."""
+    global _logs
+    if _logs is None or not _logs.is_dir():
+        _logs = Path(tempfile.mkdtemp(prefix="koda-"))
+        atexit.register(shutil.rmtree, _logs, ignore_errors=True)
+    fd, path = tempfile.mkstemp(prefix="cmd-", suffix=".log", dir=str(_logs))
+    os.close(fd)
+    return Path(path)
+
+
 class Jobs:
     """The commands of one session that go on after their call has returned."""
 
@@ -237,13 +252,6 @@ class Jobs:
         if not asked:
             self._slow.append(command)
         return job
-
-    @staticmethod
-    def _log(folder: Path) -> Path:
-        folder.mkdir(parents=True, exist_ok=True)
-        fd, path = tempfile.mkstemp(prefix="cmd-", suffix=".log", dir=str(folder))      # mode 0600: the raw log may hold secrets
-        os.close(fd)
-        return Path(path)
 
     def busy(self) -> list[tuple[float, float | None]]:
         """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
@@ -261,15 +269,15 @@ class Jobs:
     def _full(self) -> bool:
         return len(self.running()) >= MAX_JOBS
 
-    def start(self, text: str, argv: list[str], cwd: Path, env: dict, folder: Path) -> Job:
+    def start(self, text: str, argv: list[str], cwd: Path, env: dict) -> Job:
         """A program that is meant to keep running."""
         if self._full():
             raise ValueError(f"뒤에서 도는 작업이 이미 {MAX_JOBS}개다. 필요 없는 것을 job(action=\"stop\") 으로 멈춰라")
-        return self._keep(text, Command(argv, cwd, env, self._log(folder)), True)
+        return self._keep(text, Command(argv, cwd, env, _new_log()), True)
 
-    async def run(self, text: str, argv: list[str], cwd: Path, env: dict, folder: Path, timeout: float) -> Result:
+    async def run(self, text: str, argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         """A command that should end. One that takes longer than timeout goes on as a job."""
-        command = Command(argv, cwd, env, self._log(folder))
+        command = Command(argv, cwd, env, _new_log())
         try:
             reason = await command.wait(max(1.0, timeout))
         except asyncio.CancelledError:

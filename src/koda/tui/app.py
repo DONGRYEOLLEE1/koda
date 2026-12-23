@@ -25,7 +25,7 @@ from ..llm import match_local_server, select_provider
 from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
-from ..session import Session
+from ..session import Session, SessionBusy
 from ..session_turn import UNDO_MARKS, Undo
 from ..workspace import Workspace
 from .paths import index_paths, match_paths
@@ -793,8 +793,11 @@ class KodaTui(App):
                 self._runs.pop(msg.session_id, None)
                 run.runner.cancel_review()
                 run.conv.remove()
-            if Session.delete(self._ws.root, msg.session_id):
-                self.notify(f"세션 삭제됨: {msg.session_id}", timeout=3)
+            try:
+                if Session.delete(self._ws.root, msg.session_id):
+                    self.notify(f"세션 삭제됨: {msg.session_id}", timeout=3)
+            except SessionBusy as e:
+                self.notify(str(e), severity="warning", timeout=6)
             self.refresh_panel()
 
         self.push_screen(ConfirmScreen("세션 삭제", f"세션 {msg.session_id} 의 저장 파일을 삭제합니다. 되돌릴 수 없습니다.", yes="삭제"), done)
@@ -1124,8 +1127,11 @@ class KodaTui(App):
             self.notify("되돌릴 수정이 없습니다.", timeout=4)
             return
         if arg == "skip":
-            undo.skip()
-            self.notify("그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다.", timeout=5)
+            try:
+                undo.skip()
+                self.notify("그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다.", timeout=5)
+            except (OSError, SessionBusy) as e:
+                self.notify(str(e), severity="warning", timeout=6)
             return
         try:
             todo, skipped = await asyncio.to_thread(undo.plan)
