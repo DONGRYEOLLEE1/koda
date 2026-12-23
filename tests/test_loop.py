@@ -663,7 +663,7 @@ def test_answer_waits_for_a_command_that_still_runs(ws):
 
 
 def test_result_of_a_job_counts_as_the_check_it_was(ws):
-    slow = ("run_command", {"command": "sleep 1.3; python3 -m pytest --version", "timeout": 1})
+    slow = ("run_command", {"command": "sleep 1.3; python3 -m py_compile a.py", "timeout": 1})
     run = Run(ws, [calls(EDIT), calls(slow), calls(("job", {"action": "wait"})), says("끝")])
     run()
     assert "[마지막 확인 명령]" in run.model.judged[0] and "마지막 수정 이후에 실행됨" in run.model.judged[0]
