@@ -4,15 +4,16 @@ import re
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from ..notes import ASIDE
 from .model import DIFF_TOOLS, ReasoningEnd, ReplyStart, ToolEnd, ToolStart, UsageUpdate
 
 _OUTPUT_LIMIT = 2000  # 툴 output 표시 상한 (긴 파일 내용·셸 출력 절단)
 _REASONING_LIMIT = 6000  # 사고 내용 표시 상한. 어려운 문제는 8k 자를 넘기도 한다
 _EDIT_OUTPUT_LIMIT = 6000  # 편집 도구 diff 는 길 수 있어 별도(더 큰) 상한 — 기본 상한이 diff 를 반토막 내는 것 방지.
 
-# 자격증명 대입으로 보이는 줄의 값만 가려 시크릿이 스크롤백에 평문으로 남지 않게 한다. 선택적 diff 마커([+\-])를 허용해 diff 의 +/- 접두 라인도 마스킹한다.
+# 자격증명 대입으로 보이는 줄의 값만 가려 시크릿이 스크롤백에 평문으로 남지 않게 한다. 선택적 diff 마커([+\-])를 허용해 diff 의 +/- 접두 라인도 마스킹한다. Within one line only: \s would look for the word behind every run of empty lines, from each of them anew.
 _SECRET_LINE = re.compile(
-    r"(?im)^([+\-]?\s*[\w.\-]*(?:token|secret|password|authorization|credential|api[_-]?key)[\w.\-]*\s*[=:]\s*)(\S+)"
+    r"(?im)^([+\-]?[ \t]*[\w.\-]*(?:token|secret|password|authorization|credential|api[_-]?key)[\w.\-]*[ \t]*[=:][ \t]*)(\S+)"
 )
 
 
@@ -20,8 +21,9 @@ def _redact(text: str) -> str:
     return _SECRET_LINE.sub(r"\1[REDACTED]", text)
 
 
-def _trim(text: str, limit: int = _OUTPUT_LIMIT) -> str:
-    return text[:limit] + " …(생략)" if len(text) > limit else text
+def _shown(text: str, limit: int) -> str:
+    """What the screen gets of a text. Cut before it is masked: an output can be megabytes long, and koda stands still while a pattern runs over it."""
+    return _redact(text[:limit]) + (" …(생략)" if len(text) > limit else "")
 
 
 def tool_title(name: str, args: dict) -> str:
@@ -108,19 +110,22 @@ class ToolActivityHandler(BaseCallbackHandler):
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         name = self._names.pop(str(run_id), "")
         limit = _EDIT_OUTPUT_LIMIT if name in DIFF_TOOLS else _OUTPUT_LIMIT
-        self._post(ToolEnd(str(run_id), _trim(_redact(_to_text(output)), limit), ok=True, name=name))
+        self._post(ToolEnd(str(run_id), _shown(_to_text(output), limit), ok=True, name=name))
 
-    def on_chat_model_start(self, serialized, messages, *, run_id=None, **kwargs) -> None:
-        self._post(ReplyStart())
+    # A call beside the conversation, such as a judge's, is no reply of the agent. Only its tokens count.
 
-    def on_llm_end(self, response, *, run_id=None, **kwargs) -> None:
+    def on_chat_model_start(self, serialized, messages, *, run_id=None, tags=None, **kwargs) -> None:
+        if ASIDE not in (tags or ()):
+            self._post(ReplyStart())
+
+    def on_llm_end(self, response, *, run_id=None, tags=None, **kwargs) -> None:
         # 스트리밍이어도 여기엔 청크가 합쳐진 메시지가 온다. reasoning_content 는 서버가 본문과 따로 주는 사고 내용.
         for gens in getattr(response, "generations", None) or []:
             for g in gens:
                 msg = getattr(g, "message", None)
                 text = (getattr(msg, "additional_kwargs", None) or {}).get("reasoning_content")
-                if text and text.strip():
-                    self._post(ReasoningEnd(str(run_id), _trim(_redact(text.strip()), _REASONING_LIMIT)))
+                if text and text.strip() and ASIDE not in (tags or ()):
+                    self._post(ReasoningEnd(str(run_id), _shown(text.strip(), _REASONING_LIMIT)))
                 usage = getattr(msg, "usage_metadata", None) or {}
                 if usage.get("input_tokens"):
                     self._post(UsageUpdate(int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)))

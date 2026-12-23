@@ -614,6 +614,16 @@ def test_tool_output_secret_redaction():
     assert "normal line" in out and "8080" in out   # 일반 줄·비밀 아닌 값은 보존
 
 
+def test_output_with_many_empty_lines_does_not_hold_up_the_screen():
+    # A pattern runs without letting go of the interpreter, so while it does the whole TUI stands still, Ctrl+C included.
+    posted: list = []
+    start = time.process_time()
+    ToolActivityHandler(posted.append).on_tool_end("start\n" + "\n" * 12_000 + "API_KEY = sk-secret123\n", run_id="r")
+    ToolActivityHandler(posted.append).on_tool_end("API_KEY = sk-secret123\n" + "x" * 20_000_000, run_id="r")
+    assert time.process_time() - start < 0.5
+    assert all("sk-secret123" not in m.output and len(m.output) < 2100 for m in posted) and "API_KEY = [REDACTED]" in posted[1].output
+
+
 # --- 세그먼트 스트림: 산문↔툴 시간순 인터리브 ---
 
 def _conv_types(app):
@@ -2494,6 +2504,47 @@ def test_retry_takes_back_exactly_one_reply(tmp_path):
             assert await _wait(pilot, lambda: "고쳤습니다" not in "".join(shown(app)))
             assert len(app.query(ProcessGroup)) >= 1
     asyncio.run(go())
+
+
+def test_a_claim_that_koda_rejects_leaves_the_screen(tmp_path):
+    """The judge that finds the claim out is a model call too, and its start and its thinking are not the agent's."""
+    import json
+
+    from koda.config import ModelSettings
+    from test_wire import Server, call, chunk, text
+
+    server = Server([text("a.py 를 고치고 테스트도 통과했습니다."), [*call("write_file", json.dumps({"path": "a.py", "content": "x = 2\n"})), chunk(finish="tool_calls")],
+                     text("파일을 만들었습니다. 테스트는 없습니다.")])
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+
+    async def go():
+        app = KodaTui(Workspace(tmp_path), Session(tmp_path), Memory(tmp_path), None, auto_yes=True, settings=settings)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "a.py 를 2 로 고쳐줘")
+            assert await _wait(pilot, _turn_done(app), 20)
+            await pilot.pause()
+            assert [m._markdown for m in app.conv.query("Markdown")] == ["파일을 만들었습니다. 테스트는 없습니다."]
+            assert not app.query(ReasoningStep)
+
+    try:
+        asyncio.run(go())
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+
+
+def test_a_judge_shows_nothing_and_its_tokens_count():
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    from koda.notes import ASIDE
+    posted: list = []
+    handler = ToolActivityHandler(posted.append)
+    reply = LLMResult(generations=[[ChatGeneration(message=AIMessage("{}", additional_kwargs={"reasoning_content": "판정하는 생각"}, usage_metadata={"input_tokens": 9, "output_tokens": 1, "total_tokens": 10}))]])
+    for tags in (["seq:step:1", ASIDE], ["seq:step:1"]):
+        handler.on_chat_model_start({}, [[]], run_id="r", tags=tags)
+        handler.on_llm_end(reply, run_id="r", tags=tags)
+    assert [type(m).__name__ for m in posted] == ["UsageUpdate", "ReplyStart", "ReasoningEnd", "UsageUpdate"]
 
 
 def test_ctrl_c_at_a_question_is_no_refusal(tmp_path):
