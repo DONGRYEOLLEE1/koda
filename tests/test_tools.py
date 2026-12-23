@@ -123,13 +123,21 @@ def test_reader_tools_include_readonly_shell(make_workspace):
     assert {"read_file", "search_text", "list_files"} <= names
 
 
-def test_run_command_head_tail_excerpt(make_workspace):
-    # 긴 출력은 head+tail 로 발췌하고 생략을 명시한다(tail-only 절단 불투명 방지)
-    tools = {t.name: t for t in make_shell_tools(make_workspace())}
-    out = tools["run_command"].invoke({"command": "seq 1 200"})
-    assert "1\n2\n3\n" in out          # head
-    assert "199\n200" in out           # tail
-    assert "생략" in out               # 절단 명시
+def test_long_command_output_keeps_both_ends(make_workspace):
+    # The tool returns everything; the trim middleware is the only place that cuts, and it keeps the end where a test run reports.
+    from types import SimpleNamespace
+
+    from langchain_core.messages import ToolMessage
+
+    from koda.artifacts import ArtifactStore
+    from koda.middleware import ToolOutputTrimMiddleware
+    ws = make_workspace()
+    out = {t.name: t for t in make_shell_tools(ws)}["run_command"].invoke({"command": "seq 1 20000"})
+    assert "\n10000\n" in out
+    mw = ToolOutputTrimMiddleware(store=ArtifactStore(ws.root, "r"))
+    cut = mw.wrap_tool_call(SimpleNamespace(tool_call={}), lambda r: ToolMessage(content=out, tool_call_id="1", name="run_command")).content
+    assert cut.startswith("exit_code=0\n1\n2\n3\n") and "\n20000\n" in cut
+    assert "생략" in cut and "read_artifact('001-run_command'" in cut and len(cut) < 13_000
 
 
 def test_run_command_background_returns_immediately(make_workspace):
@@ -327,3 +335,113 @@ def test_readonly_command_reports_failure_through_pipe(make_workspace):
     from koda.tools.readonly_shell import make_readonly_shell_tools
     run = make_readonly_shell_tools(make_workspace())[0]
     assert run.invoke({"command": "false | cat"}).startswith("exit_code=1")
+
+
+# --- the format of a file survives an edit ---
+
+def _editors(ws):
+    return {t.name: t for t in make_editor_tools(ws)}
+
+
+def test_edits_keep_crlf_encoding_and_bom(make_workspace):
+    ws = make_workspace()
+    cases = {"crlf.txt": "a = 1\r\nb = 2\r\n".encode(), "kr.ini": "; 설정\r\nport = 1\r\n이름 = 서버\r\n".encode("cp949"),
+             "bom.txt": b"\xef\xbb\xbfport = 1\n", "mixed.txt": b"x = 1\r\ny = 2\nport = 1\r\n"}
+    for name, data in cases.items():
+        (ws.root / name).write_bytes(data)
+    t = _editors(ws)
+    t["edit_file"].invoke({"path": "crlf.txt", "old": "a = 1\nb = 2", "new": "a = 1\nnew = 0\nb = 2"})
+    assert (ws.root / "crlf.txt").read_bytes() == b"a = 1\r\nnew = 0\r\nb = 2\r\n"
+    t["patch_file"].invoke({"path": "kr.ini", "start_line": 2, "end_line": 2, "replacement": "port = 9"})
+    assert (ws.root / "kr.ini").read_bytes().decode("cp949") == "; 설정\r\nport = 9\r\n이름 = 서버\r\n"
+    t["multi_edit"].invoke({"path": "bom.txt", "edits": [{"old": "port = 1", "new": "port = 9"}]})
+    assert (ws.root / "bom.txt").read_bytes() == b"\xef\xbb\xbfport = 9\n"
+    t["edit_file"].invoke({"path": "mixed.txt", "old": "y = 2", "new": "y = 3"})
+    assert (ws.root / "mixed.txt").read_bytes() == b"x = 1\r\ny = 3\nport = 1\r\n"
+
+
+def test_character_the_encoding_cannot_hold_changes_nothing(make_workspace):
+    ws = make_workspace()
+    data = "이름 = 서버\n".encode("cp949")
+    (ws.root / "kr.ini").write_bytes(data)
+    out = _editors(ws)["edit_file"].invoke({"path": "kr.ini", "old": "서버", "new": "서버 🚀"})
+    assert out.startswith("실패") and "cp949" in out
+    assert (ws.root / "kr.ini").read_bytes() == data
+
+
+def test_new_file_gets_the_usual_mode(make_workspace):
+    import os
+    ws = make_workspace()
+    old = os.umask(0o022)
+    try:
+        _editors(ws)["write_file"].invoke({"path": "a/new.py", "content": "x"})
+    finally:
+        os.umask(old)
+    assert (ws.root / "a/new.py").stat().st_mode & 0o777 == 0o644
+
+
+def test_mask_is_never_written_into_a_file(make_workspace):
+    ws = make_workspace({"env.sample": "KEY=real-value-1234\nport = 1\n"})
+    t = _editors(ws)
+    for name, args in (("edit_file", {"old": "port = 1", "new": "KEY=[REDACTED]"}), ("write_file", {"content": "KEY=[REDACTED]\n"}),
+                       ("patch_file", {"start_line": 1, "end_line": 1, "replacement": "KEY=[REDACTED]"}),
+                       ("multi_edit", {"edits": [{"old": "port = 1", "new": "[REDACTED]"}]})):
+        assert t[name].invoke({"path": "env.sample", **args}).startswith("실패"), name
+    assert (ws.root / "env.sample").read_text() == "KEY=real-value-1234\nport = 1\n"
+
+
+def test_git_directory_and_root_cannot_be_changed(make_workspace):
+    ws = make_workspace({".git/config": "[core]\n", "a.txt": "x"})
+    t = _editors(ws)
+    for name, args in (("delete_path", {"path": ".git"}), ("delete_path", {"path": "."}), ("write_file", {"path": ".git/config", "content": ""})):
+        with pytest.raises(PermissionError):
+            t[name].invoke(args)
+    assert (ws.root / ".git/config").read_text() == "[core]\n" and (ws.root / "a.txt").exists()
+
+
+def test_degenerate_edits_are_explained(make_workspace):
+    ws = make_workspace({"a.py": "def total(items):\n    return sum(items)\n"})
+    t = _editors(ws)
+    assert "비어 있다" in t["edit_file"].invoke({"path": "a.py", "old": "", "new": "x"})
+    assert "같다" in t["edit_file"].invoke({"path": "a.py", "old": "sum", "new": "sum"})
+    assert "이미" in t["edit_file"].invoke({"path": "a.py", "old": "return add(items)", "new": "    return sum(items)"})
+
+
+# --- search and paging ---
+
+def test_search_takes_a_file_and_a_regex(make_workspace):
+    ws = make_workspace({"src/a.py": "def load_config(path):\n    return Path(path)\n", "src/b.py": "LOAD = 1\n"})
+    search = {t.name: t for t in make_filesystem_tools(ws)}["search_text"]
+    assert "src/a.py:1:def load_config(path):" in search.invoke({"query": "load_config", "path": "src/a.py"})
+    assert "src/a.py:1:" in search.invoke({"query": r"def \w+\(path", "path": "src"})
+    assert "src/a.py:2:" in search.invoke({"query": "Path(path)"})              # also a valid regex, still found as plain text
+    assert "총 2 히트" in search.invoke({"query": "load"})                        # lower case ignores case
+    assert "총 1 히트" in search.invoke({"query": "LOAD"})
+    assert search.invoke({"query": "x", "path": "nope"}).startswith("오류")
+
+
+def test_search_follows_gitignore(make_workspace):
+    import subprocess
+    ws = make_workspace({".gitignore": "out/\n", "out/gen.py": "needle\n", "src/a.py": "needle\n", "new.py": "needle\n"})
+    subprocess.run(["git", "init", "-q"], cwd=ws.root, check=True)
+    assert [h.split(":")[0] for h in ws.search_text("needle")] == ["new.py", "src/a.py"]
+
+
+def test_long_read_ends_with_the_real_length_and_next_offset(make_workspace):
+    from types import SimpleNamespace
+
+    from langchain_core.messages import ToolMessage
+
+    from koda.middleware import ToolOutputTrimMiddleware
+    ws = make_workspace({"big.py": "\n".join(f"value_{i} = {i}  # {'x' * 60}" for i in range(1, 1501)) + "\n"})
+    read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
+    mw, seen, offset = ToolOutputTrimMiddleware(), [], 1
+    for _ in range(12):
+        out = mw.wrap_tool_call(SimpleNamespace(tool_call={}), lambda r: ToolMessage(
+            content=read.invoke({"path": "big.py", "offset": offset}), tool_call_id="1", name="read_file")).content
+        seen += [int(n) for n in __import__("re").findall(r"^\s*(\d+)\| ", out, __import__("re").M)]
+        if "더 보려면" not in out:
+            break
+        assert "총 1500줄" in out
+        offset = int(out.rsplit("offset=", 1)[1].split(")")[0].split()[0])
+    assert seen == list(range(1, 1501))                    # nothing skipped, nothing read twice

@@ -4,13 +4,15 @@ import os
 import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 from langchain.tools import tool
 
+from .. import proc
 from ..denygate import check_command
 from ..workspace import Workspace
-from .shell import _fmt_output
+from .shell import NON_INTERACTIVE, shell_argv
 
 _no_sandbox_warned = False
 
@@ -19,7 +21,7 @@ def _warn_no_sandbox_once() -> None:
     global _no_sandbox_warned
     if not _no_sandbox_warned:
         _no_sandbox_warned = True
-        sys.stderr.write("  · 조사 셸 OS 샌드박스(bwrap) 비활성 — denygate 재앙-플로어만 적용\n")
+        sys.stderr.write("  · 조사 셸 OS 샌드박스(bwrap, macOS sandbox-exec) 비활성 — denygate 재앙-플로어만 적용\n")
 
 
 # PATH 가 통째로 비어 있는 환경에서만 쓰는 최후 폴백. 평시에는 사용자 PATH 를 그대로 계승한다.
@@ -82,6 +84,31 @@ def _readonly_bwrap_prefix(ws: Workspace) -> list[str] | None:
     return prefix
 
 
+_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+@lru_cache(maxsize=1)
+def _seatbelt_works() -> bool:
+    """macOS refuses a sandbox inside another one, so ask once instead of failing every command."""
+    try:
+        return subprocess.run([_SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
+    """macOS counterpart of the bwrap prefix. Only writes are denied: reads, the network and the keychain stay as the user has them, or `gh auth status` would report a logged-out account."""
+    if os.environ.get("BH_SANDBOX") == "off" or sys.platform != "darwin" or not _seatbelt_works():
+        return None
+    root = str(ws.root).replace("\\", "\\\\").replace('"', '\\"')
+    profile = ('(version 1)(allow default)(deny file-write*)'
+               '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/") (regex #"^/dev/ttys")'
+               ' (subpath "/private/tmp") (subpath "/private/var/folders"))'
+               f'(deny file-write* (subpath "{root}"))')   # last rule wins, also for a workspace under a temp directory
+    return [_SANDBOX_EXEC, "-p", profile]
+
+
 def _readonly_env(ws: Workspace) -> dict:
     """조사 셸의 env. PATH 와 HOME 은 사용자 환경을 그대로 계승한다.
 
@@ -95,6 +122,7 @@ def _readonly_env(ws: Workspace) -> dict:
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "HOME": _readonly_home(ws),
         "PYTHONDONTWRITEBYTECODE": "1",
+        **NON_INTERACTIVE,
     }
 
 
@@ -102,11 +130,11 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
     """조사용 셸 도구 (investigator·planner). denygate 재앙-플로어 + 자유 실행."""
 
     @tool
-    def run_readonly_command(command: str, timeout: int = 60) -> str:
+    async def run_readonly_command(command: str, timeout: int = 60) -> str:
         """조사용 셸 명령을 실행한다(`bash -c`, 파이프·글롭·순차 조합 가능).
 
         **파일을 하나씩 반복해서 읽지 마라 — 파이프·글롭으로 한 콜에 훑어라.** 예:
-          - 구조: `find tests -type f | sort` / `ls -al tests` / `tree -L 2 src`
+          - 구조: `find tests -type f | sort` / `ls -al tests` / `find src -maxdepth 2`
           - 일괄 발췌: `head -n 40 tests/*.py`
           - 검색: `grep -rn "def test_" tests | head -50`
         이 도구는 승인 없이 자동 실행되니 **파일을 바꾸거나 테스트를 실행하는 명령은 넣지 마라**
@@ -118,22 +146,17 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
         """
         if not isinstance(command, str):
             return "오류: command 는 문자열이어야 한다."
-        hit = check_command(command)  # 유한한 재앙 deny-list 만 하드 차단
+        hit = check_command(command, ws.root)  # 유한한 재앙 deny-list 만 하드 차단
         if hit is not None:
             return f"거부됨(안전 차단): {hit[1]}. 이 명령은 조사 경로에서 실행할 수 없다."
-        prefix = _readonly_bwrap_prefix(ws)
+        prefix = _readonly_bwrap_prefix(ws) or _seatbelt_prefix(ws)
         if prefix is None:
             _warn_no_sandbox_once()
-            prefix = []
         try:
-            proc = subprocess.run(
-                prefix + ["bash", "-o", "pipefail", "-c", command], cwd=str(ws.root), capture_output=True, text=True,
-                timeout=timeout, env=_readonly_env(ws), stdin=subprocess.DEVNULL,
-            )
-        except subprocess.TimeoutExpired:
-            return f"오류: 시간 초과({timeout}s). 더 좁은 범위로 다시 시도하라."
-        except Exception as e:  # 어떤 예외도 그래프로 흘리지 않는다(ToolNode re-raise 크래시 방지)
-            return f"오류: 명령 실행 실패({type(e).__name__})."
-        return _fmt_output(proc.returncode, proc.stdout, proc.stderr)
+            result = await proc.run((prefix or []) + shell_argv(command), ws.root, _readonly_env(ws), timeout)
+        except (OSError, ValueError) as e:
+            return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
+        return proc.report(result, command, timeout)
 
+    run_readonly_command.func = proc.sync_version(run_readonly_command.coroutine)
     return [run_readonly_command]
