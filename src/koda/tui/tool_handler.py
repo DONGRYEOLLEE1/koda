@@ -11,9 +11,9 @@ _OUTPUT_LIMIT = 2000  # 툴 output 표시 상한 (긴 파일 내용·셸 출력 
 _REASONING_LIMIT = 6000  # 사고 내용 표시 상한. 어려운 문제는 8k 자를 넘기도 한다
 _EDIT_OUTPUT_LIMIT = 6000  # 편집 도구 diff 는 길 수 있어 별도(더 큰) 상한 — 기본 상한이 diff 를 반토막 내는 것 방지.
 
-# 자격증명 대입으로 보이는 줄의 값만 가려 시크릿이 스크롤백에 평문으로 남지 않게 한다. 선택적 diff 마커([+\-])를 허용해 diff 의 +/- 접두 라인도 마스킹한다. Within one line only: \s would look for the word behind every run of empty lines, from each of them anew.
+# 자격증명 대입으로 보이는 줄의 값만 가려 시크릿이 스크롤백에 평문으로 남지 않게 한다. 선택적 diff 마커([+\-])를 허용해 diff 의 +/- 접두 라인도 마스킹한다. The word has to be in the line that begins there: with \s in front of it the pattern would look behind every run of empty lines, from each of them anew. The value may stand in the next line.
 _SECRET_LINE = re.compile(
-    r"(?im)^([+\-]?[ \t]*[\w.\-]*(?:token|secret|password|authorization|credential|api[_-]?key)[\w.\-]*[ \t]*[=:][ \t]*)(\S+)"
+    r"(?im)^([+\-]?[ \t]*[\w.\-]*(?:token|secret|password|authorization|credential|api[_-]?key)[\w.\-]*\s*[=:]\s*)(\S+)"
 )
 
 

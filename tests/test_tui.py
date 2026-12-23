@@ -608,9 +608,9 @@ def test_tool_output_secret_redaction():
     # read_file 로 .env 를 열거나 셸 출력에 시크릿이 섞여도 값이 스크롤백에 평문으로 안 남는다.
     posted: list = []
     ToolActivityHandler(posted.append).on_tool_end(
-        "API_KEY=sk-secret123\nnormal line\nport = 8080", run_id="r")
+        "API_KEY=sk-secret123\nnormal line\nport = 8080\n\n  password:\n    hunter2\n", run_id="r")
     out = posted[0].output
-    assert "sk-secret123" not in out and "[REDACTED]" in out
+    assert "sk-secret123" not in out and "[REDACTED]" in out and "hunter2" not in out       # YAML may put the value into the next line
     assert "normal line" in out and "8080" in out   # 일반 줄·비밀 아닌 값은 보존
 
 
