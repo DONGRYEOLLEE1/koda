@@ -75,3 +75,60 @@ def test_confirm_required(cmd):
 ])
 def test_normal_commands_pass(cmd):
     assert check_command(cmd) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    'rm -rf "$HOME"',
+    "rm -rf ${HOME}/",
+    "rm -rf '/'",
+    'rm -r -f "~"',
+    "bash -c 'rm -rf ~'",
+    'sh -lc "cd /tmp && sudo rm x"',
+    'eval "rm -rf $HOME"',
+    "rm -rf .git",
+    "rm -rf ./.git/",
+    "rm -rf .koda",
+    "rm -rf ./*",
+    "rm -rf build/../..",
+    'rm -rf "$PWD"',
+    "cd src && rm -rf /Users/someone/project",
+])
+def test_quoting_and_wrappers_do_not_bypass_the_rm_check(cmd):
+    got = check_command(cmd, root="/work/repo")
+    assert got is not None and got[0] == "deny", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf /work/repo/build",
+    "rm -rf /tmp/koda-test",
+    'rm -rf "$TMPDIR/x"',
+    "cp out.png /tmp/out.png",
+    "cp /work/repo/a.py /work/repo/b.py",
+    "cp ~/notes/sample.json tests/data/",   # reading from outside is not a write
+    "echo x | tee /dev/null",
+    "find . -name '*.pyc' -delete",
+    "find . -type d -name __pycache__ -exec rm -rf {} +",
+    "git checkout -- src/a.py",
+    "git checkout main",
+])
+def test_harmless_cleanup_is_allowed(cmd):
+    assert check_command(cmd, root="/work/repo") is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm ~/.zshrc",
+    "rm -f /etc/hosts.bak",
+    "git checkout -- .",
+    "git restore .",
+    "git checkout HEAD -- .",
+    "cp a.py /work/other/a.py",
+    "mv ~/notes.md docs/",
+])
+def test_losing_work_outside_or_uncommitted_needs_a_person(cmd):
+    got = check_command(cmd, root="/work/repo")
+    assert got is not None and got[0] == "confirm", cmd
+
+
+def test_absolute_workspace_root_itself_is_protected():
+    assert check_command("rm -rf /work/repo", root="/work/repo")[0] == "deny"
+    assert check_command("rm -rf /work/repo/.git", root="/work/repo")[0] == "deny"
