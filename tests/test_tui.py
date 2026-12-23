@@ -2402,6 +2402,49 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path):
     asyncio.run(go())
 
 
+def test_a_second_window_leaves_the_session_of_the_one_at_work_alone(tmp_path):
+    from koda.checkpoint import Checkpoints
+    from koda.config import ModelSettings
+    (tmp_path / "a.py").write_text("x = 1\n")
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        with kw["session"].working():           # as run_task does
+            kw["session"].transcript.user(task)
+            if task == "고쳐줘":
+                kw["tool_log"].checkpoint = Checkpoints(tmp_path).take()
+                kw["tool_log"].on_tool_start({"name": "run_command"}, "", run_id="1", inputs={"command": "x"})
+                (tmp_path / "a.py").write_text("x = 2\n")
+                kw["tool_log"].on_tool_end("exit_code=0", run_id="1")
+        return _result(final="답")
+
+    async def go():
+        session = Session(tmp_path, "s")
+        app = KodaTui(Workspace(tmp_path), session, Memory(tmp_path), None, auto_yes=True, run_task_fn=fake, settings=ModelSettings(_env_file=None, openai_api_key="k"))
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, _turn_done(app))
+            other = Session.load(tmp_path, "s")
+            with other.working():
+                other.transcript.user("한 시간 걸리는 일")
+                before = other.transcript.path.read_bytes(), other.path.read_bytes()
+                await _submit(pilot, "어디까지 했어?")
+                assert await _wait(pilot, lambda: any("다른 koda 창에서 작업 중" in f for f in _footers(app)))
+                await pilot.pause()
+                assert app.query_one("#prompt").text == "어디까지 했어?"
+                await _submit(pilot, "/undo")
+                await _click(pilot, "#confirm_yes")
+                assert await _wait(pilot, lambda: _said(app, "되돌리지 못했습니다: 세션 s") and not app._active.busy)
+                app.clear_notifications()
+                for command in ("/undo skip", "/compact"):
+                    await _submit(pilot, command)
+                    assert await _wait(pilot, lambda: _said(app, "다른 koda 창에서 작업 중") and not app._active.busy), command
+                    app.clear_notifications()
+                assert (other.transcript.path.read_bytes(), other.path.read_bytes()) == before and (tmp_path / "a.py").read_text() == "x = 2\n"
+            await _submit(pilot, "이제 어때?")
+            assert await _wait(pilot, lambda: [t["task"] for t in session.turns if "cut_off" not in t] == ["고쳐줘", "이제 어때?"])
+    asyncio.run(go())
+
+
 def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)

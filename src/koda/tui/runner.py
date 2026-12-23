@@ -249,6 +249,9 @@ class TuiTurnRunner:
         except asyncio.CancelledError:
             post(CompactDone("압축을 중단했습니다. 대화는 그대로입니다."))
             return
+        except SessionBusy as e:
+            post(CompactDone(str(e)))
+            return
         except Exception as e:
             post(CompactDone(f"압축 실패({type(e).__name__}): {e}"))
             return
