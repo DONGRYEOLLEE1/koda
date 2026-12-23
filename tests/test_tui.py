@@ -1128,15 +1128,19 @@ def test_click_on_detached_paragraph_does_not_crash(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(100, 30)) as pilot:
-            app.post_message(TokenChunk("## 제목\n\n첫 문단입니다.\n\n둘째 문단입니다.\n"))
-            assert await _wait(pilot, lambda: len(app.query("MarkdownParagraph")) >= 2)
-            await pilot.pause()
-            para = app.query("MarkdownParagraph")[-1]
-            region = app.screen.find_widget(para).region
-            x, y = region.x + 2, region.y
-            await para.remove()
-            hit, _ = app.screen.get_widget_and_offset_at(x, y)
-            assert hit is para and not hit.is_attached                  # 전제: 맵이 아직 옛 문단을 가리킨다
+            for n in range(3, 9):
+                app.post_message(TokenChunk(f"문단 {n}입니다.\n\n둘째 문단입니다.\n\n"))
+                assert await _wait(pilot, lambda: len(app.query("MarkdownParagraph")) >= 2)
+                await pilot.pause()
+                para = app.query("MarkdownParagraph")[-1]
+                region = app.screen.find_widget(para).region
+                x, y = region.x + 2, region.y
+                await para.remove()
+                hit, _ = app.screen.get_widget_and_offset_at(x, y)
+                if hit is para and not hit.is_attached:                 # 전제: 맵이 아직 옛 문단을 가리킨다. 느린 기계에서는 그 사이에 다시 그려질 때가 있다
+                    break
+            else:
+                raise AssertionError("the screen was always redrawn in time")
             app.screen._forward_event(events.MouseDown(None, x=x, y=y, delta_x=0, delta_y=0, button=1,
                                                        shift=False, meta=False, ctrl=False, screen_x=x, screen_y=y))
             await pilot.pause()
