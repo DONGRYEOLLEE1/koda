@@ -47,7 +47,7 @@ All three run without approval, like `analyze_image`, and the explorer has them 
 
 ## Files
 
-Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json` (a workspace image is saved as `src__<path>.parse.json`) and `<before>__<after>.diff.json`. `.koda` is excluded from the workspace diff the verifier reads, and `read_file` cannot open these files; the agent passes the paths from one tool to the next.
+Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json` (a workspace image is saved as `src__<path>.parse.json`) and `<before>__<after>.diff.json`. koda puts a `.gitignore` next to that folder, so git doesn't show it. `.koda` is excluded from the workspace diff the verifier reads, and `read_file` cannot open these files; the agent passes the paths from one tool to the next.
 
 ## Install
 
