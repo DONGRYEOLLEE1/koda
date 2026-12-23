@@ -432,7 +432,7 @@ class Calls:
         try:
             return self.limits.refusal(call) or self.limits.noted(call, await self._result(call))
         except Exception as e:
-            return tool_error(call, f"오류: {type(e).__name__}: {e}")
+            return tool_error(call, f"오류: 이 호출을 처리하지 못했다({type(e).__name__}: {e}). 도구는 실행됐을 수 있으니 필요하면 지금 상태를 확인하라")
 
     async def _result(self, call: dict) -> ToolMessage:
         tool = self.tools.get(call["name"])

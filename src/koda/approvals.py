@@ -50,7 +50,7 @@ _CHECKERS = {"black", "eslint", "flake8", "golangci-lint", "isort", "jest", "moc
              "pyright", "pytest", "rspec", "rubocop", "ruff", "shellcheck", "tsc", "unittest", "vitest"}
 _TASKS = {"npm": {"test", "run"}, "pnpm": {"test", "run"}, "yarn": {"test", "run"}, "bun": {"test", "run"}, "git": {"add", "commit"},
           "cargo": {"test", "check", "build", "clippy", "fmt"}, "go": {"test", "vet", "build", "fmt"}, "dotnet": {"test", "build"},
-          "mvn": {"test", "verify", "compile"}, "gradle": {"test", "check", "build"}, "gradlew": {"test", "check", "build"}}
+          "playwright": {"test"}, "mvn": {"test", "verify", "compile"}, "gradle": {"test", "check", "build"}, "gradlew": {"test", "check", "build"}}
 _TARGETS = {"make", "just", "mvn", "gradle", "gradlew"}        # a further word is a further target: `make test` does not cover `make test deploy`
 _TARGET_FLAGS = re.compile(r"((-s|-k|-q|-B|-j\d*|-Dtest=[\w.#*,+]+|--tests[ =][\w.*]+|--(silent|quiet|info|stacktrace|console=\w+))( |$))*")
 _RUNNERS = (("uv", "run"), ("poetry", "run"), ("pdm", "run"), ("pipenv", "run"), ("bundle", "exec"), ("pnpm", "exec"), ("npx",), ("uvx",), ("bunx",))
@@ -60,6 +60,8 @@ _PYTHON = re.compile(r"python[\d.]*")
 _CHECK_TASK = re.compile(r"(?i)(?<![a-z])(type|unit|pre|post|re)?-?(tests?|check|lint|build|compile|verify|validate|tsc|types|clippy|vet|ci|e2e|spec|coverage|all)(?![a-z])")
 # Formatters end well whatever they find, unless one of these words tells them to check.
 _FORMATTERS = {"black": {"--check"}, "fmt": {"--check"}, "isort": {"-c", "--check", "--check-only"}, "prettier": {"-c", "--check", "-l", "--list-different"}, "ruff": {"check", "--check"}}
+_RUNS_ON = re.compile(r"(?i)(dev|preview|serve|start|watch)[:_-]|.*[:_-]watch([:_-]|$)")        # start:test is a server, test:watch waits for the next change
+_WATCHES = re.compile(r"(?i)--watch(-?all)?(=(?!false).*)?")
 _RUNS_NOTHING = {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--fixtures", "--init", "--listTests", "--markers", "--print-config", "--showConfig"}
 _CANNOT_FAIL = {"cd", "echo", "export", "printf", "set", "source", ".", ":", "true"}       # or the check behind them does not run
 _FILTERS = {"cat", "cut", "nl", "sed", "sort", "tail", "tr", "uniq", "wc"}      # nor can these behind a pipe. head can end the check early, grep fails when it finds nothing, tee when the folder is missing
@@ -255,7 +257,7 @@ def _is_check(words: list[str]) -> bool:
     if (name in ("bash", "sh") and first == ["-n"]) or (name == "node" and first in (["--check"], ["--test"])) or (_PYTHON.fullmatch(name) and first == ["-m"] and words[2:3] in (["py_compile"], ["compileall"], ["doctest"])):
         return True
     prefix = _prefix(words)
-    if not prefix or prefix[0] == "git" or _RUNS_NOTHING & set(words):
+    if not prefix or prefix[0] == "git" or _RUNS_NOTHING & set(words) or _RUNS_ON.match(prefix[-1]) or any(map(_WATCHES.fullmatch, words)):
         return False
     tool = prefix[-1].rsplit("/", 1)[-1]
     return bool(_FORMATTERS[tool] & set(words[len(prefix):])) if tool in _FORMATTERS else tool in _CHECKERS or bool(_CHECK_TASK.search(tool))
@@ -280,6 +282,15 @@ def check_result(command: str, code: int | None = None) -> str:
         return "unclear"
     # 0 proves that every part went well. Any other code can come from any part.
     return "decides" if code == 0 or not any(can_fail[last:]) else "unclear"
+
+
+def ends_with_check(command: str) -> bool:
+    """Whether a line is over when the test run, linter or build in it is. What runs behind one can be a server."""
+    for c in reversed(read_line(command).commands):
+        words = program(c.words)[0]
+        if not c.piped and not (words and words[0] in _CANNOT_FAIL):
+            return ends_with_check(c.nested[-1]) if c.nested and not words else bool(words) and _is_check(words)
+    return False
 
 
 SHELLS_ASKED = ("run_command", "run_readonly_command")      # tools whose command decides, not their name

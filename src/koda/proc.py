@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .approvals import check_result
+from .approvals import ends_with_check
 
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024   # a runaway command must not fill the disk
 _READ_BYTES = 2 * 1024 * 1024         # as much of it as anybody reads: the newest part
@@ -315,11 +315,11 @@ class Job:
     @property
     def wanted(self) -> bool:
         """Whether an answer has to wait for its result. That of a test run or a build is wanted wherever it runs."""
-        return not self.given_up and (not self.background or bool(check_result(self.text)))
+        return not self.given_up and (not self.background or ends_with_check(self.text))
 
     def runs_on(self) -> bool:
         """Whether it may go on with nobody waiting for it: it was meant to, or it is a server that is up. The system is asked for that, because what a program prints only sounds like it. Not a test run or a build, whose ports are nobody's to visit."""
-        return check_result(self.text) != "decides" and (self.background or _listens(self.command.pid))
+        return not ends_with_check(self.text) and (self.background or _listens(self.command.pid))
 
     def patience(self) -> float:
         """How long it may stand still until the waiting for it ends."""
@@ -350,14 +350,14 @@ class Jobs:
     def __init__(self) -> None:
         self._jobs: dict[int, Job] = {}
         self._last = 0
-        self._slow: list[Job] = []          # commands that outlived their call, also those that are done with
+        self._slow: list[Job] = []          # commands whose work goes on behind their call, also those that are done with
         self._watcher: threading.Thread | None = None
 
     def _keep(self, text: str, command: Command, background: bool) -> Job:
         self._last += 1
         self._jobs[self._last] = job = Job(self._last, text, command, background)
         self._watch()
-        if not background:
+        if job.wanted:
             self._slow.append(job)
         return job
 
@@ -437,9 +437,11 @@ class Jobs:
         await job.command.stop()
 
     async def stop_slow(self) -> None:
-        """The user stopped the turn: what only runs on because it was slow has no purpose any more."""
+        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and the next answer does not wait for it."""
         for job in self.running():
-            if not job.background and not await asyncio.to_thread(job.runs_on):
+            if job.background or await asyncio.to_thread(job.runs_on):
+                job.given_up = True
+            else:
                 await job.command.stop()
                 self.forget(job)
 

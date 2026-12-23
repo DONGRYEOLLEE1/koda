@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from koda.approvals import Grants, Scope, SessionApprover, check_result, command_text, is_read_only, preview
+from koda.approvals import Grants, Scope, SessionApprover, check_result, command_text, ends_with_check, is_read_only, preview
 
 READS = [
     "ls -al", "ls | head", "cat a.py", "grep -rn 'def test_' tests | head -50", "find . -name '*.py' -not -path './.venv/*' | sort",
@@ -268,6 +268,12 @@ def test_exit_code_that_says_nothing_about_a_check(command):
 @pytest.mark.parametrize("command", ["command -v pytest", "pytest --version", "pytest --collect-only -q", "make clean", "npm run dev", "black -l 100 .", "ruff format .", "cargo fmt", "git commit -m pytest", "f() { pytest; }", "echo $(pytest)", "&& | ;"])
 def test_commands_that_check_nothing(command):
     assert check_result(command, 0) == ""
+
+
+@pytest.mark.parametrize("command, ends", [("make test", True), ("pytest -q | tee log", True), ("pytest; echo done", True), ("(cd a && npm test)", True), ("npx playwright test", True), ("make build && ./server", False),
+                                           ("tsc --watch", False), ("npm run test:watch", False), ("npm run start:test", False), ("npm run dev", False), ("ls", False)])
+def test_whether_a_line_is_over_with_its_check(command, ends):
+    assert ends_with_check(command) is ends
 
 
 @pytest.mark.parametrize("command, reads", [("ps aux", True), ("ps -ef | grep vite", True), ("ps eww", False), ("ps axe", False), ("ps -E", False), ("ps -wwE -p 1", False), ("ps -axEww -o pid,command", False), ("docker version", False), ("docker --version", True), ("jq -r .x a.json", True), ("jq -n -f p.jq", False), ("cd src || exit 1\nls", True), ("exit $X", False)])

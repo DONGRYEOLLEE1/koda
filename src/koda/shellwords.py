@@ -321,6 +321,10 @@ def keywords(words: list[str]) -> list[str]:
     return list(itertools.takewhile(_KEYWORDS.__contains__, words))
 
 
+_IN_ONE_WORD = {"env": re.compile(r"-[i0v]*S|--split-string=?"), "script": re.compile(r"-[aefq]*c|--command=?")}
+_NEVER = re.compile(r"(?!)")
+
+
 def _to_shell(line: str) -> list[str]:
     return [Word("sh"), Word("-c"), Word(line)]
 
@@ -338,15 +342,15 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
         elif name in WRAPPERS and not (name == "command" and words[1:2] in (["-v"], ["-V"])):       # command -v only looks a program up
             fed |= name == "xargs"
             words, first = words[1:], {"timeout": 1, "gtimeout": 1, "script": 1}.get(name, 0)        # a time, a file
-            while words and words[0].startswith("-"):
-                option = words[0]
-                if name == "script" and (option.startswith("--command") or re.fullmatch(r"-[a-zA-Z]*c", option)):
-                    return _to_shell(option.partition("=")[2] or "".join(words[1:2])), names, fed
-                if name == "env" and (option.startswith("--split-string") or re.match(r"-[a-zA-Z0-9]*S", option)):        # the command stands in one word
-                    rest = option.partition("=")[2] if option.startswith("--") else option.partition("S")[2]
-                    words, first = [*map(Word, rest.split()), *words[1:]] if rest else [*map(Word, " ".join(words[1:2]).split()), *words[2:]], 0
+            while words and (words[0].startswith("-") or name == "script" and first):
+                if m := _IN_ONE_WORD.get(name, _NEVER).match(words[0]):     # the command stands in one word, the same or the next
+                    text, words = (words[0][m.end():], words[1:]) if words[0][m.end():] else ("".join(words[1:2]), words[2:])
+                    if name == "script":
+                        return _to_shell(text), names, fed
+                    words, first = [*map(Word, text.split()), *words], 0
                     break
-                words = words[2 if option in WRAPPERS[name] else 1:]
+                first = first if words[0].startswith("-") else 0        # script takes options behind its file too
+                words = words[2 if words[0] in WRAPPERS[name] else 1:]
             if name == "watch" and words:
                 return _to_shell(" ".join(words)), names, fed
             words = words[first:]

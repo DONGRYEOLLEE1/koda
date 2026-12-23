@@ -20,8 +20,9 @@ class Seen:
     def __init__(self) -> None:
         self._ids: dict[Path, str] = {}
 
-    def note(self, file: Path) -> None:
-        self._ids[file] = content_id(file)
+    def note(self, file: Path, content: str = "") -> None:
+        """content: its content_id from before it was read, where somebody may have changed it in between."""
+        self._ids[file] = content or content_id(file)
 
     def current(self, file: Path) -> bool | None:
         """Whether the file still is what the agent knows, None when it has not seen it."""

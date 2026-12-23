@@ -236,7 +236,7 @@ def test_server_that_has_ended_is_opened_again_and_the_call_says_so(tmp_path):
             await die.ainvoke({})
         with pytest.raises(M.ServerGone, match="이 서버 없이"):      # it ends every time, so it is not started for ever
             await die.ainvoke({})
-        assert server.error and server.active_tools == [] and len(started()) == 4
+        assert server.error and len(server.active_tools) == 2 and len(started()) == 4       # its tools stay in the list, or nobody would call it back
         with pytest.raises(M.ServerGone, match="쓸 수 없다"):
             await ping.ainvoke({})
         await M.connect_server(server)      # r in /mcp
@@ -316,16 +316,15 @@ def test_http_server_that_refuses_a_call_is_not_gone(tmp_path, monkeypatch):
     M.close_mcp()
 
 
-@pytest.mark.parametrize("answers", ["garbled", "never"])
+@pytest.mark.parametrize("answers", ["garbled", "never", "after a line of its log"])
 def test_a_call_whose_answer_is_lost_ends(tmp_path, monkeypatch, answers):
     import asyncio
     import sys
 
     import koda.mcp as M
-    monkeypatch.setattr(M, "_GARBLED_S", 0.2)
     monkeypatch.setattr(M, "_ANSWER_S", 2)
     (tmp_path / "server.py").write_text("""
-import json, sys
+import json, sys, time
 for line in sys.stdin:
     m = json.loads(line)
     result = {"initialize": lambda: {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "f", "version": "1"}},
@@ -334,13 +333,20 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result()}), flush=True)
     elif m.get("method") == "tools/call" and sys.argv[1] == "garbled":
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": chr(0xd83d)}]}}), flush=True)        # half an emoji
+    elif m.get("method") == "tools/call" and sys.argv[1] != "never":
+        print("fetching ...", flush=True)
+        time.sleep(1)
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": "page"}]}}), flush=True)
 """)
     (tmp_path / "mcps").mkdir()
     _write(tmp_path / "mcps", "f.json", {"mcpServers": {"f": {"command": sys.executable, "args": [str(tmp_path / "server.py"), answers]}}})
 
     async def go():
         [server] = await M.connect_mcp(tmp_path / "mcps", cwd=tmp_path)
-        with pytest.raises(Exception, match="읽을 수 없는" if answers == "garbled" else "(?i)timed out"):
+        if "log" in answers:
+            assert (await server.tools[0].ainvoke({}))[0]["text"] == "page"
+            return
+        with pytest.raises(Exception, match="(?i)timed out"):
             await server.tools[0].ainvoke({})
 
     asyncio.run(asyncio.wait_for(go(), 15))

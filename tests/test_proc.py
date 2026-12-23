@@ -313,17 +313,17 @@ def test_listening_sockets_of_linux(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("command, background, wanted, runs_on", [
     ("sleep 37.71", False, True, False), ("sleep 37.72", True, False, True),
-    ("make build && sleep 37.73", True, True, True),                         # a build, and then a server
-    ("sleep 37.74; make test", True, True, False),
+    ("make build && sleep 37.73", True, False, True),                        # a build, and then a server
+    ("sleep 37.74; make test", True, True, False), ("sleep 37.77; pytest -q | tee log", True, True, False), ("npm run test:watch; sleep 37.78", True, False, True),
     (f'python3 -c "{LISTENS % 37.75}"', False, True, True), (f'python3 -c "{LISTENS % 37.76}"; make test', False, True, False),
 ])
 def test_whose_result_an_answer_waits_for(shell, command, background, wanted, runs_on):
     use, jobs, _ = shell
     use(("run_command", {"command": command, **({"background": True} if background else {"timeout": 1})}))
     [job] = jobs.all()
-    assert (job.wanted, job.runs_on()) == (wanted, runs_on) and len(jobs.busy()) == (not background)
+    assert (job.wanted, job.runs_on()) == (wanted, runs_on) and len(jobs.busy()) == wanted
     job.given_up = True
-    assert not job.wanted and [end for _, end in jobs.busy()] == [None] * (not background)       # in the turn that waited for it, it still counts
+    assert not job.wanted and [end for _, end in jobs.busy()] == [None] * wanted       # in the turn that waited for it, it still counts
     jobs.let_go()
     assert all(end for _, end in jobs.busy())
 
