@@ -8,6 +8,7 @@ from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
 from ..llm import explain
+from ..session import SessionBusy
 from ..session_turn import SessionTurn
 from .model import (
     ApprovalRequest,
@@ -144,6 +145,9 @@ class TuiTurnRunner:
         except asyncio.CancelledError:
             post(TurnCancelled(self._keep(turn, "사용자가 중단함")))
             return
+        except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
+            post(TurnFailed(str(e), ""))
+            return
         except Exception as e:      # 예외가 thread worker 를 뚫으면 exit_on_error 로 앱이 통째로 죽는다
             if result is None:
                 post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}")))
@@ -215,7 +219,7 @@ class TuiTurnRunner:
                 pass
 
     def compact_now(self) -> None:
-        """/compact: 최근 단계만 남기고 앞부분을 요약으로 바꾼다. 창이 차기 전에 사용자가 직접 부르는 길이다."""
+        """/compact: 최근 단계만 남기고 앞부분을 기록으로 바꾼다. 창이 차기 전에 사용자가 직접 부르는 길이다."""
         post = self.post
         try:
             with asyncio.Runner() as runner:

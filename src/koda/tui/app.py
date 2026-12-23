@@ -88,7 +88,6 @@ _CTX_COLORS = ("text-primary", "text-secondary", "text-accent", "text-success", 
 # 색상은 theme_variables 키 (self._theme_color 로 라이트/다크 적응 조회).
 _PHASE_TUI = {
     "verify": ("결과 검증", "success"),
-    "review": ("독립 리뷰", "success"),
 }
 
 # koda 브랜드 다크 테마 (toad 참조: 다크 네이비 배경 · 보라 accent · 민트 그린 성공 · 골드 · 로즈).
@@ -282,7 +281,7 @@ class KodaTui(App):
         # 슬래시 커맨드 레지스트리 — /help 목록·placeholder 의 단일 출처.
         self._commands: dict[str, tuple[str, object]] = {
             "/help": ("사용 가능한 명령 목록", self._cmd_help),
-            "/compact": ("대화 이력을 요약으로 압축", self._cmd_compact),
+            "/compact": ("대화 앞부분을 기록으로 줄이기", self._cmd_compact),
             "/undo": ("마지막 턴이 바꾼 파일 되돌리기 (한 번 더 쓰면 그 앞 턴, /undo skip 은 그 턴을 건너뛰기)", self._cmd_undo),
             "/clear": ("새 스레드 시작(대화 맥락 초기화)", self._cmd_clear),
             "/resume": ("저장된 세션 열기: /resume [session-id] (인자 없으면 목록에서 선택)", self._cmd_resume),
@@ -292,7 +291,7 @@ class KodaTui(App):
             "/context": ("컨텍스트 예산이 어디에 쓰이는지 범주별로 보기", self._cmd_context),
             "/model": ("모델 전환 (대화형). 단축: /model <모델명> [provider=…] [base_url=…] [key=…]", self._cmd_model),
             "/memory": ("메모리 내용 보기", self._cmd_memory),
-            "/remember": ("메모리에 저장: /remember [semantic|episodic|procedural] <내용>", self._cmd_remember),
+            "/remember": ("메모리에 저장: /remember [user|project] <내용>", self._cmd_remember),
             "/theme": ("테마 변경: /theme <이름> (인자 없으면 목록)", self._cmd_theme),
             "/thinking": ("사고 줄 표시 전환: /thinking [show|hide]", self._cmd_thinking),
             "/exit": ("저장 후 종료", self._cmd_exit),
@@ -1160,7 +1159,7 @@ class KodaTui(App):
         await self._start_queued(run)
 
     async def _cmd_compact(self, arg: str) -> None:
-        # 압축은 LLM 요약 호출 → 턴과 동일하게 worker thread 로. busy 가드는 _on_submit 이 이미 함.
+        # The agent writes a memo first, so this can take as long as a reply. _on_submit has checked that nothing runs.
         run = self._active
         run.busy = True
         run.task = ""

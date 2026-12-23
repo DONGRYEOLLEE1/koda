@@ -19,12 +19,12 @@ from .config import load_model_settings
 from .llm import explain
 from .memory import Memory, parse_remember
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
-from .session import Session
+from .session import Session, SessionBusy
 from .session_turn import UNDO_MARKS, SessionTurn, Undo
 from .textfile import printable
 from .workspace import Workspace
 
-_PHASE = {"verify": "🔍 검증 중", "review": "🧐 독립 리뷰"}
+_PHASE = {"verify": "🔍 검증 중"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
 
 
@@ -270,6 +270,9 @@ def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, fail
             ))
             with _undisturbed():
                 renderer.finalize(result["final"])
+    except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
+        _err(f"\n{e}")
+        return None, False
     except (Exception, KeyboardInterrupt) as e:
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():
@@ -389,7 +392,7 @@ def _cmd_chat(args) -> int:
     memory = Memory(ws.root)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
-    if not args.resume:
+    if not (args.resume or args.go_on):
         _err(f"새 세션: {session.id}")
     opened_with = len(session.turns)
 

@@ -229,7 +229,7 @@ def test_calls_run_in_order_when_every_reply_numbers_them_from_zero(ws):
 
 
 def test_comparison_waits_for_the_render_it_reads(ws):
-    from langchain.tools import tool
+    from langchain_core.tools import tool
     seen = []
 
     @tool
@@ -250,7 +250,7 @@ def test_comparison_waits_for_the_render_it_reads(ws):
 
 
 def test_reads_of_one_reply_run_side_by_side(ws):
-    from langchain.tools import tool
+    from langchain_core.tools import tool
 
     @tool
     async def analyze_image(path: str) -> str:
@@ -461,7 +461,7 @@ def test_retry_after_a_trim_does_not_cut_again(ws, no_wait):
 
 def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
     # Tool schemas of MCP servers can fill half the window, and no trim can make them smaller.
-    from langchain.tools import tool
+    from langchain_core.tools import tool
 
     def big(i):
         @tool(f"external_{i}")

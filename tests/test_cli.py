@@ -354,3 +354,18 @@ def test_newest_session_goes_on(cli, tmp_path, capsys):
     assert cli(["run", "새 일"], [_result("했다")]) == 0
     assert '꺼진 세션이 있습니다: "긴 일을 해줘"' in capsys.readouterr().err
     assert cli(["run", "계속", "-c"], [_result("했다")]) == 0 and cli.given[-1][1]["session"].id not in ("cut", first)      # the newest is the one in between
+
+
+def test_window_that_finds_the_session_taken_leaves_it_alone(tmp_path, monkeypatch, capsys):
+    import koda.agent.run as G
+    from koda.config import ModelSettings
+    settings = ModelSettings(_env_file=None, primary="openai", openai_api_key="k", openai_base_url="https://x/v1")
+    monkeypatch.setattr(C, "load_model_settings", lambda: settings)
+    monkeypatch.setattr(G, "load_model_settings", lambda: settings)
+    monkeypatch.chdir(tmp_path)
+    at_work = Session(tmp_path, "s")
+    with at_work.working():
+        at_work.transcript.user("긴 일을 해줘")
+        before = at_work.transcript.path.read_bytes()
+        assert C.main(["run", "나도 하나", "--resume", "s", "--no-mcp"]) == 2
+    assert at_work.transcript.path.read_bytes() == before and "다른 koda 창에서 작업 중" in capsys.readouterr().err

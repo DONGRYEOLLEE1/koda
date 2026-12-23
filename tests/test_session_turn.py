@@ -87,7 +87,7 @@ def test_undo_does_not_touch_what_others_changed_while_the_turn_ran(session):
 
 @pytest.mark.parametrize("reads", [True, False])
 def test_what_changes_while_a_tool_of_a_server_only_reads_is_somebody_elses_work(session, reads):
-    from langchain.tools import tool
+    from langchain_core.tools import tool
 
     @tool
     def web_search(query: str) -> str:

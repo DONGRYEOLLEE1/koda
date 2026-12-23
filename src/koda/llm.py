@@ -285,7 +285,7 @@ def build_model(settings: ModelSettings):
 
 # Vision parses list up to 80 elements with text, which does not fit the limit of the short calls.
 VISION_MAX_OUTPUT_TOKENS = 16384
-# Routing, verdicts, titles, memory and summaries. They do not pass through the history trimming, so they ask for little.
+# Verdicts, titles and the review for the memory.
 SHORT_OUTPUT_TOKENS = 4096
 
 
@@ -402,13 +402,8 @@ async def astructured(model, schema, messages, config=None, methods=None, rememb
     return None
 
 
-def _thinking(model, settings: ModelSettings, budget_tokens: int):
-    """reasoning 활성 인스턴스 + 에이전트별 예산. llama.cpp 서버가 --reasoning-budget 플래그로 뜨면 요청별 예산이 무시되니 플래그 없이(-1) 띄워야 한다."""
-    return _derive(model, settings, enabled=True, budget=budget_tokens)
-
-
 def _no_think(model, settings: ModelSettings):
-    """reasoning 비활성 인스턴스. 라우팅·판정·제목처럼 짧고 형식이 정해진 호출에 쓴다."""
+    """reasoning 비활성 인스턴스. 판정·제목처럼 짧고 형식이 정해진 호출에 쓴다."""
     return _derive(model, settings, enabled=False, max_tokens=min(model.max_tokens or SHORT_OUTPUT_TOKENS, _room_for(settings, SHORT_OUTPUT_TOKENS)))
 
 
