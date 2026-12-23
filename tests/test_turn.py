@@ -222,6 +222,14 @@ def test_same_result_again_and_again_is_pointed_out_then_stopped(ws):
     assert any("3번 연속했고 결과가 같다" in t for t in run.texts())
 
 
+def test_model_that_repeats_one_call_for_ever_is_wound_up_early(ws):
+    run = Run(ws, [lambda m: calls(("run_command", {"command": "cat a.py"}))])
+    run()
+    assert len([c for c in run.log.calls if c[0] == "run_command"]) == 5 and len(run.model.requests) < 20
+    closing = next(i for i, o in enumerate(run.model.options) if o.get("tool_choice") == "none")
+    assert closing == 8 and "되풀이해" in run.texts(closing)[-1]
+
+
 def test_same_command_with_new_results_is_not_a_loop(ws):
     run = Run(ws, [lambda m: calls(("run_command", {"command": "echo x >> n.txt; wc -l < n.txt"})) if len(m) < 18 else says("끝")])
     run()
