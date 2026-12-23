@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage
 
 from .config import store_of
 from .proc import Jobs
+from .seen import Seen
 from .tools import SAFE_TOOLS
 from .transcript import Transcript
 
@@ -61,6 +62,7 @@ class Session:
         self.path = store_of(self.root) / "sessions" / f"{self.id}.json"
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
+        self.seen = Seen()              # and what the agent has read of the files
         self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo"}]
         self.reviewed = 0               # turns that have been looked through for things to remember
         self.title = ""                 # LLM 이 지은 세션 제목. langfuse trace 이름·세션 패널에 쓴다
@@ -84,7 +86,7 @@ class Session:
             if not (_taken(f) or time.sleep(0.05) or _taken(f)):        # who only asks whether somebody is at work holds it for a moment too
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
             if self.transcript.outdated:
-                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "_held")})
+                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "seen", "_held")})
             self.transcript.mend()
             self._held = True
             try:

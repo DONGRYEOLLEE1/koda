@@ -8,7 +8,9 @@ import sys
 import re
 import shlex
 import threading
+import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 
 from .config import _env_files, koda_home, store_of
@@ -21,6 +23,9 @@ _SECRET_PARAM = re.compile(r"(?i)([?&][\w.\-]*(?:key|token|secret|password|auth)
 
 _CHILD_LOG_MAX = 4 * 1024 * 1024   # 서버가 수다스러우면 로그가 무한히 자란다. 열 때 이 크기를 넘으면 비운다
 _CONNECT_S, _PING_S = 20.0, 3.0
+_ANSWER_S = 15 * 60     # the longest a call may take. An answer can get lost without a sign, and nobody may be there to press Esc
+_GARBLED_S = 5          # what an answer may still take after the server has sent something nobody can read
+_AGAIN_S = 60           # how soon a server that could not be opened is tried again
 _patched_stdio = False
 
 
@@ -241,6 +246,9 @@ class McpServer:
     _session: object = field(default=None, repr=False)
     _calls: dict = field(default_factory=dict, repr=False)          # tool name: its coroutine in the session that is open now
     _reopened: bool = field(default=False, repr=False)              # after it ended by itself, and no call has gone well since
+    _again: float = field(default=0.0, repr=False)                  # when a call may try to open it again
+    _cause: BaseException | None = field(default=None, repr=False)  # why the last session ended
+    _garbled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)      # it has sent something nobody can read, which may have been an answer
 
     @property
     def transport(self) -> str:
@@ -361,32 +369,61 @@ def _hop(server: McpServer, tool):
     return tool
 
 
+async def _finish(coro):
+    """Goes on to the end when the turn is stopped meanwhile. A server that is half open would be of no use to the next one."""
+    task = asyncio.ensure_future(coro)
+    _host.sessions.add(task)
+    task.add_done_callback(_host.sessions.discard)
+    return await asyncio.shield(task)
+
+
+async def _wake(server: McpServer) -> None:
+    """A server that is gone gets another chance with the next call, but not more often than once in a while: a network comes back, and a program that crashes at every start must not be started all the time."""
+    async with _host.lock(server):          # also waits for one that is being opened
+        if server._task is None and server.enabled and not is_config_error(server.error) and time.monotonic() >= server._again:
+            try:
+                await _open_unlocked(server, _CONNECT_S)
+                server.error = ""
+            except Exception as e:
+                server.error, server._again = f"다시 연결하지 못함: {_describe(e)}", time.monotonic() + _AGAIN_S
+
+
 async def _call(server: McpServer, name: str, args: dict):
     """A call in the session that is open now. When the server turns out to have ended, this one call fails and says so, and the server is opened again for the next: what it held is lost and how far the call came is unknown, so only the agent can decide what to repeat."""
+    if server._task is None:
+        await _finish(_wake(server))
     task, run = server._task, server._calls.get(name)
     if run is None:
         why = server.error or ("꺼져 있다" if task is None else "다시 뜬 뒤로 이 도구가 없다")
-        raise ServerGone(f"MCP 서버 '{server.name}' 의 도구를 지금은 쓸 수 없다({why}). 이 서버 없이 이어서 하라.")
+        later = "" if not server.enabled or is_config_error(server.error) or task is not None else f" 이 서버는 {_AGAIN_S}초쯤 뒤에 도구를 부르면 다시 연결해 본다."
+        raise ServerGone(f"MCP 서버 '{server.name}' 의 도구를 지금은 쓸 수 없다({why}). 이 서버 없이 이어서 하라.{later}")
     try:
-        result = await _answer(task, run(**args))
+        result = await _answer(task, run(**args), server._garbled)
     except Exception as e:
         if not _has_ended(e):
             raise
-        raise ServerGone(await _open_again(server, task)) from e
+        raise ServerGone(await _finish(_open_again(server, task))) from e
     server._reopened = False
     return result
 
 
-async def _answer(task: asyncio.Task, request):
-    """What the server answers. An HTTP session that breaks off never tells those who wait for an answer, so its end is watched too."""
+async def _answer(task: asyncio.Task, request, garbled: asyncio.Event | None = None):
+    """What the server answers. An HTTP session that breaks off never tells those who wait for an answer, so its end is watched too, and so is a message nobody could read."""
     asked = asyncio.ensure_future(request)
+    odd = asyncio.ensure_future(garbled.wait()) if garbled else None
     try:
-        await asyncio.wait({asked, task}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait({asked, task, *([odd] if odd else [])}, return_when=asyncio.FIRST_COMPLETED)
+        if not asked.done() and not task.done():
+            await asyncio.wait({asked}, timeout=_GARBLED_S)         # it may have been the answer to another call
+            if not asked.done():
+                raise RuntimeError("서버가 읽을 수 없는 메시지를 보냈고 이 호출의 답은 오지 않았다. 이 호출이 어디까지 됐는지는 모르니 지금 상태를 확인하라")
         if not asked.done():
             raise ConnectionError("Connection closed")
         return asked.result()
     finally:
         asked.cancel()
+        if odd:
+            odd.cancel()
 
 
 def _has_ended(e: BaseException) -> bool:
@@ -396,12 +433,14 @@ def _has_ended(e: BaseException) -> bool:
 
 async def _open_again(server: McpServer, task: asyncio.Task) -> str:
     """After a server has ended by itself: what the agent is told. The first of several calls that find out opens it again. One that ends again before any call has gone well stays closed, or a broken server would be started for ever."""
+    refused = ""
     async with _host.lock(server):
         if server._task is task:
-            server.ended += 1
+            refused = _http_status(server._cause)       # an HTTP server that is there and says no. Its session is over all the same
+            server.ended += not refused
             why = "다시 띄운 뒤에도 스스로 끝남"
-            if not server._reopened:
-                server._reopened = True
+            if refused or not server._reopened:
+                server._reopened = not refused
                 try:
                     await _open_unlocked(server, _CONNECT_S)
                     server.error = ""
@@ -410,22 +449,45 @@ async def _open_again(server: McpServer, task: asyncio.Task) -> str:
                     why = f"스스로 끝난 뒤 다시 띄우지 못함: {_describe(e)}"
             if why:
                 await _close_unlocked(server)
-                server.error = why
+                server.error, server._again = why, time.monotonic() + _AGAIN_S
+    if refused:
+        return f"MCP 서버 '{server.name}' 이(가) 이 호출을 거절했다({refused}). 바로 되풀이하지 말고, 인자를 확인하거나 다른 일을 먼저 한 뒤 다시 하라."
     if server._task is None:
-        return f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다({server.error or '꺼져 있다'}). 이 서버 없이 이어서 하라."
+        return f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다({server.error or '꺼져 있다'}). 지금은 이 서버 없이 이어서 하라."
     return (f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다. 서버를 다시 띄웠으니 도구는 계속 쓸 수 있다. "
             "서버가 들고 있던 것(열어 둔 페이지, 로그인, 연결)은 없어졌고 이 호출이 어디까지 됐는지는 모른다. 지금 상태부터 확인하고 필요한 것을 다시 하라.")
+
+
+def _root(e: BaseException | None) -> BaseException | None:
+    """anyio's groups hold the error that began it all."""
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    return e
+
+
+def _http_status(e: BaseException | None) -> str:
+    response = getattr(_root(e), "response", None)
+    return f"{response.status_code} {response.reason_phrase}".strip() if getattr(response, "status_code", None) else ""
 
 
 async def _serve(server: McpServer, ready: asyncio.Future, stop: asyncio.Event, timeout: float) -> None:
     """세션을 열고 stop 까지 붙든다. anyio cancel scope 는 연 태스크에서 닫아야 하므로 열기와 닫기가 한 태스크에 있다."""
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools as adapter_tools
+
+    async def heard(message) -> None:
+        if isinstance(message, Exception):      # a line that is no JSON, such as one with half an emoji. The library only logs it
+            server._garbled.set()
+            server._garbled = asyncio.Event()
+
+    limits = {"read_timeout_seconds": timedelta(seconds=_ANSWER_S), "message_handler": heard, **(server.conn.get("session_kwargs") or {})}
+    server._cause = None
     try:
-        async with MultiServerMCPClient({server.name: server.conn}).session(server.name) as session:
+        async with MultiServerMCPClient({server.name: {**server.conn, "session_kwargs": limits}}).session(server.name) as session:
             ready.set_result((session, await asyncio.wait_for(adapter_tools(session, server_name=server.name), timeout)))
             await stop.wait()
     except BaseException as e:
+        server._cause = e
         if not ready.done():
             ready.set_exception(e if isinstance(e, Exception) else RuntimeError(type(e).__name__))
             ready.exception()       # after a timeout nobody asks for it any more, and asyncio would say so on the terminal
@@ -484,8 +546,7 @@ async def _close_unlocked(server: McpServer) -> None:
 
 def _describe(e: BaseException) -> str:
     """ExceptionGroup(anyio TaskGroup)은 안쪽 원인으로 풀어 보인다. An HTTP error names the URL, and the agent gets to read this too."""
-    while isinstance(e, BaseExceptionGroup) and e.exceptions:
-        e = e.exceptions[0]
+    e = _root(e)
     return _SECRET_PARAM.sub(r"\1***", f"{type(e).__name__}: {e}")[:200]
 
 
@@ -499,7 +560,7 @@ async def connect_server(server: McpServer, timeout: float = _CONNECT_S) -> McpS
         raise RuntimeError("MCP 도구를 쓰려면 `uv add langchain-mcp-adapters` 가 필요합니다.") from e
     try:
         await _host.run(_open(server, timeout))
-        server.error, server._reopened = "", False
+        server.error, server._reopened, server._again = "", False, 0.0
     except Exception as e:  # 서버 하나가 죽어도 나머지는 계속
         server.error = _describe(e)
     return server
@@ -521,7 +582,7 @@ async def check_server(server: McpServer) -> None:
             await asyncio.wait_for(_answer(task, server._session.send_ping()), _PING_S)
         except Exception as e:
             if _has_ended(e):
-                await _open_again(server, task)
+                await _finish(_open_again(server, task))
 
     await _host.run(ask())
 

@@ -14,6 +14,7 @@ import koda.agent.loop as loop
 from koda import proc
 from koda.agent.context import count_tokens
 from koda.config import store_of
+from koda.seen import Seen
 from koda.transcript import Transcript
 from koda.workspace import Workspace
 
@@ -765,7 +766,7 @@ def test_result_of_a_job_counts_as_the_check_it_was(ws):
     assert "[마지막 확인 명령]" in run.model.judged[0] and "마지막 수정 이후에 실행됨" in run.model.judged[0]
 
 
-SERVER = ("run_command", {"command": "echo ready at http://localhost:4321/; sleep 35.51", "timeout": 1})
+SERVER = ("run_command", {"command": "python3 -c \"import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(35.51)\"", "timeout": 1})
 
 
 @pytest.fixture
@@ -780,7 +781,7 @@ def quick(monkeypatch):
 
 
 def test_a_server_holds_up_no_answer(ws, quick):
-    run = Run(ws, [calls(SERVER), says("http://localhost:4321 에서 돈다")], jobs=quick)
+    run = Run(ws, [calls(SERVER), says("서버가 돈다")], jobs=quick)
     r = run()
     assert r["answer"].endswith("돈다") and run.notes() == [] and len(quick.running()) == 1
     start = time.monotonic()
@@ -793,6 +794,26 @@ def test_a_command_that_stands_still_is_waited_for_once(ws, quick):
     r = run()
     assert r["answer"] == "멈춰 있다" and run.notes() == ["job"] and "실행 중" in run.texts()[-1] and "더 기다리지 않는다" in run.texts()[-1]
     assert Run(ws, [says("4")], work=False, transcript=run.transcript, jobs=quick)()["retries"] == 0
+
+
+def test_a_test_run_that_names_an_address_is_no_server(ws, quick):
+    (ws / "Makefile").write_text("test:\n\t@echo ready on http://localhost:3000; sleep 2; echo button not found; false\n")
+    run = Run(ws, [calls(("run_command", {"command": "make test", "timeout": 1})), says("테스트를 돌려 두었고 문제없다"), says("테스트가 실패했다")], jobs=quick)
+    quick_enough = run()["answer"]
+    assert quick_enough == "테스트가 실패했다" and run.notes() == ["job"] and "button not found" in run.texts()[-1]
+
+
+def test_what_has_ended_since_is_told_in_the_next_turn(ws, quick):
+    first = Run(ws, [calls(("run_command", {"command": "sleep 1; echo port taken; exit 3", "background": True})), says("띄웠다")], work=False, jobs=quick)
+    first()
+    time.sleep(1.2)
+    later = Run(ws, [says("서버가 죽었다")], work=False, transcript=first.transcript, jobs=quick)
+    later()
+    said = later.texts()[-1]
+    assert "exit_code=3" in said and said.index("port taken") < said.index("사용자의 말은") < said.index("고쳐줘") and not quick.all()
+    again = Run(ws, [says("4")], work=False, transcript=first.transcript, jobs=quick)
+    again()
+    assert "그 사이 끝났다" not in again.texts()[-1]        # once is enough
 
 
 def test_what_the_user_says_ends_the_waiting(ws, quick):
@@ -856,19 +877,20 @@ def test_file_is_not_overwritten_unseen(ws):
     run = Run(ws, [calls(write), calls(("run_command", {"command": "cat CHANGES.txt"})), calls(write), says("썼다")])
     run()
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
-    assert "본 적이 없다" in results[0] and results[2].startswith("덮어씀") and (ws / "CHANGES.txt").read_text() == "새 줄\n"
+    assert "본 기록이 없다" in results[0] and results[2].startswith("덮어씀") and (ws / "CHANGES.txt").read_text() == "새 줄\n"
 
 
 def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(ws):
     def user_edits(messages):
-        os.utime(ws / "b.py", (time.time() + 5, time.time() + 5))
+        (ws / "b.py").write_text("2, 사용자의 줄")
         return calls(("write_file", {"path": "b.py", "content": "3"}))
 
-    first = Run(ws, [calls(("write_file", {"path": "b.py", "content": "1"})), calls(("write_file", {"path": "b.py", "content": "2"})), user_edits, says("끝")])
+    seen = Seen()
+    first = Run(ws, [calls(("write_file", {"path": "b.py", "content": "1"})), calls(("write_file", {"path": "b.py", "content": "2"})), user_edits, says("끝")], seen=seen)
     first()
     results = [m.text for m in first.model.requests[-1] if m.type == "tool"]
-    assert results[1].startswith("덮어씀") and "마지막으로 본 뒤에 바뀌었다" in results[2] and (ws / "b.py").read_text() == "2"
-    later = Run(ws, [calls(("write_file", {"path": "b.py", "content": "4"})), says("끝")], transcript=first.transcript)         # known in the next turn too
+    assert results[1].startswith("덮어씀") and "마지막으로 본 뒤에 바뀌었다" in results[2] and (ws / "b.py").read_text() == "2, 사용자의 줄"
+    later = Run(ws, [calls(("write_file", {"path": "b.py", "content": "4"})), says("끝")], transcript=first.transcript, seen=seen)         # known in the next turn too
     later()
     assert "마지막으로 본 뒤에 바뀌었다" in [m.text for m in later.model.requests[-1] if m.type == "tool"][-1]
 

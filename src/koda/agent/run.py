@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -34,6 +35,7 @@ from ..memory import SCOPES, Memory
 from ..notes import ASIDE
 from ..project import Project, load_project
 from ..prompts import load_prompt
+from ..seen import Seen
 from ..session import Session
 from ..proc import Jobs
 from ..skills import load_skills
@@ -41,19 +43,18 @@ from ..tools import make_all_tools, make_readonly_tools, with_own_names
 from ..tools.artifact import make_artifact_tools
 from ..tools.memory import make_memory_tool
 from ..tools.recall import make_recall_tool
-from ..tools.sandbox import find_file
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
-from ..workspace import SandboxError, Workspace
+from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
 from .recall import about_chinese, has_chinese, in_korean, is_korean, make_title
 from .loop import Check, Loop, Stop, Turn
-from .toollog import EDIT_TOOLS, ToolLog, is_error
+from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
 
 MAX_CALLS = 400             # stops a run that got lost, it does not plan the work
@@ -139,7 +140,7 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, sessions=list, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
@@ -151,7 +152,7 @@ class Agent:
         transcript = transcript if transcript is not None else Transcript()
         self._explored = 0
         self._work_wanted = False
-        tools = [*make_all_tools(ws, self.jobs, self._last_look), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
+        tools = [*make_all_tools(ws, self.jobs, seen if seen is not None else Seen()), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
                                tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None, brief=brief_model, short=short_model, thinks=thinks)
 
@@ -182,26 +183,6 @@ class Agent:
             return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
         return explore
 
-    def _last_look(self, file: Path) -> float | None:
-        """When the agent last read this file, wrote it or ran a command that names it. None when it never has. From the log, so it is known after a restart too."""
-        def names(call: dict) -> bool:
-            args = call["args"] if isinstance(call["args"], dict) else {}
-            if call["name"] == "run_command":
-                return file.name in str(args.get("command"))
-            path = str(args.get("path") or args.get("file_path") or "")
-            try:
-                return (call["name"] == "read_file" or call["name"] in EDIT_TOOLS) and Path(path).name == file.name and find_file(self.ws, path) == file
-            except (OSError, ValueError, SandboxError):
-                return False
-
-        at, looks = None, set()
-        for e in self.loop.transcript.entries:
-            if e.kind == "ai":
-                looks = {c["id"] for c in e.data["calls"] if names(c)}
-            elif e.kind == "tool" and e.data["call"] in looks and not is_error(text_of(e.data["content"])):
-                at = e.at
-        return at
-
     def _running(self) -> str:
         """For a record: what goes on in the background."""
         return "\n".join(["(koda: 지금 뒤에서 도는 작업)", *(f"- {j}" for j in self.jobs.all())]) if self.jobs.all() else ""
@@ -210,8 +191,7 @@ class Agent:
 
     async def _jobs_done(self, stop: Stop) -> str:
         """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result. It also hears of a server that died right after its start."""
-        failed = [j for j in self.jobs.all() if j.asked and j.command.started >= self.log.began and j.command.failed]
-        waiting = [j for j in self.jobs.all() if not j.asked] + failed
+        waiting = [j for j in self.jobs.all() if j.wanted or j.command.started >= self.log.began and j.command.failed]
         if not waiting or self.loop.turn.objections.count("job") >= JOB_NOTES or self.loop.calls.limits.spent:      # a result nobody can be given stays with the job
             return ""
         self.on_phase("context:뒤에서 도는 명령을 기다리는 중")
@@ -222,22 +202,24 @@ class Agent:
                 spoken.append(True)
             return bool(spoken)
 
-        await asyncio.gather(*(j.command.settled(LOOK_WAIT_S if is_read_only(j.text, self.ws.root) else JOB_WAIT_S, heard) for j in waiting))
+        await asyncio.gather(*(j.command.settled(LOOK_WAIT_S if is_read_only(j.text, self.ws.root) else JOB_WAIT_S, heard, j.patience) for j in waiting))
         running = [j for j in waiting if j.command.running]
         if not spoken:
             for j in running:
-                j.asked = True
-        if len(running) == len(waiting) and all(j.command.serves() for j in running) and not spoken:
+                j.given_up = time.time()
+        if len(running) == len(waiting) and not spoken and all([await in_thread(j.runs_on) for j in running]):
             return ""           # a server that is up is a result, and the answer can stand
-        reports = [job_report(self.jobs, j) for j in waiting]
-        for text in reports:
-            self.log.job_done(text)
-        results = "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name="run_command")).content) for text in reports)
         said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라."
         if running and not spoken:
             said += (" '실행 중' 인 것은 더 기다리지 않는다. 서버처럼 계속 돌 것이면 그대로 두고 답하라. 끝나야 하는 것이면 job(action=\"wait\") 로 더 기다리거나, "
                      "멈춘 채 아무것도 하지 않으면 job(action=\"stop\") 으로 멈추고 원인을 찾아라.")
-        return f"(koda: {said})\n\n{results}"
+        return f"(koda: {said})\n\n{self._results(waiting)}"
+
+    def _results(self, jobs: list) -> str:
+        reports = [job_report(self.jobs, j) for j in jobs]
+        for text in reports:
+            self.log.job_done(text)
+        return "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name="run_command")).content) for text in reports)
 
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
@@ -315,11 +297,13 @@ class Agent:
 
     async def run(self, task: str) -> tuple[Turn, Stop]:
         turn = Turn(task)
+        if over := [j for j in self.jobs.all() if not j.command.running]:
+            self.loop.transcript.note("over", f"(koda: 뒤에서 돌던 작업이 그 사이 끝났다.\n\n{self._results(over)}\n\n작업의 결과는 여기까지다. 사용자의 말은 이 아래에 있다.)")
         checks = [Check("empty", _answered), Check("language", self._readable, "retry:다른 언어"), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:
-            await self.jobs.stop_unasked()
+            await self.jobs.stop_slow()
             raise
 
 
@@ -382,7 +366,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=settings.thinking_budget_coder * coder_thinks(settings, provider),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, sessions=lambda: Session.files(ws.root), session_id=session.id)
+        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 

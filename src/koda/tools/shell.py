@@ -43,8 +43,8 @@ def shell_argv(command: str, reads: bool = False) -> list[str]:
     return [_BASH, *(() if reads else ("-o", "pipefail")), "-c", command]
 
 
-def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
-    """워크스페이스에 바인딩된 셸 도구 목록 (위험). jobs: commands of the session that go on after their call."""
+def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) -> list:
+    """워크스페이스에 바인딩된 셸 도구 목록 (위험). jobs: commands of the session that go on after their call. seen: where it is noted what the agent has read."""
     jobs = jobs if jobs is not None else proc.Jobs()
 
     @tool
@@ -65,13 +65,16 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
         argv, env = shell_argv(command, reads), _workspace_env(ws)
         try:
             if background:
-                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env, asked=not check_result(command))      # the result of a test run is wanted, wherever it runs
+                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env)
                 return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). koda 가 끝날 때 함께 정리된다. 기동은 포트로 확인하라"
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             prefix = None
             if reads:       # nobody was asked, so it runs where it could not write either
                 prefix, env = readonly_prefix(ws), only_real_repositories(env)
+            ended = seen.watch(command, ws.root) if seen else None
             result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
+            if ended and result.reason != "job":
+                ended()
         except FileNotFoundError:  # bash/bwrap 자체 부재
             return (
                 "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "

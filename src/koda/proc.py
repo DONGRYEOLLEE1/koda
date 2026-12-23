@@ -17,13 +17,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .approvals import check_result
+
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024   # a runaway command must not fill the disk
 _READ_BYTES = 2 * 1024 * 1024         # as much of it as anybody reads: the newest part
 _LOG_BYTES, _LOG_LOOK_S = 64 * 1024 * 1024, 2       # a program in the background may print for days
 MAX_JOBS = 16
-_SERVES = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|\b(?:listening|serving|ready) (?:on|at)\b", re.I)
 _LOOK_S = 2                             # between two looks at a command that nobody stands and waits for
-_STILL_S, _STILL_SERVER_S = 60, 4       # how long it may stand still, and how long when its output names an address to visit
+_STILL_S, _STILL_SERVER_S = 60, 4       # how long it may stand still, and how long when it was meant to run on or takes connections
 _IDLE = 0.05                            # share of a processor under which it only waits
 _POLL_S = 0.1
 _GRACE_S = 0.5
@@ -95,6 +96,41 @@ def _family(*pids: int) -> dict[int, tuple[int, float]]:
         family[pid] = known.get(pid, (pid, 0.0))
         todo += children.pop(pid, [])
     return family
+
+
+_PROC = Path("/proc")
+
+
+def _sockets_with_an_ear() -> set[str]:
+    """Linux: the sockets that take connections, as the open files of a process name them."""
+    found = set()
+    for table in ("tcp", "tcp6"):
+        try:
+            rows = [row.split() for row in (_PROC / "net" / table).read_text().splitlines()[1:]]
+        except OSError:
+            continue
+        found |= {f"socket:[{row[9]}]" for row in rows if len(row) > 9 and row[3] == "0A"}
+    return found
+
+
+def _listens(*pids: int) -> bool:
+    """Whether one of these processes, or of those they started, takes connections."""
+    family = _family(*pids)
+    if _PROC.is_dir():
+        ears = _sockets_with_an_ear()
+
+        def files(pid: int):
+            try:
+                yield from (os.readlink(f) for f in (_PROC / str(pid) / "fd").iterdir())
+            except OSError:         # it has just ended
+                pass
+        return any(f in ears for pid in family for f in files(pid))
+    try:
+        found = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-t", "-p", ",".join(map(str, family))],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+        return bool(found.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _groups_below(*pids: int) -> set[int]:
@@ -205,17 +241,12 @@ class Command:
             pause = min(_POLL_S, pause * 1.5)
         return ""
 
-    def serves(self) -> bool:
-        """Whether it has said that it can be visited now."""
-        ends = (os.pread(self._out.fileno(), 65536, at) for at in {0, max(0, self._size() - 65536)})
-        return any(_SERVES.search(_decode(data)) for data in ends)
-
     def _signs(self) -> tuple[int, frozenset, float]:
         family = _family(self.pid)
         return self._size(), frozenset(family), sum(spent for _, spent in family.values())
 
-    async def settled(self, seconds: float, heard=lambda: False) -> None:
-        """Waits as long as that makes sense: until the command ends, only stands there, as a server does or a test that hangs, or heard() says that there is something else to do."""
+    async def settled(self, seconds: float, heard=lambda: False, patience=lambda: _STILL_S) -> None:
+        """Waits as long as that makes sense: until the command ends, only stands there, as a server does or a test that hangs, or heard() says that there is something else to do. patience: how long it may stand there."""
         end = time.monotonic() + seconds
         still_since, last = time.monotonic(), await asyncio.to_thread(self._signs)
         while self.running and not heard() and (left := end - time.monotonic()) > 0:
@@ -224,7 +255,7 @@ class Command:
             now, signs = time.monotonic(), await asyncio.to_thread(self._signs)
             if signs[:2] != last[:2] or signs[2] - last[2] > _IDLE * (now - start):
                 still_since = now
-            elif now - still_since >= (_STILL_SERVER_S if self.serves() else _STILL_S):
+            elif now - still_since >= _STILL_SERVER_S and now - still_since >= await asyncio.to_thread(patience):
                 return
             last = signs
 
@@ -272,12 +303,26 @@ async def run(argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         command.close()
 
 
-@dataclass
+@dataclass(eq=False)
 class Job:
     id: int
     text: str                   # the command as the agent wrote it
     command: Command
-    asked: bool                 # meant to run on, such as a server: nobody waits for its end
+    background: bool            # meant to run on when it was started. Any other has only outlived its call
+    given_up: float = 0.0       # since when nobody waits for its end any more
+
+    @property
+    def wanted(self) -> bool:
+        """Whether an answer has to wait for its result. That of a test run or a build is wanted wherever it runs."""
+        return not self.given_up and (not self.background or bool(check_result(self.text)))
+
+    def runs_on(self) -> bool:
+        """Whether it may go on with nobody waiting for it: it was meant to, or it is a server that is up. The system is asked for that, because what a program prints only sounds like it. Not a test run or a build, whose ports are nobody's to visit."""
+        return check_result(self.text) != "decides" and (self.background or _listens(self.command.pid))
+
+    def patience(self) -> float:
+        """How long it may stand still until the waiting for it ends."""
+        return _STILL_SERVER_S if self.runs_on() else _STILL_S
 
     def __str__(self) -> str:
         c = self.command
@@ -304,15 +349,15 @@ class Jobs:
     def __init__(self) -> None:
         self._jobs: dict[int, Job] = {}
         self._last = 0
-        self._slow: list[Command] = []      # commands that outlived their call, also those that are done with
+        self._slow: list[Job] = []          # commands that outlived their call, also those that are done with
         self._watcher: threading.Thread | None = None
 
-    def _keep(self, text: str, command: Command, asked: bool) -> Job:
+    def _keep(self, text: str, command: Command, background: bool) -> Job:
         self._last += 1
-        self._jobs[self._last] = job = Job(self._last, text, command, asked)
+        self._jobs[self._last] = job = Job(self._last, text, command, background)
         self._watch()
-        if not asked:
-            self._slow.append(command)
+        if not background:
+            self._slow.append(job)
         return job
 
     def _watch(self) -> None:
@@ -331,8 +376,8 @@ class Jobs:
             self._watcher.start()
 
     def busy(self) -> list[tuple[float, float | None]]:
-        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
-        return [(c.started, None if c.running else c.ended) for c in self._slow]
+        """(start, end) of the commands whose work went on behind their call, until nobody waited for them any more. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
+        return [(j.command.started, j.given_up or (None if j.command.running else j.command.ended)) for j in self._slow]
 
     def all(self) -> list[Job]:
         return list(self._jobs.values())
@@ -346,11 +391,11 @@ class Jobs:
     def _full(self) -> bool:
         return len(self.running()) >= MAX_JOBS
 
-    def start(self, text: str, argv: list[str], cwd: Path, env: dict, asked: bool = True) -> Job:
-        """A command that nobody waits for now. asked: nor later."""
+    def start(self, text: str, argv: list[str], cwd: Path, env: dict) -> Job:
+        """A command that is meant to run on."""
         if self._full():
             raise ValueError(f"뒤에서 도는 작업이 이미 {MAX_JOBS}개다. 필요 없는 것을 job(action=\"stop\") 으로 멈춰라")
-        return self._keep(text, Command(argv, cwd, env, _new_log()), asked)
+        return self._keep(text, Command(argv, cwd, env, _new_log()), True)
 
     async def run(self, text: str, argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         """A command that should end. One that takes longer than timeout goes on as a job."""
@@ -384,10 +429,10 @@ class Jobs:
     async def stop(self, job: Job) -> None:
         await job.command.stop()
 
-    async def stop_unasked(self) -> None:
+    async def stop_slow(self) -> None:
         """The user stopped the turn: what only runs on because it was slow has no purpose any more."""
         for job in self.running():
-            if not job.asked and not job.command.serves():
+            if not job.background and not await asyncio.to_thread(job.runs_on):
                 await job.command.stop()
                 self.forget(job)
 

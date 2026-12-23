@@ -283,15 +283,47 @@ def test_wrong_number_names_the_jobs_there_are(shell):
 def test_stopping_the_turn_ends_slow_commands_but_no_servers(shell):
     use, jobs, _ = shell
     use(("run_command", {"command": "sleep 38.32", "timeout": 1}), ("run_command", {"command": "sleep 39.33", "background": True}))
-    asyncio.run(jobs.stop_unasked())
+    asyncio.run(jobs.stop_slow())
     assert not _alive("38.32") and _alive("39.33") and len(jobs.running()) == 1
 
 
+LISTENS = "import socket, time; s = socket.create_server(('127.0.0.1', 0)); time.sleep(%s)"
+
+
 def test_a_server_that_was_not_announced_is_no_slow_command(shell):
+    # What a program prints tells nothing: a script that writes to a server names its address too.
     use, jobs, _ = shell
-    use(("run_command", {"command": "echo Local: http://localhost:5173/; sleep 38.52", "timeout": 1}))
-    asyncio.run(jobs.stop_unasked())
-    assert _alive("38.52")
+    use(("run_command", {"command": f'python3 -c "{LISTENS % 38.52}" | cat', "timeout": 1}), ("run_command", {"command": "echo posting to http://localhost:9200; sleep 38.53", "timeout": 1}))
+    asyncio.run(jobs.stop_slow())
+    assert ["create_server" in j.text for j in jobs.running()] == [True] and not _alive("38.53")
+
+
+def test_listening_sockets_of_linux(tmp_path, monkeypatch):
+    (tmp_path / "net").mkdir()
+    head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    (tmp_path / "net/tcp").write_text(head + "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4711 1\n   1: 0100007F:1F90 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 4712 1\n")
+    (tmp_path / "77/fd").mkdir(parents=True)
+    (tmp_path / "77/fd/3").symlink_to("socket:[4712]")
+    monkeypatch.setattr(proc, "_PROC", tmp_path)
+    monkeypatch.setattr(proc, "_family", lambda *pids: {76: (76, 0.0), 77: (76, 0.0)})
+    assert not proc._listens(76)            # it only talks to a server
+    (tmp_path / "77/fd/4").symlink_to("socket:[4711]")
+    assert proc._listens(76)
+
+
+@pytest.mark.parametrize("command, background, wanted, runs_on", [
+    ("sleep 37.71", False, True, False), ("sleep 37.72", True, False, True),
+    ("make build && sleep 37.73", True, True, True),                         # a build, and then a server
+    ("sleep 37.74; make test", True, True, False),
+    (f'python3 -c "{LISTENS % 37.75}"', False, True, True), (f'python3 -c "{LISTENS % 37.76}"; make test', False, True, False),
+])
+def test_whose_result_an_answer_waits_for(shell, command, background, wanted, runs_on):
+    use, jobs, _ = shell
+    use(("run_command", {"command": command, **({"background": True} if background else {"timeout": 1})}))
+    [job] = jobs.all()
+    assert (job.wanted, job.runs_on()) == (wanted, runs_on) and len(jobs.busy()) == (not background)
+    job.given_up = 5.0
+    assert not job.wanted and [end for _, end in jobs.busy()] == [5.0] * (not background)
 
 
 @pytest.mark.parametrize("command, comes_back_after", [
@@ -308,7 +340,7 @@ def test_waiting_as_long_as_it_makes_sense(shell, monkeypatch, command, comes_ba
     use, jobs, _ = shell
     use(("run_command", {"command": command, "background": True}))
     start = time.monotonic()
-    asyncio.run(jobs.all()[0].command.settled(20))
+    asyncio.run(jobs.all()[0].command.settled(20, patience=lambda: 0.5 if "http" in command else 1.5))
     assert comes_back_after - 0.3 <= time.monotonic() - start < comes_back_after + 2.5
 
 
@@ -349,7 +381,7 @@ def test_python_prints_at_once_although_nobody_looks(shell):
 def test_a_test_run_in_the_background_is_still_waited_for(shell):
     use, jobs, _ = shell
     use(("run_command", {"command": "python3 -m pytest --version", "background": True}), ("run_command", {"command": "sleep 1; make test", "background": True}), ("run_command", {"command": "npm run dev", "background": True}))
-    assert [j.asked for j in jobs.all()] == [True, False, True]
+    assert [j.wanted for j in jobs.all()] == [False, True, False]
 
 
 def test_there_is_a_limit_of_jobs(shell, monkeypatch):

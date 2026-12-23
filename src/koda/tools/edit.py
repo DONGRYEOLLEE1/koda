@@ -23,8 +23,6 @@ DANGEROUS_TOOLS = {
     "create_dir", "delete_path",
 }
 
-_SAME_MOMENT_S = 1        # some file systems count in seconds
-
 # What koda shows in place of something else. The file does not have it.
 MARKS = {MASK: "비밀값을 가린 표시", CUT_MARK: "긴 줄의 뒷부분을 줄인 표시", STRAY_MARK: "UTF-8 이 아닌 글자를 대신한 표시"}
 
@@ -174,8 +172,8 @@ def _same_but_line_ends(text: str, old: str) -> str:
     return found[0] if len(found) == 1 else ""
 
 
-def make_editor_tools(ws: Workspace, last_look=None) -> list:
-    """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험). last_look: when the agent last saw a file, None for never. The other tools name what they replace, write_file would take away what nobody has read."""
+def make_editor_tools(ws: Workspace, seen=None) -> list:
+    """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험). seen: what the agent knows of the files. The other tools name what they replace, write_file would take away what nobody has read."""
 
     def _guarded(p: Path, path: str) -> Path:
         """.git holds the user's history, in the workspace and in every repository below it, and .koda the sessions and what /undo needs, so no tool writes there."""
@@ -201,15 +199,18 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
             return p, "", TextFormat(), f"오류: {path}: {e}. 이 도구로 수정할 수 없다."
         return p, text, fmt, ""
 
-    def _write(p: Path, path: str, before: str, after: str, fmt: TextFormat) -> str:
-        """저장하고 빈 문자열, 저장할 수 없으면 오류 문자열."""
+    def _write(p: Path, path: str, before: str, after: str, fmt: TextFormat, whole: bool = False) -> str:
+        """저장하고 빈 문자열, 저장할 수 없으면 오류 문자열. whole: all of the text comes from the agent."""
         if err := _mark_error(path, before, after):
             return err
+        known = seen and (whole or seen.current(p))
         try:
             write_atomic(p, encode(after, fmt))
         except UnicodeEncodeError as e:
             return (f"실패: {path} 는 {fmt.encoding} 인코딩이라 {after[e.start:e.end]!r} 를 저장할 수 없다 (무변경). "
                     f"그 문자를 쓰지 않거나, 사용자가 원하면 파일을 UTF-8 로 바꾸는 작업을 따로 하라.")
+        if known:
+            seen.note(p)
         return ""
 
     @tool
@@ -221,16 +222,15 @@ def make_editor_tools(ws: Workspace, last_look=None) -> list:
         p, before, fmt, existed = _target(path), "", TextFormat(), False
         if p.is_file():
             existed = True
-            if last_look and p.stat().st_size:
-                if (seen := last_look(p)) is None:
-                    return f"실패: {path} 는 이미 있는 파일인데 이 대화에서 본 적이 없다 (무변경). 먼저 read_file 로 보고, 그래도 전체를 바꿀 것이면 다시 write_file 하라."
-                if p.stat().st_mtime > seen + _SAME_MOMENT_S:
-                    return f"실패: {path} 는 네가 마지막으로 본 뒤에 바뀌었다 (무변경). 사용자나 다른 프로그램이 고쳤을 수 있으니 read_file 로 다시 보고, 그 변경을 살려서 써라."
+            if seen and p.stat().st_size and not (current := seen.current(p)):
+                if current is None:
+                    return f"실패: {path} 는 이미 있는 파일인데 네가 그 내용을 본 기록이 없다 (무변경). 먼저 read_file 로 보고, 그래도 전체를 바꿀 것이면 다시 write_file 하라."
+                return f"실패: {path} 는 네가 마지막으로 본 뒤에 바뀌었다 (무변경). 사용자나 다른 프로그램이 고쳤을 수 있으니 read_file 로 다시 보고, 그 변경을 살려서 써라."
             try:
                 before, fmt = decode(p.read_bytes())
             except NotTextError:
                 pass
-        if err := _write(p, path, before, content, fmt):
+        if err := _write(p, path, before, content, fmt, whole=True):
             return err
         return _kept(f"{'덮어씀' if existed else '생성함'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)", fmt) + _broke_syntax(path, before, content)
 
