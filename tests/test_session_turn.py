@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 
 import pytest
 from harness import Run, calls, says
 
+from koda.checkpoint import Checkpoints
 from koda.session import Session
 from koda.session_turn import SessionTurn, Undo
 
@@ -76,10 +78,82 @@ def test_undo_does_not_touch_what_others_changed_while_the_turn_ran(session):
         return says("했다")
 
     run = play(session, "2 로", [calls(edit("x = 1", "x = 2"), edit("s = 1", "s = 2", "shared.py"), ("run_command", {"command": "echo made > out.txt"})), meanwhile])
-    assert "my own notes" not in run.model.judged[0] and "+x = 2" in run.model.judged[0]        # nor is it held against the agent
+    judged = run.model.judged[0]
+    assert "my own notes" not in judged and "+x = 2" in judged and "M shared.py (이 턴 말고 다른 곳에서도 고쳤다)" in judged        # nor is it held against the agent
     restored, kept = Undo(session).run()
     assert restored == ["a.py", "out.txt"] and kept == ["new_idea.md", "notes.md", "shared.py"]
     assert (root / "notes.md").read_text() == "my own notes\n" and (root / "new_idea.md").exists() and "then by me" in (root / "shared.py").read_text()
+
+
+def test_what_a_slow_command_writes_behind_its_call_is_the_turns_work(session):
+    def wait(messages):
+        time.sleep(0.3)
+        return calls(("job", {"action": "wait", "id": 1}))
+
+    run = play(session, "오래 걸리는 명령", [calls(("run_command", {"command": "sleep 1.3; echo made > late.txt", "timeout": 1})), wait, says("했다")])
+    assert "A late.txt" in run.model.judged[0] and Undo(session).run() == (["late.txt"], [])
+
+
+def test_undo_says_where_the_replaced_files_are(session):
+    play(session, "2 로", [calls(edit("x = 1", "x = 2"), ("write_file", {"path": "b.py", "content": "y\n"})), says("했다")])
+    undo = Undo(session)
+    assert undo.run() == (["a.py", "b.py"], [])
+    assert (session.root / undo.aside / "a.py").read_text() == "x = 2\n" and (session.root / undo.aside / "b.py").read_text() == "y\n"
+    assert undo.aside.startswith(".koda/undone/") and undo.aside in session.transcript.view()[-1].text
+
+
+@pytest.mark.parametrize("touch", [True, False])
+def test_edit_that_something_touches_later_can_still_be_undone(session, touch):
+    # A sync client sets attributes, or a formatter in watch mode writes the same content again.
+    a = session.root / "a.py"
+    play(session, "b.py 를 만들어줘", [calls(("write_file", {"path": "b.py", "content": "y\n"})), says("했다")])
+
+    def meanwhile(messages):
+        time.sleep(0.2)
+        os.utime(a) if touch else a.write_text(a.read_text())
+        time.sleep(0.2)
+        return says("했다")
+
+    run = play(session, "2 로", [calls(edit("x = 1", "x = 2")), meanwhile])
+    assert "M a.py" in run.model.judged[0] and "+x = 2" in run.model.judged[0]
+    assert Undo(session).run() == (["a.py"], []) and a.read_text() == "x = 1\n" and (session.root / "b.py").exists()
+
+
+def test_undo_stops_at_a_turn_whose_change_has_no_record(session):
+    # Turn 2 deletes a file no snapshot holds. An undo that says nothing and takes back turn 1 instead would be the wrong one.
+    (session.root / ".env.local").write_text("KEY=1\n")
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    turn = SessionTurn(session, ".env.local 을 지워줘")
+    turn.log.checkpoint = Checkpoints(session.root).take()
+    turn.log.on_tool_start({"name": "delete_path"}, "", run_id="1", inputs={"path": ".env.local"})
+    (session.root / ".env.local").unlink()
+    turn.log.on_tool_end("삭제함: .env.local", run_id="1")
+    turn.finish({"final": "지웠다", "tool_calls": 1})
+    assert Undo(session).plan() == Undo(session).run() == ([], [".env.local"]) and (session.root / "a.py").read_text() == "x = 2\n"
+    Undo(session).skip()
+    assert Undo(session).run() == (["a.py"], [])
+
+
+@pytest.mark.parametrize("entry", [["a" * 40, "b" * 40], {"before": "a" * 40, "after": "b" * 40, "paths": ["a.py"], "unrecorded": []}, {"record": "a" * 40}])
+def test_turn_stored_by_an_older_koda_or_no_longer_in_the_store_cannot_be_undone(session, entry):
+    session.add_turn("2 로", "했다", "pass", undo=entry)
+    session.save()
+    undo = Undo(Session.load(session.root, session.id))
+    for ask in (undo.plan, undo.run):
+        with pytest.raises(OSError, match="기록이"):
+            ask()
+    undo.skip()
+    assert Undo(session).turn is session.turns[0] and Undo(Session.load(session.root, session.id)).turn is None
+
+
+def test_names_that_are_not_utf8_do_not_stop_a_session(session):
+    name = "한글.txt".encode("cp949").decode("utf-8", "surrogateescape")
+    store = Checkpoints(session.root)
+    store.take()
+    session.add_turn("압축을 풀어줘", "풀었다", "pass", undo={"record": store._store({"files": [], "modes": {}, "along": {}, "left": [name]})})
+    session.save()
+    _, left = Undo(Session.load(session.root, session.id)).plan()
+    assert len(left) == 1 and left[0].endswith(".txt") and left[0].encode()
 
 
 def test_stopped_turn_keeps_its_record_and_can_be_undone(session):

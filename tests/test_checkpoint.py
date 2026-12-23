@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
+import unicodedata
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
-from koda.checkpoint import Checkpoints
-from koda.diffscan import snapshot
+from koda import checkpoint
+from koda.agent.toollog import ToolLog
+from koda.checkpoint import TOO_SLOW, Checkpoints
+from koda.files import project_files
 from koda.workspace import Workspace
+
+NOT_KEPT = " (비밀값 파일이거나 아주 크거나 git 이 무시하는 폴더에 있어 내용은 기록하지 않음)"
 
 
 def _git(cwd, *args):
@@ -21,6 +29,70 @@ def _write(root, files):
         p.write_bytes(data if isinstance(data, bytes) else data.encode())
 
 
+def _repo(root, files, commit=True):
+    _write(root, files)
+    _git(root, "init", "-q")
+    if commit:
+        _git(root, "add", "-A"); _git(root, "commit", "-qm", "x")
+    return root
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file() and not {".git", ".koda"} & set(p.relative_to(root).parts)}
+
+
+class Turn:
+    """A turn without an agent: run() does something while a command is at work, edit() and delete() what an edit tool does. Whatever else happens is somebody else's doing."""
+
+    def __init__(self, root, log=None):
+        self.root, self.store, self.log = root, Checkpoints(root), log or ToolLog(root)
+        self.before = self.store.take()
+
+    def _call(self, name, args, act):
+        call = uuid4()
+        self.log.on_tool_start({"name": name}, "", run_id=call, inputs=args)
+        act()
+        self.log.on_tool_end("exit_code=0\nok", run_id=call)
+        return self
+
+    def run(self, act, command="make"):
+        return self._call("run_command", {"command": command}, act)
+
+    def writes(self, files):
+        return self.run(lambda: _write(self.root, files))
+
+    def edit(self, path, data):
+        return self._call("write_file", {"path": path}, lambda: _write(self.root, {path: data}))
+
+    def delete(self, path, act):
+        return self._call("delete_path", {"path": path}, act)
+
+    def somebody(self, act):
+        """At a moment when nothing of the turn is at work."""
+        time.sleep(0.2)
+        act()
+        time.sleep(0.2)
+        return self
+
+    def end(self):
+        self.after = self.store.take(self.before)
+        return self
+
+    def evidence(self):
+        return self.store.evidence(self.before, self.after, self.log)
+
+    @property
+    def told(self):
+        return self.evidence()[0]
+
+    def record(self):
+        return self.store.record(self.before, self.after, self.log)
+
+    def undo(self):
+        restored, left, self.aside = self.store.undo(self.record())
+        return restored, left
+
+
 @pytest.mark.parametrize("inside_git", [True, False])
 def test_evidence_and_undo(tmp_path, inside_git):
     _write(tmp_path, {"a.py": "x = 1\n", "gone.txt": "bye\n", "crlf.txt": b"a\r\nb\r\n", "run.sh": "echo hi\n", "bin.dat": b"\x00\x01"})
@@ -28,114 +100,153 @@ def test_evidence_and_undo(tmp_path, inside_git):
     if inside_git:
         _git(tmp_path, "init", "-q"); _git(tmp_path, "add", "-A"); _git(tmp_path, "commit", "-qm", "x")
         index = (tmp_path / ".git" / "index").read_bytes()
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {"a.py": "x = 2\n", "pkg/new.py": "y = 1\n", "crlf.txt": b"a\r\nB\r\n", "run.sh": "echo bye\n", "bin.dat": b"\x00\x02"})
-    (tmp_path / "run.sh").chmod(0o755)
-    (tmp_path / "gone.txt").unlink()
-    after = c.take(before)
-    changed, diff = c.evidence(before, after)
+    turn = Turn(tmp_path)
+
+    def work():
+        _write(tmp_path, {"a.py": "x = 2\n", "pkg/new.py": "y = 1\n", "crlf.txt": b"a\r\nB\r\n", "run.sh": "echo bye\n", "bin.dat": b"\x00\x02"})
+        (tmp_path / "gone.txt").unlink()
+
+    changed, diff = turn.run(work).end().evidence()
     assert changed == ["M a.py", "M bin.dat", "M crlf.txt", "D gone.txt", "A pkg/new.py", "M run.sh"]
     assert "-x = 1" in diff and "+x = 2" in diff and "+y = 1" in diff and "-bye" in diff and "Binary files" in diff
 
-    assert c.undo(before, after) == (["a.py", "bin.dat", "crlf.txt", "gone.txt", "pkg/new.py", "run.sh"], [])
+    assert turn.store.plan(turn.record()) == ([("M", "a.py"), ("M", "bin.dat"), ("M", "crlf.txt"), ("A", "pkg/new.py"), ("M", "run.sh"), ("D", "gone.txt")], [])
+    assert turn.undo() == (["a.py", "bin.dat", "crlf.txt", "gone.txt", "pkg/new.py", "run.sh"], [])
     assert (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "gone.txt").read_text() == "bye\n"
     assert (tmp_path / "crlf.txt").read_bytes() == b"a\r\nb\r\n" and (tmp_path / "bin.dat").read_bytes() == b"\x00\x01"
     assert not (tmp_path / "pkg").exists() and os.access(tmp_path / "run.sh", os.X_OK)
+    assert (tmp_path / turn.aside / "a.py").read_text() == "x = 2\n" and (tmp_path / turn.aside / "pkg/new.py").read_text() == "y = 1\n"      # nothing is deleted
     if inside_git:
         assert (tmp_path / ".git" / "index").read_bytes() == index          # the user's index was never touched
         assert subprocess.run(["git", "status", "--porcelain"], cwd=tmp_path, capture_output=True, text=True).stdout == ""   # and .koda does not show
 
 
-def test_undo_leaves_files_changed_since(tmp_path):
-    _write(tmp_path, {"a.py": "1\n", "b.py": "1\n"})
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {"a.py": "2\n", "b.py": "2\n"})
-    after = c.take(before)
-    _write(tmp_path, {"b.py": "the user's own edit\n"})
-    assert c.undo(before, after) == (["a.py"], ["b.py"])
-    assert (tmp_path / "a.py").read_text() == "1\n" and (tmp_path / "b.py").read_text() == "the user's own edit\n"
-
-
 def test_changes_inside_nested_repositories_are_seen(tmp_path):
     # A folder that holds several repositories is a normal workspace, and git add would only record that a repository is there.
     for name in ("one", "two"):
-        _write(tmp_path, {f"{name}/src/a.py": "x = 1\n", f"{name}/.gitignore": "out/\n"})
-        _git(tmp_path / name, "init", "-q")
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {"one/src/a.py": "x = 2\n", "two/out/log.txt": "noise\n"})
-    changed, diff = c.evidence(before, c.take(before))
+        _repo(tmp_path / name, {"src/a.py": "x = 1\n", ".gitignore": "out/\n"}, commit=False)
+    changed, diff = Turn(tmp_path).writes({"one/src/a.py": "x = 2\n", "two/out/log.txt": "noise\n"}).end().evidence()
     assert changed == ["M one/src/a.py"] and "+x = 2" in diff
 
 
-def test_noise_and_large_files_are_left_out(tmp_path, monkeypatch):
-    monkeypatch.setattr("koda.checkpoint._MAX_FILE_BYTES", 1000)
-    _write(tmp_path, {"a.py": "1\n"})
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {".pytest_cache/v/lastfailed": "{}", "__pycache__/a.pyc": b"\x00", "weights.bin": b"\x01" * 5000, "node_modules/x/i.js": "1", "b.py": "2\n"})
-    assert c.evidence(before, c.take(before))[0] == ["A b.py"]
+def test_noise_is_left_out_and_large_files_are_only_named(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "LARGE_BYTES", 1000)
+    _write(tmp_path, {"a.py": "1\n", "data.bin": b"\x01" * 5000, "old.bin": b"\x01" * 5000})
+
+    def work():
+        _write(tmp_path, {".pytest_cache/v/lastfailed": "{}", "__pycache__/a.pyc": b"\x00", "weights.bin": b"\x01" * 5000, "data.bin": b"\x02" * 6000, "node_modules/x/i.js": "1", "b.py": "2\n"})
+        (tmp_path / "old.bin").unlink()
+
+    turn = Turn(tmp_path).run(work).end()
+    assert turn.told == ["A b.py", "A weights.bin" + NOT_KEPT, "D old.bin" + NOT_KEPT, "M data.bin" + NOT_KEPT]
+    assert turn.undo() == (["b.py"], ["data.bin", "old.bin", "weights.bin"])
 
 
 def test_project_filters_do_not_change_the_bytes(tmp_path):
-    _write(tmp_path, {".gitattributes": "* text=auto eol=lf\n*.big filter=lfs diff=lfs merge=lfs -text\n", "a.txt": b"1\r\n2\r\n", "w.big": "data"})
-    _git(tmp_path, "init", "-q")
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {"a.txt": b"1\r\n3\r\n", "w.big": "changed"})
-    c.undo(before, c.take(before))
+    _repo(tmp_path, {".gitattributes": "* text=auto eol=lf\n*.big filter=lfs diff=lfs merge=lfs -text\n", "a.txt": b"1\r\n2\r\n", "w.big": "data"}, commit=False)
+    Turn(tmp_path).writes({"a.txt": b"1\r\n3\r\n", "w.big": "changed"}).end().undo()
     assert (tmp_path / "a.txt").read_bytes() == b"1\r\n2\r\n" and (tmp_path / "w.big").read_text() == "data"
 
 
 def test_without_git_the_verifier_still_gets_a_diff(tmp_path, monkeypatch):
-    _write(tmp_path, {"a.py": "x = 1\n"})
+    _write(tmp_path, {"a.py": "x = 1\n", "b.py": "1\n", ".env": "A=1\n"})
     monkeypatch.setenv("PATH", "/nonexistent")
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {"a.py": "x = 2\n"})
-    changed, diff = c.evidence(before, c.take(before))
-    assert changed == ["M a.py"] and "+x = 2" in diff
-    with pytest.raises(OSError):
-        c.undo(before, before)
+    turn = Turn(tmp_path).somebody(lambda: _write(tmp_path, {"b.py": "2\n"})).edit("a.py", "x = 2\n").edit("node_modules/x.js", "1\n").end()
+    assert isinstance(turn.before, dict)
+    changed, diff = turn.evidence()
+    assert changed == ["M a.py", "A node_modules/x.js" + NOT_KEPT] and "+x = 2" in diff and "b.py" not in diff
+
+
+# --- a folder that is too large ---
+
+def test_folder_that_cannot_be_read_in_time_costs_one_try(tmp_path, monkeypatch):
+    _repo(tmp_path, {"a.py": "1\n"})
+    tried, real = [], subprocess.run
+
+    def slow(argv, *a, **k):
+        if "status" in argv:
+            tried.append(argv)
+            raise subprocess.TimeoutExpired(argv, 30)
+        return real(argv, *a, **k)
+
+    monkeypatch.setattr("koda.files.subprocess.run", slow)
+    turn = Turn(tmp_path).edit("a.py", "2\n").end()
+    assert turn.before == turn.after == TOO_SLOW and len(tried) == 1
+    changed, diff = turn.evidence()             # an empty list would tell the verifier that nothing was done
+    assert "변경 목록을 만들지 못했다" in changed[0] and changed[1:] == ["M a.py" + NOT_KEPT] and diff == ""
+    assert Checkpoints(tmp_path).take() == TOO_SLOW and len(tried) == 1         # nor does the next turn wait for it
+    monkeypatch.setattr(checkpoint, "_too_large", {})
+    monkeypatch.setattr("koda.files.subprocess.run", real)
+    assert isinstance(Checkpoints(tmp_path).take(), str)
+
+
+def test_large_folder_is_finished_by_the_next_turns(tmp_path, monkeypatch):
+    _write(tmp_path, {f"{i}.txt": f"{i}\n" for i in range(9)})
+    clock = iter(range(0, 10_000, 20))
+    monkeypatch.setattr(checkpoint, "_BATCH", 3)
+    monkeypatch.setattr(checkpoint, "time", SimpleNamespace(monotonic=lambda: next(clock), time=time.time, strftime=time.strftime))
+    store = Checkpoints(tmp_path)
+    assert store.take() == TOO_SLOW                 # two parts take longer than the limit, but what was read stays read
+    listed = store._git("ls-files").decode().split()
+    assert listed == ["0.txt", "1.txt", "2.txt"]
+    monkeypatch.undo()
+    assert isinstance(Checkpoints(tmp_path).take(), str)
+
+
+def test_number_of_git_processes_does_not_grow_with_the_files(tmp_path, monkeypatch):
+    counts, real = [], subprocess.run
+    monkeypatch.setattr("koda.checkpoint.subprocess.run", lambda argv, *a, **k: (counts.append(argv), real(argv, *a, **k))[1])
+
+    def processes(n):
+        root = _repo(tmp_path / str(n), {f"src/{i}.py": f"x = {i}\n" for i in range(n)})
+        turn = Turn(root)
+
+        def work():
+            _write(root, {**{f"src/{i}.py": f"y = {i}\n" for i in range(n)}, **{f"new/{i}.py": f"z = {i}\n" for i in range(n)}})
+            (root / "src/0.py").unlink()
+
+        counts.clear()
+        turn.run(work).end()
+        record = turn.record()
+        kept = len(counts)
+        assert len(turn.store.undo(record)[0]) == 2 * n
+        return kept, len(counts) - kept
+
+    assert processes(2) == processes(30) and processes(3)[1] <= 3
 
 
 # --- files git ignores, and secrets ---
 
-class _Log:
-    """What a turn's tool log answers: these paths were edited, and nobody else was at work."""
-
-    def __init__(self, *edited):
-        self.edited = list(edited)
-
-    def changed_it(self, path):
-        return True
-
-
 def test_ignored_file_that_was_edited_is_seen_and_undone(tmp_path):
-    _write(tmp_path, {".gitignore": "*.local.json\n*.log\nout/\n", "config.local.json": '{"port": 8080}\n', "app.log": "1\n", "out/x.txt": "1\n"})
-    _git(tmp_path, "init", "-q")
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {"config.local.json": '{"port": 9090}\n', "app.log": "1\n2\n", "out/x.txt": "2\n"})
-    after = c.take(before)
-    log = _Log("./config.local.json")
-    changed, diff = c.evidence(before, after, log)
+    _repo(tmp_path, {".gitignore": "*.local.json\n*.log\nout/\n", "config.local.json": '{"port": 8080}\n', "app.log": "1\n", "out/x.txt": "1\n"}, commit=False)
+    turn = Turn(tmp_path).edit("./config.local.json", '{"port": 9090}\n').writes({"app.log": "1\n2\n", "out/x.txt": "2\n"}).end()
+    changed, diff = turn.evidence()
     assert changed == ["M config.local.json"] and "9090" in diff       # not the log a test run writes, nor build output
-    assert [p for _, p in c.own_changes(before, after, log)] == ["config.local.json"]
-    c.undo(before, after, ["config.local.json"])
+    assert turn.undo() == (["config.local.json"], ["app.log"])
     assert "8080" in (tmp_path / "config.local.json").read_text() and (tmp_path / "app.log").read_text() == "1\n2\n"
+
+
+def test_ignored_files_come_back_with_their_folder(tmp_path):
+    _repo(tmp_path, {".gitignore": "*.local.json\ndata/\n", "conf/a.json": "1\n", "conf/b.local.json": "2\n", "more/c.local.json": "3\n", "more/d.json": "4\n", "data/x.csv": "5\n"})
+    old = _tree(tmp_path)
+
+    def remove(*names):
+        def act():
+            for name in names:
+                (tmp_path / name).unlink()
+                (tmp_path / name).parent.rmdir() if not os.listdir((tmp_path / name).parent) else None
+        return act
+
+    turn = Turn(tmp_path).delete("conf", remove("conf/a.json", "conf/b.local.json")).run(remove("more/c.local.json", "more/d.json", "data/x.csv")).end()
+    assert turn.told == ["D conf/a.json", "D conf/b.local.json", "D more/d.json", "D data/" + NOT_KEPT]
+    assert turn.undo() == (["conf/a.json", "conf/b.local.json", "more/c.local.json", "more/d.json"], ["data/"])
+    assert _tree(tmp_path) == {name: data for name, data in old.items() if name != "data/x.csv"}
 
 
 def test_workspace_that_an_outer_repository_ignores(tmp_path):
     # A home folder kept in git with "*" in .gitignore, or a listed playground/
-    _git(tmp_path, "init", "-q")
-    _write(tmp_path, {".gitignore": "*\n", "play/a.py": "x = 1\n", "play/node_modules/x.js": "1"})
-    c = Checkpoints(tmp_path / "play")
-    before = c.take()
-    _write(tmp_path, {"play/a.py": "x = 2\n"})
-    assert c.evidence(before, c.take(before))[0] == ["M a.py"]
+    _repo(tmp_path, {".gitignore": "*\n", "play/a.py": "x = 1\n", "play/node_modules/x.js": "1"}, commit=False)
+    assert Turn(tmp_path / "play").writes({"a.py": "x = 2\n"}).end().told == ["M a.py"]
     assert Workspace(tmp_path / "play").search_text("x = 2") == ["a.py:1:x = 2"]
 
 
@@ -144,61 +255,274 @@ def test_credentials_are_never_copied(tmp_path, monkeypatch, git):
     _write(tmp_path, {".env": "TOKEN=first-secret\n", "keys/server.pem": "first-secret\n", "a.py": "1\n"})
     if not git:
         monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    _write(tmp_path, {".env": "TOKEN=second-secret\n", "keys/server.pem": "second-secret\n", "a.py": "2\n"})
-    changed, diff = c.evidence(before, c.take(before), _Log(".env", "a.py"))
-    assert any(".env" in line for line in changed) and "M a.py" in changed and "secret" not in diff.replace("content not shown", "")
+    turn = Turn(tmp_path).edit(".env", "TOKEN=second-secret\n").writes({"keys/server.pem": "second-secret\n", "a.py": "2\n"}).end()
+    changed, diff = turn.evidence()
+    assert [line.split(" (")[0] for line in sorted(changed)] == ["M .env", "M a.py", "M keys/server.pem"] and "secret" not in diff
     if git:
-        stored = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch"], cwd=tmp_path, env={**os.environ, "GIT_DIR": str(c.dir)}, capture_output=True).stdout
+        stored = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch"], cwd=tmp_path, env={**os.environ, "GIT_DIR": str(turn.store.dir)}, capture_output=True).stdout
         assert b"secret" not in stored and b"2\n" in stored
+
+
+@pytest.mark.parametrize("name", [".env.local", "model.bin", "out/report.html"])
+def test_deleting_what_no_snapshot_holds_is_told_and_stops_an_undo(tmp_path, name):
+    _repo(tmp_path, {".gitignore": "out/\n", "a.py": "1\n", name: b"\1" * (11_000_000 if name.endswith(".bin") else 10)}, commit=False)
+    turn = Turn(tmp_path).delete(name, (tmp_path / name).unlink).end()
+    assert turn.told == [f"D {name}{NOT_KEPT}"] and turn.undo() == ([], [name])
 
 
 # --- a path that is missing from a snapshot is not a missing file ---
 
-def _turn(tmp_path, before_files, change, git=True):
-    _write(tmp_path, before_files)
-    if git:
-        _git(tmp_path, "init", "-q")
-    c = Checkpoints(tmp_path)
-    before = c.take()
-    change()
-    return c, before, c.take(before)
-
-
 def test_files_that_only_come_into_view_are_not_new(tmp_path):
-    c, before, after = _turn(tmp_path, {".gitignore": "data/\nnotes.local.md\n", "data/big.csv": "1\n", "notes.local.md": "mine\n"}, lambda: _write(tmp_path, {".gitignore": ""}))
-    assert c.changes(before, after) == [("M", ".gitignore")]
-    c.undo(before, after)
+    _repo(tmp_path, {".gitignore": "data/\nnotes.local.md\n", "data/big.csv": "1\n", "notes.local.md": "mine\n"}, commit=False)
+    turn = Turn(tmp_path).writes({".gitignore": ""}).end()
+    assert turn.told == ["M .gitignore"] and turn.undo() == ([".gitignore"], [])
     assert (tmp_path / "data/big.csv").exists() and (tmp_path / "notes.local.md").exists()
 
 
 def test_files_that_leave_the_view_are_not_deleted(tmp_path):
-    c, before, after = _turn(tmp_path, {".gitignore": "", "docs/todo.md": "old\n"}, lambda: _write(tmp_path, {".gitignore": "docs/\n"}))
-    assert c.changes(before, after) == [("M", ".gitignore")]
+    _repo(tmp_path, {".gitignore": "", "docs/todo.md": "old\n"}, commit=False)
+    turn = Turn(tmp_path).writes({".gitignore": "docs/\n"}).end()
+    assert turn.told == ["M .gitignore"]
+    record = turn.record()
     _write(tmp_path, {"docs/todo.md": "written since\n"})
-    c.undo(before, after)
-    assert (tmp_path / "docs/todo.md").read_text() == "written since\n"
+    assert turn.store.undo(record)[:2] == ([".gitignore"], []) and (tmp_path / "docs/todo.md").read_text() == "written since\n"
 
 
-def test_file_ignored_after_the_turn_keeps_what_was_written_since(tmp_path):
-    c, before, after = _turn(tmp_path, {".gitignore": "", "docs/todo.md": "old\n"}, lambda: _write(tmp_path, {"docs/todo.md": "by the turn\n"}))
-    _write(tmp_path, {".gitignore": "docs/\n", "docs/todo.md": "by the user\n"})
-    assert c.undo(before, after) == ([], ["docs/todo.md"]) and (tmp_path / "docs/todo.md").read_text() == "by the user\n"
+def test_size_limit_and_git_init_do_not_make_or_delete_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "LARGE_BYTES", 1000)
+    _write(tmp_path, {"table.csv": "x" * 5000, "small.db": "y" * 900, "dist/app.js": "1\n", ".vscode/s.json": "{}"})
+    turn = Turn(tmp_path).run(lambda: (_write(tmp_path, {"table.csv": "x" * 10, "small.db": "y" * 2000}), _git(tmp_path, "init", "-q"))).end()
+    assert turn.told == ["M small.db" + NOT_KEPT, "M table.csv" + NOT_KEPT] and "small.db" not in turn.evidence()[1]
+    assert turn.undo() == (["small.db"], ["table.csv"])         # of the file that became too large the old content is known
+    assert (tmp_path / "table.csv").stat().st_size == 10 and (tmp_path / "small.db").stat().st_size == 900 and (tmp_path / "dist/app.js").exists()
 
 
-def test_size_limit_and_git_init_do_not_look_like_changes_of_files(tmp_path, monkeypatch):
-    monkeypatch.setattr("koda.checkpoint._MAX_FILE_BYTES", 1000)
-    c, before, after = _turn(tmp_path, {"table.csv": "x" * 5000, "small.db": "y" * 900, "dist/app.js": "1\n", ".vscode/s.json": "{}"},
-                             lambda: (_write(tmp_path, {"table.csv": "x" * 10, "small.db": "y" * 2000}), _git(tmp_path, "init", "-q")), git=False)
-    assert c.changes(before, after) == []
-    c.undo(before, after)
-    assert (tmp_path / "table.csv").stat().st_size == 10 and (tmp_path / "small.db").stat().st_size == 2000 and (tmp_path / "dist/app.js").exists()
+@pytest.mark.parametrize("junk, ignore, new", [("tests/__pycache__/t.pyc", "__pycache__/\n", "tests/test_app.py"), ("docs/.DS_Store", ".DS_Store\n", "docs/guide.md"), ("logs/a.log", "*.log\n", "logs/README.md")])
+def test_new_file_beside_ignored_ones_is_seen(tmp_path, junk, ignore, new):
+    # git names a folder with nothing but ignored files in it as if the folder were ignored.
+    _repo(tmp_path, {".gitignore": ignore, "a.py": "1\n", junk: "x"})
+    turn = Turn(tmp_path).writes({new: "text\n"}).end()
+    assert turn.told == [f"A {new}"] and turn.undo() == ([new], []) and not (tmp_path / new).exists() and (tmp_path / junk).exists()
+
+
+@pytest.mark.parametrize("ignore, tracked", [("__pycache__/\n", True), ("__pycache__/\n", False), ("old/\n", True)])
+def test_deletion_that_leaves_only_ignored_files_is_seen(tmp_path, ignore, tracked):
+    _repo(tmp_path, {".gitignore": ignore, "old/legacy.py": "def f(): pass\n", "old/__pycache__/l.pyc": "x"}, commit=False)
+    if tracked:
+        _git(tmp_path, "add", "-f", "old/legacy.py")
+
+    def remove():
+        (tmp_path / "old/legacy.py").unlink()
+        if tracked:
+            _git(tmp_path, "update-index", "--force-remove", "old/legacy.py")       # as git rm does
+
+    turn = Turn(tmp_path).run(remove).end()
+    assert turn.told == ["D old/legacy.py"] and turn.undo() == (["old/legacy.py"], []) and (tmp_path / "old/legacy.py").exists()
+
+
+def test_build_folder_that_the_project_tracks_is_the_projects_own(tmp_path):
+    _repo(tmp_path, {"build/dev.conf.js": "module.exports = {port: 8080}\n", "build/prod.conf.js": "module.exports = {}\n"})
+    turn = Turn(tmp_path).run(lambda: ((tmp_path / "build/dev.conf.js").unlink(), _write(tmp_path, {"build/local.js": "1\n"}))).end()
+    assert turn.told == ["D build/dev.conf.js", "A build/local.js"] and turn.undo() == (["build/dev.conf.js", "build/local.js"], [])
+
+
+def test_folder_that_could_not_be_opened_is_not_empty(tmp_path):
+    for with_git in (True, False):
+        root = tmp_path / str(with_git)
+        _write(root, {"a.py": "1\n", "survey/answers.csv": "the only copy\n"})
+        if with_git:
+            _git(root, "init", "-q")
+        (root / "survey").chmod(0)
+        try:
+            turn = Turn(root).run(lambda: ((root / "survey").chmod(0o755), _write(root, {"a.py": "2\n"}))).end()
+        finally:
+            (root / "survey").chmod(0o755)
+        assert turn.told == ["M a.py"] and turn.undo() == (["a.py"], []) and (root / "survey/answers.csv").exists()
+
+
+# --- whose work it is ---
+
+def test_what_others_do_meanwhile_is_theirs(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "notes.md": "one\ntwo\nthree\n", "own.md": "1\n", "gone.md": "1\n"})
+    turn = Turn(tmp_path).edit("a.py", "2\n")
+    turn.somebody(lambda: (_write(tmp_path, {"own.md": "2\n", "idea.md": "mine\n"}), (tmp_path / "gone.md").unlink(), (tmp_path / "notes.md").rename(tmp_path / "journal.md"))).end()
+    assert turn.told == ["M a.py"]          # with no command in the turn not even the deletion can be its work
+    assert turn.undo() == (["a.py"], ["gone.md", "idea.md", "journal.md", "notes.md", "own.md"])
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_file_that_somebody_else_edits_too_is_told_and_left_alone(tmp_path, first):
+    _repo(tmp_path, {"shared.py": "limit = 1\n", "b.py": "1\n"})
+    turn = Turn(tmp_path).edit("b.py", "2\n")
+    user = "\ndef typed_by_the_user():\n    pass\n"
+    if first:
+        turn.somebody(lambda: _write(tmp_path, {"shared.py": "limit = 1\n" + user})).edit("shared.py", "limit = 2\n" + user)
+    else:
+        turn.edit("shared.py", "limit = 2\n").somebody(lambda: _write(tmp_path, {"shared.py": "limit = 2\n" + user}))
+    turn.end()
+    assert turn.told == ["M b.py", "M shared.py (이 턴 말고 다른 곳에서도 고쳤다)"] and "+limit = 2" in turn.evidence()[1]
+    assert turn.undo() == (["b.py"], ["shared.py"]) and user in (tmp_path / "shared.py").read_text()
+
+
+def test_edit_stays_the_turns_whatever_touches_the_file(tmp_path):
+    # A sync client sets an attribute, a formatter in watch mode writes the same content again, and then a command of the turn formats the file.
+    _repo(tmp_path, {"a.py": "x = 1\n", "b.py": "1\n"})
+    turn = Turn(tmp_path).edit("a.py", "x=2\n").somebody(lambda: os.utime(tmp_path / "a.py")).edit("a.py", "x=3\n").edit("b.py", "2\n")
+    turn.somebody(lambda: (tmp_path / "b.py").write_text("2\n")).writes({"a.py": "x = 3\n"}).end()
+    assert turn.told == ["M a.py", "M b.py"] and turn.undo() == (["a.py", "b.py"], [])
+
+
+def test_file_that_somebody_deletes_after_the_edit_stays_deleted(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n"})
+    turn = Turn(tmp_path).edit("a.py", "2\n").edit("b.py", "2\n").somebody((tmp_path / "a.py").unlink).end()
+    assert turn.told == ["D a.py (이 턴 말고 다른 곳에서도 고쳤다)", "M b.py"] and turn.undo() == (["b.py"], ["a.py"])
+
+
+def test_folder_deleted_and_built_again_is_the_turns_work(tmp_path):
+    _repo(tmp_path, {"dist/app.js": "1\n", "dist/old.js": "1\n"})
+    turn = Turn(tmp_path).delete("dist", lambda: ((tmp_path / "dist/app.js").unlink(), (tmp_path / "dist/old.js").unlink(), (tmp_path / "dist").rmdir()))
+    turn.writes({"dist/app.js": "2\n"}).end()
+    assert turn.told == ["M dist/app.js", "D dist/old.js"] and turn.undo() == (["dist/app.js", "dist/old.js"], [])
+
+
+def test_edits_of_another_session_are_not_claimed(tmp_path):
+    _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n"})
+    a, b = Turn(tmp_path), Turn(tmp_path)
+    a.run(lambda: b.edit("b.py", "2\n").edit("new.py", "1\n"), "pytest -q")         # b works while the tests of a run
+    assert a.end().told == [] and a.record() is None
+    assert b.end().told == ["M b.py", "A new.py"] and b.undo() == (["b.py", "new.py"], [])
+
+
+@pytest.mark.parametrize("ahead", [-3.0, 0.4, 3600.0])
+def test_file_system_with_a_clock_of_its_own(tmp_path, monkeypatch, ahead):
+    fake = SimpleNamespace(time=lambda: time.time() - ahead, monotonic=time.monotonic, strftime=time.strftime)
+    monkeypatch.setattr(checkpoint, "time", fake)
+    monkeypatch.setattr("koda.agent.toollog.time", fake)
+    _repo(tmp_path, {"a.py": "1\n", "b.py": "1\n", "c.py": "1\n"})
+    turn = Turn(tmp_path).edit("a.py", "2\n").writes({"b.py": "2\n"}).somebody(lambda: _write(tmp_path, {"c.py": "2\n"})).end()
+    assert turn.told == ["M a.py", "M b.py"]
+
+
+def test_file_system_that_counts_in_seconds(tmp_path, monkeypatch):
+    whole = lambda times: [(float(int(m)), float(int(c))) for m, c in times]
+    real, stat_of = checkpoint.trail, checkpoint.Path.stat
+    monkeypatch.setattr(checkpoint, "trail", lambda *a: whole(real(*a)))
+    monkeypatch.setattr(checkpoint.Path, "stat", lambda self, **k: SimpleNamespace(st_ctime=float(int(stat_of(self, **k).st_ctime))) if self.name.startswith("clock-") else stat_of(self, **k))
+    _repo(tmp_path, {"b.py": "1\n"})
+    assert Turn(tmp_path).writes({"b.py": "2\n"}).end().told == ["M b.py"]
+
+
+# --- renames ---
+
+def test_renamed_folder_is_told_as_such_and_goes_back_whole(tmp_path):
+    _repo(tmp_path, {".gitignore": "__pycache__/\n.env\n*.local.json\n", "app.py": "from src.core import go\n", "src/__init__.py": "", "src/core.py": "def go():\n    return 1\n\n\ndef stop():\n    return 0\n", "src/sub/util.py": "def u():\n    return 2\n",
+                     "src/.env": "KEY=1\n", "src/__pycache__/core.pyc": "x", "src/conf.local.json": "{}\n", "src/logo.bin": b"\1" * 11_000_000})
+    old = _tree(tmp_path)
+    turn = Turn(tmp_path).run(lambda: (tmp_path / "src").rename(tmp_path / "lib"))
+    turn.edit("lib/core.py", "def go():\n    return 3\n\n\ndef stop():\n    return 0\n").edit("app.py", "from lib.core import go\n").end()
+    changed, diff = turn.evidence()
+    assert changed == ["R src/ → lib/ (폴더 이름이 바뀜, 파일 3개)", "M app.py", "R src/core.py → lib/core.py (이름과 내용이 바뀜)"]
+    assert "rename to lib/sub/util.py" in diff and "deleted file" not in diff and "-    return 1\n+    return 3" in diff
+    assert turn.undo()[1] == [] and _tree(tmp_path) == old and not (tmp_path / "lib").exists()
+
+
+def test_folder_moved_in_from_elsewhere_is_new(tmp_path):
+    root = _repo(tmp_path / "ws", {"a.py": "1\n"})
+    _write(tmp_path, {"icons/logo.svg": "<svg/>\n", "icons/more/x.svg": "<svg></svg>\n"})
+    time.sleep(0.12)
+    turn = Turn(root).run(lambda: (tmp_path / "icons").rename(root / "icons")).edit("icons/logo.svg", "<svg>2</svg>\n").end()
+    assert turn.told == ["A icons/logo.svg", "A icons/more/x.svg"]          # the files in it keep their old time stamps
+
+
+@pytest.mark.parametrize("source, target", [("notes.local.md", "docs/notes.md"), ("out/report.html", "docs/report.html"), ("../elsewhere/survey.md", "docs/survey.md")])
+def test_undo_never_deletes_the_only_copy_of_a_file(tmp_path, source, target):
+    root = _repo(tmp_path / "ws", {".gitignore": "*.local.md\nout/\n", "docs/index.md": "# docs\n"})
+    _write(root, {source: "three weeks of notes\n"})
+    turn = Turn(root).run(lambda: (root / source).rename(root / target)).end()
+    restored, left = turn.undo()
+    assert target in restored and not left and not (root / target).exists() and (root / turn.aside / target).read_text() == "three weeks of notes\n"
+    assert (root / source).exists() == (source == "notes.local.md")          # small ignored files are in the snapshot
+
+
+def test_name_that_only_changes_its_case(tmp_path):
+    _repo(tmp_path, {"src/Button.tsx": "export const B = 1\n", "src/app.tsx": "import './Button'\n"})
+    if not (tmp_path / "SRC").exists():
+        pytest.skip("the file system tells upper from lower case")
+    turn = Turn(tmp_path).run(lambda: (tmp_path / "src/Button.tsx").rename(tmp_path / "src/button.tsx")).end()
+    assert turn.told == ["R src/Button.tsx → src/button.tsx (이름만 바뀜)"]
+    assert turn.undo() == (["src/Button.tsx", "src/button.tsx"], []) and sorted(os.listdir(tmp_path / "src")) == ["Button.tsx", "app.tsx"]
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_decomposed_korean_names(tmp_path, git):
+    # Programs on macOS store them like this, and git there takes a composed name for another file.
+    minutes, gone = (unicodedata.normalize("NFD", name) for name in ("회의록.md", "지울것.md"))
+    _write(tmp_path, {minutes: "1. 안건\n", gone: "old\n"})
+    if git:
+        _git(tmp_path, "init", "-q")
+    turn = Turn(tmp_path).edit(minutes, "1. 새 안건\n").run((tmp_path / gone).unlink).end()
+    changed, diff = turn.evidence()
+    assert changed == ["D 지울것.md", "M 회의록.md"] and "+1. 새 안건" in diff
+    assert turn.undo() == ([gone, minutes], []) and (tmp_path / minutes).read_text() == "1. 안건\n" and (tmp_path / gone).exists()
+
+
+def test_name_that_is_not_utf8_can_be_stored_and_shown(tmp_path):
+    # An archive from an old Korean server. Not every file system takes such a name, so the tree after the turn is made by hand.
+    _write(tmp_path, {"a.py": "1\n"})
+    turn = Turn(tmp_path).writes({}).end()
+    git, name = turn.store._git, "한글.txt".encode("cp949")
+    blob = git("hash-object", "-w", "--stdin", stdin=b"hello\n").strip()
+    files = git("mktree", "-z", stdin=git("ls-tree", "-z", f"{turn.before}:files") + b"100644 blob " + blob + b"\t" + name + b"\0").strip()
+    turn.after = git("mktree", stdin=b"100644 blob " + git("rev-parse", f"{turn.before}:about").strip() + b"\tabout\n040000 tree " + files + b"\tfiles\n").decode().strip()
+    turn.log.on_tool_end("", run_id="x")
+    turn.store._clock = lambda log: lambda times: True
+    assert turn.told[0].encode()
+    assert turn.store.plan(turn.record()) == ([], [name.decode("utf-8", "surrogateescape")])
 
 
 # --- putting back, whatever happened to the path ---
 
+def test_undo_leaves_files_changed_since(tmp_path):
+    _write(tmp_path, {"a.py": "1\n", "b.py": "1\n", "c.py": "1\n"})
+    turn = Turn(tmp_path).writes({"a.py": "2\n", "b.py": "2\n", "c.py": "2\n", "new.py": "2\n"}).end()
+    _write(tmp_path, {"b.py": "the user's own edit\n", "new.py": "the user's own edit\n"})
+    (tmp_path / "c.py").unlink()
+    assert turn.undo() == (["a.py"], ["b.py", "c.py", "new.py"])
+    assert (tmp_path / "a.py").read_text() == "1\n" and (tmp_path / "b.py").read_text() == (tmp_path / "new.py").read_text() == "the user's own edit\n"
+
+
+@pytest.mark.parametrize("what", ["large", "ignored", "behind a link", "unreadable", "same as before"])
+def test_undo_puts_nothing_over_what_was_made_in_the_place_since(tmp_path, what):
+    # The next snapshot would not show any of these.
+    root = _repo(tmp_path / "ws", {"a.py": "1\n", "notes/todo.md": "old\n"}, commit=False)
+
+    def remove():
+        (root / "notes/todo.md").unlink()
+        (root / "notes").rmdir()
+
+    turn = Turn(root).run(remove).end()
+    record, mine = turn.record(), b"old\n" if what == "same as before" else b"written this week\n" * (700_000 if what == "large" else 1)
+    if what == "behind a link":
+        _write(tmp_path, {"elsewhere/other.md": "x\n"})
+        (root / "notes").symlink_to(tmp_path / "elsewhere")
+    else:
+        _write(root, {"notes/todo.md": mine, **({".gitignore": "notes/\n"} if what == "ignored" else {})})
+    if what == "unreadable":
+        (root / "notes/todo.md").chmod(0)
+    assert turn.store.undo(record)[:2] == ([], ["notes/todo.md"])
+    if what == "behind a link":
+        assert os.listdir(tmp_path / "elsewhere") == ["other.md"]
+    else:
+        (root / "notes/todo.md").chmod(0o644)
+        assert (root / "notes/todo.md").read_bytes() == mine
+
+
 def test_undo_when_names_and_kinds_changed(tmp_path):
+    _write(tmp_path, {"src/Button.tsx": "x\n", "tool": "t\n", "locked": "1\n", ":memory:": "1\n", "real/a": "1\n", "private": "p\n", "conf/x.json": "{}\n", "keys.txt": "k\n"})
+    (tmp_path / "link").symlink_to("real")
+    (tmp_path / "private").chmod(0o600)
+    (tmp_path / "keys.txt").chmod(0o600)
+
     def change():
         (tmp_path / "src/Button.tsx").rename(tmp_path / "src/button.tsx")       # one file on a file system that ignores case
         (tmp_path / "tool").unlink()
@@ -209,46 +533,54 @@ def test_undo_when_names_and_kinds_changed(tmp_path):
         _write(tmp_path, {"locked": "2\n", ":memory:": "2\n"})
         (tmp_path / "locked").chmod(0o444)
         (tmp_path / "private").unlink()
+        (tmp_path / "keys.txt").chmod(0o644)
+        _write(tmp_path, {"keys.txt": "other\n"})
+        (tmp_path / "conf/x.json").unlink()
+        (tmp_path / "conf").rmdir()
+        (tmp_path / "conf").symlink_to("real")
 
-    _write(tmp_path, {"real/a": "1\n", "private": "p\n"})
-    (tmp_path / "link").symlink_to("real")
-    (tmp_path / "private").chmod(0o600)
-    c, before, after = _turn(tmp_path, {"src/Button.tsx": "x\n", "tool": "t\n", "locked": "1\n", ":memory:": "1\n"}, change)
-    restored, skipped = c.undo(before, after)
-    assert skipped == []
+    turn = Turn(tmp_path).run(change).end()
+    assert turn.undo()[1] == []
     assert sorted(os.listdir(tmp_path / "src")) == ["Button.tsx"] and (tmp_path / "tool").read_text() == "t\n"
     assert os.readlink(tmp_path / "link") == "real" and (tmp_path / "locked").read_text() == "1\n" and (tmp_path / ":memory:").read_text() == "1\n"
-    assert (tmp_path / "private").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "private").stat().st_mode & 0o777 == (tmp_path / "keys.txt").stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "conf").is_symlink() and (tmp_path / "conf/x.json").read_text() == "{}\n"
 
 
 def test_one_path_that_cannot_go_back_does_not_stop_the_others(tmp_path, monkeypatch):
-    c, before, after = _turn(tmp_path, {"a": "1\n", "b": "1\n", "c": "1\n"}, lambda: _write(tmp_path, {"a": "2\n", "b": "2\n", "c": "2\n"}))
-    real = Checkpoints._write_back
+    _write(tmp_path, {"a": "1\n", "b": "1\n", "c": "1\n"})
+    turn = Turn(tmp_path).writes({"a": "2\n", "b": "2\n", "c": "2\n"}).end()
+    real = checkpoint.write_atomic
 
-    def one_fails(self, snap, path, target):
-        if path == "b":
-            raise PermissionError(path)
-        real(self, snap, path, target)
+    def one_fails(target, data):
+        if target.name == "b":
+            raise PermissionError(target)
+        real(target, data)
 
-    monkeypatch.setattr(Checkpoints, "_write_back", one_fails)
-    assert c.undo(before, after) == (["a", "c"], ["b"])
+    monkeypatch.setattr(checkpoint, "write_atomic", one_fails)
+    assert turn.undo() == (["a", "c"], ["b"]) and (tmp_path / "b").read_text() == "2\n"
+
+
+def test_only_the_newest_folders_of_undone_files_are_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "_KEPT_UNDONE", 2)
+    _write(tmp_path, {"a.py": "0\n", ".koda/undone/20200101-000000-aaaa/a.py": "oldest\n", ".koda/undone/20210101-000000-aaaa/a.py": "older\n", ".koda/undone/mine/a.py": "not koda's\n"})
+    turn = Turn(tmp_path).writes({"a.py": "1\n"}).end()
+    turn.undo()
+    assert sorted(os.listdir(tmp_path / ".koda/undone")) == ["20210101-000000-aaaa", turn.aside.rpartition("/")[2], "mine"]
 
 
 # --- odd workspaces ---
 
 def test_submodule_that_is_not_checked_out(tmp_path):
     lib, top = tmp_path / "lib", tmp_path / "top"
-    _write(lib, {"x.py": "1\n"})
-    _git(lib, "init", "-q"); _git(lib, "add", "-A"); _git(lib, "commit", "-qm", "x")
+    _repo(lib, {"x.py": "1\n"})
     _write(top, {"a.py": "1\n"})
     _git(top, "init", "-q"); _git(top, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "vendor/lib"); _git(top, "add", "a.py"); _git(top, "commit", "-qm", "x")
     _git(tmp_path, "clone", "-q", str(top), "clone")
-    from koda.files import project_files
     assert set(project_files(tmp_path / "clone")) == {".gitmodules", "a.py"}
 
 
 def test_installed_packages_do_not_flood_the_list(tmp_path):
-    from koda.files import project_files
     _git(tmp_path, "init", "-q")
     _write(tmp_path, {"src/a.js": "1\n", "node_modules/x/i.js": "1\n", "web/node_modules/y/i.js": "1\n", "build/kept.txt": "tracked\n"})
     _git(tmp_path, "add", "-f", "build/kept.txt")
@@ -256,49 +588,39 @@ def test_installed_packages_do_not_flood_the_list(tmp_path):
 
 
 def test_long_list_of_changes_is_cut_for_the_verifier(tmp_path):
-    c, before, after = _turn(tmp_path, {"a": "1\n"}, lambda: _write(tmp_path, {f"gen/{i:03d}.txt": "x\n" for i in range(200)}))
-    changed, diff = c.evidence(before, after)
+    _repo(tmp_path, {"a": "1\n"}, commit=False)
+    changed, diff = Turn(tmp_path).writes({f"gen/{i:03d}.txt": "x\n" for i in range(200)}).end().evidence()
     assert len(changed) == 61 and "140개" in changed[-1]
 
 
 def test_store_recovers_from_a_stale_lock_and_a_new_repository(tmp_path):
-    _write(tmp_path, {"a": "1\n"})
-    _git(tmp_path, "init", "-q"); _git(tmp_path, "add", "-A"); _git(tmp_path, "commit", "-qm", "x")
-    c = Checkpoints(tmp_path)
-    assert isinstance(c.take(), str)
-    (c.dir / f"index-{os.getpid()}.lock").touch()
-    assert isinstance(c.take(), str)
-    import shutil
-    shutil.rmtree(tmp_path / ".git")            # the user starts the repository anew: borrowed objects are gone
+    _repo(tmp_path, {"a": "1\n", "lib/b": "in the commit only\n"})
+    turn = Turn(tmp_path).writes({"lib/b": "2\n"})
+    (turn.store.dir / f"index-{os.getpid()}.lock").touch()
+    turn.end()
+    assert turn.told == ["M lib/b"]             # the snapshot before the turn may lie in the project's repository, which the second try does without
+    record = turn.record()
+    (tmp_path / ".git").rename(tmp_path / ".old-git")       # the user starts the repository anew: borrowed objects are gone
     _git(tmp_path, "init", "-q")
     assert isinstance(Checkpoints(tmp_path).take(), str)
+    assert Checkpoints(tmp_path).undo(record)[:2] == (["lib/b"], [])
 
 
 def test_unreadable_files_and_sockets_do_not_stop_a_snapshot(tmp_path):
-    import socket
     _write(tmp_path, {"a": "1\n", "locked": "1\n"})
     (tmp_path / "locked").chmod(0)
     os.mkfifo(tmp_path / "pipe")
     try:
-        c = Checkpoints(tmp_path)
-        before = c.take()
-        assert isinstance(before, str)
-        _write(tmp_path, {"a": "2\n"})
-        assert c.changes(before, c.take(before)) == [("M", "a")]
+        turn = Turn(tmp_path).writes({"a": "2\n"}).end()
+        assert isinstance(turn.before, str) and turn.told == ["M a"]
     finally:
         (tmp_path / "locked").chmod(0o644)
-    del socket
 
 
-def test_secrets_in_the_diff_are_masked(tmp_path):
-    c, before, after = _turn(tmp_path, {"settings.py": "x = 1\n"}, lambda: _write(tmp_path, {"settings.py": "x = 1\nAPI_KEY=9f8e7d6c5b4a39281706\n"}))
-    assert "9f8e7d6c5b4a" not in c.evidence(before, after)[1]
-
-
-def test_evidence_without_git_is_masked_too(tmp_path):
-    (tmp_path / "a.txt").write_text("one\n")
-    c = Checkpoints(tmp_path)
-    before = snapshot(tmp_path)
-    (tmp_path / "a.txt").write_text("one\ntoken ghp_" + "a1" * 12 + "\n")
-    changed, diff = c.evidence(before, c.take(like=before))
+def test_secrets_in_the_diff_are_masked(tmp_path, monkeypatch):
+    _write(tmp_path, {"settings.py": "x = 1\n", "a.txt": "one\n"})
+    with_git = Turn(tmp_path).writes({"settings.py": "x = 1\nAPI_KEY=9f8e7d6c5b4a39281706\n"}).end()
+    assert "API_KEY=" in with_git.evidence()[1] and "9f8e7d6c5b4a" not in with_git.evidence()[1]
+    monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
+    changed, diff = Turn(tmp_path).writes({"a.txt": "one\ntoken ghp_" + "a1" * 12 + "\n"}).end().evidence()
     assert changed == ["M a.txt"] and "ghp_" not in diff and "[REDACTED]" in diff

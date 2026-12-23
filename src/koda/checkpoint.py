@@ -1,8 +1,10 @@
-"""The workspace before and after an edit turn: the verifier's evidence and the source of /undo.
+"""The workspace before and after a turn that changes it: the verifier's evidence and the source of /undo.
 
 A snapshot is a tree in a private git directory under .koda, so the user's repository, index and stash are never touched, and an unchanged file costs nothing the second time. Which files count is decided by files.list_project, not by git add, because git add does not look into a repository inside another folder. Next to the files every snapshot keeps what it left out: a path that is missing from a snapshot is not the same as a file that is missing on disk, and taking one for the other would make an undo delete the user's work.
 
-Without git, or when a snapshot takes too long, the in-memory snapshot of diffscan still gives the verifier its diff.
+What /undo needs of a turn is a record of its own, with the old contents next to it in koda's store. An undo asks the disk before it touches a path, and it moves files out of the way instead of deleting them.
+
+Without git the in-memory snapshot of diffscan still gives the verifier its diff.
 """
 from __future__ import annotations
 
@@ -12,25 +14,70 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
+from uuid import uuid4
 
 from .artifacts import redact
 from .denygate import names_secret
 from .diffscan import diff_report, fair_share, snapshot
-from .files import list_project
-from .textfile import write_atomic
+from .files import LARGE_BYTES, content_id, fold, is_ignored_dir, list_project, readable, trail
+from .textfile import printable, write_atomic
 
+TOO_SLOW = ()                           # in place of a snapshot: this folder cannot be looked through in time
 _TIMEOUT_S = 30
-_MAX_FILE_BYTES = 10 * 1024 * 1024      # datasets and model weights are left out
+_BATCH = 10_000                         # files read by one git process
+_PAUSE_S = 600                          # before a folder that is too large is tried again
 _MAX_IGNORED_BYTES, _MAX_IGNORED = 1024 * 1024, 2000    # files git ignores one by one: only small ones, and not when there are masses of them
 _MAX_STORE_KB = 1024 * 1024
 _MAX_LISTED = 60                        # changed files named to the verifier
+_KEPT_UNDONE = 10                       # folders with the files that undos took away
+_CLOCK_SLACK_S = 0.05                   # between our clock and the time stamps of a local disk
 _NOISE = (".pyc", ".DS_Store")
 _PLAIN_MODES = (0o644, 0o755)
+_NO_FILE, _LINK = "000000", "120000"    # modes in git's output
+_NOT_KEPT = " (비밀값 파일이거나 아주 크거나 git 이 무시하는 폴더에 있어 내용은 기록하지 않음)"
+# Bytes in, bytes out, and names as they are on disk: on macOS git would turn a decomposed Korean name into another one.
+_SETTINGS = [arg for setting in ("core.autocrlf=false", "core.quotePath=false", "core.precomposeUnicode=false", "core.fsmonitor=false", "gc.auto=0") for arg in ("-c", setting)]
 _locks: dict[str, threading.Lock] = defaultdict(threading.Lock)     # several sessions can edit one workspace
+_too_large: dict[Path, float] = {}      # folders whose files cannot even be listed in time, and when to try again
+
+
+class Change(NamedTuple):
+    """A file that differs between two snapshots. old and new are ids of its content, "" where there was no file."""
+
+    path: str
+    old: str
+    new: str
+    old_mode: str = ""
+    new_mode: str = ""
+
+    @property
+    def mark(self) -> str:
+        return "A" if not self.old else "M" if self.new else "D"
+
+    @property
+    def unshown(self) -> bool:
+        """Whether the later snapshot does not have the new content: the file has become too large, or git ignores its folder by now."""
+        return bool(self.new) and self.new_mode == _NO_FILE
+
+
+class Work(NamedTuple):
+    """What changed during a turn, sorted by whose work it is."""
+
+    own: list[Change]                   # the turn's alone: this is what an undo takes back
+    quiet: list[Change]                 # so are these, but git ignores them: a test run that clears its logs is no work to speak of
+    shared: list[Change]                # the turn's and somebody else's
+    others: list[Change]
+    lost: list[tuple[str, str]]         # (mark, path) of work of the turn whose content no snapshot has
+    renamed: dict[str, str]             # new name -> old name
+    moved: dict[str, tuple[str, str]]   # new name -> (old, new) folder, for files that were renamed with their folder
+    along: dict[str, str]               # new name -> old name of what no snapshot has but went along with its folder: caches, credentials, large files
 
 
 def _covers(left_out: set[str], path: str) -> bool:
@@ -62,18 +109,24 @@ class Checkpoints:
     def _index(self) -> Path:
         return self.dir / f"index-{os.getpid()}"        # two koda processes in one folder do not wait for each other's lock
 
-    def _git(self, *args: str, stdin: bytes | None = None, borrow: bool = True) -> bytes:
+    @property
+    def _lock_file(self) -> Path:
+        return self._index.with_name(self._index.name + ".lock")
+
+    def _git(self, *args: str, stdin=None, stdout=subprocess.PIPE, borrow: bool = True) -> bytes:
+        """stdin: bytes or an open file. stdout: an open file for output that need not fit into memory."""
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-               "GIT_DIR": str(self.dir), "GIT_WORK_TREE": str(self.root), "GIT_INDEX_FILE": str(self._index), "GIT_LITERAL_PATHSPECS": "1",
+               "GIT_DIR": str(self.dir), "GIT_WORK_TREE": str(self.root), "GIT_INDEX_FILE": str(self._index), "GIT_LITERAL_PATHSPECS": "1", "GIT_DEFAULT_HASH": "sha1",
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", **(self._borrowed if borrow else {})}
         try:
-            r = subprocess.run(["git", *args], cwd=str(self.root), env=env, capture_output=True, timeout=_TIMEOUT_S,
-                               **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+            r = subprocess.run(["git", *_SETTINGS, *args], cwd=str(self.root), env=env, stdout=stdout, stderr=subprocess.PIPE, timeout=_TIMEOUT_S,
+                               **({"input": stdin} if isinstance(stdin, bytes) else {"stdin": stdin or subprocess.DEVNULL}))
         except subprocess.TimeoutExpired:
-            raise OSError(f"git {args[0]} 이(가) {_TIMEOUT_S}초 안에 끝나지 않았다") from None
+            self._lock_file.unlink(missing_ok=True)     # git was killed and could not do it
+            raise TimeoutError(f"git {args[0]} 이(가) {_TIMEOUT_S}초 안에 끝나지 않았다") from None
         if r.returncode:
             raise OSError(r.stderr.decode("utf-8", "replace").strip()[:300])
-        return r.stdout
+        return r.stdout or b""
 
     def _ready(self, may_empty: bool) -> None:
         """may_empty: no snapshot of the running turn is in the store yet, so a store that grew too large can start over."""
@@ -90,10 +143,8 @@ class Checkpoints:
         if not ignore.exists():
             ignore.write_text("*\n")        # koda's own data never shows up in the user's git status
         self._git("init", "-q")
-        for key, value in {"core.autocrlf": "false", "core.quotePath": "false", "gc.auto": "0", "core.fsmonitor": "false"}.items():
-            self._git("config", key, value)
         (self.dir / "info").mkdir(exist_ok=True)
-        # Bytes in, bytes out: no line-ending conversion, LFS or other filter of the project's .gitattributes.
+        # No line-ending conversion, LFS or other filter of the project's .gitattributes.
         (self.dir / "info" / "attributes").write_text("* -text -filter -ident !diff !working-tree-encoding\n")
 
     def _adopt_index(self) -> None:
@@ -112,159 +163,331 @@ class Checkpoints:
 
     def _forget_index(self) -> None:
         self._index.unlink(missing_ok=True)
-        self._index.with_name(self._index.name + ".lock").unlink(missing_ok=True)
+        self._lock_file.unlink(missing_ok=True)
+
+    @staticmethod
+    def _lines(names, end: bytes = b"\n") -> bytes:
+        return b"".join(n.encode("utf-8", "surrogateescape") + end for n in sorted(names))
 
     # --- snapshots ---
 
     def take(self, like=None):
-        """An id for the current state, or an in-memory snapshot when git cannot do it. like: the snapshot this one will be compared with."""
+        """An id for the current state, an in-memory snapshot when git cannot do it, or TOO_SLOW. like: the snapshot this one will be compared with."""
         if isinstance(like, dict):
             return snapshot(self.root)
+        if like == TOO_SLOW or like is None and _too_large.get(self.root, 0) > time.monotonic():
+            return TOO_SLOW
         with self._lock:
-            try:
-                return self._take(like is None)
-            except (OSError, ValueError, RecursionError):
-                pass
-            # A lock left by a killed git, an index that names objects of a repository that is gone: start clean and keep the objects here.
-            self._borrowed = {}
-            try:
-                self._forget_index()
-                return self._take(like is None)
-            except (OSError, ValueError, RecursionError):
-                if like is not None:
-                    raise OSError("작업 뒤의 상태를 기록하지 못했다") from None
+            for again in (False, True):
+                try:
+                    if again:       # A lock left by a killed git, an index that names objects of a repository that is gone: start clean and keep the objects here.
+                        self._forget_index()
+                    return self._take(like is None, not again)
+                except TimeoutError:        # nor would a second try or the in-memory snapshot be any faster
+                    if like is None:
+                        return TOO_SLOW
+                    break
+                except (OSError, ValueError, RecursionError):
+                    continue
+        if like is not None:
+            raise OSError("작업 뒤의 상태를 기록하지 못했다")
         return snapshot(self.root)
 
-    def _take(self, first: bool) -> str:
+    def _take(self, first: bool, borrow: bool) -> str:
         self._ready(first)
-        listing = list_project(self.root)
-        ignored = {}
+        try:
+            listing = list_project(self.root, _TIMEOUT_S)
+        except TimeoutError:
+            _too_large[self.root] = time.monotonic() + _PAUSE_S
+            raise
+        small = {}
         for name in listing.left_out:
             if name.endswith("/") or name.startswith(".koda/"):
                 continue
             try:
-                ignored[name] = os.lstat(self.root / name)
+                st = os.lstat(self.root / name)
             except OSError:
                 continue
-        small = {n: st for n, st in ignored.items() if st.st_size <= _MAX_IGNORED_BYTES}
-        candidates = {**listing.files, **(small if len(small) <= _MAX_IGNORED else {})}
-        files = {n: st for n, st in candidates.items() if self._can_hold(n, st)}
-        left_out = sorted((listing.left_out | set(candidates)) - set(files))
-        about = {"left_out": left_out, "ignored": sorted(set(files) & set(ignored)),
+            if st.st_size <= _MAX_IGNORED_BYTES and self._can_hold(name, st):
+                small[name] = st
+        small = small if len(small) <= _MAX_IGNORED else {}
+        files = {n: st for n, st in listing.files.items() if self._can_hold(n, st)}
+        unheld = {n: [st.st_size, st.st_mtime_ns] for n, st in listing.files.items() if n not in files and stat.S_ISREG(st.st_mode) and not n.endswith(_NOISE)}
+        left_out = sorted((listing.left_out | set(listing.files)) - set(files) - set(small))
+        files |= small
+        about = {"left_out": left_out, "ignored": sorted(small), "unheld": unheld,
                  "modes": {n: stat.S_IMODE(st.st_mode) for n, st in files.items() if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) not in _PLAIN_MODES}}
         known = {n.decode("utf-8", "surrogateescape") for n in self._git("ls-files", "-z").split(b"\0") if n}
         if gone := known - set(files):
-            self._git("update-index", "--force-remove", "-z", "--stdin", stdin=self._list(gone))
-        self._git("update-index", "--add", "--remove", "--replace", "-z", "--stdin", stdin=self._list(files))
-        tree = self._git("write-tree").decode().strip()
-        blob = self._git("hash-object", "-w", "--stdin", stdin=json.dumps(about).encode()).decode().strip()
-        return self._git("mktree", stdin=f"100644 blob {blob}\tabout\n040000 tree {tree}\tfiles\n".encode()).decode().strip()
+            self._git("update-index", "--force-remove", "-z", "--stdin", stdin=self._lines(gone, b"\0"))
+        # In parts, so that what was read stays in the index when the time is over: a very large folder is done after a few turns.
+        names, until = sorted(files), time.monotonic() + _TIMEOUT_S
+        for i in range(0, len(names), _BATCH):
+            if time.monotonic() > until:
+                raise TimeoutError(f"파일 {len(names)}개를 {_TIMEOUT_S}초 안에 읽지 못했다")
+            self._git("update-index", "--add", "--remove", "--replace", "-z", "--stdin", stdin=self._lines(names[i:i + _BATCH], b"\0"), borrow=borrow)
+        tree = self._git("write-tree", borrow=borrow).decode().strip()
+        return self._git("mktree", stdin=f"100644 blob {self._store(about)}\tabout\n040000 tree {tree}\tfiles\n".encode(), borrow=borrow).decode().strip()
 
     def _can_hold(self, name: str, st: os.stat_result) -> bool:
         """Credentials are never copied: neither into .koda nor, through the diff, to a model."""
-        if name.endswith(_NOISE) or names_secret(name) or st.st_size > _MAX_FILE_BYTES:
+        if name.endswith(_NOISE) or names_secret(name) or st.st_size > LARGE_BYTES:
             return False
         return stat.S_ISLNK(st.st_mode) or (stat.S_ISREG(st.st_mode) and os.access(self.root / name, os.R_OK))
 
-    @staticmethod
-    def _list(names) -> bytes:
-        return b"\0".join(n.encode("utf-8", "surrogateescape") for n in sorted(names)) + b"\0"
+    def _store(self, data: dict) -> str:
+        return self._git("hash-object", "-w", "--stdin", stdin=json.dumps(data).encode(), borrow=False).decode().strip()
 
     def _read_about(self, snap: str) -> dict:
         about = json.loads(self._git("cat-file", "blob", f"{snap}:about"))
         return {**about, "left_out": set(about["left_out"]), "ignored": set(about["ignored"])}
 
-    # --- what changed ---
+    # --- what changed, and whose work it is ---
 
-    def _differences(self, before: str, after: str) -> list[tuple[str, str]]:
-        fields = self._git("diff-tree", "-r", "-z", "--no-renames", "--name-status", f"{before}:files", f"{after}:files").decode("utf-8", "surrogateescape").split("\0")
-        return [("M" if mark == "T" else mark, path) for mark, path in zip(fields[0::2], fields[1::2]) if path]
+    def _diff(self, before: str, after: str) -> tuple[list[Change], dict[str, str]]:
+        """(every file that differs, {new name: old name} of those git recognises as renamed)."""
+        fields = iter(self._git("diff-tree", "-r", "-z", "-M", "-l200", f"{before}:files", f"{after}:files").decode("utf-8", "surrogateescape").split("\0"))
+        changes, renamed = [], {}
+        for head in fields:
+            if not head:
+                break
+            old_mode, new_mode, old, new, mark = head[1:].split(" ")
+            path = next(fields)
+            if mark.startswith("R"):
+                renamed[to := next(fields)] = path
+                changes += [Change(path, old, "", old_mode, _NO_FILE), Change(to, "", new, _NO_FILE, new_mode)]
+            else:
+                changes.append(Change(path, old.strip("0") and old, new.strip("0") and new, old_mode, new_mode))
+        return changes, renamed
 
-    def changes(self, before: str, after: str) -> list[tuple[str, str]]:
-        """[("A"|"M"|"D", path)]. A file that only came into view, or went out of it, was neither made nor deleted."""
-        hidden = {"A": self._about(before)["left_out"], "D": self._about(after)["left_out"]}
-        return [(mark, path) for mark, path in self._differences(before, after) if not _covers(hidden.get(mark, set()), path)]
+    def _at(self, path: str) -> str:
+        """content_id of what is at a place now. "link" when a folder above it has become a link: what lies behind it is another file, perhaps outside the workspace."""
+        return "link" if any((self.root / folder).is_symlink() for folder in Path(path).parents[:-1]) else content_id(self.root / path)
 
-    def _inside(self, path: str) -> str:
-        return os.path.relpath(self.root / path, self.root)
+    def _clock(self, log):
+        """A test for the times of a path (files.trail): was the turn at work when it got its content or its place? The clock of a network drive or of a container's volume is not ours, and some file systems count in whole seconds."""
+        start, probe = time.time(), self.root / ".koda" / f"clock-{uuid4().hex[:8]}"
+        try:
+            probe.write_bytes(b"")
+            stamp = probe.stat().st_ctime
+            probe.unlink()
+        except OSError:
+            stamp = start
+        ahead, grain = stamp - start, 2.0 if stamp == int(stamp) else 0.0
+        slack, begun = grain + _CLOCK_SLACK_S + time.time() - start, log.began + ahead - grain
+        commands = [(a + ahead - slack, b + ahead + slack) for a, b in log.busy()]
+        edits = [(s.start + ahead - slack, s.end + ahead + slack) for sights in log.sights.values() for s in sights]
 
-    def own_changes(self, before: str, after: str, log) -> list[tuple[str, str]]:
-        """The changes that are this turn's work, by its tool log. Of the files git ignores only those it edited: a test run rewrites logs and databases on the way."""
-        if log is None:
-            return self.changes(before, after)
-        edited, ignored = {self._inside(p) for p in log.edited}, self._about(after)["ignored"] | self._about(before)["ignored"]
-        return [(mark, path) for mark, path in self.changes(before, after) if log.changed_it(self.root / path) and (path not in ignored or path in edited)]
+        def ours(times) -> bool:
+            for i, stamps in enumerate(times):
+                if max(stamps) >= begun:        # what is older than the turn came with a folder. An edit tool changes one file, but also the times of its folder
+                    return any(a <= t <= b for t in stamps for a, b in (commands + edits if i else commands))
+            return False
+        return ours
 
-    def unrecorded(self, after: str, log) -> list[str]:
-        """Files the turn edited of which no snapshot has the content: credentials, very large ones, whatever lies in an ignored folder."""
-        left_out = self._about(after)["left_out"]
-        return sorted(p for p in {self._inside(p) for p in log.edited} if (names_secret(p) or _covers(left_out, p)) and (self.root / p).is_file())
+    def _work(self, before: str, after: str, log) -> Work:
+        """What changed between two snapshots. Only the edit tools say for certain what they did (log.sights). Any other change is the turn's when a command of it was running."""
+        raw, renamed = self._diff(before, after)
+        was, now, ours, commands = self._about(before), self._about(after), self._clock(log), log.busy()
+        sights = {fold(path): s for path, s in log.sights.items()}
+        emptied = tuple(path + "/" for path, s in sights.items() if s[0].found == "folder")
+        fresh = {fold(c.path) for c in raw if not c.old}
 
-    def evidence(self, before, after, log=None) -> tuple[list[str], str]:
+        def happened(c: Change) -> Change | None:
+            """The change as it was on disk. A file that only came into view, or went out of it, was neither made nor deleted."""
+            if not c.old and _covers(was["left_out"], c.path) and not any(s.found == "" for s in sights.get(fold(c.path), [])[:1]):
+                return None
+            if c.old and not c.new and fold(c.path) not in fresh and (there := self._at(c.path)) not in ("", "folder", "link"):      # a name that only changed its case is still found under the old one
+                return c._replace(new=there) if there != c.old else None
+            return c
+
+        def alone(c: Change, edits: list) -> bool:
+            """Whether nobody else was at a file: each time an edit tool came to it, and at the end, it was as the turn had left it, or had changed while a command ran."""
+            known = c.old
+            for s in edits:
+                if None not in (known, s.found) and s.found != known and not ours(s.times):
+                    return False
+                known = s.left
+            return bool(edits) and known in (None, c.new) or ours(trail(self.root, c.path))
+
+        changes = {c.path: c for c in map(happened, raw) if c}
+        renamed = {new: old for new, old in renamed.items() if new in changes and old in changes}
+        other_half = renamed | {old: new for new, old in renamed.items()}
+        ignored = was["ignored"] | now["ignored"]
+        own, quiet, shared, others = {}, {}, {}, {}
+        for path, c in sorted(changes.items(), key=lambda item: (not item[1].new, item[0])):
+            edits = sights.get(fold(path), [])
+            by_tool = not c.new and (fold(path).startswith(emptied) or bool(edits) and edits[-1].left in (None, ""))        # deleted
+            beside = path in ignored and not edits and not by_tool and other_half.get(path, path) in ignored        # a test run rewrites logs and databases on the way
+            if not edits and log.left_by_another(path, c.new):
+                mine = False
+            elif c.new:
+                mine = alone(c, edits) and (not beside or path in renamed)
+            else:       # nothing can be lost by taking back what a command may have deleted, unless somebody else gave the file another name
+                mine = by_tool or bool(commands) and other_half.get(path) not in others
+            ((quiet if beside else own) if mine else shared if edits else others)[path] = c
+        moved = self._moved({new: old for new, old in renamed.items() if {new, old} <= own.keys() | quiet.keys()})
+        along = {p: old for a, b in set(moved.values()) for p in now["left_out"] if p.startswith(b + "/") and (old := a + p[len(b):]) in was["left_out"]}
+        lost = self._lost(log, set(map(fold, [*changes, *along, *along.values()])), was, now, ours, {c.path for c in raw if c.old})
+        return Work(*(list(kind.values()) for kind in (own, quiet, shared, others)), lost, renamed, moved, along)
+
+    def _lost(self, log, known: set[str], was: dict, now: dict, ours, held=frozenset()) -> list[tuple[str, str]]:
+        """(mark, path) of what the turn changed although no snapshot shows it: credentials, very large files, whatever lies in an ignored folder. held: files the earlier snapshot still had."""
+        out, emptied, commands = {}, [], log.busy()
+        for path, sights in log.sights.items():
+            found, there = sights[0].found, content_id(self.root / path)
+            if found == "folder" and not there:
+                emptied.append(path + "/")
+                if _covers(was["left_out"], path + "/"):
+                    out[path + "/"] = "D"
+            elif found not in (None, there) and "folder" not in (found, there):
+                out[path] = "A" if not found else "M" if there else "D"
+        for path in was["left_out"] - now["left_out"]:
+            # A command may delete single files that git ignores on the way, and caches come back by themselves.
+            if (path.startswith(tuple(emptied)) or commands and (path.endswith("/") or path in was["unheld"])) and not path.endswith(_NOISE) and not is_ignored_dir(path.rstrip("/").rpartition("/")[2]) and not self._at(path):
+                out[path] = "D"
+        for path in was["unheld"].keys() | now["unheld"].keys():        # known by size and time
+            if path not in out and was["unheld"].get(path) != now["unheld"].get(path) and ours(trail(self.root, path)):
+                out[path] = "M" if path in held or _covers(was["left_out"], path) else "A"
+        return sorted((mark, path) for path, mark in out.items() if fold(path) not in known)
+
+    def _moved(self, renamed: dict[str, str]) -> dict[str, tuple[str, str]]:
+        """{new name: (old folder, new folder)} of the files that got their name with a folder. The old one is gone."""
+        out = {}
+        for new, old in renamed.items():
+            a, b = Path(old).parent, Path(new).parent
+            if Path(old).name != Path(new).name or Path(".") in (a, b) or (self.root / a).exists():
+                continue
+            while a.name == b.name and Path(".") not in (a.parent, b.parent) and not (self.root / a.parent).exists():
+                a, b = a.parent, b.parent
+            out[new] = str(a), str(b)
+        return out
+
+    @staticmethod
+    def _listed(work: Work) -> list[str]:
+        """The changes of a turn, one per line, renamed files and folders as such."""
+        mine = {c.path: c for c in work.own + work.shared}
+        renamed = {new: old for new, old in work.renamed.items() if new in mine and old in mine}
+        folders = Counter(work.moved[new] for new in renamed if new in work.moved)
+        lines = [f"R {old}/ → {new}/ (폴더 이름이 바뀜, 파일 {n}개)" for (old, new), n in sorted(folders.items())]
+        for path in sorted(mine.keys() - set(renamed.values())):
+            c = mine[path]
+            note = " (이 턴 말고 다른 곳에서도 고쳤다)" * (c in work.shared) + _NOT_KEPT * c.unshown
+            if old := renamed.get(path):
+                same = mine[old].old == c.new
+                if not (same and path in work.moved):
+                    lines.append(f"R {old} → {path} ({'이름만 바뀜' if same else '이름과 내용이 바뀜'}){note}")
+            else:
+                lines.append(f"{c.mark} {path}{note}")
+        return lines
+
+    def evidence(self, before, after, log) -> tuple[list[str], str]:
         """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones."""
-        if isinstance(before, dict):
-            changed, diff = diff_report(before, after, lambda path: log is None or log.changed_it(self.root / path))
-            return changed, redact(diff)[0]
-        changed = self.own_changes(before, after, log)
-        listed = [f"{mark} {path}" for mark, path in changed[:_MAX_LISTED]]
-        if len(changed) > _MAX_LISTED:
-            listed.append(f"(외 {len(changed) - _MAX_LISTED}개)")
-        listed += [f"M {path} (비밀값 파일이거나 git 이 무시하는 폴더의 파일이라 내용은 기록하지 않음)" for path in (self.unrecorded(after, log) if log else [])]
-        if not changed:
-            return listed, ""
-        text = self._git("diff-tree", "-r", "-p", "--no-renames", "--no-color", "--no-ext-diff", "-U3", f"{before}:files", f"{after}:files",
-                         "--", *[path for _, path in changed[:200]]).decode("utf-8", "replace")
-        return listed, redact(fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()]))[0]
+        nothing = {"left_out": set(), "unheld": {}}
+        if before == TOO_SLOW:      # an empty list would say that nothing was done
+            lines, diff = ["(폴더가 너무 커서 변경 목록을 만들지 못했다. 수정 도구가 바꾼 파일만 적으니, 여기 없다고 바뀌지 않은 것은 아니다)"], ""
+            lost = self._lost(log, set(), nothing, nothing, None)
+        elif isinstance(before, str):
+            work, text = self._work(before, after, log), ""
+            lines, lost = self._listed(work), work.lost
+            if paths := [c.path for c in work.own + work.shared if not c.unshown]:
+                text = self._git("diff-tree", "-r", "-p", "-M", "-l200", "--no-color", "--no-ext-diff", "-U3", f"{before}:files", f"{after}:files", "--", *paths[:200]).decode("utf-8", "replace")
+            diff = fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()])
+        else:
+            sights, ours = set(map(fold, log.sights)), self._clock(log)
+            lines, diff = diff_report(before, after, lambda path: fold(path) in sights or not os.path.lexists(self.root / path) or ours(trail(self.root, path)))
+            lost = self._lost(log, {fold(line[2:]) for line in lines}, nothing, nothing, ours)
+        lines += [f"{mark} {path}{_NOT_KEPT}" for mark, path in lost]
+        if len(lines) > _MAX_LISTED:
+            lines = [*lines[:_MAX_LISTED], f"(외 {len(lines) - _MAX_LISTED}개)"]
+        return list(map(readable, lines)), redact(printable(diff))[0]
 
     # --- undo ---
 
-    def keep(self, snap: str, paths) -> None:
-        """Copy the content of these files into koda's own store. Until then it may lie only in the project's repository, which can drop it."""
-        for path in paths:
-            try:
-                self._git("hash-object", "-w", "--stdin", stdin=self._git("cat-file", "blob", f"{snap}:files/{path}"), borrow=False)
-            except OSError:
-                continue        # the file is new in the turn
+    def record(self, before: str, after: str, log) -> str | None:
+        """Keep what taking back a turn needs, and say where. The old contents may lie only in the project's repository until now, which can drop them. None when the turn changed nothing."""
+        work = self._work(before, after, log)
+        if not (work.own or work.shared or work.lost):
+            return None
+        files = work.own + work.quiet
+        if self._borrowed and (old := {c.old for c in files if c.old}):
+            with tempfile.TemporaryFile() as pack:
+                self._git("pack-objects", "-q", "--stdout", "--window=0", stdin=self._lines(old), stdout=pack)
+                pack.seek(0)
+                self._git("unpack-objects", "-q", stdin=pack, borrow=False)
+        paths, modes = {c.path for c in files}, self._about(before)["modes"]
+        return self._store({"files": files, "modes": {path: mode for path, mode in modes.items() if path in paths}, "along": work.along,
+                            "left": sorted({c.path for c in work.shared + work.others} | {path for _, path in work.lost})})
 
-    def plan(self, before, after, paths=None) -> tuple[list[tuple[str, str]], list[str]]:
-        """([(mark, path)] an undo would put back, paths it would leave alone). Left alone is what the turn did not change itself (paths: what it did) and what changed again since."""
-        if not isinstance(before, str) or not isinstance(after, str):
-            raise OSError("이 턴은 되돌릴 수 있는 기록이 없다")
-        changed = self.changes(before, after)
-        keep = {path for _, path in self._differences(after, self.take(like=after))}
-        if paths is not None:
-            keep |= {path for _, path in changed} - set(paths)
-        return [(mark, path) for mark, path in changed if path not in keep], [path for _, path in changed if path in keep]
+    def _open(self, record: str) -> tuple[list[Change], list[str], dict]:
+        """(the changes that can be taken back now, paths to leave alone, the record)."""
+        try:
+            kept = json.loads(self._git("cat-file", "blob", record))
+        except OSError:
+            raise OSError("이 턴의 기록이 더는 남아 있지 않다") from None
+        files = [Change(*c) for c in kept["files"]]
+        leaving = [c.path for c in files if not c.old and self._at(c.path) == c.new]
 
-    def undo(self, before, after, paths=None) -> tuple[list[str], list[str]]:
-        """Put the files of a turn back. (restored, left alone). What was added goes first: on a file system that ignores case, or where a file became a folder, the old file needs its place."""
-        todo, skipped = self.plan(before, after, paths)
-        restored = []
-        for mark, path in sorted(todo, key=lambda t: t[0] != "A"):
-            target = self.root / path
-            try:
-                if mark == "A":
-                    target.unlink(missing_ok=True)
-                    self._prune(target.parent)
-                else:
-                    self._write_back(before, path, target)
-                restored.append(path)
-            except (OSError, ValueError):       # the others can still go back
-                skipped.append(path)
-        return sorted(restored), sorted(skipped)
+        def as_left(c: Change) -> bool:
+            there = self._at(c.path)
+            # What the turn added can have the place of a deleted file: as a folder of that name, as a file or link in place of a folder, or by the same name in other case.
+            return there == c.new or (not c.new and any(fold(p) == fold(c.path) or p.startswith(c.path + "/") or c.path.startswith(p + "/") for p in leaving))
 
-    def _write_back(self, snap: str, path: str, target: Path) -> None:
-        kind = self._git("ls-tree", "-z", f"{snap}:files", "--", path).split(b" ", 1)[0]
-        data = self._git("cat-file", "blob", f"{snap}:files/{path}")
-        if kind == b"120000":
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.unlink(missing_ok=True)
-            target.symlink_to(data.decode("utf-8", "surrogateescape"))
-            return
-        if target.is_symlink():
-            target.unlink()
-        write_atomic(target, data)
-        target.chmod(self._about(snap)["modes"].get(path, 0o755 if kind == b"100755" else 0o644))
+        todo = [c for c in files if as_left(c)]
+        return todo, sorted({c.path for c in files} - {c.path for c in todo} | set(kept["left"])), kept
+
+    def plan(self, record: str) -> tuple[list[tuple[str, str]], list[str]]:
+        """([(mark, path)] an undo would put back, paths it would leave alone). Left alone is what the turn did not change itself and what changed again since."""
+        todo, left, _ = self._open(record)
+        return [(c.mark, c.path) for c in todo], left
+
+    def undo(self, record: str) -> tuple[list[str], list[str], str]:
+        """Put the files of a turn back. (restored, left alone, the folder where the replaced files are now). What was added goes first: on a file system that ignores case, or where a file became a folder, the old file needs its place."""
+        todo, left, kept = self._open(record)
+        todo.sort(key=lambda c: c.old != "")
+        restored, aside = [], self.root / ".koda" / "undone" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:4]}"
+        with tempfile.TemporaryFile() as contents:
+            if any(c.old for c in todo):
+                self._git("cat-file", "--batch", stdin=b"".join(c.old.encode() + b"\n" for c in todo if c.old), stdout=contents)
+                contents.seek(0)
+            for c in todo:
+                data = None
+                if c.old and len(head := contents.readline().split()) == 3:     # <id> blob <size>, or <id> missing
+                    data = contents.read(int(head[2]))
+                    contents.read(1)
+                try:
+                    self._put_back(c, data, aside, kept["modes"].get(c.path))
+                    restored.append(c.path)
+                except (OSError, ValueError):       # the others can still go back
+                    left.append(c.path)
+        for new, old in kept["along"].items():
+            if self._at(old) == "" and self._at(new) not in ("", "link") and (self.root / old).parent.is_dir():
+                shutil.move(self.root / new, self.root / old)
+                self._prune((self.root / new).parent)
+        for folder in sorted(aside.parent.glob("????????-??????-????"))[:-_KEPT_UNDONE]:
+            shutil.rmtree(folder, ignore_errors=True)
+        return sorted(restored), sorted(left), str(aside.relative_to(self.root)) if aside.exists() else ""
+
+    def _put_back(self, c: Change, data: bytes | None, aside: Path, mode: int | None) -> None:
+        target, place = self.root / c.path, aside / c.path
+        if self._at(c.path) != c.new or (c.old and data is None):
+            raise OSError(c.path)
+        if c.new:       # moved, never deleted: the turn may only have brought the file here, and then it is the user's only copy
+            place.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(target, place)
+        try:
+            if not c.old:
+                self._prune(target.parent)
+            elif c.old_mode == _LINK:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(os.fsdecode(data))
+            else:
+                write_atomic(target, data)
+                target.chmod(mode or (0o755 if c.old_mode == "100755" else 0o644))
+        except BaseException:
+            if c.new and not os.path.lexists(target):
+                shutil.move(place, target)
+            raise
 
     def _prune(self, folder: Path) -> None:
         while folder != self.root and self.root in folder.parents:

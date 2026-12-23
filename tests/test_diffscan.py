@@ -50,6 +50,21 @@ def test_per_file_and_total_caps(tmp_path, monkeypatch):
     assert len(diff) <= 300 + 40  # 총 상한 + 절단 안내 문구
 
 
+def test_large_files_are_not_read(tmp_path, monkeypatch):
+    with open(tmp_path / "disk.img", "wb") as f:
+        f.truncate(diffscan.KEEP_TEXT_BYTES + 1)
+    (tmp_path / "node_modules/x").mkdir(parents=True)
+    (tmp_path / "node_modules/x/i.js").write_text("1")
+    (tmp_path / "a.txt").write_text("x")
+    read, real = [], diffscan.Path.read_bytes
+    monkeypatch.setattr(diffscan.Path, "read_bytes", lambda self: (read.append(self.name), real(self))[1])
+    before = snapshot(tmp_path)
+    assert read == ["a.txt"] and set(before) == {"a.txt", "disk.img"}
+    with open(tmp_path / "disk.img", "ab") as f:
+        f.write(b"more")
+    assert diff_report(before, snapshot(tmp_path))[0] == ["M disk.img"]
+
+
 def test_no_change_empty_report(tmp_path):
     (tmp_path / "a.txt").write_text("x")
     s = snapshot(tmp_path)

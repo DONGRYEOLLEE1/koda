@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
+from .files import readable
 from .session import Session
 
 
@@ -10,7 +11,7 @@ class SessionTurn:
     def __init__(self, session: Session, task: str):
         self.session = session
         self.task = task
-        self.log = ToolLog()        # filled while the turn runs, so it is still there when the turn is cancelled or fails
+        self.log = ToolLog(session.root)        # filled while the turn runs, so it is still there when the turn is cancelled or fails
 
     def inputs(self) -> dict:
         """What run_task needs from the session."""
@@ -50,15 +51,10 @@ class SessionTurn:
             return {"why": "스냅샷을 만들지 못한 턴이라 기록이 없다"} if log.edited or log.commands_that_write() else None
         try:
             checkpoints = Checkpoints(self.session.root)
-            after = checkpoints.take(like=before)
-            mine = [path for _, path in checkpoints.own_changes(before, after, log)]
-            unrecorded = checkpoints.unrecorded(after, log)
-            checkpoints.keep(before, mine)
-        except OSError as e:
+            record = checkpoints.record(before, checkpoints.take(like=before), log)
+        except (OSError, ValueError) as e:
             return {"why": str(e)}
-        if not mine and not unrecorded:
-            return None
-        return {"before": before, "after": after, "paths": mine, "unrecorded": unrecorded}
+        return {"record": record} if record else None
 
 
 _NAMED = 30        # files listed by name in a record: it becomes part of the next request
@@ -70,28 +66,30 @@ class Undo:
     def __init__(self, session: Session):
         self.session = session
         self.turn = next((t for t in reversed(session.turns) if t.get("undo") and not t.get("undone")), None)
+        self.aside = ""         # after run(): the folder that holds the files as they were until then
 
-    @property
-    def _entry(self) -> dict:
-        return self.turn["undo"]
+    def _record(self) -> str:
+        """OSError when this turn has no way back."""
+        entry = self.turn["undo"]
+        entry = entry if isinstance(entry, dict) else {}
+        if "record" not in entry:
+            raise OSError(entry.get("why") or "이전 버전의 koda 가 남긴 기록이라 읽을 수 없다")
+        return entry["record"]
 
     def plan(self) -> tuple[list[tuple[str, str]], list[str]]:
         """([(mark, path)] to put back, paths left alone). OSError when this turn has no way back."""
-        if why := self._entry.get("why"):
-            raise OSError(why)
-        todo, skipped = Checkpoints(self.session.root).plan(self._entry["before"], self._entry["after"], self._entry["paths"])
-        return todo, [*skipped, *self._entry["unrecorded"]]
+        todo, left = Checkpoints(self.session.root).plan(self._record())
+        return [(mark, readable(path)) for mark, path in todo], list(map(readable, left))
 
     def run(self) -> tuple[list[str], list[str]]:
-        if why := self._entry.get("why"):
-            raise OSError(why)
-        restored, skipped = Checkpoints(self.session.root).undo(self._entry["before"], self._entry["after"], self._entry["paths"])
+        restored, left, self.aside = Checkpoints(self.session.root).undo(self._record())
+        restored, left = list(map(readable, restored)), list(map(readable, left))
         if restored:        # the next turn would otherwise count on edits that are gone
             self.turn["undone"] = True
             names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
-            self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다.)")
+            self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
             self.session.save()
-        return restored, [*skipped, *self._entry["unrecorded"]]
+        return restored, left
 
     def skip(self) -> None:
         """Leave this turn as it is, so that the next /undo looks at the one before it."""

@@ -23,6 +23,23 @@ def test_read_range_errors(tmp_path):
     assert "벗어남" in store.read_range("001-t", 99, 200)
 
 
+def test_only_artifacts_of_the_session_can_be_read(tmp_path):
+    # The id comes from the model and the tool runs without a question.
+    store = ArtifactStore(tmp_path / "ws", "run1")
+    store.save("t", "mine\n")
+    ArtifactStore(tmp_path / "ws", "run2").save("t", "of another session\n")
+    (tmp_path / "recovery-codes.txt").write_text("1111-2222\n")
+    for name in (str(tmp_path / "recovery-codes"), "../../../../recovery-codes", "../run2/001-t", "", "."):
+        assert "없음" in store.read_range(name) and "1111" not in store.read_range(name), name
+    assert "mine" in store.read_range("001-t")
+
+
+def test_tool_of_a_server_can_have_any_name(tmp_path):
+    store = ArtifactStore(tmp_path, "run1")
+    ref = store.save("files/../read all", "text\n")
+    assert ref["id"] == "001-files_.._read_all" and "text" in store.read_range(ref["id"])
+
+
 def test_redaction_applied_on_save(tmp_path):
     store = ArtifactStore(tmp_path, "run1")
     ref = store.save("t", "API_KEY=abcd1234efgh5678\nok line\n")

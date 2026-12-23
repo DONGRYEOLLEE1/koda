@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
+from koda.files import list_project, project_files
 from koda.workspace import SandboxError
 
 
@@ -26,6 +29,37 @@ def test_list_and_read(make_workspace):
 def test_search_text(make_workspace):
     ws = make_workspace({"a.py": "alpha\nbeta\n", "b.py": "gamma\n"})
     assert "a.py:2:beta" in ws.search_text("beta")
+
+
+def test_files_behind_a_link_are_not_the_projects(tmp_path):
+    # git goes on naming what it tracks in a folder that is a link by now.
+    root = tmp_path / "ws"
+    (root / "conf").mkdir(parents=True)
+    (root / "conf/x.json").write_text("{}")
+    for args in (("init", "-q"), ("add", "-A")):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    (root / "conf").rename(tmp_path / "elsewhere")
+    (root / "conf").symlink_to(tmp_path / "elsewhere")
+    assert set(project_files(root)) == {"conf"}
+
+
+def test_ignored_folder_is_one_entry_of_the_listing(tmp_path):
+    # A folder that holds nothing but ignored files is not ignored itself, and one that is must not be named file by file.
+    for name in ("node_modules/x/i.js", "node_modules/y/i.js", "out/a/b", "logs/a.log", "logs/b.log", "src/__pycache__/a.pyc", "src/a.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x")
+    (tmp_path / ".gitignore").write_text("node_modules/\nout\n*.log\n__pycache__/\n")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    found = list_project(tmp_path)
+    assert set(found.files) == {".gitignore", "src/a.py"}
+    assert found.left_out == {"node_modules/", "out/", "logs/a.log", "logs/b.log", "src/__pycache__/"}
+
+
+def test_listing_gives_up_in_time(tmp_path):
+    (tmp_path / "a").mkdir()
+    with pytest.raises(TimeoutError):
+        list_project(tmp_path, seconds=-1)
+    assert project_files(tmp_path) == {}
 
 
 def test_list_files_max_depth(make_workspace):

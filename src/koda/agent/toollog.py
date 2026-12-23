@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import time
 from pathlib import Path
@@ -9,7 +10,10 @@ from langchain_core.callbacks import BaseCallbackHandler
 
 from ..approvals import check_result, is_read_only
 from ..artifacts import redact
+from ..files import content_id, fold, trail
 from ..notes import DECLINED
+from ..textfile import printable
+from ..tools import SAFE_TOOLS
 
 _ARG_LIMIT = 200      # 명령 한 줄이 잘리면 검증자가 '확인 명령이 없다'고 오판한다
 _OUT_LIMIT = 160      # 도구 출력 요약 한 건
@@ -18,7 +22,6 @@ _BLOCK_LIMIT = 9000   # evidence block, newest calls first
 _LOOKUP_LIMIT = 3000  # share of the block that reads and searches may take from edits and commands
 _BRIEF_LIMIT = 3000   # for older edits and commands, named without their output
 _DIGEST_LIMIT = 900
-_CLOCK_SLACK_S = 0.05         # between the clock and the file system's time stamps
 _HEAD_LIMIT = 200             # first output line of a screen tool call in the timeline
 _SCREEN_OUT_LIMIT = 600       # the last screen_diff output is kept whole for the verifier
 _SCREEN_TIMELINE_LIMIT = 30
@@ -33,6 +36,7 @@ _RENDER_SUFFIXES = (".parse.json", ".dom.json", ".meta.json", ".png")
 SCREEN_TOOLS = ("render_page", "parse_screen", "screen_diff")
 EDIT_TOOLS = ("write_file", "edit_file", "multi_edit", "patch_file", "delete_path", "create_dir")
 SHELL_TOOLS = ("run_command", "run_readonly_command")
+_last: dict[tuple, tuple] = {}      # (workspace, file): (log, content, time) of the edit tool that was last at it. Sessions work side by side in one folder
 _LOOKUP_TOOLS = ("read_file", "search_text", "list_files", "run_readonly_command", "read_artifact", "explore", "skill")
 
 
@@ -61,7 +65,7 @@ def _brief(name: str, args) -> str:
 def _text(output) -> str:
     content = getattr(output, "content", output)
     text = content if isinstance(content, str) else str(content)
-    return redact(text)[0]
+    return redact(printable(text))[0]
 
 
 def _outcome(text: str, name: str = "") -> str:
@@ -111,6 +115,16 @@ class ScreenCall(NamedTuple):
     output: str
 
 
+class Sight(NamedTuple):
+    """A call of an edit tool, from the file's side: what it found there and what it left, as files.content_id says it. None: the log cannot know."""
+
+    found: str | None
+    times: list[tuple[float, float]]        # files.trail when it was found
+    left: str | None
+    start: float
+    end: float
+
+
 class ToolLog(BaseCallbackHandler):
     """Records the tools that actually ran this turn and their output. The verifier's evidence and the no-tool gate read it.
 
@@ -118,7 +132,10 @@ class ToolLog(BaseCallbackHandler):
     its 1-based position in that list. screen_calls keeps the screen tools apart with their full output.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, root: str | Path | None = None) -> None:
+        """root: the workspace. With it the log also sees what the edit tools do to their files."""
+        self.root = Path(root).resolve() if root else None
+        self.began = time.time()
         self.calls: list[tuple[str, str, bool, str]] = []
         self.refused: list[tuple[str, str, str]] = []        # (tool, argument, who or what stopped it); these calls never ran
         self.screen_calls: list[ScreenCall] = []
@@ -126,33 +143,76 @@ class ToolLog(BaseCallbackHandler):
         self._pending: dict[str, tuple[str, str]] = {}
         self._commands: dict[str, str] = {}         # shell commands in full; calls only keep their beginning
         self._full: dict[int, str] = {}             # ... by position in calls
-        self._busy: dict[str, tuple[float, float | None]] = {}      # when a tool that can change files was running
+        self._spans: dict[str, tuple[float, float | None, bool]] = {}       # start, end and whether it only reads, of the commands and the tools of servers
+        self._sights: dict[str, list[Sight]] = {}
+        self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call
 
-    def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
-        name = (serialized or {}).get("name") or "tool"
-        self._pending[str(run_id)] = (name, _brief(name, inputs))
+    def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, metadata=None, **kwargs) -> None:
+        name, call, now = (serialized or {}).get("name") or "tool", str(run_id), time.time()
+        args = inputs if isinstance(inputs, dict) else {}
+        self._pending[call] = (name, _brief(name, inputs))
         if name in SHELL_TOOLS:
-            self._commands[str(run_id)] = str((inputs or {}).get("command") or "")
-        if name not in _LOOKUP_TOOLS:
-            self._busy[str(run_id)] = (time.time(), None)
+            self._commands[call] = str(args.get("command") or "")
+        if name in EDIT_TOOLS:
+            path = self._place(name, str(args.get("path") or ""))
+            self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
+        elif name not in SAFE_TOOLS:
+            only_reads = any(is_read_only(self._commands[call], root) for root in (None, self.root)) if name == "run_command" else bool((metadata or {}).get("readOnlyHint"))
+            self._spans[call] = now, None, only_reads
 
-    def _idle(self, run_id) -> None:
-        if span := self._busy.get(str(run_id)):
-            self._busy[str(run_id)] = (span[0], time.time())
-
-    def changed_it(self, path: Path) -> bool:
-        """Whether a tool of this turn was running when the file last changed. Anything else that changed during the turn was the user or another session, and is not this turn's work. A command that was cancelled counts until now."""
+    def _place(self, name: str, path: str) -> str:
+        """The file an edit tool will change, relative to the workspace. delete_path takes a link itself, the others what it points to."""
+        if self.root is None:
+            return path
+        p = self.root / path
         try:
-            at = path.lstat().st_ctime
-        except OSError:
-            return True         # it is gone, and nothing can be lost by taking that back
-        return any(start - _CLOCK_SLACK_S <= at <= (time.time() if end is None else end) + _CLOCK_SLACK_S for start, end in [*self._busy.values(), *(self.jobs.busy() if self.jobs else ())])
+            p = p.parent.resolve() / p.name if name == "delete_path" else p.resolve()
+        except (OSError, ValueError, RuntimeError):
+            pass
+        return os.path.relpath(p, self.root)
+
+    def _content(self, path: str) -> str | None:
+        return content_id(self.root / path) if self.root else None
+
+    def _done(self, run_id, ok: bool) -> None:
+        call, now = str(run_id), time.time()
+        if span := self._spans.get(call):
+            self._spans[call] = span[0], now, span[2]
+        if look := self._looks.pop(call, None):
+            path, sight = look
+            left = self._content(path)
+            if left != sight.found or (left is None and ok):
+                self._sights.setdefault(path, []).append(sight._replace(left=left, end=now))
+                _last[self.root, fold(path)] = self, left, now
+
+    @property
+    def sights(self) -> dict[str, list[Sight]]:
+        """What the edit tools changed, by path and in order. A call that was cut off may have changed its file or not."""
+        out = {path: list(sights) for path, sights in self._sights.items()}
+        for path, sight in self._looks.values():
+            out.setdefault(path, []).append(sight._replace(end=time.time()))
+        return out
+
+    def left_by_another(self, path: str, content: str) -> bool:
+        """Whether an edit tool of another session has put this content there since the turn began."""
+        log, left, at = _last.get((self.root, fold(path)), (self, "", 0.0))
+        return log is not self and left == content and at >= self.began
+
+    def busy(self) -> list[tuple[float, float]]:
+        """When commands and tools of servers were at work, which can change any file, also behind their call. One that only reads is left out: what changed meanwhile was the user or another session. One that was cancelled counts until now."""
+        now = time.time()
+        spans = [(start, end or now, only_reads) for start, end, only_reads in self._spans.values()]
+        out = [(start, end) for start, end, only_reads in spans if not only_reads]
+        if self.jobs:
+            idle = [(start, end) for start, end, only_reads in spans if only_reads] + [(j.command.started, j.command.started) for j in self.jobs.all() if is_read_only(j.text)]
+            out += [(max(start, self.began), end or now) for start, end in self.jobs.busy() if (end or now) >= self.began and not any(a <= start <= b for a, b in idle)]
+        return out
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
-        self._idle(run_id)
+        text = _text(output)
+        self._done(run_id, not _is_error(text))
         if entry := self._pending.pop(str(run_id), None):
-            text = _text(output)
             command = self._commands.pop(str(run_id), entry[1])
             if m := _JOB_DONE.match(text):      # the end of a command that was started earlier
                 entry, command, text = ("run_command", _cut(m.group(2), _ARG_LIMIT)), m.group(2), m.group(1) + text[m.end():]
@@ -160,7 +220,7 @@ class ToolLog(BaseCallbackHandler):
             self._record(entry, not _is_error(text), _outcome(text, entry[0]), text)
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
-        self._idle(run_id)
+        self._done(run_id, False)
         if entry := self._pending.pop(str(run_id), None):
             message = f"{type(error).__name__}: {error}"
             self._record(entry, False, message[:_OUT_LIMIT], message)

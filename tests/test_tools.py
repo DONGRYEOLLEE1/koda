@@ -355,16 +355,27 @@ def test_new_file_gets_the_usual_mode(make_workspace):
 
 
 def test_mask_is_never_written_into_a_file(make_workspace):
-    secret = "API_KEY=9f8e7d6c5b4a39281706\nport = 1\n"
+    from langchain_core.messages import ToolMessage
+
+    from koda.agent.calls import Output
+    secret = "API_KEY=9f8e7d6c5b4a39281706\nport = 1\nclient = OpenAI('sk-proj-abc123DEF456ghi789JKL')\n"
     ws = make_workspace({"env.sample": secret, "log.py": "x = 1\n"})
     t = _editors(ws)
-    for name, args in (("edit_file", {"old": "port = 1", "new": "KEY=[REDACTED]"}), ("write_file", {"content": "KEY=[REDACTED]\n"}),
-                       ("patch_file", {"start_line": 1, "end_line": 1, "replacement": "KEY=[REDACTED]"}),
-                       ("multi_edit", {"edits": [{"old": "port = 1", "new": "[REDACTED]"}]})):
+    shown = Output().fit(ToolMessage((ws.root / "env.sample").read_text(), tool_call_id="1", name="read_file")).content
+    key, port, client = shown.splitlines()      # all the model ever sees of these lines
+    assert "9f8e" not in key and "sk-proj" not in client
+    for name, args in (("edit_file", {"old": "port = 1", "new": key}), ("write_file", {"content": shown}), ("patch_file", {"start_line": 1, "end_line": 1, "replacement": key}),
+                       ("multi_edit", {"edits": [{"old": "port = 1", "new": client}]})):
         assert t[name].invoke({"path": "env.sample", **args}).startswith("실패"), name
-    assert (ws.root / "env.sample").read_text() == secret
-    # Where koda hid nothing the word is the user's own: a log filter may print it.
-    assert t["edit_file"].invoke({"path": "log.py", "old": "x = 1", "new": 'print("[REDACTED]")'}).startswith("수정함")
+    assert "가린 표시" in t["edit_file"].invoke({"path": "env.sample", "old": key, "new": "KEY=1"})         # copied exactly, and still not in the file
+    # Moving such a line into a new file would lose the value for good.
+    for line in (key, client):
+        assert "셸 명령으로" in t["write_file"].invoke({"path": "new.conf", "content": line})
+    assert (ws.root / "env.sample").read_text() == secret and not (ws.root / "new.conf").exists()
+    assert t["patch_file"].invoke({"path": "env.sample", "start_line": 3, "end_line": 3, "replacement": "", "expected_head": client}).startswith("패치함")      # taking the line out needs no value
+    # The plain word is the user's own, also next to a secret: a log filter may print it.
+    for path, old in (("log.py", "x = 1"), ("env.sample", "port = 1")):
+        assert t["edit_file"].invoke({"path": path, "old": old, "new": 'print({"password": "[REDACTED]"})'}).startswith("수정함")
 
 
 def test_git_directory_and_root_cannot_be_changed(make_workspace):
@@ -374,6 +385,16 @@ def test_git_directory_and_root_cannot_be_changed(make_workspace):
         with pytest.raises(PermissionError):
             t[name].invoke(args)
     assert (ws.root / ".git/config").read_text() == "[core]\n" and (ws.root / "a.txt").exists()
+
+
+@pytest.mark.parametrize("path", [".koda", ".KODA/", "sub/../.koda", "here/.koda", ".koda/sessions"])
+def test_kodas_own_folder_cannot_be_deleted(make_workspace, monkeypatch, path):
+    # It holds the sessions and everything /undo needs.
+    ws = make_workspace({".koda/sessions/a.json": "{}", "sub/a.txt": "x"})
+    (ws.root / "here").symlink_to(".")
+    monkeypatch.setattr("koda.tools.edit.shutil.rmtree", lambda p: pytest.fail(f"would delete {p}"))
+    with pytest.raises((PermissionError, SandboxError)):
+        _editors(ws)["delete_path"].invoke({"path": path})
 
 
 def test_degenerate_edits_are_explained(make_workspace):

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import time
+from types import SimpleNamespace
+
+import pytest
+
 from koda.agent.toollog import ToolLog, _brief
+from koda.files import content_id
 
 RENDER_OK = ("렌더 완료 · .koda/renders/before.png · 1280x800 · 콘솔 에러 0건 · 외부 차단 0건\n"
              "파일: file:///ws/.koda/renders/before.png\nDOM 요소 12개 · .koda/renders/before.dom.json")
@@ -166,6 +172,61 @@ def test_last_screen_diff_output_is_cut_to_limit():
     assert tail.endswith("…") and len(tail) == 601
     summary = log.calls[0][3]                                     # the main block keeps its own 3-line, 160-char cap
     assert summary.startswith("차이 2건") and "항목 0" not in summary and len(summary) <= 161
+
+
+def test_stray_bytes_do_not_reach_the_verifier():
+    log = ToolLog()
+    _run(log, "read_file", {"path": "a.py"}, "1| # \udca9 회사", "r1")
+    assert log.evidence().encode() and "회사" in log.evidence()
+
+
+# --- when the turn was at work, and at which files ---
+
+@pytest.mark.parametrize("name, args, hint, counts", [
+    ("run_command", {"command": "make"}, None, True), ("run_command", {"command": "git log -3"}, None, False), ("run_command", {"command": "cd . && ls"}, None, False),
+    ("web_search", {"query": "x"}, {"readOnlyHint": True}, False), ("web_search", {"query": "x"}, {"readOnlyHint": False}, True), ("move_file", {"path": "x"}, None, True),
+    ("analyze_image", {}, None, False), ("render_page", {}, None, False), ("read_file", {"path": "a"}, None, False), ("job", {"action": "wait"}, None, False), ("edit_file", {"path": "a"}, None, False)])
+def test_only_what_can_change_any_file_counts_as_busy(tmp_path, name, args, hint, counts):
+    log = ToolLog(tmp_path)
+    log.on_tool_start({"name": name}, "", run_id=1, inputs=args, metadata=hint)
+    assert bool(log.busy()) == counts           # a call that was cut off never ends
+    log.on_tool_end("ok", run_id=1)
+    assert bool(log.busy()) == counts
+
+
+def test_commands_behind_their_call_count_unless_they_only_read(tmp_path):
+    log, now = ToolLog(tmp_path), time.time()
+    running, tail = SimpleNamespace(started=now - 50), SimpleNamespace(started=now - 40)
+    log.jobs = SimpleNamespace(busy=lambda: [(now - 90, now - 60), (now - 50, None), (now - 40, None), (reading, None)],
+                               all=lambda: [SimpleNamespace(command=running, text="npm run build"), SimpleNamespace(command=tail, text="tail -f app.log")])
+    log.on_tool_start({"name": "run_command"}, "", run_id=1, inputs={"command": "tail -f server.log"})
+    reading = time.time()
+    log.on_tool_end("아직 실행 중이다", run_id=1)
+    (start, end), = log.busy()                  # only the build, and only since this turn began: the first job ended before
+    assert start == log.began and end >= log.began
+
+
+def test_edit_tools_are_seen_at_the_file_they_really_change(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real/a.py").write_text("1\n")
+    (tmp_path / "link").symlink_to("real")
+    log = ToolLog(tmp_path)
+
+    def call(name, path, act, out="ok"):
+        found = content_id(tmp_path / path)
+        log.on_tool_start({"name": name}, "", run_id=path, inputs={"path": path})
+        act()
+        log.on_tool_end(out, run_id=path)
+        return found, content_id(tmp_path / path)
+
+    ids = call("edit_file", "link/a.py", lambda: (tmp_path / "real/a.py").write_text("2\n"))
+    assert [(s.found, s.left) for s in log.sights["real/a.py"]] == [ids] and list(log.sights) == ["real/a.py"]
+    call("edit_file", "real/b.py", lambda: None, "오류: 파일이 없음")
+    assert "real/b.py" not in log.sights                # nothing was changed
+    assert call("delete_path", "link", (tmp_path / "link").unlink)[1] == "" and log.sights["link"][0].left == ""      # the link, not what it points to
+    call("write_file", "real/a\0b.py", lambda: None, "오류: ValueError")        # a path no file system takes
+    log.on_tool_start({"name": "write_file"}, "", run_id="cut", inputs={"path": "c.py"})
+    assert log.sights["c.py"][0].left is None           # stopped halfway: nobody knows
 
 
 def test_summary_counts_tools():
