@@ -176,13 +176,15 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
 
 @pytest.fixture
 def corrected(monkeypatch):
-    """corrected(answer, *spots, known="") with what the model writes for each spot. go.asked: what it was given."""
+    """corrected(answer, *spots, known="") with what the model writes for each spot. go.asked: what it was given the first time, go.calls: how often."""
     async def judge(model, schema, messages, config=None):
-        go.asked = [i["spot"] for i in json.loads(messages[-1].content)]
-        return None if go.spots is None else schema(spots=go.spots)
+        items, go.calls = json.loads(messages[-1].content), go.calls + 1
+        go.asked = go.asked or [i["spot"] for i in items]
+        return None if go.spots is None else schema(spots=[{"n": i["n"], "meaning": "", "fixed": go.spots.get(i["spot"], i["spot"])} for i in items])
 
     def go(answer, *spots, known=""):
-        go.asked, go.spots = [], None if spots == (None,) else list(spots)
+        go.asked, go.calls = [], 0
+        go.spots = None if spots == (None,) else dict(zip((answer[a:b] for a, b in R._spots(answer, known)), spots))
         return asyncio.run(R.in_korean(answer, known, None))
 
     monkeypatch.setattr(R, "astructured", judge)
@@ -192,7 +194,9 @@ def corrected(monkeypatch):
 def test_stray_words_are_put_into_korean(corrected):
     text = "원인을找到了. `git diff`에插入된 2줄.\n\n- **순서**: 설정后面의 값\n```\n错误 = 1\n```"
     assert corrected(text, "원인을 찾았다.", "diff`에 삽입된", "설정 뒤의") == "원인을 찾았다. `git diff`에 삽입된 2줄.\n\n- **순서**: 설정 뒤의 값\n```\n错误 = 1\n```"
-    assert corrected.asked == ["원인을找到了.", "diff`에插入된", "설정后面의"]
+    assert corrected.asked == ["원인을找到了.", "diff`에插入된", "설정后面의"] and corrected.calls == 1
+    assert corrected("값을使い、다시", "값을 써서, 다시") == "값을 써서, 다시"          # a comma may change its shape
+    assert corrected("해당别名을 쓴다", "해당 별칭을") == "해당 별칭을 쓴다"              # 别 says "do not" elsewhere
 
 
 @pytest.mark.parametrize("answer, spot", [
@@ -201,9 +205,32 @@ def test_stray_words_are_put_into_korean(corrected):
     ("기본값은 1000进制(decimal)이다", "2000진법(decimal)이다"),      # another number
     ("이전 값을返回한다고 적었다", "값을返回한다고"),                 # nothing done
     ("이전 값을返回한다고 적었다", None),
+    ("이번에 만난陷阱은 둘이다", "감속은"),                          # the word in front is gone
+    ("id 를 escape处理后 렌더링합니다(`x`)", "escape 처리 후 렌더링합니다"),        # the word behind would stand there twice
 ])
 def test_correction_that_may_be_wrong_is_dropped(corrected, answer, spot):
     assert corrected(answer, spot) == answer
+
+
+def test_what_was_not_taken_is_asked_once_more(monkeypatch):
+    replies, asked = [[(2, "그 뒤에"), (1, "값을返回한다."), (4, "없는 항목")], [(1, "값을 돌려준다.")], [(3, "이미 고친")]], []
+
+    async def judge(model, schema, messages, config=None):
+        asked.append([(i["n"], i["spot"], i["foreign"]) for i in json.loads(messages[-1].content)])
+        return schema(spots=[{"n": n, "meaning": "", "fixed": f} for n, f in replies[len(asked) - 1]])
+
+    monkeypatch.setattr(R, "astructured", judge)
+    assert asyncio.run(R.in_korean("값을返回한다. 그后面에 있다.已经修复 곳", "", None)) == "값을 돌려준다. 그 뒤에 있다.已经修复 곳"      # the last one was given without its full stop
+    assert asked == [[(1, "값을返回한다.", "返回"), (2, "그后面에", "后面"), (3, "있다.已经修复", "已经修复")], [(1, "값을返回한다.", "返回")], [(2, "있다.已经修复", "已经修复")]]
+
+
+def test_a_word_the_agent_has_brought_in_itself_is_no_quotation(tmp_path):
+    s = Session(tmp_path, "one")
+    t = s.transcript
+    t.user("잠금을 고쳐줘")
+    t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "echo '잠금恢复正常'; cat notes.txt"}, "id": "call-1"}]))
+    t.tool(ToolMessage("잠금恢复正常\n标题: 회의", tool_call_id="call-1", name="run_command"))
+    assert "标题" in R.quotable(t.entries) and "恢复正常" not in R.quotable(t.entries) and "잠금을 고쳐줘" in R.quotable(t.entries)
 
 
 def test_chinese_that_is_meant_stays(corrected):

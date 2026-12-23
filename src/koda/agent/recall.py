@@ -1,6 +1,7 @@
 """Small jobs beside the work itself: a title for a session, what of it is worth keeping, and an answer in one language."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Literal
@@ -95,19 +96,30 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
-_NOT = re.compile("[不无無未非没別别勿]"), re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|(?<![가-힣])[안불비무미부]")
+# What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
+_NOT = (re.compile("不(?![同过過断斷])|[无無未没勿]|非(?!常)|(?<![个個分区區特类類级級差识識辨判告])[别別](?![名的途人处處样樣致])"),
+        re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|지 [마말]|(?<![가-힣])[안불비무미부]"))
+_WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]")
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
 _MEANT = re.compile(r"중국|일본|한자|한문|간체|번체|번역|어원|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)
 _MOST_SPOTS = 30
 
 
+class _Spot(BaseModel):
+    """The meaning comes first: asked for the corrected words alone, the model often copies what it was given."""
+
+    n: int = Field(description="항목 번호")
+    meaning: str = Field(description="외국어 낱말의 뜻을 한국어로")
+    fixed: str = Field(description="고친 말")
+
+
 class _Spots(BaseModel):
-    spots: list[str] = Field(description="고친 말. 받은 항목과 같은 수, 같은 순서")
+    spots: list[_Spot] = Field(description="항목마다 하나")
 
 
 def _rest(text: str) -> str:
-    """What a correction has to leave alone: everything but words."""
-    return re.sub(r"[가-힣\s]", "", _FOREIGN.sub("", text))
+    """What a correction has to leave alone: everything but words and the commas between them."""
+    return re.sub(r"(?<!\d),|,(?!\d)", "", re.sub(r"[가-힣\s]", "", _FOREIGN.sub("", text)).translate(_WIDE))
 
 
 def _spots(answer: str, known: str) -> list[tuple[int, int]]:
@@ -139,20 +151,48 @@ def is_korean(text: str) -> bool:
     return len(_HANGUL.findall(text)) > sum(map(len, _FOREIGN.findall(text)))
 
 
+def _trusted(old: str, new: str, before: str, after: str) -> bool:
+    """Whether a correction only puts the foreign words into Korean. One that may do more is dropped: a foreign word is better than a wrong one. before, after: the words that stand beside it."""
+    if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) != _rest(old) or len(new) > 3 * len(old) + 10:
+        return False
+    if _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new):
+        return False
+    beside = re.search("[가-힣]*$", before)[0], re.match("[가-힣]*", after)[0]
+    if any(word and word == mine and word not in old for word, mine in zip(beside, (new.split()[0], new.split()[-1]))):        # it took a word along
+        return False
+    front = re.search("[가-힣]{2,}", old[:_FOREIGN.search(old).start()])
+    return not front or front[0][:2] in new
+
+
 async def in_korean(answer: str, known: str, model, config=None) -> str:
-    """The answer with stray words of Chinese put into Korean. Qwen models mix them into a third of their Korean answers, whatever the prompt says. A correction that touches anything else, or loses a "not", is dropped: a foreign word is better than a wrong one. known: what was said and read, which an answer may quote."""
-    spots = _spots(answer, known) if is_korean(answer) else []
-    if not spots:
-        return answer
-    items = [{"line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b]} for a, b in spots]
-    got = await astructured(model, _Spots, [SystemMessage(load_prompt("wording")), HumanMessage(json.dumps(items, ensure_ascii=False, indent=0))], config)
-    if got is None or len(got.spots) != len(spots):
-        return answer
-    for (a, b), new in reversed(list(zip(spots, got.spots))):
-        old, new = answer[a:b], new.strip()
-        around = answer[:a].split()[-1:] + answer[b:].split()[:1]
-        doubled = {new.split()[0], new.split()[-1]} & (set(around) - set(old.split())) if new else set()        # it took a word along that stands beside the spot
-        lost = _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new)
-        if new and "\n" not in new and not lost and not doubled and not _FOREIGN.search(new) and _rest(new) == _rest(old) and len(new) <= 3 * len(old) + 10:
-            answer = answer[:a] + new + answer[b:]
+    """The answer with stray words of Chinese put into Korean. Qwen models mix them into a third of their Korean answers, whatever the prompt says. known: what was said and read, which an answer may quote."""
+    async def ask(items: list[dict]) -> dict[int, str]:
+        brief = model.model_copy(update={"max_tokens": 200 + 150 * len(items)}) if getattr(model, "max_tokens", None) else model       # it can go on without end
+        got = await astructured(brief, _Spots, [SystemMessage(load_prompt("wording")), HumanMessage(json.dumps(items, ensure_ascii=False, indent=0))], config)
+        return {s.n: s.fixed.strip() for s in reversed(got.spots)} if got else {}
+
+    for again in (False, True):         # once more for what was not taken, one by one: in a list the model goes on copying
+        spots = _spots(answer, known) if is_korean(answer) else []
+        if not spots:
+            break
+        items = [{"n": n, "line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b], "foreign": " ".join(_FOREIGN.findall(answer[a:b]))} for n, (a, b) in enumerate(spots, 1)]
+        if again and getattr(model, "temperature", None) is not None:
+            model = model.model_copy(update={"temperature": 0.7})       # at 0 the same question gets the same answer
+        fixed = {n: new for part in await asyncio.gather(*(ask([i]) for i in items)) for n, new in part.items()} if again else await ask(items)
+        for n, (a, b) in reversed(list(enumerate(spots, 1))):
+            if _trusted(answer[a:b], new := fixed.get(n, ""), answer[:a].split(" ")[-1], answer[b:].lstrip()[:40]):
+                answer = answer[:a] + new + answer[b:]
     return answer
+
+
+def quotable(entries) -> str:
+    """What an answer may quote: the words of the user and what tools have shown, without the foreign words the agent has put there itself, with `echo` or into a file."""
+    own, out = set(), []
+    for e in entries:
+        if e.kind == "user":
+            out.append(e.data["text"])
+        elif e.kind == "ai":
+            own.update(_FOREIGN.findall(json.dumps([c["args"] for c in e.data["calls"]], ensure_ascii=False)))
+        elif e.kind == "tool":
+            out.append(_FOREIGN.sub(lambda m: "" if m[0] in own else m[0], text_of(e.data["content"])))
+    return "\n".join(out)

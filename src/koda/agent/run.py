@@ -53,7 +53,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import about_chinese, has_chinese, in_korean, is_korean, make_title
+from .recall import about_chinese, has_chinese, in_korean, is_korean, make_title, quotable
 from .loop import Check, Loop, Stop, Turn
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
@@ -282,8 +282,7 @@ class Agent:
         said = "\n".join([answer, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
         if not has_chinese(said) or not self._in_korean():
             return {}
-        known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data["content"]) for e in entries if e.kind in ("user", "tool"))
-        put = await in_korean(said, known, self.fast, self.aside)
+        put = await in_korean(said, quotable(entries), self.fast, self.aside)
         return {old: new for old, new in zip(said.split("\n"), put.split("\n")) if old != new}
 
     async def _verified(self, stop: Stop) -> str:
