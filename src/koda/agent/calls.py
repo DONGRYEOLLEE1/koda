@@ -222,7 +222,7 @@ class Output:
         self._max, self._search_max = int(max_chars * scale), int(search_max_chars * scale)
 
     def _cap(self, name: str) -> int:
-        if name == "read_file":
+        if name in ("read_file", "recall"):
             return self._max * 2
         if name in SHELL_TOOLS:
             return self._max * 3 // 2
