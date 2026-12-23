@@ -2,20 +2,25 @@ from __future__ import annotations
 
 from langchain.tools import tool
 
-from ..textfile import NotTextError, decode
+from ..textfile import NotTextError, decode, printable
 from ..workspace import SandboxError, Workspace
 
 _MAX_LINES = 400        # 범위 미지정 시 한 응답 최대 줄 수 (hard cap). 문자 수 상한은 ToolOutputTrimMiddleware 가 줄 단위로 집행한다
-_MAX_LINE_CHARS = 2_000
+MAX_LINE_CHARS = 2_000
+CUT_MARK = "…(긴 줄 생략: "
 _MAX_HITS = 200         # search_text 반환 히트 하드 상한 (인자로도 못 넘김)
+
+
+def as_shown(line: str) -> str:
+    """A line as read_file shows it."""
+    line = printable(line)
+    return line if len(line) <= MAX_LINE_CHARS else f"{line[:MAX_LINE_CHARS]}{CUT_MARK}이 줄은 {len(line)}자다. 셸의 `cut -c{MAX_LINE_CHARS + 1}-` 나 search_text 로 나머지를 볼 수 있다)"
 
 
 def _format_numbered(lines: list[str], start: int) -> str:
     """1-기반 줄번호를 붙여 렌더한다. start = 첫 줄의 실제 줄번호."""
     width = len(str(start + len(lines) - 1)) if lines else 1
-    def shown(ln: str) -> str:
-        return ln if len(ln) <= _MAX_LINE_CHARS else f"{ln[:_MAX_LINE_CHARS]}…(긴 줄 생략: 이 줄은 {len(ln)}자다. 셸의 `cut -c{_MAX_LINE_CHARS + 1}-` 나 search_text 로 나머지를 볼 수 있다)"
-    return "\n".join(f"{start + i:>{width}}| {shown(ln)}" for i, ln in enumerate(lines))
+    return "\n".join(f"{start + i:>{width}}| {as_shown(ln)}" for i, ln in enumerate(lines))
 
 
 def paging_note(first: int, last: int, total: int) -> str:

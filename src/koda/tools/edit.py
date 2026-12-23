@@ -12,14 +12,18 @@ from pathlib import Path
 from langchain.tools import tool
 
 from ..artifacts import MASK, redact
-from ..textfile import NotTextError, TextFormat, decode, encode, write_atomic
+from ..textfile import STRAY_MARK, NotTextError, TextFormat, decode, encode, write_atomic
 from ..workspace import Workspace
+from .filesystem import CUT_MARK, MAX_LINE_CHARS, as_shown, not_found_help
 
 # 승인이 필요한 위험 도구 이름
 DANGEROUS_TOOLS = {
     "write_file", "edit_file", "multi_edit", "patch_file",
     "create_dir", "delete_path",
 }
+
+# What koda shows in place of something else. The file does not have it.
+_MARKS = {MASK: "비밀값을 가린 표시", CUT_MARK: "긴 줄의 뒷부분을 줄인 표시", STRAY_MARK: "UTF-8 이 아닌 글자를 대신한 표시"}
 
 
 def _apply_patch(text: str, start: int, end: int, replacement: str) -> str:
@@ -58,8 +62,8 @@ def _first_match_line(text: str, sub: str) -> int:
 
 def _no_match_help(text: str, old: str, path: str) -> str:
     """The nearest real lines when old does not match, or a local model tries again without end over a blank."""
-    if MASK in old:
-        return f"실패: old 에 든 {MASK} 는 koda 가 비밀값을 가린 표시라 {path} 에는 없는 글자다. 그 부분이 없는 줄만 old 로 잡아라."
+    if mark := next((m for m in _MARKS if m in old and m not in text), ""):
+        return f"실패: old 에 든 {mark} 는 koda 가 {_MARKS[mark]}라 {path} 에는 없는 글자다. 그 부분이 없는 줄만 old 로 잡거나, patch_file 에 줄번호를 주어라."
     lines = text.splitlines()
     needle = next((ln for ln in old.splitlines() if ln.strip()), old).strip()
     scored = sorted(
@@ -114,12 +118,19 @@ def _patch_success(path: str, text: str, new_text: str, start: int, end: int, re
     return f"{summary}\n{hunk}" if hunk else summary
 
 
-def _mask_error(path: str, before: str, after: str) -> str:
-    """Refuse to write the mark koda puts over secrets in tool output: the file would hold it in place of the real value."""
-    if after.count(MASK) <= before.count(MASK):
+def _mark_error(path: str, before: str, after: str) -> str:
+    """Refuse to write one of koda's own marks: the file would hold it in place of what is really there."""
+    mark = next((m for m in _MARKS if after.count(m) > before.count(m)), "")
+    if not mark:
         return ""
-    return (f"실패: {path} 에 {MASK} 를 쓰려고 했다. 이것은 koda 가 비밀값을 가린 표시이지 파일의 실제 내용이 아니다. "
-            f"그 줄은 건드리지 말고 더 좁은 범위만 수정하라. 값이 든 줄을 다른 파일로 옮길 때는 원래 줄을 지우기 전에 셸 명령으로 옮겨라(예: `sed -n '5,9p' a.yml >> b.yml`).")
+    return (f"실패: {path} 에 {mark} 를 쓰려고 했다. 이것은 koda 가 {_MARKS[mark]}이지 파일의 실제 내용이 아니다. "
+            f"그 줄은 건드리지 말고 더 좁은 범위만 수정하라. 그런 줄을 다른 파일로 옮길 때는 원래 줄을 지우기 전에 셸 명령으로 옮겨라(예: `sed -n '5,9p' a.yml >> b.yml`)."
+            + (" 이 글자 자체가 필요하면 이스케이프(\\ufffd)로 적어라." if mark == STRAY_MARK else ""))
+
+
+def _same_line(wanted: str, line: str) -> bool:
+    """Whether the model means this line. It knows what read_file shows: a secret masked, a stray byte replaced, a long line cut."""
+    return wanted.rstrip() in (line.rstrip(), redact(as_shown(line))[0].rstrip()) or (len(line) > MAX_LINE_CHARS and bool(wanted.strip()) and line.startswith(wanted))
 
 
 def _parse_error(path: str, text: str) -> str:
@@ -172,7 +183,6 @@ def make_editor_tools(ws: Workspace) -> list:
 
     def _read(path: str) -> tuple[Path, str, TextFormat, str]:
         """(대상, 텍스트, 저장 형식, 오류). 오류가 있으면 그대로 모델에 돌려준다."""
-        from .filesystem import not_found_help
         p = _target(path)
         try:
             text, fmt = decode(p.read_bytes())
@@ -184,7 +194,7 @@ def make_editor_tools(ws: Workspace) -> list:
 
     def _write(p: Path, path: str, before: str, after: str, fmt: TextFormat) -> str:
         """저장하고 빈 문자열, 저장할 수 없으면 오류 문자열."""
-        if err := _mask_error(path, before, after):
+        if err := _mark_error(path, before, after):
             return err
         try:
             write_atomic(p, encode(after, fmt))
@@ -267,21 +277,20 @@ def make_editor_tools(ws: Workspace) -> list:
         return (f"{summary}\n{hunk}" if hunk else summary) + _broke_syntax(path, text, work)
 
     @tool
-    def patch_file(path: str, start_line: int, end_line: int, replacement: str,
-                   expected_head: str | None = None) -> str:
+    def patch_file(path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> str:
         """파일의 [start_line, end_line] 줄 범위를 replacement 로 교체한다(1-기반, end 포함, 원자적).
 
-        줄번호는 read_file 이 붙여준 번호를 그대로 쓴다.
+        줄번호는 read_file 이 붙여준 번호를 그대로 쓴다. 앞의 수정으로 줄 수가 달라지면 그 아래 번호는 밀린다.
         - 삭제: replacement="" (범위 제거).
         - 삽입: start_line = end_line + 1 (end 다음 앞 삽입). 파일 끝 삽입은 start=총줄수+1, end=총줄수.
           빈 파일은 start=1, end=0.
-        - expected_head: 주면 start_line 줄이 이와 일치할 때만 적용(드리프트 자기검증). 불일치 시
-          변경하지 않고 실제 줄을 돌려준다. read_file 로 최신 줄번호를 확인하라.
+        - expected_head: 지금 start_line 에 있는 줄(삽입이면 그 자리에서 밀려날 줄, 파일 끝이면 ""). 파일의 줄이
+          이와 다르면 변경하지 않고 실제 줄을 돌려준다.
         """
         p, text, fmt, err = _read(path)
         if err:
             return err
-        lines = text.splitlines(keepends=True)
+        lines = text.splitlines()
         total = len(lines)
         is_insert = start_line == end_line + 1
         if is_insert:
@@ -290,13 +299,18 @@ def make_editor_tools(ws: Workspace) -> list:
         elif not (1 <= start_line <= end_line <= total):
             return (f"실패: 잘못된 범위 start={start_line} end={end_line} "
                     f"(파일 {total}줄; 1<=start<=end<=총줄수, 삽입은 start=end+1).")
-        if expected_head is not None:  # 삽입 포함. 삽입 지점(밀려날 줄)도 검증한다(드리프트 미검출 방지)
-            actual = lines[start_line - 1].rstrip("\r\n") if start_line - 1 < total else None
-            if actual is None or expected_head.rstrip("\r\n") not in (actual, redact(actual)[0]):      # the model has only seen the masked line
-                shown = actual if actual is not None else "(EOF · 해당 줄 없음)"
-                return (f"실패(앵커 불일치): {path}:{start_line} 이 expected_head 와 다르다. "
-                        f"파일이 밀렸을 수 있다(드리프트).\n  기대: {expected_head.rstrip(chr(10))}\n"
-                        f"  실제: {shown}\nread_file 로 현재 줄번호를 다시 확인하라.")
+        head = expected_head.splitlines() or [""]       # models give one line or the first few
+
+        def fits(at: int) -> bool:
+            here = lines[at - 1:at - 1 + len(head)]
+            return len(here) == len(head) and all(map(_same_line, head, here))
+
+        if start_line <= total and not fits(start_line):        # behind the last line nothing can be overwritten
+            now = [at for at in range(1, total + 1) if fits(at)]
+            return (f"실패(앵커 불일치): {path}:{start_line} 이 expected_head 와 다르다. "
+                    f"파일이 밀렸을 수 있다(드리프트).\n  기대: {expected_head.rstrip(chr(10))}\n"
+                    f"  실제: {as_shown(lines[start_line - 1])}\n"
+                    + (f"기대한 줄은 지금 {now[0]}번째 줄에 있다. start_line 과 end_line 을 그만큼 옮겨 다시 호출하라." if len(now) == 1 else "read_file 로 현재 줄번호를 다시 확인하라."))
         new_text = _apply_patch(text, start_line, end_line, replacement)
         if err := _write(p, path, text, new_text, fmt):
             return err
