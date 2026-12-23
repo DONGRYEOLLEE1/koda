@@ -60,7 +60,9 @@ class Memory:
     def __init__(self, ws_root: str | Path):
         self._root = Path(ws_root).resolve()
         home = koda_home()
-        self._files = {"user": home / "memory" / "user.md", "project": store_of(project_of(self._root)) / "memory.md"} if home else {}
+        self._files = {"user": home / "memory" / "user.md"} if home else {}
+        if home and (store := store_of(project_of(self._root))).is_relative_to(home):       # one in the workspace can have come with the repository
+            self._files["project"] = store / "memory.md"
 
     def _file(self, scope: str) -> Path | None:
         if scope not in SCOPES:
@@ -104,7 +106,7 @@ class Memory:
         path = self._file(scope)
         text = " ".join(_INVISIBLE.sub(" ", text).split())
         if path is None:
-            raise ValueError("홈 폴더가 없어 저장할 곳이 없다")
+            raise ValueError("홈 폴더가 없거나 쓸 수 없어 저장할 곳이 없다")
         if len(text) > MAX_ENTRY:
             raise ValueError(f"한 항목은 {MAX_ENTRY}자까지다({len(text)}자). 핵심만 한 문장으로 줄여라")
         if redact(text)[1]:

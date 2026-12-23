@@ -244,6 +244,30 @@ def test_answer_is_kept_when_only_its_check_was_stopped(session):
     assert Undo(session).run() == (["a.py"], [])
 
 
+def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
+    turn, reached = SessionTurn(session, "2 로"), []
+
+    def slow(messages):
+        reached.append(1)
+        time.sleep(3)
+        return says("고쳤다")
+
+    run = Run(session.root, [calls(edit("x = 1", "x = 2")), says("2 로 바꿨다"), slow], transcript=session.transcript, log=turn.log, verdicts=["fail"])
+
+    async def main():
+        task = asyncio.create_task(run.go())
+        while not reached:
+            await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    assert turn.interrupted("사용자가 중단함")
+    assert session.turns[-1]["answer"].startswith("2 로 바꿨다") and session.turns[-1]["verdict"] == "fail"
+    assert "검증에서 걸렸고" in play(session, "다음", [says("응")], work=False).texts(0)[-1]
+
+
 def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):
     waiting = ["주석도 달아줘"]
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")], inbox=lambda: [waiting.pop()] if waiting and session.transcript.last("tool") else [])

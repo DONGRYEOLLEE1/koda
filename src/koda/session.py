@@ -87,17 +87,13 @@ class Session:
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
             if self.transcript.outdated:
                 self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "seen", "_held")})
-            self.turns[:] = [t for t in self.turns if "cut_off" not in t]
-            self._show_cut_off(held=True)
-            cut_off = [t for t in self.turns if "cut_off" in t]
-            for t in cut_off:       # the log no longer tells of it once it is mended, so from now on it is a turn like any other
-                del t["cut_off"]
-                t["at"] = time.time()
-            self.transcript.mend()
             self._held = True
             try:
-                if cut_off:
+                if (start := self.transcript.unfinished) >= 0:      # mend() ends that turn in the log, so what stands here for it has to be on disk first
+                    self.turns[:] = [t for t in self.turns if t.get("cut_off") != start]
+                    self._show_cut_off(held=True)
                     self.save()
+                    self.transcript.mend()
                 yield
             finally:
                 self._held = False
@@ -128,8 +124,8 @@ class Session:
         for t in turns:
             if (own := have.get(t.get("at"))) and own.get("undone"):
                 t["undone"] = True
-        known = {t.get("at") for t in turns}
-        self.turns[:] = [*turns, *(t for t in self.turns if t.get("at") not in known and "cut_off" not in t)]      # what was cut off for this window may be finished by now
+        known = {(t.get("at"), t.get("cut_off")) for t in turns}
+        self.turns[:] = [*turns, *(t for t in self.turns if (t.get("at"), t.get("cut_off")) not in known and (self._held or "cut_off" not in t))]       # for a window that only looks on, what was cut off may be finished by now
         self.reviewed = max(self.reviewed, theirs.get("reviewed", 0))
         if not self.title or theirs.get("title_manual") and not self.title_manual:
             self.title, self.title_manual = theirs.get("title", ""), theirs.get("title_manual", False)
@@ -206,10 +202,11 @@ class Session:
         if start < 0 or any(t.get("cut_off") == start for t in self.turns):
             return
         steps = [c["name"] for e in self.transcript.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
-        elsewhere, said = not held and self._busy(), self.transcript.answer       # an answer that came, and only its check was missing
+        elsewhere, changed = not held and self._busy(), any(name not in SAFE_TOOLS for name in steps)
+        said = "" if elsewhere else self.transcript.answer         # it came, and only its check was missing
         answer = "(다른 koda 창에서 작업 중이다.)" if elsewhere else said or f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
-        self.turns.append({"task": self.transcript.asked, "answer": answer, "verdict": "unverified" if said and not elsewhere else None, "record": "", "worked": [], "cut_off": start,
-                           "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if any(name not in SAFE_TOOLS for name in steps) else None})
+        self.turns.append({"task": self.transcript.asked, "answer": answer, "verdict": "unverified" if said and changed else None, "record": "", "worked": [], "cut_off": start,
+                           "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if changed else None})
         self.updated_at = self.transcript.entries[-1].at or self.updated_at
 
     def _from_history(self, history: list[dict]) -> None:
@@ -256,7 +253,7 @@ class Session:
             s = cls.load(ws_root, session_id)
         except _DAMAGED:
             return ""
-        if s._busy():
+        if s._busy() or s.transcript.answer:
             return ""
         return (s.title or " ".join(s.transcript.entries[start].data["text"].split())[:40]) if (start := s.transcript.unfinished) >= 0 else ""
 

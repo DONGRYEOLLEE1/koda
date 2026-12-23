@@ -735,6 +735,22 @@ def test_a_memo_that_was_to_replace_the_others_and_did_not_end_costs_no_facts(ws
     assert "merge" in asked and "merge" not in kinds and kinds.count("jot") == asked.count("jot") and asked.count("merge") < asked.count("jot") / 2
 
 
+def test_a_memo_that_has_to_be_asked_for_again_takes_nothing_off_the_screen(ws, monkeypatch):
+    monkeypatch.setattr(loop, "_WAITS_S", (0, 0))
+    broken = [httpx.RemoteProtocolError("dropped")]
+
+    def server(messages):
+        refused, reply = counted(run, messages, 32_768)
+        if run.model.options[-1].get("tool_choice") == "none":
+            return broken.pop() if broken else reply(says("메모"))
+        done = sum(e.kind == "tool" for e in run.transcript.entries)
+        (ws / "f.txt").write_text(words(1200, done))
+        return refused or reply(calls(("run_command", {"command": f"cat f.txt # {done}"})) if done < 25 else says("다 했다"))
+
+    run = Run(ws, [server], work=False, window=32_768)
+    assert run()["answer"] == "다 했다" and not broken and not [p for p in run.phases if p.startswith("retry:")]
+
+
 def test_what_a_broken_off_request_has_found_out_is_still_there_when_it_goes_on(ws):
     def server(messages):
         refused, reply = counted(run, messages, 32_768)

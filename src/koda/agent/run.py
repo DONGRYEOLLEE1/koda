@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -208,8 +207,9 @@ class Agent:
         running = [j for j in waiting if j.command.running]
         if not spoken:
             for j in running:
-                j.given_up = time.time()
+                j.given_up = True
         if len(running) == len(waiting) and not spoken and all([await in_thread(j.runs_on) for j in running]):
+            self.jobs.let_go()
             return ""           # a server that is up is a result, and the answer can stand
         said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라."
         if running and not spoken:
@@ -299,6 +299,7 @@ class Agent:
 
     async def run(self, task: str) -> tuple[Turn, Stop]:
         turn = Turn(task)
+        self.jobs.let_go()
         if over := [j for j in self.jobs.all() if not j.command.running]:
             self.loop.transcript.note("over", f"(koda: 뒤에서 돌던 작업이 그 사이 끝났다.\n\n{self._results(over)}\n\n작업의 결과는 여기까지다. 사용자의 말은 이 아래에 있다.)")
         checks = [Check("empty", _answered), Check("language", self._readable, "retry:다른 언어"), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]

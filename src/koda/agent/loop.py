@@ -273,7 +273,8 @@ class Loop:
             except Exception as e:
                 if wait is None or not is_transient(e):
                     raise
-                self.on_phase(f"retry:{type(e).__name__}")       # the text streamed so far belongs to the failed attempt
+                # The text streamed so far belongs to the failed attempt. A call beside the conversation has streamed none, and what stands on the screen then counts.
+                self.on_phase(f"retry:{type(e).__name__}" if config is None else "context:모델 서버를 기다리는 중")
                 await asyncio.sleep(wait)
 
     # --- room in the window ---

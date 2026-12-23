@@ -181,9 +181,9 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
         elif mark == "??" and name.rstrip("/") not in names:
             untracked[name] = _packages(name)
     # Installed packages and build output count as the project's files only where the project tracks some of them.
-    own = {_packages(name) for name in names} if any(untracked.values()) else {""}
+    own = {"", *map(_packages, names)}
     for name, packages in untracked.items():
-        if not packages or packages in own:
+        if packages in own:
             names[name] = None
         else:
             out.left_out.add(prefix + packages)
@@ -198,7 +198,7 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
     closed = _CLOSED.findall(seen.stderr.decode("utf-8", "surrogateescape"))
     out.left_out |= {prefix + name.removeprefix(above) for name in closed} | {prefix + name for name in disk.closed}
     for real, entry in disk.rest(repositories).items():     # git does not speak of folders without files
-        if prefix + real not in out.left_out and _packages(real) in own | {""}:
+        if prefix + real not in out.left_out and _packages(real) in own:
             _collect(Path(entry.path), prefix + real, out, False)
     return True
 

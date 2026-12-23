@@ -270,17 +270,14 @@ class Question(ModalScreen[object]):
         super().__init__()
         self._title, self._body, self._note = title, body, note
         self._answers = answers
-        self._opened_at = time.monotonic()
+        self._opened_at = self._last_at = time.monotonic()
         self._line, self._meant = "", False     # typed since the last Enter, and whether that began after a pause
         self._astray: list[str] = []            # lines that were meant for the prompt
-
-    def _quiet_since(self, last_key_at: float) -> bool:
-        return time.monotonic() - max(self._opened_at, last_key_at) >= self.QUIET_S
 
     @property
     def armed(self) -> bool:
         """Whether a letter pressed now could begin an answer and not the next word of something else."""
-        return self._quiet_since(self.app.last_key_at)
+        return time.monotonic() - max(self._opened_at, self.app.last_key_at) >= self.QUIET_S
 
     def compose(self) -> ComposeResult:
         with Vertical(id="question"):
@@ -301,6 +298,7 @@ class Question(ModalScreen[object]):
         self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
 
     def on_key(self, event: Key) -> None:
+        pause, self._last_at = event.time - self._last_at, event.time       # by the keys themselves: several can arrive at once
         if event.key == "enter":
             line, self._line = self._line, ""
             for letter, *_, value in self._answers:
@@ -314,7 +312,7 @@ class Question(ModalScreen[object]):
         elif event.key == "backspace":
             self._line = self._line[:-1]
         elif event.is_printable:
-            self._meant = self._meant if self._line else self._quiet_since(self.app.key_before_at)      # the pause before this very key
+            self._meant = self._meant if self._line else pause >= self.QUIET_S
             self._line += event.character
 
     def dismiss(self, result=None):

@@ -196,16 +196,21 @@ def test_a_turn_that_was_cut_off_stays_when_going_on_fails(tmp_path):
     again = Session.load(tmp_path, "cut")
     with pytest.raises(ConnectionError), again.working():
         raise ConnectionError("the server is not up yet")
+    for _ in range(2):
+        with Session.load(tmp_path, "cut").working():
+            pass
     [turn] = Session.load(tmp_path, "cut").turns
-    assert turn["task"] == "전부 옮겨줘" and "koda 가 꺼졌다" in turn["answer"] and turn["undo"]["why"] and turn["at"]
+    assert turn["task"] == "전부 옮겨줘" and "koda 가 꺼졌다" in turn["answer"] and turn["undo"]["why"]
 
 
 def test_an_answer_that_came_before_koda_was_killed_is_shown(tmp_path):
-    s = Session(tmp_path, "late")
-    s.transcript.user("x 를 바꿔줘")
-    s.transcript.ai(AIMessage("바꿨습니다"))
-    [_, answer] = Session.load(tmp_path, "late").history
-    assert answer["content"].startswith("바꿨습니다") and "확인하지 못함" in answer["content"]
+    for id, name, shown in (("read", "read_file", "x 는 1 입니다"), ("late", "edit_file", "x 는 1 입니다\n\n(koda 검증: 확인하지 못함)")):
+        s = Session(tmp_path, id)
+        s.transcript.user("x 는 뭐야?")
+        s.transcript.ai(AIMessage("", tool_calls=[{"name": name, "args": {"path": "a.py"}, "id": "1"}]))
+        s.transcript.tool(ToolMessage("1", tool_call_id="1", name=name))
+        s.transcript.ai(AIMessage("x 는 1 입니다"))
+        assert Session.load(tmp_path, id).history[-1]["content"] == shown and Session.unfinished(tmp_path) == ""
 
 
 def test_only_the_user_may_look_into_the_store(tmp_path, home):

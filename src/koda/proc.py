@@ -309,7 +309,8 @@ class Job:
     text: str                   # the command as the agent wrote it
     command: Command
     background: bool            # meant to run on when it was started. Any other has only outlived its call
-    given_up: float = 0.0       # since when nobody waits for its end any more
+    given_up: bool = False      # nobody waits for its end any more
+    let_go: float = 0.0         # since when what it does is not the work of the agent any more
 
     @property
     def wanted(self) -> bool:
@@ -376,8 +377,14 @@ class Jobs:
             self._watcher.start()
 
     def busy(self) -> list[tuple[float, float | None]]:
-        """(start, end) of the commands whose work went on behind their call, until nobody waited for them any more. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
-        return [(j.command.started, j.given_up or (None if j.command.running else j.command.ended)) for j in self._slow]
+        """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs."""
+        return [(j.command.started, j.let_go or (None if j.command.running else j.command.ended)) for j in self._slow]
+
+    def let_go(self) -> None:
+        """What nobody waits for any more is like a server from now on, whatever it was started as."""
+        for job in self._slow:
+            if job.given_up and not job.let_go:
+                job.let_go = time.time()
 
     def all(self) -> list[Job]:
         return list(self._jobs.values())

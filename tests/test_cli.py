@@ -81,6 +81,15 @@ def test_an_empty_answer_in_a_batch_is_a_failure(cli):
     assert cli(["chat"], [_result("", empty_reason="no_content"), _result(verdict="unverified")], stdin="하나\n둘\n") == 1
 
 
+def test_a_batch_without_end_does_not_keep_koda(monkeypatch):
+    class Yes(io.StringIO):
+        def readline(self):
+            return "계속해줘\n"
+
+    monkeypatch.setattr(sys, "stdin", Yes())
+    assert 50 < len(C._never_read()) < 10_000
+
+
 def test_a_batch_that_breaks_names_the_requests_it_left_out(cli, capsys):
     def broken(kw):
         raise RuntimeError("server gone")

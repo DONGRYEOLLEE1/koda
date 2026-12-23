@@ -20,7 +20,7 @@ _SEARCH_S = 20      # nobody can stop a search, so it stops by itself
 _LINE_S = 1         # one line can keep a pattern like (a+)+b busy for ever
 _PIECE, _OVERLAP = 6000, 1000       # of a file that is one long line
 _HIT_CHARS = 300   # a hit in a minified file must not fill the whole answer
-_BRACE = re.compile(r"(?<!\\)(?<!\\[pPNx])\{(?!\d*,?\d*\})")        # one that is no number of repeats. Behind a letter regex takes {e} for "with any number of errors"
+_BRACES = re.compile(r"\\(?:[pPN]\{[^}]*\}|.)|\{(?!\d*,?\d*\})", re.S)      # what a backslash belongs to, or a brace that is no number of repeats
 
 
 class SandboxError(Exception):
@@ -71,6 +71,11 @@ def _match(pattern: regex.Pattern, line: str) -> int:
         if m := pattern.search(line, i, i + _PIECE, timeout=max(0.001, end - time.monotonic()), concurrent=True):
             return m.start()
     return -1
+
+
+def _as_in_re(query: str) -> str:
+    """regex takes x{e}, x{i}, x{s} and x{d} for "x with any number of errors". People who look for f"{e}" or ${i} mean the brace."""
+    return _BRACES.sub(lambda m: m[0] if m[0][0] == "\\" else r"\{", query)
 
 
 def _lines(file: Path, size: int) -> Iterator[tuple[int, str]]:
@@ -156,7 +161,7 @@ class Workspace:
         fold = query == query.lower()
         needle = query.lower() if fold else query
         try:
-            pattern = regex.compile(_BRACE.sub(r"\\{", query), regex.IGNORECASE if fold else 0)
+            pattern = regex.compile(_as_in_re(query), regex.IGNORECASE if fold else 0)
         except regex.error:
             pattern = None
         hits, looked, whole, too_big = [], 0, True, []

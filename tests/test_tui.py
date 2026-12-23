@@ -172,6 +172,26 @@ def test_events_routed(tmp_path):
     asyncio.run(go())
 
 
+def test_answer_koda_falls_back_on_is_on_the_screen(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        kw["extra_callbacks"][0].on_chat_model_start({}, [[]], run_id="1")
+        on_token("빌드를 고쳤습니다.")
+        on_phase("retry:job")                     # a command still ran, so this answer does not count
+        kw["extra_callbacks"][0].on_chat_model_start({}, [[]], run_id="2")
+        on_token("빌드가 끝났으니 확인하겠습니다.")
+        on_phase("tool:run_command")
+        return _result(final="빌드를 고쳤습니다.", verdict="unverified")          # and then the server was gone
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test() as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, _turn_done(app))
+            shown = [md.source for md in app.query("Markdown.answer")]
+            assert shown == ["빌드가 끝났으니 확인하겠습니다.", "빌드를 고쳤습니다."]
+    asyncio.run(go())
+
+
 # --- AC 7: approval modal — approve=True / deny·close=False / timeout=False ---
 
 def _approval_fake(record):
@@ -2648,6 +2668,29 @@ def test_what_is_typed_past_a_question_over_another_dialog_does_not_come_to_the_
             await pilot.press(*"sk-1", "enter", *"sk-2", "escape")
             await pilot.pause()
             assert isinstance(app.screen, McpAddScreen) and app.query_one("#prompt").text == ""
+    asyncio.run(go())
+
+
+def test_an_answer_and_enter_that_arrive_at_once_are_an_answer(tmp_path):
+    from textual.events import Key
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        return _result(final=f"approved={await asyncio.to_thread(approver, 'run_command', {'command': 'touch x'})}")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 34)) as pilot:
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
+            question = app.screen
+            for early in (0.05, question.QUIET_S + 1):
+                keys = [Key("y", "y"), Key("enter", None)]
+                for k in keys:
+                    k.time = question._last_at + early if k is keys[0] else keys[0].time
+                app.last_key_at = time.monotonic()           # the app has taken both before the question sees the first
+                for k in keys:
+                    question.on_key(k)
+            assert await _wait(pilot, _turn_done(app)) and app._active.draft in ("", "approved=True") and any("approved=True" in md.source for md in app.query("Markdown.answer"))
     asyncio.run(go())
 
 

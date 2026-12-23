@@ -322,8 +322,10 @@ def test_whose_result_an_answer_waits_for(shell, command, background, wanted, ru
     use(("run_command", {"command": command, **({"background": True} if background else {"timeout": 1})}))
     [job] = jobs.all()
     assert (job.wanted, job.runs_on()) == (wanted, runs_on) and len(jobs.busy()) == (not background)
-    job.given_up = 5.0
-    assert not job.wanted and [end for _, end in jobs.busy()] == [5.0] * (not background)
+    job.given_up = True
+    assert not job.wanted and [end for _, end in jobs.busy()] == [None] * (not background)       # in the turn that waited for it, it still counts
+    jobs.let_go()
+    assert all(end for _, end in jobs.busy())
 
 
 @pytest.mark.parametrize("command, comes_back_after", [

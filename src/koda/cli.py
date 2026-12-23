@@ -307,7 +307,7 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
         return None
     if not session_id:
         if left := Session.unfinished(ws.root):
-            _err(f"지난번에 끝나기 전에 꺼진 세션이 있습니다: \"{left}\"  (이어서 하려면 --continue)")
+            _err(f"지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\"  (이어서 하려면 --continue)")
         return Session(ws.root)
     try:
         session = Session.load(ws.root, session_id)
@@ -470,6 +470,9 @@ def _undo(session, arg: str = "") -> None:
         _err("되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip")
 
 
+_NAMED = 1000       # requests koda reads only to say that it will not run them
+
+
 def _never_read() -> list[str]:
     """The requests of a batch that koda will not run any more, as far as they are there: whoever writes them may go on for hours."""
     lines, fd = [], None
@@ -480,7 +483,7 @@ def _never_read() -> list[str]:
     except (OSError, ValueError, TypeError, AttributeError):        # no file behind it, so nothing to wait for
         pass
     try:
-        while line := sys.stdin.readline():
+        while len(lines) < _NAMED and (line := sys.stdin.readline()):       # `yes 계속` never ends
             lines.append(line.strip())
     except (OSError, ValueError, TypeError):        # nothing more for now
         pass
