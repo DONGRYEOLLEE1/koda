@@ -332,6 +332,10 @@ class Output:
             return f"{content[:cap // 4]}\n…({len(content) - cap}자 생략)…\n{content[-(cap - cap // 4):]}{note}"
         return content[:cap] + note
 
+    def whole(self, name: str, content: str) -> bool:
+        """Whether fit() leaves a result of this tool as long as it is."""
+        return len(redact(printable(content))[0]) <= self._cap(name)
+
     def fit(self, result: ToolMessage) -> ToolMessage:
         """The result as one text. MCP tools return a list of blocks, and most models here take text only and refuse a request with a picture in it, so a picture is only named."""
         name, content, cap = result.name or "", result.content, self._cap(result.name or "")

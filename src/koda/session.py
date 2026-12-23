@@ -15,7 +15,7 @@ from .config import store_of
 from .proc import Jobs
 from .seen import Seen
 from .tools import SAFE_TOOLS
-from .transcript import Transcript
+from .transcript import Transcript, text_of
 
 
 def _older(root: Path) -> Path:
@@ -40,6 +40,14 @@ def _taken(lock) -> bool:
     except OSError:
         return False
     return True
+
+
+def _in_use(lock: Path) -> bool:
+    try:
+        with open(lock, "r+") as f:
+            return not _taken(f)
+    except OSError:         # nobody has ever been at work, or it is not the user's
+        return False
 
 
 def _first_turn_cut_off(log: Path) -> dict:
@@ -83,9 +91,10 @@ class Session:
             return
         self._lock.parent.mkdir(parents=True, exist_ok=True)
         with open(self._lock, "w") as f:
-            if not (_taken(f) or time.sleep(0.05) or _taken(f)):        # who only asks whether somebody is at work holds it for a moment too
+            ours = _taken(f) or time.sleep(0.05) or _taken(f)       # who only asks whether somebody is at work holds it for a moment too
+            if not ours or self._left != self._lock and _in_use(self._left):
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
-            if self.transcript.outdated:
+            if self.transcript.outdated or not self.transcript.path.is_file() and self._left.with_suffix(".jsonl").is_file():
                 self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "seen", "_held")})
             self._held = True
             try:
@@ -93,9 +102,10 @@ class Session:
                     self.turns[:] = [t for t in self.turns if t.get("cut_off") != start]
                     self._show_cut_off(held=True)
                     self.save()
-                    if self._stored(start):
+                    steps = [e for e in self.transcript.entries[start:] if e.kind in ("ai", "tool")]
+                    if self._stored(start) and steps and steps[-1].kind == "ai" and not steps[-1].data["calls"]:
                         self.transcript.end()
-                    else:
+                    else:       # also one that is stored, but broke off where the log could take no more
                         self.transcript.mend()
                 yield
             finally:
@@ -197,29 +207,38 @@ class Session:
     def _lock(self) -> Path:
         return self.path.with_suffix(".lock")
 
+    @property
+    def _left(self) -> Path:
+        """The lock of a koda that has the session in the workspace, because it cannot write into its home folder, as in a container."""
+        return _older(self.root) / self._lock.name
+
     def _busy(self) -> bool:
         """Whether some koda is at work in this session."""
-        if not self._lock.is_file():
-            return False
-        with open(self._lock, "r+") as f:
-            return not _taken(f)
+        return _in_use(self._lock) or _in_use(self._left)
 
     def _stored(self, start: int) -> bool:
         """Whether the turn that began at this entry is here with its end, which the log does not have when it could not be saved at once."""
         return any(t.get("request") == start and t["at"] >= self.transcript.entries[start].at for t in self.turns)      # a log that was deleted counts its entries anew
 
     def _show_cut_off(self, held: bool) -> None:
-        """A turn is stored when it ends, so one that was cut off is only in the transcript."""
-        start = self.transcript.unfinished
+        """A turn is stored when it ends, so one that was cut off is only in the transcript. What stood on the screen of its answer stays, as in SessionTurn.interrupted()."""
+        log, start = self.transcript, self.transcript.unfinished
         if start < 0 or self._stored(start) or any(t.get("cut_off") == start for t in self.turns):
             return
-        steps = [c["name"] for e in self.transcript.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
-        elsewhere, changed = not held and self._busy(), any(name not in SAFE_TOOLS for name in steps)
-        said = "" if elsewhere else self.transcript.answer         # it came, and only its check was missing
-        answer = "(다른 koda 창에서 작업 중이다.)" if elsewhere else said or f"({f'도구를 {len(steps)}번 쓴 뒤 ' if steps else ''}답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
-        self.turns.append({"task": self.transcript.asked, "answer": answer, "verdict": "unverified" if said and changed else None, "record": "", "worked": [], "cut_off": start,
+        steps = [c["name"] for e in log.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
+        changed, verdict = any(name not in SAFE_TOOLS for name in steps), None
+        if not held and self._busy():
+            answer = "(다른 koda 창에서 작업 중이다.)"
+        elif log.answer:        # it came, and only its check was missing
+            answer, verdict = "\n\n".join(filter(None, [log.answered, log.answer])), "unverified" if changed else None
+        else:
+            refused = log.rejected
+            said = [log.answered_before(refused.n), text_of(refused.data["content"]).strip()] if refused else [log.answered]
+            when = "그 뒤의 일을 하던 도중에" if any(said) else f"도구를 {len(steps)}번 쓴 뒤 답이 나오기 전에" if steps else "답이 나오기 전에"
+            answer, verdict = "\n\n".join(filter(None, [*said, f"({when} koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"])), "fail" if refused else None
+        self.turns.append({"task": log.asked, "answer": answer, "verdict": verdict, "record": "", "worked": [], "cut_off": start,
                            "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if changed else None})
-        self.updated_at = self.transcript.entries[-1].at or self.updated_at
+        self.updated_at = log.entries[-1].at or self.updated_at
 
     def _from_history(self, history: list[dict]) -> None:
         """A session of an older koda, which kept only questions and answers. Nothing is written until it goes on."""
@@ -245,9 +264,12 @@ class Session:
         if s._busy():
             raise SessionBusy(f"세션 {session_id} 은(는) 다른 koda 창에서 작업 중이라 지우지 않았습니다")
         files = [p for d in (s.path.parent, _older(s.root)) for p in (d / f"{session_id}.json", d / f"{session_id}.jsonl") if p.is_file()]
-        for p in [*files, s._lock]:
+        for p in [*files, s._lock, s._left]:
             p.unlink(missing_ok=True)
-        shutil.rmtree(store_of(s.root) / "artifacts" / session_id, ignore_errors=True)
+        for store in (store_of(s.root).resolve(), _older(s.root).parent):
+            outputs = store / "artifacts" / session_id
+            if outputs.resolve() == outputs:        # what lies in the workspace can have come with the repository, and a link or a name like .. leads anywhere
+                shutil.rmtree(outputs, ignore_errors=True)
         return bool(files)
 
     @classmethod

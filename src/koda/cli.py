@@ -397,19 +397,31 @@ def _cmd_run(args) -> int:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
         return 130 if stopped else 2
     verdict = result.get("verdict")
-    print(f"\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
-    if result.get("verify_detail"):
-        print(f"판정 근거: {result['verify_detail']}")
-    if result.get("trace_url"):
-        print(f"langfuse trace: {result['trace_url']}")
+    with suppress(OSError):         # the reader can be gone, as in _end_line
+        print(f"\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
+        if result.get("verify_detail"):
+            print(f"판정 근거: {result['verify_detail']}")
+        if result.get("trace_url"):
+            print(f"langfuse trace: {result['trace_url']}")
     if result.get("empty_final"):
-        print(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})", file=sys.stderr)
+        _err(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})")
     return _exit_code(result)
 
 
 def _err(msg: str) -> None:
-    sys.stderr.write(msg + "\n")
-    sys.stderr.flush()
+    """While somebody reads it. With `2>&1 | tee` Ctrl+C ends that for stderr too, and the turn still has to be stored. The pipe stays broken, so a conversation nobody can follow ends at its next prompt."""
+    with suppress(OSError):
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+
+
+def _drop_unread() -> None:
+    """What a reader who is gone has not taken goes nowhere. Python would try to write it once more when it ends, and make 120 of koda's exit code."""
+    for out in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            out.flush()
+        except OSError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), out.fileno())
 
 
 def _preflight_config(need_server: bool = False) -> int | None:
@@ -695,3 +707,4 @@ def main(argv=None) -> int:
         return 130
     finally:
         close_mcp()   # 실행기 스레드가 살아 있을 때 세션(stdio 서버 프로세스)을 닫는다
+        _drop_unread()

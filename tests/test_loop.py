@@ -569,6 +569,13 @@ def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
     assert run()["answer"] == "끝\n\n알겠다" and run.texts(2)[-1] == "이름은 c.py 로"      # the first answer stays an answer
 
 
+def test_an_answer_stays_when_more_words_come_with_a_reply_that_says_nothing(ws):
+    waiting = []
+    then = lambda words, reply: lambda messages: waiting.append(words) or reply
+    run = Run(ws, [calls(("read_file", {"path": "a.py"})), then("어디서 써?", says("x 는 한도다")), then("테스트는?", says("", reasoning_content="찾아보자")), says("a.py 뿐이고 테스트는 없다")], work=False, inbox=lambda: [waiting.pop()] if waiting else [])
+    assert run()["answer"] == "x 는 한도다\n\na.py 뿐이고 테스트는 없다"
+
+
 # --- a conversation that outgrows the window ---
 
 def long_work(ws, steps, window=24_000, believed=0, text="abcdefgh " * 300, **kw):
@@ -905,6 +912,20 @@ def test_file_is_not_overwritten_unseen(ws):
     run()
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
     assert "본 기록이 없다" in results[0] and results[2].startswith("덮어씀") and (ws / "CHANGES.txt").read_text() == "새 줄\n"
+
+
+@pytest.mark.parametrize("look", [[("read_file", {"path": "b.py"})], [("run_command", {"command": "cat b.py"})], [("read_file", {"path": f"{name}.py"}) for name in "bcdefghi"]])
+def test_a_file_that_was_cut_for_its_length_is_not_overwritten(ws, look):
+    # 300 lines are fewer than a page may have, but more characters than there is room for
+    for name in "bcdefghi":
+        (ws / f"{name}.py").write_text("".join(f"value_{i:03d} = '{'x' * (25 if len(look) > 1 else 60)}'\n" for i in range(300)))
+    write = ("write_file", {"path": "b.py", "content": "new\n"})
+    run = Run(ws, [calls(*look), calls(write), calls(("read_file", {"path": "b.py", "offset": 200})), calls(write), says("썼다")], work=False)
+    run()
+    results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
+    first, last = results[len(look)], results[-1]
+    assert "300줄 중 1–" in results[0] or "절단" in results[0]
+    assert "끝까지 본 기록이 없다" in first and last.startswith("덮어씀")
 
 
 def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(ws):

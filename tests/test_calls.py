@@ -312,6 +312,13 @@ def test_results_of_one_reply_share_the_room():
     assert len(out.fit(result("x" * 100_000, "read_file")).content) > 1500           # never so little that nothing can be read
 
 
+def test_it_is_known_beforehand_what_will_be_cut():
+    out = Output(max_chars=100)
+    for name, size in (("read_file", 200), ("run_command", 150), ("list_files", 100)):
+        for text in ("x" * size, "x" * (size + 1), "sk-ABCDEFGHIJKLMNOP1234 " * 10, "PASSWORD=abcdefgh\n" * 6):
+            assert out.whole(name, text) == ("절단" not in out.fit(result(text, name)).content)
+
+
 # --- running ---
 
 def runner(*tools, approver=yes, **kw):

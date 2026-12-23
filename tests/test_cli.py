@@ -99,6 +99,44 @@ def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, mon
     assert [t["answer"] for name in Session.list_ids(tmp_path) for t in Session.load(tmp_path, name).turns] == kept
 
 
+@pytest.mark.parametrize("argv, stop, code, answer", [(["run", "하나"], True, 130, "사용자가 중단함"), (["chat"], True, 130, "사용자가 중단함"), (["run", "하나"], False, 0, "먼저 설정부터 보면")])
+def test_a_turn_is_stored_when_nobody_reads_what_koda_says_about_it(cli, tmp_path, monkeypatch, argv, stop, code, answer):
+    # koda run ... 2>&1 | tee log: Ctrl+C ends tee, and with it both stdout and stderr
+    ours, theirs = os.pipe()
+
+    def step(kw):
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        kw["on_token"]("먼저 설정부터 보면")
+        os.close(ours)
+        if stop:
+            raise KeyboardInterrupt
+        return _result("먼저 설정부터 보면", stopped=True)        # it came while the title was made
+
+    pipe = open(theirs, "w", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", pipe)
+    monkeypatch.setattr(sys, "stderr", pipe)
+    assert cli(argv, [step], stdin="하나\n둘\n") == code
+    pipe.close()            # as Python does when it ends. What nobody has taken would make 120 of the exit code
+    [turn] = Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns
+    assert answer in turn["answer"] and turn["record"] == "수정한 파일: a.py"
+
+
+def test_a_conversation_nobody_can_read_any_more_ends(cli, tmp_path, monkeypatch):
+    ours, theirs = os.pipe()
+
+    def step(kw):
+        os.close(ours)
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        raise KeyboardInterrupt
+
+    pipe = open(theirs, "w", encoding="utf-8")
+    monkeypatch.setattr(sys, "stderr", pipe)
+    with pytest.raises(BrokenPipeError):        # at the next prompt. koda would otherwise wait there without a sign
+        cli(["chat"], [step], stdin="하나\n둘\n", terminal=True)
+    pipe.close()
+    assert [t["task"] for t in Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns] == ["하나"]
+
+
 def test_an_empty_answer_in_a_batch_is_a_failure(cli):
     assert cli(["chat"], [_result("", empty_reason="no_content"), _result(verdict="unverified")], stdin="하나\n둘\n") == 1
 

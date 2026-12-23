@@ -195,7 +195,8 @@ class Loop:
                 stop = self._stop(reply)
                 if not self.heard():
                     return stop
-                self.turn.said, self.turn.said_at = stop.answer, time.time()        # an answer to what was asked so far. What comes now answers the words that came in between
+                if not stop.empty:      # an answer to what was asked so far. What comes now answers the words that came in between
+                    self.turn.said, self.turn.said_at = stop.answer, time.time()
 
     def heard(self) -> bool:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""

@@ -154,9 +154,11 @@ class Agent:
         transcript = transcript if transcript is not None else Transcript()
         self._explored = 0
         self._work_wanted = False
-        tools = [*make_all_tools(ws, self.jobs, seen if seen is not None else Seen()), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
+        seen = seen if seen is not None else Seen()
+        tools = [*make_all_tools(ws, self.jobs, seen), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
                                tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None, brief=brief_model, short=short_model, thinks=thinks)
+        seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, **thinking) -> Loop:
         calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)

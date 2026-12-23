@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -382,6 +383,65 @@ def test_a_turn_that_could_not_be_saved_at_once_is_there_once(session, monkeypat
     again = Session.load(session.root, session.id)
     again.transcript.user("셋째")
     assert [t["task"] for t in Session.load(session.root, session.id).turns] == ["2 로", "다음", "셋째"]
+
+
+@pytest.mark.parametrize("fails", ["the answer", "a result"])
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("then", ["go on", "undo", "restart"])
+def test_turn_whose_end_the_log_could_not_take_is_kept(session, monkeypatch, fails, saved, then):
+    (session.root / "b.py").write_text("y = 1\n")
+    play(session, "y 를 2 로", [calls(edit("y = 1", "y = 2", "b.py")), says("했다")])
+
+    def full(self, *entries):
+        if entries or not saved:
+            raise OSError(28, "No space left on device")
+
+    def fill(reply):
+        monkeypatch.setattr(type(session.transcript), "keep", full)
+        if not saved:
+            monkeypatch.setattr(Session, "save", full)
+        return reply
+
+    turn, steps = SessionTurn(session, "2 로"), [calls(edit("x = 1", "x = 2")), says("했다")]
+    if fails == "the answer":
+        steps[1] = lambda messages: fill(says("했다"))
+    else:
+        turn.log.on_tool_end = lambda output, end=turn.log.on_tool_end, **kw: fill(end(output, **kw))
+    with session.working():
+        with pytest.raises(OSError):
+            Run(session.root, steps, task="2 로", transcript=session.transcript, log=turn.log)()
+        with suppress(OSError):
+            turn.interrupted("오류로 끝남: OSError")
+    monkeypatch.undo()
+    if then == "restart":
+        session.save()              # as koda does once more when it is closed
+        assert Session.unfinished(session.root) == ""
+        session = Session.load(session.root, session.id)
+    if then == "go on":
+        with session.working():
+            sent = play(session, "다음", [says("응")], work=False).texts(0)       # the harness checks that every call has its result
+        assert "앞 요청을 하는 도중에" in sent[-1] and sent[-1].endswith("다음")
+    assert [t["task"] for t in session.turns] == ["y 를 2 로", "2 로", "다음"][:2 + (then == "go on")] and "답은 없다" in session.turns[1]["answer"]
+    assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n" and (session.root / "b.py").read_text() == "y = 2\n"
+
+
+def test_turn_that_is_stored_without_a_step_in_the_log_is_not_taken_for_an_answered_one(session):
+    play(session, "하나", [says("답")], work=False)
+    turn = SessionTurn(session, "둘")
+    session.transcript.user("둘")
+    turn.log.calls.append(("run_command", "make", True, "exit_code=0"))         # it ran in the background and ended before this request
+    session.transcript.keep = lambda *entries: (_ for _ in ()).throw(OSError(28, "No space left on device")) if entries else None
+    turn.interrupted("오류로 끝남: OSError")
+    del session.transcript.keep
+    with session.working():
+        assert "앞 요청을 하는 도중에" in session.transcript.view()[-1].text and [t["task"] for t in session.turns] == ["하나", "둘"]
+
+
+def test_a_refuted_answer_whose_note_the_log_could_not_take_is_kept(session, monkeypatch):
+    note = type(session.transcript).note
+    monkeypatch.setattr(type(session.transcript), "note", lambda self, kind, text, **kw: note(self, kind, text, **kw) if kind != "doubt" else (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")], verdicts=["fail"])
+    assert [(t["answer"], t["verdict"]) for t in Session.load(session.root, session.id).turns] == [("했다", "fail")] and Undo(session).run() == (["a.py"], [])
 
 
 def test_turn_that_did_nothing_is_not_kept(session):

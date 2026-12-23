@@ -93,12 +93,12 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             text, fmt = decode(data)
         except NotTextError:
             return "오류: 바이너리/비텍스트 파일로 보인다. 이 도구로 읽지 마라(텍스트 파일만)."
-        total = len(text.splitlines())
-        if seen and max(1, offset) <= total == _last(total, offset, limit):       # whoever has read the first page only would put it in place of the whole file
-            seen.note(file, content)
         # Without this a model that knows the file is in CP949 looks at its bytes and patches them with a script.
         kept = f"(koda: 이 파일의 형식은 {fmt} 이다. edit_file 같은 파일 도구로 고치면 그대로 유지되니 바이트를 직접 다루지 않아도 된다)\n" if str(fmt) else ""
-        return kept + _page(text, path, offset, limit)
+        page, total = kept + _page(text, path, offset, limit), len(text.splitlines())
+        if seen and max(1, offset) <= max(1, total) and total == _last(total, offset, limit) and seen.whole("read_file", page):       # whoever has read the first page only, or the part of it there was room for, would put it in place of the whole file
+            seen.note(file, content)
+        return page
 
     @tool
     def search_text(query: str, path: str = ".", max_hits: int = 80, glob: str | None = None) -> str:

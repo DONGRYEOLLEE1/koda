@@ -213,6 +213,27 @@ def test_an_answer_that_came_before_koda_was_killed_is_shown(tmp_path):
         assert Session.load(tmp_path, id).history[-1]["content"] == shown and Session.unfinished(tmp_path) == ""
 
 
+def test_what_was_read_of_an_answer_stays_when_koda_is_killed_afterwards(tmp_path):
+    def shown(*steps):
+        t = Session(tmp_path, f"s{len(steps)}{steps[-1][1]}").transcript
+        for kind, text in steps:
+            if kind == "call":
+                t.ai(AIMessage("", tool_calls=[{"name": text, "args": {}, "id": "1"}]))
+            elif kind == "ai":
+                t.ai(AIMessage(text))
+            else:
+                t.user(text) if kind == "user" else t.note(kind, text)
+        [turn] = Session.load(tmp_path, t.path.stem).turns
+        return turn["answer"], turn["verdict"]
+
+    off = "(그 뒤의 일을 하던 도중에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
+    first, second = [("user", "뭐야?"), ("ai", "설정이다")], [("user", "2 로"), ("call", "edit_file"), ("ai", "바꿨다")]
+    assert shown(*first, ("user", "2 로"), ("call", "edit_file")) == (f"설정이다\n\n{off}", None)
+    assert shown(*first, *second) == ("설정이다\n\n바꿨다", "unverified")
+    assert shown(*first, *second, ("verify", "테스트가 없다")) == (f"설정이다\n\n바꿨다\n\n{off}", "fail")      # koda was repairing it
+    assert shown(*second, ("no_work", "써라"), ("call", "list_files")) == ("(도구를 2번 쓴 뒤 답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)", None)       # koda has taken it back
+
+
 def test_turn_that_was_cut_off_is_shown_when_the_log_had_to_begin_anew(tmp_path):
     s = Session(tmp_path, "s")
     s.transcript.user("하나")
@@ -266,6 +287,54 @@ def test_session_made_without_a_home_folder_goes_on_with_one(tmp_path, home):
     kept = Session.load(tmp_path, "s")
     assert kept.path.parent == store_of(tmp_path) / "sessions" and kept.path.with_suffix(".jsonl").is_file() and kept.transcript.view()[-1].text == "넷째"
     assert Session.delete(tmp_path, "s") and not list((tmp_path / ".koda/sessions").glob("*.json*"))
+
+
+def test_session_a_koda_without_a_home_folder_is_at_work_in_is_left_alone(tmp_path, home):
+    # In a container it can write into the project and nowhere else.
+    import koda.config
+
+    def inside(write):
+        home.chmod(0o500)
+        koda.config._stores.cache_clear()
+        try:
+            return write()
+        finally:
+            home.chmod(0o700)
+            koda.config._stores.cache_clear()
+
+    s = inside(lambda: Session(tmp_path, "s"))
+    s.add_turn("하나", "답")
+    inside(s.save)
+    inside(lambda: ArtifactStore(tmp_path, "s").save("run", "output"))
+    with s.working():
+        s.transcript.user("전부 옮겨줘")
+        s.transcript.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "make"}, "id": "a"}]))
+        ours = Session.load(tmp_path, "s")
+        assert Session.unfinished(tmp_path) == "" and "다른 koda 창에서 작업 중" in ours.history[-1]["content"]
+        with pytest.raises(SessionBusy):
+            Session.delete(tmp_path, "s")
+        with pytest.raises(SessionBusy), ours.working():
+            pass
+        s.transcript.tool(ToolMessage("ok", tool_call_id="a", name="run_command"))
+        s.transcript.ai(AIMessage("옮겼다"))
+        s.add_turn("전부 옮겨줘", "옮겼다")
+        inside(s.save)
+        s.transcript.end()
+    with ours.working():            # what it has done meanwhile is read first
+        assert [t["answer"] for t in ours.turns] == ["답", "옮겼다"] and ours.transcript.view()[-1].content == "옮겼다"
+    assert Session.delete(tmp_path, "s") and [p.name for p in (tmp_path / ".koda").rglob("*") if p.is_file()] == [".gitignore"]
+
+
+@pytest.mark.parametrize("linked", ["artifacts", "artifacts/s"])
+def test_deleting_a_session_does_not_follow_a_link_that_came_with_the_repository(tmp_path, linked):
+    theirs, ws = tmp_path / "documents", tmp_path / "repo"
+    (theirs / "s").mkdir(parents=True)
+    (theirs / "s/taxes.txt").write_text("mine")
+    (ws / ".koda/sessions").mkdir(parents=True)
+    (ws / ".koda/sessions/s.json").write_text('{"turns": []}')
+    (ws / ".koda" / linked).parent.mkdir(exist_ok=True)
+    (ws / ".koda" / linked).symlink_to(theirs if linked == "artifacts" else theirs / "s")
+    assert Session.delete(ws, "s") and (theirs / "s/taxes.txt").read_text() == "mine"
 
 
 def test_without_a_home_folder_the_workspace_has_to_do(tmp_path, monkeypatch):

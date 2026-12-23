@@ -73,8 +73,9 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
                 prefix, env = readonly_prefix(ws), only_real_repositories(env)
             ended = seen.watch(command, ws.root) if seen else None
             result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
+            said = proc.report(result, command, timeout)
             if ended and result.reason != "job":
-                ended()
+                ended(said)
         except FileNotFoundError:  # bash/bwrap 자체 부재
             return (
                 "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "
@@ -82,7 +83,7 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
             )
         except (OSError, ValueError) as e:
             return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
-        return proc.report(result, command, timeout)
+        return said
 
     @tool
     async def job(action: Literal["list", "read", "wait", "stop"], id: int = 0, seconds: int = 120) -> str:

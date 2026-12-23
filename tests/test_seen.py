@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 import pytest
 
-from koda.seen import Seen
+from koda.seen import Seen, _reaches_end
 from koda.tools import make_all_tools
 from koda.workspace import Workspace
 
@@ -79,6 +80,27 @@ def test_the_first_page_of_a_long_file_is_not_the_file(play, tmp_path):
     play("read_file", path="app.py", offset=801)
     play("read_file", path="app.py", limit=5)           # a second look at a part takes nothing back
     assert play("write_file", path="app.py", content="new").startswith("덮어씀")
+
+
+@pytest.mark.parametrize("known, command", [
+    (False, "head -50 app.py"), (False, "sed -n '1,80p' app.py"), (False, "nl -ba app.py | sed -n '1,80p'"), (False, "cat app.py | head -40"), (False, "tail -1 app.py"),
+    (True, "cat app.py"), (True, "cat -n app.py"), (True, "nl app.py"), (True, "tail -50 app.py"), (True, "sed -n '80,900p' app.py"), (True, "cat app.py; ls")])
+def test_the_beginning_a_command_prints_is_not_the_file(play, tmp_path, known, command):
+    (tmp_path / "app.py").write_text("".join(f"def f{i}():\n    return {i}\n\n" for i in range(150)))
+    play("run_command", command=command)
+    assert play("write_file", path="app.py", content="new").startswith("덮어씀") == known
+
+
+def test_the_end_of_a_huge_file_is_found_without_reading_all_of_it(tmp_path, monkeypatch):
+    log = tmp_path / "app.log"
+    log.write_text("".join(f"{i} 줄\n" for i in range(200_000)))
+    monkeypatch.setattr(Path, "read_bytes", lambda file: pytest.fail("read as a whole"))
+    assert _reaches_end(log, "exit_code=0\n199997 줄\n199998 줄\n199999 줄") and not _reaches_end(log, "exit_code=0\n0 줄\n1 줄\n2 줄")
+
+
+def test_a_file_that_only_has_a_mark_in_front_can_be_filled(play, tmp_path):
+    (tmp_path / "app.py").write_bytes(b"\xef\xbb\xbf")          # as Visual Studio leaves an empty one
+    assert "0줄" in play("read_file", path="app.py") and play("write_file", path="app.py", content="new").startswith("덮어씀")
 
 
 def test_an_edit_of_a_part_does_not_make_the_rest_known(play, tmp_path):
