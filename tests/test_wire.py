@@ -36,7 +36,7 @@ def text(t, finish="stop"):
 
 
 class Server:
-    """replies: lists of chunks. "drop" in a list breaks the connection there, an int as the reply is an HTTP error."""
+    """replies: lists of chunks. "drop" in a list breaks the connection there, an int as the reply is an HTTP error, with a text also what it says."""
 
     def __init__(self, replies):
         self.replies, self.bodies = list(replies), []
@@ -66,8 +66,9 @@ class Server:
                     return self.send(200, {"id": "c", "object": "chat.completion", "created": 1, "model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(answer)}, "finish_reason": "stop"}]})
                 server.bodies.append(body)
                 reply = server.replies.pop(0)
-                if isinstance(reply, int):
-                    return self.send(reply, {"error": {"message": "busy"}})
+                if isinstance(reply, (int, tuple)):
+                    code, message = reply if isinstance(reply, tuple) else (reply, "busy")
+                    return self.send(code, {"error": {"message": message}})
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Transfer-Encoding", "chunked")
@@ -128,6 +129,11 @@ def test_thinking_goes_back_with_the_call_it_led_to(play):
     sent = [m for m in server.bodies[1]["messages"] if m["role"] == "assistant"][-1]
     assert out["answer"] == "썼다" and sent["reasoning_content"] == "먼저 쓴다" and json.loads(sent["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"
     assert "temperature" not in server.bodies[0] and server.bodies[0]["thinking_token_budget"] == 2048
+
+
+def test_effort_the_model_has_no_name_for_is_asked_for_by_another(play):
+    server, out, _ = play((400, "Unexpected reasoning effort medium. Supported types are xhigh (default), high, and low."), [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
+    assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "high", "high"]
 
 
 @pytest.mark.parametrize("finish", ["tool_calls", "stop", None])

@@ -29,7 +29,7 @@ def _forget_servers():
     """What koda learns about a model or a server holds for the whole process, and a test must not find what an earlier one left."""
     yield
     llm.set_structured_method("")
-    for learnt in (llm._UNSUPPORTED_METHODS, llm._output_limits, llm._windows, llm._probed):
+    for learnt in (llm._UNSUPPORTED_METHODS, llm._output_limits, llm._windows, llm._probed, llm._efforts):
         learnt.clear()
 
 

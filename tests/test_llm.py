@@ -435,6 +435,22 @@ def test_window_a_refusal_names(text, window):
     assert L.named_window(E(f"Error code: 400 - {text}")) == window
 
 
+@pytest.mark.parametrize("wanted, offered, taken", [("medium", ["low", "medium", "xhigh"], "medium"), ("medium", ["low", "high", "xhigh"], "high"), ("xhigh", ["low", "high"], "high"), ("minimal", ["high", "low"], "low"), ("medium", [], "")])
+def test_effort_is_the_nearest_a_model_has(monkeypatch, wanted, offered, taken):
+    assert L.nearest_effort(wanted, offered) == taken
+    _serve(monkeypatch, {"id": "chat", "reasoning": {"thinks": True, "efforts": offered}})
+    assert L.match_local_server(_cfg(local_model="chat", reasoning_effort=wanted))[0].reasoning_effort == (taken or wanted)
+
+
+def test_only_a_refused_effort_is_replaced():
+    class E(Exception):
+        status_code = 400
+
+    assert L.effort_instead(E("Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', and 'high'."), "none") == "medium"
+    assert L.effort_instead(E("{'loc': ['body', 'reasoning_effort'], 'msg': \"Input should be 'low' or 'high'\"}"), "medium") == "high"
+    assert not L.effort_instead(E("Unexpected reasoning effort low. Supported types are low."), "low") and not L.effort_instead(E("Supported image formats: png"), "medium")
+
+
 def test_names_an_app_uses_for_itself_do_not_reach_koda(monkeypatch, tmp_path):
     (tmp_path / ".env").write_text("TEMPERATURE=0.9\nMAX_OUTPUT_TOKENS=512\nKODA_TEMPERATURE=\nCONTEXT_BUDGET_TOKENS=\n")
     settings = ModelSettings(_env_file=str(tmp_path / ".env"))

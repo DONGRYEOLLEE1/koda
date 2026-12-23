@@ -167,6 +167,30 @@ def reply_limit(settings: ModelSettings, model_name: str) -> int:
     return min(settings.koda_max_output_tokens, _output_limits.get(model_name, settings.koda_max_output_tokens))
 
 
+_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_efforts: dict[str, str] = {}           # model name -> the effort of thinking it takes in place of the one that is set, learnt from its refusal
+
+
+def nearest_effort(wanted: str, offered) -> str:
+    """Models name their efforts differently: Qwen3.8 has low, medium and xhigh, Qwen4 low, high and xhigh. The next higher one of those a model has, or its highest: at low Qwen4 does not think at all and fails at the hard tasks."""
+    known = sorted({e for e in offered if e in _EFFORTS}, key=_EFFORTS.index)
+    rank = _EFFORTS.index(wanted) if wanted in _EFFORTS else _EFFORTS.index("medium")
+    return next((e for e in known if _EFFORTS.index(e) >= rank), known[-1] if known else "")
+
+
+def effort_instead(exc: BaseException, asked: str) -> str:
+    """The effort to ask for when the model has none of that name, which its server says with those it has. "" for any other error."""
+    said = re.search(r"\b(?:supported|should be)\b(.*)", _message(exc), re.I | re.S)
+    if _status(exc) != 400 or not said or not re.search(r"reasoning.?effort", str(exc), re.I):
+        return ""
+    found = nearest_effort(asked, re.findall(r"[a-z]+", said[1].lower()))
+    return found if found != asked else ""
+
+
+def remember_effort(model, effort: str) -> None:
+    _efforts[getattr(model, "model_name", "")] = effort
+
+
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = _status(exc)
@@ -247,6 +271,7 @@ class Served:
     context: int = 0
     engine: str = ""
     root: str = ""
+    efforts: tuple[str, ...] = ()       # of thinking, where the server tells
 
 
 @dataclass(frozen=True)
@@ -277,7 +302,8 @@ def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
     try:
         for row in resp.json().get("data") or []:
             context = row.get("context_length") or row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx") or 0
-            models.append(Served(str(row.get("id") or ""), int(context), str(row.get("owned_by") or "").lower(), str(row.get("root") or "")))
+            efforts = (row.get("reasoning") or {}).get("efforts") or ()
+            models.append(Served(str(row.get("id") or ""), int(context), str(row.get("owned_by") or "").lower(), str(row.get("root") or ""), tuple(map(str, efforts))))
     except (ValueError, AttributeError, TypeError):
         pass
     _probed[base_url] = Probe(up=True, healthy=True, models=tuple(m for m in models if m.id))
@@ -324,6 +350,8 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
     changes: dict = {"local_model": model.id} if model.id != name else {}
     if model.context and model.context < settings.context_budget_tokens:
         changes["context_budget_tokens"] = model.context
+    if settings.reasoning_effort not in model.efforts and (effort := nearest_effort(settings.reasoning_effort, model.efforts)):
+        changes["reasoning_effort"] = effort
     if 0 < model.context < _SMALL_WINDOW:
         said = ". ".join(filter(None, [said, f"서버의 컨텍스트 창이 {model.context:,}토큰뿐이라 조금만 길어져도 일을 이어 가기 어렵다. {_SMALL_WINDOW:,} 이상으로 띄우는 것을 권한다"]))
     return (settings.model_copy(update=changes) if changes else settings), model, said
@@ -406,6 +434,8 @@ _SAME = object()
 def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "", temperature=_SAME, **changes):
     """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
     params = reasoning_params(settings, enabled, budget, engine)
+    if enabled and "reasoning_effort" in params:
+        params["reasoning_effort"] = _efforts.get(model.model_name, params["reasoning_effort"])
     if not params and temperature is _SAME:
         changes = {k: v for k, v in changes.items() if getattr(model, k, v) != v}
         return model.model_copy(update=changes) if changes else model  # 미지원 엔드포인트. 바꿀 파라미터가 없으면 새 인스턴스를 만들지 않는다

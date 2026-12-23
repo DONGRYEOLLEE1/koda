@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
-from ..llm import is_overflow, is_transient, named_window, output_limit, remember_output_limit, remember_window
+from ..llm import effort_instead, is_overflow, is_transient, named_window, output_limit, remember_effort, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
 from ..transcript import ADDED, INTERRUPTED, Transcript, text_of
@@ -88,6 +88,7 @@ class Loop:
         self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
         self._brief = (brief or model).bind_tools(tools, tool_choice="none") if tools else brief or model
         self._short, self._thinks = (short.bind_tools(tools) if tools else short) if short else None, thinks
+        self._effort = ""           # of thinking, once the model has refused the one it was set to
 
     # --- a request ---
 
@@ -238,6 +239,9 @@ class Loop:
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
                     remember_output_limit(self.model, limit)
                     self.context.cap_reply(limit)
+                elif effort := effort_instead(e, self._effort or getattr(self.model, "reasoning_effort", None) or ""):
+                    self._effort = effort
+                    remember_effort(self.model, effort)
                 else:
                     raise
 
@@ -250,7 +254,7 @@ class Loop:
     async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
-        options = {"max_completion_tokens": tokens} if tokens else {}
+        options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
                 reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase)
