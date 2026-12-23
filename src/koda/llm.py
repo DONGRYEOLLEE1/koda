@@ -254,6 +254,9 @@ def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
     return "local", "local unhealthy, no fallback"
 
 
+_SMALL_WINDOW = 32_000      # the system prompt and the tools alone take 9,000
+
+
 def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, str]:
     """(settings that fit the running server, the model it will use, a line for the user or ""). A stale model name in .env would otherwise fail every turn with a bare 404."""
     found = probe(settings.local_base_url, settings.local_api_key)
@@ -272,6 +275,8 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
     changes: dict = {"local_model": model.id} if model.id != name else {}
     if model.context and model.context < settings.context_budget_tokens:
         changes["context_budget_tokens"] = model.context
+    if 0 < model.context < _SMALL_WINDOW:
+        said = ". ".join(filter(None, [said, f"서버의 컨텍스트 창이 {model.context:,}토큰뿐이라 조금만 길어져도 일을 이어 가기 어렵다. {_SMALL_WINDOW:,} 이상으로 띄우는 것을 권한다"]))
     return (settings.model_copy(update=changes) if changes else settings), model, said
 
 

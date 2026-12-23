@@ -467,3 +467,10 @@ def test_a_server_that_has_its_hands_full_is_not_gone(monkeypatch):
         assert L.match_local_server(s)[0].context_budget_tokens == 32768        # what it said last still holds
     assert L.select_provider(s)[0] == "local"
     assert L.select_provider(s.model_copy(update={"local_base_url": "http://two/v1"}))[0] == "local"      # never sent to the cloud because of it
+
+
+def test_window_that_is_too_small_is_named(monkeypatch):
+    for window, warned in ((16_384, True), (32_768, False), (0, False)):
+        monkeypatch.setattr(L, "probe", lambda *a: L.Probe(up=True, healthy=True, models=(L.Served("m", window, "", ""),)))
+        settings, _, said = L.match_local_server(ModelSettings(_env_file=None, primary="local", local_model="m"))
+        assert ("컨텍스트 창이" in said) is warned and settings.context_budget_tokens == (window or 122_000)
