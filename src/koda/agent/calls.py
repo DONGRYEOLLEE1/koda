@@ -103,6 +103,8 @@ def normalize_args(call: dict, root=None) -> dict:
             pass
     if isinstance(edits, list):
         args["edits"] = [_rename(e) if isinstance(e, dict) else e for e in edits]
+    if call["name"] == "edit_file" and "edits" in args and "old" not in args:      # several edits are the other tool's work
+        return {**call, "name": "multi_edit", "args": args}
     return {**call, "args": args}
 
 

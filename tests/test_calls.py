@@ -120,6 +120,14 @@ def test_only_koda_s_own_tools_get_their_arguments_renamed():
     assert normalize_args(foreign) is foreign
 
 
+def test_several_edits_go_to_the_tool_for_them(tmp_path):
+    from koda.tools.edit import make_editor_tools
+    (tmp_path / "a.py").write_text("x = 1\ny = 1\n")
+    calls, said = Calls(make_editor_tools(Workspace(tmp_path)), Gate(lambda n, a: n == "multi_edit"), Limits(9), Output()), []
+    asyncio.run(calls.run([call("edit_file", path="a.py", edits=[{"old_text": "x = 1", "new_text": "x = 2"}, {"old": "y = 1", "new": "y = 2"}])], lambda m: said.append(m.content)))
+    assert said[0].startswith("수정함") and (tmp_path / "a.py").read_text() == "x = 2\ny = 2\n"
+
+
 def test_the_new_text_has_another_name_in_two_tools():
     assert normalize_args(call("patch_file", path="a", start_line=1, new="b"))["args"] == {"path": "a", "start_line": 1, "replacement": "b"}
     assert normalize_args(call("patch_file", path="a", replacement="b", new="c"))["args"] == {"path": "a", "replacement": "b", "new": "c"}
