@@ -217,6 +217,16 @@ def test_each_kind_of_tool_has_its_own_cap_and_all_grow_with_the_window():
     assert size("list_files", DEFAULT_CONTEXT_BUDGET * 2) > 15_000
 
 
+def test_results_of_one_reply_share_the_room():
+    out = Output(context_budget=48_000)
+    alone = len(out.fit(result("x" * 100_000, "read_file")).content)
+    out.together = 10
+    together = len(out.fit(result("x" * 100_000, "read_file")).content)
+    assert alone > 6000 and 3800 < together < 4100 and together * 10 < 48_000 * 0.9
+    out.together = 100
+    assert len(out.fit(result("x" * 100_000, "read_file")).content) > 1500           # never so little that nothing can be read
+
+
 # --- running ---
 
 def runner(*tools, approver=yes, **kw):
@@ -259,6 +269,18 @@ def test_list_that_came_as_broken_json_says_where_it_broke():
     calls, _ = runner(multi_edit)
     broken, fine = play(calls, call("multi_edit", "1", path="a", edits='[{"old": "hello", "new": "x"'), call("multi_edit", "2", path="a", edits='[{"old": "hello", "new": "x"}]'))
     assert "JSON 으로 읽히지 않는다" in broken.content and fine.content == "ok"
+
+
+def test_many_reads_in_one_reply_come_in_pages(tmp_path):
+    from koda.tools import make_all_tools
+    from koda.workspace import Workspace
+    for i in range(10):
+        (tmp_path / f"n{i}.md").write_text("".join(f"{i} 번 회의 {n} 번째 줄에 적은 말입니다\n" for n in range(400)))
+    calls = Calls(make_all_tools(Workspace(tmp_path)), Gate(yes), Limits(50), Output(context_budget=48_000))
+    pages = play(calls, *(call("read_file", str(i), path=f"n{i}.md") for i in range(10)))
+    assert all("총 400줄 중 1" in p.content and "offset=" in p.content for p in pages) and sum(len(p.content) for p in pages) < 42_000
+    whole = play(calls, call("read_file", "x", path="n0.md"))[0]
+    assert len(whole.content) > 6000            # one alone gets the usual page again
 
 
 def test_snapshot_comes_before_the_first_change_only():

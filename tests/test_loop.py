@@ -416,13 +416,14 @@ def test_window_that_the_server_names_is_learnt_at_once(ws, monkeypatch):
     assert len(refused) <= 3
 
 
-def test_many_files_read_at_once_do_not_end_the_turn(ws):
-    for i in range(24):
+@pytest.mark.parametrize("files, way_back", [(24, "더 보려면 offset="), (100, "recall(step=")])
+def test_many_files_read_at_once_do_not_end_the_turn(ws, files, way_back):
+    for i in range(files):
         (ws / f"f{i}.txt").write_text("".join(f"{i} {n} alpha beta gamma delta\n" for n in range(500)))
-    run = Run(ws, [calls(*[("read_file", {"path": f"f{i}.txt"}) for i in range(24)]), says("다 봤다")], window=32_000)
+    run = Run(ws, [calls(*[("read_file", {"path": f"f{i}.txt"}) for i in range(files)]), says("다 봤다")], window=32_000)
     assert run()["answer"] == "다 봤다"
     shown = [m for m in run.model.requests[-1] if m.type == "tool"]
-    assert len(shown) == 24 and all("recall(step=" in m.content for m in shown) and count_tokens(run.model.requests[-1]) < 24_000
+    assert len(shown) == files and all(way_back in m.content for m in shown) and count_tokens(run.model.requests[-1]) < 24_000
 
 
 def test_second_chance_after_a_verdict_starts_with_a_clean_count(ws):

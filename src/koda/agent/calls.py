@@ -224,6 +224,7 @@ class Limits:
 
 # --- output ---
 
+_AT_ONCE = 0.8         # characters the results of one reply may have together, per token of the window
 _SEARCH_TOOLS = ("web_search", "crawl", "scrape", "deep_research")      # tools of servers that return whole pages
 _NUMBERED = re.compile(r"^\s*(\d+)\| ", re.M)
 _PAGE_TOTAL = re.compile(r"\n…\(총 (\d+)줄 중 [^\n]*$")
@@ -259,13 +260,18 @@ class Output:
         scale = budget_scale(context_budget)
         self._store = store
         self._max, self._search_max = int(max_chars * scale), int(search_max_chars * scale)
+        self._at_once = int(context_budget * _AT_ONCE)
+        self.together = 1       # calls of the reply that is being worked on
 
     def _cap(self, name: str) -> int:
+        cap = self._max
         if name in ("read_file", "recall", "read_artifact"):
-            return self._max * 2
-        if name in SHELL_TOOLS:
-            return self._max * 3 // 2
-        return self._search_max if any(k in name.lower() for k in _SEARCH_TOOLS) else self._max
+            cap *= 2
+        elif name in SHELL_TOOLS:
+            cap = cap * 3 // 2
+        elif any(k in name.lower() for k in _SEARCH_TOOLS):
+            cap = self._search_max
+        return min(cap, max(self._at_once // self.together, cap // 4))       # ten files at once share the room, page by page, or they would fill a small window in one step
 
     def _note(self, name: str, content: str, cap: int) -> str:
         try:
@@ -333,6 +339,7 @@ class Calls:
     async def run(self, calls: list[dict], done) -> None:
         """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones, so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
         group: list[dict] = []
+        self.output.together = max(1, len(calls))
         for call in [*map(normalize_args, calls), None]:
             if call is not None and not _alone(call["name"]):
                 group.append(call)
