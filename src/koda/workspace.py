@@ -3,22 +3,13 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-import subprocess
 from pathlib import Path
 
+from .files import is_ignored_dir, project_files
 from .textfile import NotTextError, decode
 
-# 순회에서 제외할 무거운/무관한 디렉토리. .koda 는 koda 산출물(세션·메모리·artifact)이라 노출하지 않는다.
-_IGNORE_DIRS = {
-    ".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache",
-    ".pytest_cache", ".ruff_cache", ".idea", ".vscode", ".tox", "dist", "build", ".koda",
-}
-
+_SEARCH_MAX_BYTES = 2_000_000
 _HIT_CHARS = 300   # a hit in a minified file must not fill the whole answer
-
-
-def _is_ignored_dir(name: str) -> bool:
-    return name in _IGNORE_DIRS or name.endswith(".egg-info")
 
 
 class SandboxError(Exception):
@@ -48,7 +39,7 @@ class Workspace:
         out: list[str] = []
         for dirpath, dirnames, filenames in os.walk(base):
             # 무거운/무관한 디렉토리는 순회 자체를 가지친다 (.venv 등)
-            dirnames[:] = [d for d in dirnames if not _is_ignored_dir(d)]
+            dirnames[:] = [d for d in dirnames if not is_ignored_dir(d)]
             if max_depth is not None and len(Path(dirpath).relative_to(base).parts) >= max_depth:
                 dirnames[:] = []  # 이 깊이 아래로는 더 내려가지 않는다
             for name in filenames:
@@ -63,30 +54,16 @@ class Workspace:
         close = difflib.get_close_matches(base, {os.path.basename(f) for f in files}, n=n, cutoff=0.5)
         return [f for f in files if os.path.basename(f) in close][:n]
 
-    def tracked_files(self, rel: str = ".") -> list[str] | None:
-        """Files git tracks or would add under rel, so .gitignore decides what is noise. None outside a git repository."""
-        base = self.resolve(rel)
-        try:
-            r = subprocess.run(["git", "-C", str(base), "ls-files", "-co", "--exclude-standard", "-z", "."],
-                               capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode:
-            return None
-        names = {os.path.relpath(base / n.decode("utf-8", "surrogateescape"), self.root) for n in r.stdout.split(b"\0") if n}
-        return sorted(n for n in names if not n.startswith(".koda" + os.sep))
-
     def search_text(self, query: str, rel: str = ".", glob: str | None = None) -> list[str]:
         """'file:line:text' for every line that contains query or matches it as a regular expression. rel is a directory or a single file; a query in lower case ignores case."""
         base = self.resolve(rel)
         if not base.exists():
             raise FileNotFoundError(rel)
         if base.is_file():
-            files = [str(base.relative_to(self.root))]
+            files = {str(base.relative_to(self.root)): base.stat().st_size}
         else:
-            files = self.tracked_files(rel)
-            if files is None:
-                files = self.list_files(rel)
+            prefix = "" if base == self.root else str(base.relative_to(self.root)) + "/"
+            files = {prefix + name: size for name, size in project_files(base).items()}
         fold = query == query.lower()
         needle = query.lower() if fold else query
         try:
@@ -94,14 +71,13 @@ class Workspace:
         except re.error:
             pattern = None
         hits: list[str] = []
-        for f in files:
+        for f, size in files.items():
+            if size > _SEARCH_MAX_BYTES or f.startswith(".koda/"):
+                continue
             if glob and not (fnmatch.fnmatch(f, glob) or fnmatch.fnmatch(os.path.basename(f), glob)):
                 continue
-            p = self.root / f
             try:
-                if p.stat().st_size > 2_000_000:
-                    continue
-                text, _ = decode(p.read_bytes())
+                text, _ = decode((self.root / f).read_bytes())
             except (OSError, NotTextError):
                 continue
             for i, line in enumerate(text.splitlines(), 1):

@@ -1,0 +1,149 @@
+"""The workspace before and after an edit turn: the verifier's evidence and the source of /undo.
+
+Snapshots are trees in a private git directory under .koda, so the user's repository, index and stash are never touched, and an unchanged file costs nothing the second time. Which files count is decided by files.project_files, not by git add, because git add does not look into a repository inside another folder. Without git, or when a snapshot takes too long, the in-memory snapshot of diffscan still gives the verifier its diff.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import threading
+from collections import defaultdict
+from pathlib import Path
+
+from .diffscan import diff_report, fair_share, snapshot
+from .files import project_files
+
+_TIMEOUT_S = 30
+_MAX_FILE_BYTES = 10 * 1024 * 1024      # datasets and model weights are left out
+_MAX_STORE_KB = 1024 * 1024
+_NOISE = (".pyc", ".DS_Store")
+_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)     # several sessions can edit one workspace
+
+
+class Checkpoints:
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.dir = self.root / ".koda" / "checkpoints"
+        self._lock = _locks[str(self.root)]
+        self._borrowed = self._project_objects()
+
+    # --- git plumbing ---
+
+    def _project_objects(self) -> dict:
+        """Read access to the objects the project's own repository already has, so the first snapshot does not store every file again."""
+        try:
+            r = subprocess.run(["git", "-C", str(self.root), "rev-parse", "--path-format=absolute", "--git-path", "objects"],
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": r.stdout.strip()} if r.returncode == 0 else {}
+
+    def _git(self, *args: str, stdin: bytes | None = None, check: bool = True) -> bytes:
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+               "GIT_DIR": str(self.dir), "GIT_WORK_TREE": str(self.root), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", **self._borrowed}
+        r = subprocess.run(["git", *args], cwd=str(self.root), env=env, capture_output=True, timeout=_TIMEOUT_S,
+                           **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+        if check and r.returncode:
+            raise OSError(r.stderr.decode("utf-8", "replace").strip()[:300])
+        return r.stdout
+
+    def _ready(self) -> None:
+        if (self.dir / "HEAD").is_file():
+            counts = dict(line.split(": ") for line in self._git("count-objects", "-v").decode().splitlines() if ": " in line)
+            if int(counts.get("size", 0)) < _MAX_STORE_KB:
+                return
+            shutil.rmtree(self.dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        ignore = self.root / ".koda" / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n")        # koda's own data never shows up in the user's git status
+        self._git("init", "-q")
+        for key, value in {"core.autocrlf": "false", "core.quotePath": "false", "gc.auto": "0", "core.fsmonitor": "false"}.items():
+            self._git("config", key, value)
+        (self.dir / "info").mkdir(exist_ok=True)
+        # Bytes in, bytes out: no line-ending conversion, LFS or other filter of the project's .gitattributes.
+        (self.dir / "info" / "attributes").write_text("* -text -filter -ident !diff !working-tree-encoding\n")
+
+    # --- snapshots ---
+
+    def take(self, like=None):
+        """An id for the current state: a git tree, or an in-memory snapshot when git cannot do it. like: the snapshot this one will be compared with."""
+        if isinstance(like, dict):
+            return snapshot(self.root)
+        try:
+            with self._lock:
+                self._ready()
+                files = {n for n, size in project_files(self.root).items() if size <= _MAX_FILE_BYTES and not n.endswith(_NOISE)}
+                known = {n.decode("utf-8", "surrogateescape") for n in self._git("ls-files", "-z").split(b"\0") if n}
+                gone = known - files
+                if gone:
+                    self._git("update-index", "--force-remove", "-z", "--stdin", stdin=self._list(gone))
+                self._git("update-index", "--add", "--remove", "-z", "--stdin", stdin=self._list(files))
+                return self._git("write-tree").decode().strip()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            if like is not None:
+                raise OSError("작업 뒤의 상태를 기록하지 못했다") from None
+            return snapshot(self.root)
+
+    @staticmethod
+    def _list(names) -> bytes:
+        return b"\0".join(n.encode("utf-8", "surrogateescape") for n in sorted(names)) + b"\0"
+
+    def changes(self, before: str, after: str) -> list[tuple[str, str]]:
+        """[("A"|"M"|"D", path)] between two trees."""
+        fields = self._git("diff-tree", "-r", "-z", "--no-renames", "--name-status", before, after).decode("utf-8", "surrogateescape").split("\0")
+        return [("M" if mark == "T" else mark, path) for mark, path in zip(fields[0::2], fields[1::2]) if path]
+
+    def evidence(self, before, after) -> tuple[list[str], str]:
+        """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones."""
+        if isinstance(before, dict):
+            return diff_report(before, after)
+        changed = self.changes(before, after)
+        text = self._git("diff-tree", "-r", "-p", "--no-renames", "--no-color", "--no-ext-diff", "-U3", before, after).decode("utf-8", "replace")
+        return [f"{mark} {path}" for mark, path in changed], fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()])
+
+    # --- undo ---
+
+    def undo(self, before, after) -> tuple[list[str], list[str]]:
+        """Put the files of a turn back. (restored, left alone). A file that changed again since the turn is left alone, because that change is not the turn's."""
+        if not isinstance(before, str) or not isinstance(after, str):
+            raise OSError("이 턴은 되돌릴 수 있는 기록이 없다")
+        changed = self.changes(before, after)
+        now = self.take(like=after)
+        moved_on = {path for _, path in self.changes(after, now)}
+        restored, skipped = [], []
+        for mark, path in changed:
+            target = self.root / path
+            if path in moved_on:
+                skipped.append(path)
+                continue
+            if mark == "A":
+                target.unlink(missing_ok=True)
+                self._prune(target.parent)
+            else:
+                self._write_back(before, path, target)
+            restored.append(path)
+        return restored, skipped
+
+    def _write_back(self, tree: str, path: str, target: Path) -> None:
+        mode, _, rest = self._git("ls-tree", "-z", tree, "--", path).decode("utf-8", "surrogateescape").partition(" ")
+        data = self._git("cat-file", "blob", rest.split()[1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() or mode == "120000":
+            target.unlink(missing_ok=True)
+        if mode == "120000":
+            target.symlink_to(data.decode("utf-8", "surrogateescape"))
+            return
+        target.write_bytes(data)
+        bits = target.stat().st_mode
+        target.chmod(bits | 0o111 if mode == "100755" else bits & ~0o111)
+
+    def _prune(self, folder: Path) -> None:
+        while folder != self.root and self.root in folder.parents:
+            try:
+                folder.rmdir()
+            except OSError:
+                return
+            folder = folder.parent

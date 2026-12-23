@@ -3,7 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from ..workspace import Workspace, _is_ignored_dir
+from ..files import is_ignored_dir
+from ..workspace import Workspace
 
 MAX_INDEX = 20_000
 
@@ -12,7 +13,7 @@ def index_paths(ws: Workspace, limit: int = MAX_INDEX) -> list[str]:
     """워크스페이스의 파일·폴더 상대 경로(폴더는 끝에 /). 무시 규칙은 Workspace 와 같고 얕은 경로가 앞에 온다."""
     out: list[str] = []
     for dirpath, dirnames, filenames in os.walk(ws.root):
-        dirnames[:] = sorted(d for d in dirnames if not _is_ignored_dir(d))
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_dir(d))
         rel = Path(dirpath).relative_to(ws.root)
         prefix = "" if rel == Path(".") else f"{rel.as_posix()}/"
         out += [f"{prefix}{d}/" for d in dirnames]

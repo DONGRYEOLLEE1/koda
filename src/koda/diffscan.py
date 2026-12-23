@@ -7,7 +7,8 @@ from pathlib import Path
 EXCLUDE_DIRS = {".git", ".venv", ".koda", "node_modules", "__pycache__"}
 KEEP_TEXT_BYTES = 256 * 1024  # 이하 텍스트 파일만 원문 보관 (diff 생성용)
 MAX_DIFF_LINES_PER_FILE = 200
-MAX_TOTAL_CHARS = 8000
+MAX_TOTAL_CHARS = 24_000
+_MIN_SHARE_CHARS = 1500
 
 
 def snapshot(root: Path) -> dict:
@@ -31,6 +32,16 @@ def snapshot(root: Path) -> dict:
                 pass
         snap[str(rel)] = {"sha": hashlib.sha256(data).hexdigest(), "size": len(data), "text": text}
     return snap
+
+
+def fair_share(chunks: list[str], limit: int = 0) -> str:
+    """One diff text from per-file diffs. Cutting at the end would hide every file after the first large one."""
+    limit = limit or MAX_TOTAL_CHARS
+    if sum(map(len, chunks)) <= limit:
+        return "".join(chunks)
+    share = max(_MIN_SHARE_CHARS, limit // max(1, len(chunks)))
+    text = "".join(c if len(c) <= share else c[:share] + "\n... (이 파일의 나머지 diff 생략)\n" for c in chunks)
+    return text if len(text) <= limit else text[:limit] + "\n... (전체 diff 상한 절단)"
 
 
 def diff_report(before: dict, after: dict) -> tuple[list[str], str]:
@@ -58,7 +69,4 @@ def diff_report(before: dict, after: dict) -> tuple[list[str], str]:
             omitted = len(lines) - MAX_DIFF_LINES_PER_FILE
             lines = lines[:MAX_DIFF_LINES_PER_FILE] + [f"... ({rel}: {omitted}줄 절단)\n"]
         chunks.append("".join(lines))
-    text = "".join(chunks)
-    if len(text) > MAX_TOTAL_CHARS:
-        text = text[:MAX_TOTAL_CHARS] + "\n... (전체 diff 상한 절단)"
-    return changed, text
+    return changed, fair_share(chunks)

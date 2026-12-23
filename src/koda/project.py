@@ -1,0 +1,69 @@
+"""What an agent should know about the project before its first tool call: where it is, on which system, and the rules the user wrote down."""
+from __future__ import annotations
+
+import platform
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import koda_home
+
+RULE_FILES = ("AGENTS.md", "CLAUDE.md")     # the first one a directory has
+MAX_RULE_CHARS = 16_000
+
+
+@dataclass(frozen=True)
+class Project:
+    environment: str = ""
+    rules: str = ""
+
+    def prompt(self) -> str:
+        parts = []
+        if self.environment:
+            parts.append(f"## 실행 환경\n\n{self.environment}")
+        if self.rules:
+            parts.append("## 프로젝트 규칙\n\n사용자가 저장소에 적어 둔 규칙이다. 요청과 함께 지킨다. 요청과 충돌하면 요청이 우선이다.\n\n" + self.rules)
+        return "\n\n".join(parts)
+
+
+def _git_root(root: Path) -> Path | None:
+    try:
+        r = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _rules(root: Path, top: Path | None) -> str:
+    """The user's global rules, then the repository's from its top down to the workspace, so the closest come last."""
+    folders = [root]
+    if top and top != root and top in root.parents:
+        folders = [top, *reversed([p for p in root.parents if top in p.parents]), root]
+    home = koda_home()
+    found, left = [], MAX_RULE_CHARS
+    for folder in ([home] if home else []) + folders:
+        path = next((folder / name for name in RULE_FILES if (folder / name).is_file()), None)
+        if path is None or left <= 0:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if text:
+            cut = "\n…(규칙 파일이 길어 여기서 잘랐다. 나머지는 read_file 로 읽어라)" if len(text) > left else ""
+            found.append(f"### {path}\n\n{text[:left]}{cut}")
+            left -= len(text)
+    return "\n\n".join(found)
+
+
+def load_project(root: Path, model_name: str = "") -> Project:
+    """Read once per turn. Only facts that stay the same during a turn belong here, because a changed system prompt makes the server read everything again."""
+    top = _git_root(root)
+    mac = platform.system() == "Darwin"
+    lines = [f"- 작업 폴더: {root} (셸은 여기서 시작하고 파일 도구의 경로는 여기를 기준으로 한다. `cd` 로 다른 폴더를 추측하지 마라)",
+             "- OS: " + ("macOS. 기본 명령은 BSD 판이다(`sed -i ''`, `grep -P` 없음)" if mac else platform.system()),
+             "- git 저장소: " + (f"예 (루트 {top})" if top and top != root else "예" if top else "아니오")]
+    if model_name:
+        lines.append(f"- 모델: {model_name}")
+    return Project("\n".join(lines), _rules(root, top))
