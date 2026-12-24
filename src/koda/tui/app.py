@@ -22,6 +22,7 @@ from textual.widgets.option_list import Option
 from ..cli import _err, farewell, open_session, retry_text, server_lost
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
+from ..proc import still_up
 from ..llm import EFFORTS, asks_local_server, coder_thinks, effort_of, match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
@@ -140,6 +141,7 @@ class SessionRun:
         self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
         self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
         self.reply_at = self.reply_draft_at = 0
+        self.answer_from = self.answer_draft_at = 0     # and where the answer began that it may be a part of
         self.prose_text = ""             # 열려 있는 산문 세그먼트의 원문
         self.prose_stream = None
         self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
@@ -546,7 +548,7 @@ class KodaTui(App):
                 ("승인", self._mode + self._granted_text()),
                 ("MCP", mcp),
                 ("워크스페이스", str(self._ws.root)),
-                ("켜 둔 서버", " · ".join(c for run in self._runs.values() for c in run.session.jobs.servers()) or "없음"),
+                ("뒤에서 도는 것", " · ".join(still_up()) or "없음"),
                 ("메모리", f"{items}개 항목"),
             ]),
         ]
@@ -910,7 +912,9 @@ class KodaTui(App):
         def done(ok) -> None:
             if not ok:
                 return
-            if run is not None:     # it is open, so its screen goes as well, and a review, which would write the file anew
+            if run is not None:     # it is open, so its screen goes as well, and a review, which would write the file anew, and what it has running
+                for job in run.session.jobs.running():
+                    self.run_worker(run.session.jobs.stop(job))
                 self._runs.pop(msg.session_id, None)
                 run.runner.cancel_review()
                 run.conv.remove()
@@ -1320,6 +1324,7 @@ class KodaTui(App):
         run.failed = False
         run.draft = run.prose_text = ""
         run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
+        run.answer_from = run.answer_draft_at = 0
         run.prose_stream = None
         run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
         run.cur_group = run.prose_group = run.cur_explore = None
@@ -1396,7 +1401,6 @@ class KodaTui(App):
         # 본문이 시작되면 스텝 구간이 끊긴다. 이 단락 도중 도착하는 사고는 단락 앞 그룹(prose_group)에 들어간다.
         run.prose_group = run.cur_group
         run.cur_group = run.cur_explore = None
-        run.conv.anchor()
 
     async def _close_prose(self, run: SessionRun) -> None:
         """현재 산문 세그먼트 스트림을 닫는다(툴 블록 진입·턴 종료·retry 시)."""
@@ -1421,7 +1425,7 @@ class KodaTui(App):
         if phase.startswith("heartbeat:"):
             return  # 활동바 경과 초가 대체 — 로그·표시 불필요
         if phase.startswith("retry:"):
-            await self._drop_prose(run)
+            await self._drop_prose(run, whole=not (server_lost(phase[6:]) or phase[6:] == "endless"))
             before, run.label = run.label, _AWAY if server_lost(phase[6:]) else "이어서 진행"
             if (before, run.label) != (_AWAY, _AWAY):       # the bar goes on saying it
                 self.notify(retry_text(phase[6:]), severity="information" if phase == "retry:job" else "warning", timeout=4)
@@ -1431,6 +1435,8 @@ class KodaTui(App):
             self._look_at_model()       # the agent works with another model than was known
             return
         if phase == "edit":
+            await self._close_prose(run)        # what comes now is another answer
+            self._answer_starts(run)
             self.notify("검증에서 걸린 것이 있어 이어서 고칩니다.", timeout=4)
             return
         if phase in _PHASE_TUI:
@@ -1459,15 +1465,24 @@ class KodaTui(App):
         # 자유 형식 (문맥 압축 중…, 메모리 갱신 중… 등)
         run.label = phase
 
-    async def _drop_prose(self, run: SessionRun) -> None:
-        """The text of the reply that does not count (a cut connection, a claim without any work) goes away, and nothing else: an earlier part of the answer stays, and so do the steps, because the tools did run."""
+    async def _drop_prose(self, run: SessionRun, whole: bool) -> None:
+        """The text that does not count goes away, and nothing else: of an attempt that failed the reply alone, of an answer koda sends back (whole) every reply it took. The steps stay, because the tools did run."""
+        group = run.prose_group
         await self._close_prose(run)
         md, run.reply_md = run.reply_md, None
+        if whole:
+            for w in [w for w in run.turn_widgets[run.answer_from:] if isinstance(w, Markdown)]:
+                run.turn_widgets.remove(w)
+                await w.remove()
+            run.draft = run.draft[:run.answer_draft_at]
+            return
         run.draft = run.draft[:run.reply_draft_at]
         if md is None or md not in run.turn_widgets:
             return
-        if run.reply_at:
-            await md.update(run.prose_text[:run.reply_at])
+        if run.reply_at:        # the next try goes on in the middle of this sentence
+            run.prose_text = run.prose_text[:run.reply_at]
+            await md.update(run.prose_text)
+            run.prose_md, run.prose_group, run.prose_stream = md, group, Markdown.get_stream(md)
         else:
             run.turn_widgets.remove(md)
             await md.remove()
@@ -1569,6 +1584,7 @@ class KodaTui(App):
         run.cur_group = run.cur_explore = None
         for text in msg.texts:
             await run.conv.mount(Static(f"» {text}", classes="user-turn", markup=False))
+        self._answer_starts(run)
         run.conv.anchor()
 
     # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
@@ -1587,7 +1603,6 @@ class KodaTui(App):
         group = ProcessGroup()
         await run.conv.mount(group, before=before)
         run.turn_widgets.append(group)   # retry 폐기 대상(스텝은 그룹과 함께 제거된다)
-        run.conv.anchor()
         return group
 
     @on(ToolStart)
@@ -1596,6 +1611,7 @@ class KodaTui(App):
         run = self._run_of(msg)
         self._goes_on(run)
         group = await self._group(run)
+        self._answer_starts(run)
         # mount(await) 전에 매핑에 넣는다. 그 사이 턴이 끝나면 _end_turn 의 미완 스텝 정리가 이 스텝을 놓친다.
         if msg.target is None:
             run.cur_explore = None      # 편집·실행 도구는 탐색 병합을 끊는다
@@ -1610,7 +1626,6 @@ class KodaTui(App):
             run.tool_steps[msg.run_id] = run.cur_explore
             if fresh:
                 await group.add(run.cur_explore)
-        run.conv.anchor()
 
     @on(ReasoningEnd)
     async def _on_reasoning_end(self, msg: ReasoningEnd) -> None:
@@ -1626,7 +1641,6 @@ class KodaTui(App):
         else:
             group = await self._group(run)
         await group.add(ReasoningStep(msg.text))
-        run.conv.anchor()
 
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:
@@ -1645,13 +1659,17 @@ class KodaTui(App):
             if body.startswith("@@"):
                 await self._mount_diff(run, summary, body)
 
+    @staticmethod
+    def _answer_starts(run: SessionRun) -> None:
+        """Whatever is said from here on belongs to the next answer: a call or words of the user stand in front of it."""
+        run.answer_from, run.answer_draft_at = len(run.turn_widgets), len(run.draft)
+
     async def _mount_diff(self, run: SessionRun, title: str, diff: str) -> None:
         """편집 diff 를 과정 그룹 밖 대화에 붙인다. 결과이므로 턴이 끝나 그룹이 접혀도 그대로 보여야 한다."""
         block = DiffBlock(title, diff)
         await run.conv.mount(block)
         run.turn_widgets.append(block)
         run.cur_group = run.cur_explore = None   # 이후 스텝은 diff 아래 새 그룹으로 (시간순 유지)
-        run.conv.anchor()
 
     @staticmethod
     def _finish_step(step, run_id: str, output: str, ok: bool) -> None:
@@ -1784,7 +1802,7 @@ def run_tui(args) -> int:
     final = app.runner.session      # the one on the screen at the end, not the one koda started with
     if final.history:
         _err(f"세션을 저장하지 못했습니다: {final.id}" if app.runner.unsaved else f"세션 저장됨: {final.id}  (재개: koda --resume {final.id})")
-    farewell(*(run.session for run in app._runs.values()))
+    farewell()
     if log.is_file() and log.stat().st_size > before:
         _err(f"MCP 서버 로그: {log}")
     return 0

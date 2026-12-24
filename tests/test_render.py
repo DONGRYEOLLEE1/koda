@@ -213,7 +213,9 @@ def test_plain_output_has_the_corrected_words(capsys):
     with PlainRenderer() as r:
         r.on_token("먼저 읽습니다.")
         r.on_phase("tool:read_file")
-        assert capsys.readouterr().out == "먼저 읽습니다.\n\n"
+        assert capsys.readouterr() == ("", "")          # the connection may still break in the middle of the call
+        r.on_call()
+        assert capsys.readouterr() == ("먼저 읽습니다.\n\n", "  · 도구 실행: read_file\n")
         r.on_token("원인을找到了")
         r.finalize("원인을 찾았다", "원인을找到了")
     assert capsys.readouterr().out == "원인을 찾았다\n"
@@ -229,13 +231,17 @@ def _played(capsys, *events, answer=None, written=None) -> str:
             r.on_reply()
             for text in event:
                 r.on_phase(text) if text.startswith("tool:") else r.on_token(text)
+            if any(text.startswith("tool:") for text in event) and event[-1] != "tool:write_file":
+                r.on_call()
         r.finalize(answer, written)
     return capsys.readouterr().out
 
 
 @pytest.mark.parametrize("events, answer, out", [
-    # the connection broke while the call was written, after its sentence stood in the pipe
-    ([["이제 파일을 씁니다.", "tool:write_file"], "retry:ReadError", ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
+    # the connection broke while the call was written, and the next try says the same sentence
+    ([["이제 파일을 씁니다.", "tool:write_file"], "retry:ReadError", ["이제 파일을 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
+    # a call that never ran, because it was cut
+    ([["이제 파일을 씁니다.", "tool:write_file"], ["나눠서 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n나눠서 씁니다.\n\n짧은 답\n"),
     # an answer in two pieces, and an objection to all of it
     ([["테스트가 모두 통"], ["과했습니다."], "retry:도구 미사용", ["돌려 보겠습니다.", "tool:run_command"], ["하나가 실패합니다."]], "하나가 실패합니다.", "돌려 보겠습니다.\n\n하나가 실패합니다.\n"),
     # ... of which only the second attempt broke

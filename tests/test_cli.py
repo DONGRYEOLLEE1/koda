@@ -554,6 +554,8 @@ def test_the_user_hears_that_a_server_ends_with_koda(cli, tmp_path, capsys, argv
     async def start(kw):
         tool = next(t for t in make_shell_tools(Workspace(tmp_path), kw["session"].jobs) if t.name == "run_command")
         told.append(await tool.ainvoke({"command": "sleep 41.17", "background": True}))
+        told.append(await tool.ainvoke({"command": "sleep 41.18 & echo up"}))
+        told.append(await tool.ainvoke({"command": "sleep 41.19", "timeout": 1}))        # slow, or a server nobody said is one
         await tool.ainvoke({"command": "true"})
 
     def step(kw):
@@ -566,8 +568,9 @@ def test_the_user_hears_that_a_server_ends_with_koda(cli, tmp_path, capsys, argv
 
     try:
         assert cli(argv, [step], stdin=stdin) == 0
-        assert capsys.readouterr().err.rstrip().endswith("koda 와 함께 껐습니다: sleep 41.17")
-        assert ("직접 띄울 명령을 알려 줘라" in told[0]) is (argv[0] == "run")
+        ended = {line for line in capsys.readouterr().err.splitlines() if "함께 껐습니다" in line}
+        assert ended == {f"koda 와 함께 껐습니다: {c}" for c in ("sleep 41.17", "sleep 41.18 & echo up", "sleep 41.19")}
+        assert ["직접 띄울 명령을 알려 줘라" in t for t in told[:2]] == [argv[0] == "run"] * 2 and "up" in told[1]
     finally:
         proc._reap()
 
@@ -638,3 +641,35 @@ def test_requests_behind_a_broken_one_are_named_while_the_pipe_is_open(monkeypat
         assert pipe.readline() == "만들어줘\n"        # Python has taken the others out of the pipe with it
         start = time.monotonic()
         assert C._never_read()[:2] == ["적용해줘", "배포해줘"] and time.monotonic() - start < 2
+
+
+@pytest.mark.parametrize("argv", [["--workspace", "{app}", "--yolo", "run", "해줘"], ["run", "--workspace", "{app}", "--yolo", "해줘"], ["--yolo", "run", "해줘", "--workspace", "{app}"]])
+def test_an_option_holds_wherever_it_stands(monkeypatch, tmp_path, argv):
+    (tmp_path / "app").mkdir()
+    given = []
+
+    async def run_task(task, ws, approver, *a, **k):
+        given.append((ws.root.name, getattr(approver, "auto", False)))
+        return _result("답")
+
+    monkeypatch.setattr(C, "run_task", run_task)
+    monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
+    assert C.main([a.format(app=tmp_path / "app") for a in argv]) == 0 and given == [("app", True)]
+
+
+def test_a_full_pipe_nobody_reads_does_not_keep_koda_alive(tmp_path):
+    import subprocess
+    import time
+    script = f"""if 1:
+        import asyncio, os, signal
+        import koda.cli as C
+        async def run_task(task, ws, approver, on_token, on_phase, **kw):
+            on_token("가" * 200_000)
+            on_phase("verify")
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(9)
+        C.run_task, C._preflight_config = run_task, lambda **k: None
+        C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}])"""
+    started = time.monotonic()
+    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as ended:
+        assert ended.wait(timeout=20) < 0 and time.monotonic() - started < 15

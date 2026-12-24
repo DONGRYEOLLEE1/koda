@@ -38,6 +38,9 @@ def _workspace_env(ws: Workspace) -> dict:
     return env
 
 
+_ENDS_WITH_ANSWER = "koda 는 이번 답을 내면 바로 끝나고 뒤에서 도는 것도 그때 함께 꺼진다. 사용자가 이어서 쓸 서버면 켜 두었다고 하지 말고 직접 띄울 명령을 알려 줘라."
+
+
 def shell_argv(command: str, reads: bool = False) -> list[str]:
     """With pipefail, or the exit code of `pytest … | tail` would be the 0 of tail. Not for a line that only reads: there `grep … | head -3 && …` would end at the head, which stops the grep once it has its three lines."""
     return [_BASH, *(() if reads else ("-o", "pipefail")), "-c", command]
@@ -63,10 +66,10 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
         """
         reads = is_read_only(command, ws.root)
         argv, env = shell_argv(command, reads), _workspace_env(ws)
+        ends = _ENDS_WITH_ANSWER if jobs.until_answer else proc.ENDS_WITH_KODA
         try:
             if background:
                 job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env)
-                ends = "koda 는 이번 답을 내면 바로 끝나고 이 작업도 그때 함께 꺼진다. 사용자가 이어서 쓸 서버면 켜 두었다고 하지 말고 직접 띄울 명령을 알려 줘라." if jobs.until_answer else "koda 가 끝날 때 함께 정리된다."
                 return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). {ends} 기동은 포트로 확인하라"
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             prefix = None
@@ -74,7 +77,7 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
                 prefix, env = readonly_prefix(ws), only_real_repositories(env)
             ended = seen.watch(command, ws.root) if seen else None
             result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
-            said = proc.report(result, command, timeout)
+            said = proc.report(result, command, timeout, ends)
             if ended and result.reason != "job":
                 ended(said)
         except FileNotFoundError:  # bash/bwrap 자체 부재

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -1676,6 +1677,30 @@ def test_panel_resume_and_delete_with_confirm(tmp_path):
     asyncio.run(go())
 
 
+def test_what_a_deleted_session_has_running_ends_with_it(tmp_path):
+    from koda import proc
+    from koda.tui.widgets import SessionPanel
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        await in_thread(kw["session"].jobs.start, "sleep 42.17", ["sleep", "42.17"], ws.root, {})
+        return _result(final="켜 두었습니다")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 30)) as pilot:
+            session = app.runner.session
+            await _submit(pilot, "서버 켜줘")
+            assert await _wait(pilot, lambda: session.path.exists() and not app._active.busy) and proc.still_up() == ["sleep 42.17"]
+            await app._cmd_clear("")
+            app.post_message(SessionPanel.Delete(session.id))
+            await _click(pilot, "#confirm_yes")
+            assert await _wait(pilot, lambda: not proc.still_up())
+    try:
+        asyncio.run(go())
+    finally:
+        proc._reap()
+
+
 @pytest.mark.parametrize("review", ["waits", "runs"])
 def test_deleted_session_stays_deleted(tmp_path, monkeypatch, review):
     import koda.tui.app as A
@@ -2578,6 +2603,69 @@ def test_a_turn_ends_with_its_answer_on_the_screen(tmp_path):
             first.collapsed = False
             await _wait(pilot, lambda: app.conv.scroll_y < 10)
             assert app.conv.scroll_y < 10
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("phase, stays", [("retry:도구 미사용", ["돌려 보겠습니다.", "하나가 실패합니다."]), ("retry:ReadError", ["돌려 보겠습니다.", "모든 테스트가 통하나가 실패합니다."]),
+                                          ("edit", ["돌려 보겠습니다.", "모든 테스트가 통과했습니다.", "하나가 실패합니다."])])
+def test_an_objection_takes_every_piece_of_an_answer_a_broken_try_its_own(tmp_path, phase, stays):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))._post
+        from koda.tui.model import ReplyStart
+        post(ReplyStart())
+        on_token("돌려 보겠습니다.")
+        post(ToolStart("r1", "run_command", "$ pytest"))
+        post(ToolEnd("r1", "run_command", "exit_code=1", True))
+        post(ReplyStart())
+        on_token("모든 테스트가 통")            # cut by the output limit
+        post(ReplyStart())
+        on_token("과했습니다.")
+        on_phase(phase)
+        post(ReplyStart())
+        on_token("하나가 실패합니다.")
+        return _result(final="하나가 실패합니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "돌려줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert [md.source for md in app.conv.query("Markdown.answer")] == stays
+    asyncio.run(go())
+
+
+def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
+    go_on = threading.Event()
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
+        diff = "수정함: a.py\n@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60))
+        for i in range(4):
+            if i == 2:
+                while not go_on.is_set():
+                    await asyncio.sleep(0.02)
+            handler.on_tool_start({"name": "edit_file"}, "", run_id=f"e{i}", inputs={"path": "a.py"})
+            handler.on_tool_end(diff, run_id=f"e{i}")
+            await asyncio.sleep(0.05)
+        while go_on.is_set():
+            await asyncio.sleep(0.02)
+        on_token("끝.")
+        return _result(final="끝.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, lambda: len(app.conv.query(DiffBlock)) == 2 and app.conv.max_scroll_y > 60)
+            assert await _wait(pilot, lambda: app.conv.scroll_y == app.conv.max_scroll_y)       # it follows by itself
+            app.conv.scroll_to(y=5, animate=False)
+            await pilot.pause()
+            go_on.set()
+            assert await _wait(pilot, lambda: len(app.conv.query(DiffBlock)) == 4)
+            await pilot.pause()
+            assert app.conv.scroll_y == 5
+            go_on.clear()
+            assert await _wait(pilot, _turn_done(app)) and await _wait(pilot, lambda: app.conv.scroll_y == app.conv.max_scroll_y)
     asyncio.run(go())
 
 

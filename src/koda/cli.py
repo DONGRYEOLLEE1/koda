@@ -39,6 +39,11 @@ def server_lost(reason: str) -> bool:
     return reason.isascii() and reason[:1].isupper()
 
 
+def _broke(phase: str) -> bool:
+    """Whether a "retry:" is for one attempt at a reply that failed. Any other objects to the answer, however many replies it took."""
+    return server_lost(phase[6:]) or phase[6:] == "endless"
+
+
 def retry_text(reason: str) -> str:
     if server_lost(reason):
         return f"모델 연결 오류({reason}), 그 호출만 다시 시도함"
@@ -109,8 +114,8 @@ class PlainRenderer:
 
     def __init__(self):
         self._pieces = [""]        # what the replies have said and is not written yet
+        self._labels: list[str] = []        # of the calls the running reply asks for. They come behind its words
         self._written = ""         # what was written last
-        self._called = False       # the running reply has asked for a tool
 
     def __enter__(self):
         proc.before_end.append(self.finalize)       # an answer that waits for its check is lost otherwise when a time limit or a closed terminal ends koda
@@ -122,29 +127,34 @@ class PlainRenderer:
         return False
 
     def _write(self, end: str) -> None:
-        text, self._pieces = "".join(self._pieces), [""]
+        text, self._pieces, labels, self._labels = "".join(self._pieces), [""], self._labels, []
         if text.strip():
             self._written = text.strip()
             _say(text.rstrip("\n") + end)
+        for label in labels:
+            _err(label)
 
     def on_reply(self):
         """The model is asked for the next reply. One that was cut by the output limit goes on in it without a break."""
-        if self._called:        # what the last one said behind its call
+        if self._labels:        # none of its calls has run
             self._write("\n\n")
-        self._called = False
         self._pieces.append("")
+
+    def on_call(self):
+        """The reply is whole and its calls begin."""
+        self._write("\n\n")
 
     def on_token(self, text: str):
         self._pieces[-1] += text
 
     def on_phase(self, phase: str):
         if phase == "edit" or phase.startswith("retry:"):       # an attempt that failed takes only itself back, an objection the whole answer
-            failed = server_lost(phase[6:]) or phase[6:] == "endless"
-            self._pieces = [*self._pieces[:-1], ""] if failed else [""]
-        elif phase.startswith("tool:"):
-            self._called = True
-            self._write("\n\n")
-        if not phase.startswith("think:"):      # the heartbeat is the sign of life here
+            self._pieces, self._labels = [*self._pieces[:-1], ""] if _broke(phase) else [""], []
+        if phase.startswith("tool:"):
+            self._labels.append("  " + _format_phase(phase))
+            if said := self._pieces[-1].rstrip("\n"):       # what it may say behind the call stands apart
+                self._pieces[-1] = said + "\n\n"
+        elif not phase.startswith("think:"):      # the heartbeat is the sign of life here
             _err(("\n\n" if phase in _PHASE else "  ") + _format_phase(phase))
 
     def finalize(self, answer: str | None = None, written: str | None = None):
@@ -168,6 +178,7 @@ class MarkdownStreamRenderer:
         self._console = Console()
         self._buffer = ""
         self._replies = [0]        # where in the buffer the replies of the turn begin
+        self._answer = 0           # and where what follows the last call
         self._over = False         # the text so far belongs to a reply that is complete
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
@@ -185,6 +196,9 @@ class MarkdownStreamRenderer:
     def on_reply(self):
         """The model is asked for the next reply. What it writes from here on is what a retry takes back."""
         self._replies.append(len(self._buffer))
+
+    def on_call(self):
+        """See PlainRenderer. Here the words are on the screen already."""
 
     def on_token(self, text: str):
         if self._over and self._buffer:     # a heading would otherwise stand in the last line of the reply before. One that was cut and goes on is still the same text
@@ -204,10 +218,10 @@ class MarkdownStreamRenderer:
             self._render()
 
     def on_phase(self, phase: str):
-        if phase.startswith("retry:") and len(self._buffer) > self._replies[-1]:       # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
-            self._buffer = self._buffer[:self._replies[-1]]
+        if phase.startswith("retry:"):       # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
+            self._buffer = self._buffer[:self._replies[-1] if _broke(phase) else self._answer]
         elif phase.startswith("tool:") or phase == "edit":
-            self._over = True
+            self._over, self._answer = True, len(self._buffer)
         label = self._status = _format_phase(phase)
         if not phase.startswith("think:"):      # that is for the status line alone: a label for each would fill the scrollback
             self._phase_status = label
@@ -217,7 +231,7 @@ class MarkdownStreamRenderer:
 
     def finalize(self, answer: str | None = None, written: str | None = None):
         """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one. written: see PlainRenderer."""
-        text, self._buffer, self._replies = answer if answer and answer.strip() else self._buffer, "", [0]
+        text, self._buffer, self._replies, self._answer = answer if answer and answer.strip() else self._buffer, "", [0], 0
         if self._live:
             self._live.update("")       # stop() draws the last frame once more in full length, and what scrolls off the window with it cannot be taken back
             self._live.stop()
@@ -246,6 +260,9 @@ class _Replies(BaseCallbackHandler):
     def on_chat_model_start(self, serialized, messages, *, tags=None, **kwargs) -> None:
         if ASIDE not in (tags or ()):
             self._renderer.on_reply()
+
+    def on_tool_start(self, serialized, input_str, **kwargs) -> None:
+        self._renderer.on_call()
 
 
 class TerminalAsk:
@@ -436,13 +453,13 @@ def _cmd_run(args) -> int:
             print(f"langfuse trace: {result['trace_url']}")
     if result.get("empty_final"):
         _err(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})")
-    farewell(session)
+    farewell()
     return _exit_code(result)
 
 
-def farewell(*sessions: Session) -> None:
-    """A server the agent has started goes with koda, and its answer may have said that it is up."""
-    for command in dict.fromkeys(c for s in sessions for c in s.jobs.servers()):
+def farewell() -> None:
+    """What the agent has started goes with koda, and its answer may have said that it runs on."""
+    for command in proc.still_up():
         _err(f"koda 와 함께 껐습니다: {command}")
 
 
@@ -672,7 +689,7 @@ def _cmd_chat(args) -> int:
             pass
     if session.turns:
         _err(f"세션을 저장하지 못했습니다: {session.id}" if unsaved else f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
-    farewell(session)
+    farewell()
     return code
 
 
@@ -691,37 +708,31 @@ def _cmd_tui(args) -> int:
 
 
 def main(argv=None) -> int:
-    # chat/tui 및 bare `koda` 가 공유하는 사람용 옵션. top-level 에도 얹어 `koda --yolo` 처럼 서브커맨드 없이 쓸 수 있게 한다.
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--workspace", default=".")
-    common.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인")
-    common.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션 재개")
-    common.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션 재개")
-    common.add_argument("--mcps-dir", default=None,
-                        help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다")
-    common.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)")
+    def options(**again) -> argparse.ArgumentParser:
+        """What every way to run koda takes, in front of the subcommand and behind it. again: for behind, where an option nobody gave must not undo the one in front."""
+        o = argparse.ArgumentParser(add_help=False)
+        o.add_argument("--workspace", **{"default": ".", **again})
+        o.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인", **again)
+        o.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션 재개", **again)
+        o.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션 재개", **again)
+        o.add_argument("--mcps-dir", help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다", **again)
+        o.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)", **again)
+        return o
 
     # 서브커맨드 없이 `koda [옵션]` 만 실행하면 TUI 로 진입한다 (사람용 기본 진입점).
-    p = argparse.ArgumentParser(prog="koda", parents=[common],
-                                description="로컬 LLM 기반 coding-agent koda")
+    p = argparse.ArgumentParser(prog="koda", parents=[options()], description="로컬 LLM 기반 coding-agent koda")
     p.set_defaults(func=_cmd_tui)
     sub = p.add_subparsers(dest="cmd")
+    behind = options(default=argparse.SUPPRESS)
 
-    pr = sub.add_parser("run", help="작업 실행 (답변 스트리밍, 단계 표시, langfuse 추적)")
+    pr = sub.add_parser("run", parents=[behind], help="작업 실행 (단계 표시, langfuse 추적)")
     pr.add_argument("task")
-    pr.add_argument("--workspace", default=".")
-    pr.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인")
-    pr.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션에서 이어서 실행")
-    pr.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션에서 이어서 실행")
-    pr.add_argument("--mcps-dir", default=None,
-                    help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다")
-    pr.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)")
     pr.set_defaults(func=_cmd_run)
 
-    pc = sub.add_parser("chat", parents=[common], help="멀티턴 대화 REPL (세션 저장/재개, 영구 메모리)")
+    pc = sub.add_parser("chat", parents=[behind], help="멀티턴 대화 REPL (세션 저장/재개, 영구 메모리)")
     pc.set_defaults(func=_cmd_chat)
 
-    pt = sub.add_parser("tui", parents=[common], help='Textual TUI 조종석 (사람용 · extra 필요: uv tool install "koda[tui]")')
+    pt = sub.add_parser("tui", parents=[behind], help='Textual TUI 조종석 (사람용 · extra 필요: uv tool install "koda[tui]")')
     pt.set_defaults(func=_cmd_tui)
 
     from .mcpcli import register as _register_mcp

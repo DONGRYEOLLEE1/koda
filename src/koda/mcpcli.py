@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import shlex
@@ -206,8 +207,8 @@ def register(sub) -> None:
     ops = p.add_subparsers(dest="mcp_cmd", required=True)
 
     def common(sp):
-        sp.add_argument("--workspace", default=".")
-        sp.add_argument("--mcps-dir", default=None)
+        sp.add_argument("--workspace", default=argparse.SUPPRESS)        # as given in front of `mcp`, see cli.main
+        sp.add_argument("--mcps-dir", default=argparse.SUPPRESS)
         return sp
 
     a = common(ops.add_parser("add", help="서버 추가 (--url / --json / `-- <명령>`)"))

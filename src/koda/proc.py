@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -37,6 +38,7 @@ _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 # Commands that run, or have left something running. They end with koda.
+ENDS_WITH_KODA = "koda 가 끝날 때 함께 정리된다."
 _left_running: set[Command] = set()
 
 
@@ -183,6 +185,8 @@ before_end: list[Callable[[], None]] = []       # what else has to happen then
 def _end(sig: int, frame) -> None:
     """A closed terminal and a plain kill end a program without its atexit handlers."""
     try:
+        with suppress(Exception):       # of a pipe that is full and nobody reads koda does not wait for the end
+            os.set_blocking(sys.stdout.fileno(), False)
         for last in list(before_end):
             with suppress(Exception):
                 last()
@@ -190,6 +194,11 @@ def _end(sig: int, frame) -> None:
     finally:
         signal.signal(sig, signal.SIG_DFL)
         os.kill(os.getpid(), sig)
+
+
+def still_up() -> list[str]:
+    """The commands that run on now, or have left something that does."""
+    return list(dict.fromkeys(" ".join(c.text.split())[:200] for c in list(_left_running) if c.text and (c.running or c.left_behind())))
 
 
 atexit.register(_reap)
@@ -205,7 +214,7 @@ class Command:
     def __init__(self, argv: list[str], cwd: Path, env: dict, path: Path | None = None):
         # A file instead of a pipe: a child left in the background would hold a pipe open and block the call for good.
         self._out = open(path, "a+b") if path else tempfile.TemporaryFile()        # a: what follows a cut of the file goes to its new end
-        self.path, self.trimmed = path, False
+        self.path, self.trimmed, self.text = path, False, ""       # text: the line as the agent wrote it, for whoever wants to know what runs
         try:
             self._proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=self._out, stderr=subprocess.STDOUT, start_new_session=True)
         except BaseException:
@@ -391,6 +400,7 @@ class Jobs:
 
     def _keep(self, text: str, command: Command, background: bool) -> Job:
         self._last += 1
+        command.text = text
         self._jobs[self._last] = job = Job(self._last, text, command, background)
         self._watch()
         self._kept.append(job)
@@ -428,10 +438,6 @@ class Jobs:
     def running(self) -> list[Job]:
         return [j for j in list(self._jobs.values()) if j.command.running]      # a copy: the thread that looks after the logs asks too
 
-    def servers(self) -> list[str]:
-        """What is up for the user to visit."""
-        return [" ".join(j.text.split())[:200] for j in self.running() if j.runs_on()]
-
     def get(self, id: int) -> Job | None:
         return self._jobs.get(id)
 
@@ -447,6 +453,7 @@ class Jobs:
     async def run(self, text: str, argv: list[str], cwd: Path, env: dict, timeout: float) -> Result:
         """A command that should end. One that takes longer than timeout goes on as a job."""
         command = Command(argv, cwd, env, _new_log())
+        command.text = text
         try:
             reason = await command.wait(max(1.0, timeout))
         except asyncio.CancelledError:
@@ -492,8 +499,8 @@ def cut_by_head(code: int | None) -> str:
     return "\n(koda: 141 은 파이프 뒤의 명령(`head` 등)이 먼저 끝나 앞 명령이 도중에 끊겼다는 뜻이다. 그 뒤에 `&&` 로 이은 명령은 실행되지 않았다)" if code == 128 + signal.SIGPIPE else ""
 
 
-def report(r: Result, command: str, timeout: float) -> str:
-    """What the model reads. The exit code or the error comes first, because the tool log and the verifier look there."""
+def report(r: Result, command: str, timeout: float, ends: str = ENDS_WITH_KODA) -> str:
+    """What the model reads. The exit code or the error comes first, because the tool log and the verifier look there. ends: until when what the command left behind goes on."""
     body = r.output or "(출력 없음)"
     if r.reason == "job":
         return (f"아직 실행 중이다(작업 {r.job}, {timeout:g}초 지남). 멈추지 않았고 뒤에서 계속 돌고 있으니 같은 명령을 다시 실행하지 마라. "
@@ -502,7 +509,7 @@ def report(r: Result, command: str, timeout: float) -> str:
         return f"오류: 시간 초과({timeout:g}s)로 중단했다: {command}\n더 큰 timeout 이나 더 작은 범위로 다시 실행하라. 중단 전까지의 출력:\n{body}"
     if r.reason == "output":
         return f"오류: 출력이 {MAX_OUTPUT_BYTES // 1024 // 1024}MB 를 넘어 중단했다: {command}\n출력을 줄여 다시 실행하라. 앞부분:\n{r.beginning}\n…\n마지막 부분:\n{body[-2000:]}"
-    note = f"\n(이 명령이 띄운 프로세스가 아직 돌고 있다: 프로세스 그룹 {r.left_running}. koda 종료 시 함께 정리된다)" if r.left_running else ""
+    note = f"\n(이 명령이 띄운 프로세스가 아직 돌고 있다: 프로세스 그룹 {r.left_running}. {ends})" if r.left_running else ""
     return f"exit_code={r.code}\n{body}{cut_by_head(r.code)}{note}"
 
 
