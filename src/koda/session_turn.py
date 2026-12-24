@@ -10,6 +10,9 @@ from .files import readable
 from .session import Session
 
 
+_SEEN = 3000        # characters of a reply that was stopped halfway which the next request gets
+
+
 class SessionTurn:
     """Whoever plays a turn holds the session (Session.working) from before run_task until finish() or interrupted() has returned. In between another window would take it for one that was cut off."""
 
@@ -53,12 +56,15 @@ class SessionTurn:
         if rejected := log.rejected:            # it stands on the screen too. koda was at work on what the verifier had found
             first = log.answered_before(rejected.n)
         begin = f"앞 요청의 답은 나왔지만 검증에서 걸렸고, 그것을 고치던 도중에 멈췄다({why}). 그 답은 확인되지 않은 것으로 다뤄라." if rejected else f"앞 요청은 답이 나오기 전에 멈췄다({why})."
+        seen = log.writing.strip()          # the user has read it and may speak of it: "the second one"
+        if len(seen) > _SEEN:
+            seen = f"{seen[:_SEEN // 2]}\n…\n{seen[-_SEEN // 2:]}"
         added = rejected and any(e.kind == "user" for e in log.entries[rejected.n:])
         if rejected:
             self._store("\n\n".join(filter(None, [first, log.answer_in(log.unfinished, rejected.n + 1).strip(), added and f"({why}. 덧붙인 요청의 답은 없다.)"])), "fail")
         elif did or first:
             self._store(f"{first}\n\n({why}. 덧붙인 요청의 답은 없다.)" if first else f"({why}. 답은 없다.)", None)
-        self._tell("stopped", f"(koda: {begin} " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
+        self._tell("stopped", f"(koda: {begin} " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다." if did else "실행된 것은 없다.") + (f" 사용자는 쓰다 만 답을 여기까지 보았다:\n{seen}" if seen else "") + ")")
         return did or (rejected or first) and "답변"
 
     def _tell(self, kind: str, text: str) -> None:

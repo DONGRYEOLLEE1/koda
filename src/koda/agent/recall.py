@@ -99,8 +99,8 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u052f]+|[\u0530-\u10ff\u1200-\u18af]+|(?<![A-Za-z\u00c0-\u00ff])[A-Za-z\u00c0-\u00ff]*[\u0110\u0111\u01a0\u01a1\u01af\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")       # the lookbehind keeps a run of 100,000 letters, as in base64, from being read anew at each of them
 _ENDING = re.compile(f"(?>{_FOREIGN.pattern})(?:(?:{_FOREIGN.pattern})[a-z]+|(?:ly|ing|ed|er|es|s|tion)(?![A-Za-z0-9_.]))")       # 一目ly, and three scripts in one word: the letters belong to the slip. Those of 重启nginx are a name
 _HANGUL = re.compile("[가-힣]")
-# English and what is near it, which slips into every tenth answer: 클릭given, an adverb or a conjunction between Korean words, a word with an accent. Not a term with a space in front, which can be meant.
-_LOOSE = "correctly|incorrectly|completely|properly|entirely|totally|exactly|directly|immediately|automatically|naturally|currently|finally|initially|originally|previously|recently|usually|normally|generally|typically|clearly|successfully|safely|easily|quickly|gracefully|smoothly|separately|together|instead|however|therefore|thus|moreover|furthermore|additionally|meanwhile|otherwise|although|though|because|since|while|until|whether|given|therein|then|so|and|but|with|which|that|this|these|those|had|has|have|was|were|been|being|would|could|should|also|just|even|still|already|again|several|such|actually|basically|simply|really|quite"
+# English and what is near it, which slips into every tenth answer: 클릭given, an adverb or the like between Korean words, a word with an accent. Not a term with a space in front, which can be meant, nor what is a keyword somewhere, as while, then or with.
+_LOOSE = "correctly|incorrectly|completely|properly|entirely|totally|exactly|directly|immediately|automatically|naturally|currently|initially|originally|previously|recently|usually|normally|generally|typically|clearly|successfully|safely|easily|quickly|gracefully|smoothly|separately|instead|however|therefore|thus|moreover|furthermore|additionally|meanwhile|otherwise|although|though|because|since|whether|therein|but|that|these|those|had|have|was|were|been|being|would|could|should|also|even|still|already|again|several|such|actually|basically|simply|really|quite"
 _MIXED = re.compile(f"(?<=[가-힣])[a-z]{{3,}}(?![A-Za-z0-9_./(-])|(?<![A-Za-z0-9_./@#$-])(?:{_LOOSE})(?![A-Za-z0-9_./(-])|(?<![A-Za-z\u00c0-\u024f])(?!caf\u00e9|r\u00e9sum\u00e9|na\u00efve)[a-z\u00df-\u00ff]*[\u00e0-\u00f6\u00f8-\u00ff][a-z\u00df-\u00ff]*(?![A-Za-z])")
 _TRANSLATED = re.compile(f"(?P<front>[가-힣]?)(?P<word>{_FOREIGN.pattern})\\((?P<meaning>[가-힣][가-힣 ]*)\\)")       # 公用(공용): the model has corrected itself
 _BESIDE = re.compile(r"[가-힣]\W{0,3}$|^\W*$"), re.compile(r"\W{0,3}[가-힣]|\s*`")        # what has to stand on both sides of a loose one: in an English sentence it is no slip
@@ -148,12 +148,12 @@ def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int, list[
     """Where foreign words stand that neither the user nor a file has used, each with what is written together with it: (start, end, the words). own: what the agent has written itself. A name it has made up stands in quotes as it stands there."""
     code, glosses = ([m.span() for m in pattern.finditer(answer)] for pattern in (_CODE, _GLOSS))
     around = lambda spans, at: spans[n - 1] if (n := bisect(spans, (at, len(answer)))) > 0 and at < spans[n - 1][1] else None
-    is_known, out = lru_cache(None)(known.__contains__), []
+    is_known, out = lru_cache(None)(lambda word, text=known: bool(re.search(rf"(?<![A-Za-z]){word}(?![A-Za-z])", text)) if word.isascii() else word in text), []
     for m in sorted([*_FOREIGN.finditer(answer), *_slips(answer)], key=lambda m: m.start()):
         gloss = around(glosses, m.start())
         if gloss and _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1]):         # "검색结果为 없습니다" is no gloss
             gloss = answer[gloss[0] + 1:gloss[1] - 1] in own
-        used = is_known(m[0]) if m.re is _FOREIGN else m[0].isascii() and _HANGUL.match(answer[m.start() - 1:m.start()]) and (is_known(m[0]) or m[0] in own)        # 폴더src: a name that lacks its space
+        used = is_known(m[0]) or m.re is _MIXED and _HANGUL.match(answer[m.start() - 1:m.start()]) and m[0] in own        # 폴더src: a name that lacks its space
         if gloss or around(code, m.start()) or used:
             continue
         start, end = m.start() - len(_TOKEN_END.search(answer[max(m.start() - _TOKEN, 0):m.start()])[0]), m.end() + len(_TOKEN_START.match(answer[m.end():m.end() + _TOKEN])[0])

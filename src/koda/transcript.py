@@ -102,6 +102,7 @@ class Transcript:
         self.entries: list[Entry] = []
         self._size = 0              # of the file, as far as this process has read or written it
         self._torn = False          # the file ends in the middle of a line, which koda was writing when it was killed
+        self.writing = ""           # the reply that is on its way, as far as it stands on the screen
 
     # --- writing ---
 
@@ -147,6 +148,7 @@ class Transcript:
         return self.add("note", note=kind, text=text, **({"stands": True} if stands else {}))
 
     def ai(self, m: AIMessage) -> Entry:
+        self.writing = ""
         meta = {k: v for k, v in (m.response_metadata or {}).items() if k in ("finish_reason", "status", "model_name", "id")}
         return self.add("ai", content=_sendable(m.content), thinking=_sendable((m.additional_kwargs or {}).get("reasoning_content") or ""),
                         calls=[{"name": c["name"], "args": _sendable(c["args"]), "id": c["id"]} for c in m.tool_calls],

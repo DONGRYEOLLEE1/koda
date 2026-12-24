@@ -291,9 +291,16 @@ class Loop:
         """One reply to these messages. A dropped or overloaded connection repeats only this call. bounds: see receive()."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
+
+        def shown(text: str) -> None:
+            self.transcript.writing += text
+            self.on_token(text)
+
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
+            if on_token is None:
+                self.transcript.writing = ""
             try:
-                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, **bounds)
+                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or shown, self.on_phase, **bounds)
                 if broken_off(reply, self._ends_well and not no_end):
                     no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")

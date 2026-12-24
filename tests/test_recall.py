@@ -325,8 +325,9 @@ def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
     ("정답을 보여given 채 머문다", "given", "보여 준", "정답을 보여 준 채 머문다"),
     ("첫 방문 então OS 설정을 따른다", "então", "이면", "첫 방문 이면 OS 설정을 따른다"),
     ("설정은 폴더config에 있다", "config", "폴더 config에", "설정은 폴더 config에 있다"),
-    ("충돌 so 생길 수 있다", "so", "충돌이 생길 수 있어", "충돌 so 생길 수 있다"),         # it has written on
+    ("충돌 instead 생길 수 있다", "instead", "충돌이 생길 수 있어", "충돌 instead 생길 수 있다"),         # it has written on
     ("오류가 생길 수 있어config의 값은", "config", "생길 수 있어 설정의", "오류가 생길 수 있어 설정의 값은"),          # it took two words along
+    ("설정 파일을修改했습니다. 수정한 내용은 이렇다", "修改", "파일을 수정했습니다.", "설정 파일을 수정했습니다. 수정한 내용은 이렇다"),
     ("시간이 어긋나지 않고, 남는时间是 제목에 있다", "时间是", "남는 시간은", "시간이 어긋나지 않고, 남는 시간은 제목에 있다"),
     ("값numpy를 바꿨다", "numpy", "값을", "값을 바꿨다"),
 ])
@@ -336,6 +337,7 @@ def test_english_slips_in_too(corrected, answer, asked, fixed, result):
 
 @pytest.mark.parametrize("answer", [
     "`correctly` 라는 함수를 고쳤다", "TypeError: undefined is not an object 라고 나온다. so what 도 마찬가지다", "숫자-only 형식으로 바꿨다", "commit 메시지와 placeholder 를 고쳤다", "버튼(clearly 라는 이름)을 옮겼다",
+    "- while 문: 조건이 참이면 돈다", "| 여는 말 | with 문 |", "이때 this 바인딩이 사라진다", "공유 라이브러리 so 파일을 만든다", "finally 블록은 늘 돈다",
     "서버는 http://a.b/그리고/then 에 있다", "Then 그 다음에는", "useState를 썼고 값useState를 읽는다",
 ])
 def test_english_that_belongs_there_stays(corrected, answer):
@@ -345,6 +347,11 @@ def test_english_that_belongs_there_stays(corrected, answer):
 def test_a_word_the_model_has_put_into_korean_itself_needs_nobody(corrected):
     assert corrected("체크박스는 세 타이머가公用(공용)으로 하나이고, 功能(기능)은 같다") == "체크박스는 세 타이머가 공용으로 하나이고, 기능은 같다" and corrected.calls == 0
     assert corrected("화면의 功能(기능)은 그대로다", known="<b>功能</b>") == "화면의 功能(기능)은 그대로다" and corrected.calls == 0
+
+
+@pytest.mark.parametrize("answer, known", [("단어 목록에 très bien 과 déjà vu 를 넣었다", "très bien 이랑 déjà vu 도 넣어줘"), ("버튼 글자를 already 로 바꿨다", "글자를 already 로 바꿔줘")])
+def test_what_the_user_has_typed_stays(corrected, answer, known):
+    assert corrected(answer, known=known) == answer and corrected.asked == []
 
 
 def test_a_name_the_project_uses_only_lacks_its_space(corrected):

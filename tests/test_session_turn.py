@@ -649,6 +649,39 @@ def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
     assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n"
 
 
+@pytest.mark.parametrize("dropped", [False, True])
+def test_what_was_read_of_a_stopped_answer_is_known_to_the_next_request(session, monkeypatch, dropped):
+    turn, tries = SessionTurn(session, "저장하는 방법 알려줘"), []
+    run = Run(session.root, [says("x")], transcript=session.transcript, log=turn.log, work=False, task="저장하는 방법 알려줘")
+
+    async def slow(stream, on_token, on_phase, **bounds):
+        tries.append(1)
+        if dropped and len(tries) == 1:
+            on_token("버린 말")
+            raise ConnectionError("gone")
+        for piece in ("1. localStorage\n", "2. 파일로 내려받기\n", "3. 서버"):
+            on_token(piece)
+        reading.set()
+        await asyncio.sleep(30)
+
+    async def main():
+        task = asyncio.create_task(run.go())
+        await reading.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    reading = asyncio.Event()
+    with monkeypatch.context() as patched:
+        patched.setattr("koda.agent.loop.receive", slow)
+        patched.setattr("koda.agent.loop._WAITS_S", (0,))
+        asyncio.run(asyncio.wait_for(main(), 20))
+    turn.interrupted("사용자가 중단함")
+    told = play(session, "2번으로 해줘", [says("응")], work=False).texts(0)[-1]
+    assert "2. 파일로 내려받기" in told and told.endswith("2번으로 해줘") and "버린 말" not in told
+    assert "내려받기" not in play(session, "다음", [says("응")], work=False).texts(0)[-1]
+
+
 def test_answer_is_kept_when_only_its_check_was_stopped(session):
     turn = SessionTurn(session, "2 로")
     run = Run(session.root, [calls(edit("x = 1", "x = 2")), says("고쳤다")], transcript=session.transcript, log=turn.log)

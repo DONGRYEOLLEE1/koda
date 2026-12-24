@@ -84,7 +84,7 @@ class _Reader:
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
         self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
-        self.test = False                   # inside [[ ... ]], where a # begins a comment as elsewhere, but not in a pattern: [[ $line =~ a|#b ]]
+        self.test = False                   # inside [[ ... ]]
         self.pattern = False                # inside the parentheses of what stands behind =~: [[ $line =~ ^( #|$) ]]
 
     # --- pieces ---
@@ -254,6 +254,9 @@ class _Reader:
                 self.i = end + 1
             elif m := _REDIRECT.match(text, self.i):
                 self.redirect(m.group(0))
+            elif ch == "|" and self.test and self.word != "]]" and text[self.i + 1:self.i + 2] != "|":        # inside [[ ]] a single one stands in a pattern: (a)|(#b)
+                self.add(ch)
+                self.i += 1
             elif ch in "|&;\n":
                 two = text[self.i:self.i + 2]
                 if ch == "&" and two != "&&":
@@ -307,7 +310,7 @@ class _Reader:
                 self.braces |= not pair
                 self.add("{}" if pair else ch)
                 self.i += 2 if pair else 1
-            elif ch == "#" and self.word is None and not self.pattern and not (self.test and text[self.i - 1:self.i] == "|" != text[self.i - 2:self.i - 1]):
+            elif ch == "#" and self.word is None and not self.pattern:
                 end = text.find("\n", self.i)
                 self.i = n if end < 0 else end
             else:
