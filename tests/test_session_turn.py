@@ -565,6 +565,38 @@ def test_a_credential_behind_a_link_goes_back_to_its_folder(session):
     assert Undo(session).run()[1] == [] and tree(session.root) == {"a.py": "x = 1\n", "conf/.env": "KEY=1"} and not (session.root / "conf").is_symlink()
 
 
+def test_a_move_goes_back_and_forth(session):
+    put(session, _env="KEY=1", out__a_dot_txt="mine")
+    (session.root / ".gitignore").write_text("out/\n.env\n")
+    subprocess.run(["git", "init", "-q"], cwd=session.root, check=True)
+    first = tree(session.root)
+    play(session, "옮겨줘", [shell("mkdir backend && mv .env backend/ && mv out docs"), calls(("write_file", {"path": "docs/new.txt", "content": "n"})), says("했다")])
+    done = tree(session.root)
+    for number, now in ((1, first), (2, done), (3, first)):
+        said = undoing(session, number, task="되돌려줘")
+        assert tree(session.root) == now and "실패" not in said.texts(2)[-1] and session.turns[-1].get("undo")
+    assert Undo(session).run()[1] == [] and tree(session.root) == done
+    assert "되돌린 파일: docs/new.txt." in session.transcript.view()[-1].text and "제자리로 옮긴 것: backend/.env, docs/. 그 내용은 되돌리지 않았다" in session.transcript.view()[-1].text
+
+
+def test_what_an_undo_has_moved_and_a_command_moved_on_goes_all_the_way_back(session):
+    put(session, web__index_dot_html="page\n", web__node_modules__x_dot_js="1")
+    play(session, "패키지를 위로", [shell("mv web/node_modules ."), calls(edit("x = 1", "x = 2")), says("했다")])
+    done = tree(session.root) | {"node_modules/x.js": "1"}
+    undoing(session, 1, then=[shell("mkdir box && mv web box/web")])
+    assert (session.root / "box/web/node_modules/x.js").exists()
+    assert Undo(session).run()[1] == [] and tree(session.root) | {"node_modules/x.js": (session.root / "node_modules/x.js").read_text()} == done
+
+
+def test_what_was_moved_by_itself_stays_with_a_file_that_is_shared_or_was_changed_since(session):
+    put(session, _env="KEY=1", b_dot_py="1\n")
+    play(session, "conf 로", [calls(edit("x = 1", "x = 2"), edit("1", "2", "b.py")), shell("mkdir conf && mv .env conf/"), says("했다")])
+    undoing(session, 1)
+    (session.root / "a.py").write_text("x = 1  # mine\n")
+    undoing(session, 2, task="다시 살려줘")
+    assert (session.root / ".env").exists() and (session.root / "b.py").read_text() == "2\n"
+
+
 def test_a_request_that_only_moved_a_credential_is_the_one_undo_takes_back(session):
     put(session, _env="KEY=1")
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])

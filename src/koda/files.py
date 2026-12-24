@@ -93,6 +93,26 @@ def folders(root: Path) -> dict[int, str] | None:
     return out
 
 
+def inner(folder: Path, most: int) -> dict[str, list[int]] | None:
+    """{path of a file in a folder: [its number on the disk, when it was written]}. None when there are more than most."""
+    out, todo = {}, [(folder, "")]
+    while todo:
+        at, prefix = todo.pop()
+        try:
+            with os.scandir(at) as entries:
+                for e in entries:
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append((e.path, f"{prefix}{e.name}/"))
+                    else:
+                        st = e.stat(follow_symlinks=False)
+                        out[prefix + e.name] = [st.st_ino, st.st_mtime_ns]
+                    if len(out) + len(todo) > most:
+                        return None
+        except OSError:
+            return None
+    return out
+
+
 # --- the project's files ---
 
 @dataclass

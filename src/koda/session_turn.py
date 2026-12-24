@@ -116,6 +116,7 @@ class Undo:
         self.session = session
         self.turn = turn or self._newest()
         self.aside = ""         # after run(): the folder that holds the files as they were until then
+        self.moved: list[str] = []          # and what went back to its place with the content it has now
         self.stayed: dict[str, str] = {}    # what did not go back to its place although nobody has its content, such as a .env: its name now -> where it had been
 
     def _newest(self) -> dict | None:
@@ -151,6 +152,7 @@ class Undo:
             found = {c.path: c.new for c in checkpoints.files(self._record())}
             in_files = any(t is self.turn for t in standing(self.session.turns))
             restored, left, self.aside = checkpoints.undo(self._record())
+            self.moved = sorted(readable(path) for path in checkpoints.along)
             self.stayed = {readable(now): readable(before) for now, before in checkpoints.stayed.items()}
             if log:
                 for now, (was, home) in checkpoints.along.items():          # a second undo of the same turn can move it on
@@ -170,10 +172,12 @@ class Undo:
         with self._held():
             restored, left = self.take_back(log=ToolLog(self.session.root))        # which tells the koda in another window that it was not its own turn
             if restored:        # the next turn would otherwise count on edits that are gone
-                names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
+                few = lambda paths: ", ".join(paths[:_NAMED]) + (f" 외 {len(paths) - _NAMED}개" if len(paths) > _NAMED else "")
                 with suppress(OSError):         # the files are back, whatever a full disk says. What could not be written goes with the next save
-                    asked = " ".join(self.turn["task"].split())[:80]
-                    self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 요청 \"{asked}\" 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
+                    asked, files = " ".join(self.turn["task"].split())[:80], [path for path in restored if path not in self.moved]
+                    said = [f"사용자가 /undo 로 되돌린 파일: {few(files)}. 이 파일들은 요청 \"{asked}\" 이전의 내용이다."] if files else [f"사용자가 요청 \"{asked}\" 을 /undo 로 되돌렸다."]
+                    said += [f"제자리로 옮긴 것: {few(self.moved)}. 그 내용은 되돌리지 않았다."] if self.moved else []
+                    self.session.transcript.note("undone", f"(koda: {' '.join(said)}" + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
                     self.session.save()
             return restored, left
 

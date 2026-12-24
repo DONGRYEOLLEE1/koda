@@ -687,8 +687,11 @@ def test_undo_never_deletes_the_only_copy_of_a_file(tmp_path, source, target):
     _write(root, {source: "three weeks of notes\n"})
     turn = Turn(root).run(lambda: (root / source).rename(root / target)).end()
     restored, left = turn.undo()
-    assert target in restored and not left and not (root / target).exists() and (root / turn.aside / target).read_text() == "three weeks of notes\n"
-    assert (root / source).exists() == (source == "notes.local.md")          # small ignored files are in the snapshot
+    assert not left and not (root / target).exists()
+    if source.startswith(".."):         # nobody knows where it has come from
+        assert restored == [target] and (root / turn.aside / target).read_text() == "three weeks of notes\n"
+    else:
+        assert source in restored and (root / source).read_text() == "three weeks of notes\n"
 
 
 def test_a_credential_in_a_folder_whose_name_changes_its_case_is_no_loss(tmp_path):
@@ -715,11 +718,80 @@ def test_an_ignored_folder_goes_back_from_a_name_that_is_not_ignored(tmp_path, o
     if rule:
         _git(tmp_path, "init", "-q")
     time.sleep(0.1)
-    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / old, tmp_path / new)).writes({f"{new}/CNAME": "x"}).edit(f"{new}/about.html", "new").end()
-    assert turn.told == [f"A {new}/about.html", f"R {old}/ → {new}/ (이름만 바뀜)", f"M {new}/CNAME{NOT_KEPT}"]
-    assert turn.store.plan(turn.record()) == ([("A", f"{new}/about.html"), ("R", f"{old}/")], [f"{old}/CNAME"])
+    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / old, tmp_path / new)).writes({f"{new}/CNAME": "x"}).edit(f"{new}/about.html", "new").edit(f"{new}/index.html", "changed").end()
+    changed, diff = turn.evidence()
+    assert changed == [f"A {new}/CNAME", f"A {new}/about.html", f"R {old}/ → {new}/ (이름만 바뀜)", f"M {new}/index.html{checkpoint._ALL_OF_IT}"] and "+changed" in diff
+    assert turn.store.plan(turn.record()) == ([("A", f"{new}/CNAME"), ("A", f"{new}/about.html"), ("R", f"{old}/")], [f"{old}/index.html"])
     turn.undo()
-    assert _tree(tmp_path) == {name: data.encode() for name, data in before.items()} | {f"{old}/CNAME": b"x"}
+    assert _tree(tmp_path) == {name: data.encode() for name, data in (before | {f"{old}/index.html": "changed"}).items()}
+
+
+@pytest.mark.parametrize("names", ["every number", "folders alone"])
+def test_a_folder_too_full_to_be_listed_goes_back_as_well(tmp_path, monkeypatch, names):
+    monkeypatch.setattr(checkpoint, "_MOST_INSIDE", 2 if names == "folders alone" else 2000)
+    _repo(tmp_path, before := {"a.py": "1\n", ".gitignore": "out/\n", **{f"out/{i}.txt": "mine" for i in range(4)}})
+    time.sleep(0.1)
+    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / "out", tmp_path / "docs")).writes({"docs/new.txt": "x"}).end()
+    turn.undo()
+    assert _tree(tmp_path) == {name: data.encode() for name, data in before.items()} | ({"out/new.txt": b"x"} if names == "folders alone" else {})
+
+
+def test_files_taken_out_of_an_ignored_folder_one_by_one_go_back(tmp_path):
+    _repo(tmp_path, before := {"a.py": "1\n", ".gitignore": "uploads/\n", "uploads/a.jpg": "mine", "uploads/more/b.jpg": "mine", "public/logo.svg": "logo"})
+    turn = Turn(tmp_path).run(lambda: [os.rename(p, tmp_path / "public" / p.name) for p in list((tmp_path / "uploads").iterdir())]).writes({"a.py": "2\n"}).end()
+    assert turn.told == ["M a.py", "R uploads/a.jpg → public/a.jpg (이름만 바뀜)", "R uploads/more/b.jpg → public/more/b.jpg (이름만 바뀜)"]
+    assert turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()} and not (tmp_path / "public/more").exists()
+
+
+def test_the_old_place_may_be_in_use_again(tmp_path):
+    # The app has made its upload folder anew while it was tried, and the data was converted beside the old one.
+    _repo(tmp_path, {"app.py": "1\n", ".gitignore": "/static/uploads/\n/data/\n", "static/a.css": "css", "static/uploads/a.jpg": "mine", "data/users.json": "old"})
+
+    def work():
+        os.rename(tmp_path / "static", tmp_path / "public")
+        (tmp_path / "static/uploads").mkdir(parents=True)
+        os.rename(tmp_path / "data", tmp_path / "data_old")
+        _write(tmp_path, {"data/users.json": "new"})
+    turn = Turn(tmp_path).run(work).end()
+    record = turn.record()
+    assert turn.store.plan(record) == ([("A", "public/a.css"), ("D", "static/a.css"), ("R", "static/uploads/")], ["data_old/"])
+    turn.store.undo(record)
+    assert _tree(tmp_path) == {"app.py": b"1\n", ".gitignore": b"/static/uploads/\n/data/\n", "static/a.css": b"css", "static/uploads/a.jpg": b"mine", "data/users.json": b"new", "data_old/users.json": b"old"}
+    assert turn.store.stayed == {"data_old/": "data/"}
+
+
+@pytest.mark.parametrize("since, back", [(lambda at: None, True), (lambda at: at.mkdir(), True), (lambda at: at.write_text("mine"), False), (lambda at: _write(at, {"b.txt": "mine"}), False)])
+def test_a_place_that_is_taken_since_is_nobodys_to_clear(tmp_path, since, back):
+    _repo(tmp_path, {"a.py": "1\n", ".gitignore": "/out\n", "out/a.txt": "old"})
+    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / "out", tmp_path / "docs")).end()
+    record = turn.record()
+    since(tmp_path / "out")
+    assert turn.store.plan(record) == (([("R", "out/")], []) if back else ([], ["docs/"]))
+    assert turn.store.undo(record)[:2] == ((["out/"], []) if back else ([], ["docs/"]))
+    assert (tmp_path / ("out/a.txt" if back else "docs/a.txt")).read_text() == "old"
+
+
+def test_a_number_that_is_given_out_again_is_no_move(tmp_path, monkeypatch):
+    # ext4 gives the number of what is gone to the next file or folder, and Python on Linux does not say when a file was made.
+    _write(tmp_path, {"shop/cart.py": "1\n", "__pycache__/a.pyc": "x", ".env": "KEY=1"})
+    time.sleep(0.1)
+    turn, lstat, given = Turn(tmp_path), os.lstat, {}
+
+    def played(path, **kw):
+        st = lstat(path, **kw)
+        return SimpleNamespace(**{name: getattr(st, name) for name in dir(st) if name.startswith("st_") and "birth" not in name} | {"st_ino": given.get(st.st_ino, st.st_ino)})
+    old = {name: lstat(tmp_path / name).st_ino for name in ("__pycache__", ".env")}
+
+    def work():
+        shutil.rmtree(tmp_path / "__pycache__")
+        (tmp_path / "src").mkdir()
+        os.rename(tmp_path / "shop", tmp_path / "src/shop")
+        (tmp_path / ".env").unlink()
+        _write(tmp_path, {"src/new.py": "x\n"})
+    turn.run(work).end()
+    given |= {lstat(tmp_path / "src").st_ino: old["__pycache__"], lstat(tmp_path / "src/new.py").st_ino: old[".env"]}
+    monkeypatch.setattr(checkpoint.os, "lstat", played)
+    assert turn.told == ["R shop/ → src/shop/ (폴더 이름이 바뀜, 파일 1개)", "A src/new.py", f"D .env{NOT_KEPT}"]
 
 
 @pytest.mark.parametrize("old, new", [("static/uploads", "public/uploads"), ("data", "backend/data"), ("app.db", "backend/app.db")])
