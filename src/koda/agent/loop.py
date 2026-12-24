@@ -238,7 +238,7 @@ class Loop:
             try:
                 after_a_cut = self._thought_long() and not answer_only
                 most = _MOST_TEXT if after_a_cut and not self._bad else 0       # once: a second long text is what the model means to say, such as a whole script the user wants to see
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most)
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=bool(self._bad))
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -270,13 +270,13 @@ class Loop:
         used = ((last.data.get("usage") or {}).get("output_token_details") or {}).get("reasoning") if last else 0
         return bool(self._thinks) and (used or 0) >= self._thinks * 0.99
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, most: int = 0):
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, most: int = 0, circles: bool = True):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, most)
+                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, most, circles)
                 if broken_off(reply, self._ends_well and not no_end):
                     no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")

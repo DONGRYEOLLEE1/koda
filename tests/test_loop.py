@@ -684,7 +684,7 @@ def test_what_a_record_left_out_is_found_again(ws):
 
 
 def words(n, i=0):
-    return f"[{i}] " + "the loader reads values from the file and keeps them\n" * (n // 10)
+    return f"[{i}] " + "".join(f"the loader reads value {k} from the file and keeps\n" for k in range(n // 10))
 
 
 def counted(run, messages, window):
@@ -1072,19 +1072,36 @@ def test_thinking_that_goes_on_in_the_text_is_broken_off(ws):
         message.usage_metadata = {"input_tokens": 5000, "output_tokens": 4146, "total_tokens": 9146, "output_token_details": {"reasoning": 4096}}
         return message
 
-    long = "잠깐, 그게 아니라. " * 2000
+    long = " ".join(f"잠깐, {i}번은 그게 아니라." for i in range(1500))
     run = Run(ws, [thought(calls(READ)), says(long), calls(READ), says("찾았다")], work=False, thinks=4096)
     assert run()["answer"] == "찾았다" and "retry:endless" in run.phases
     told = run.texts(2)[-1]
-    assert "늘어놓았고" in told and not any("잠깐, 그게" in t for t in run.texts())
+    assert "늘어놓았고" in told and not any("번은 그게" in t for t in run.texts())
     usual = Run(ws, [calls(READ), says(long)], work=False, thinks=4096)          # a long answer, asked for or not, is one
     assert usual()["answer"] == long.strip("\n") and "retry:endless" not in usual.phases
-    script = "def step(rows):\n    return rows\n" * 500
+    script = "".join(f"def step_{i}(rows):\n    return rows\n" for i in range(500))
     wanted = Run(ws, [thought(calls(READ)), says(script)], work=False, thinks=4096, task="스크립트 전체를 답으로 보여줘")      # also behind such a thought: koda cannot tell it from the other at first
     assert wanted()["answer"] == script.strip("\n") and wanted.phases.count("retry:endless") == 1 and "처음부터 다시 써라" in wanted.texts()[-1]
     block = f"전체는 이렇다.\n```python\n{script}```\n끝."
     at_once = Run(ws, [thought(calls(READ)), says(block)], work=False, thinks=4096, task="스크립트 전체를 답으로 보여줘")       # nobody thinks in a code block
     assert at_once()["answer"] == block and "retry:endless" not in at_once.phases
+
+
+@pytest.mark.parametrize("piece", ["/pm", "한 번 더 확인합니다. ", "\n\nHmm, wait. " + "The screenshot might only capture the rocket in flight, and that is fine. " * 3 + "Let's render it."])
+def test_a_reply_that_goes_in_circles_is_broken_off(ws, piece):
+    run = Run(ws, [calls(READ), says("값은 이렇다." + piece * 900), says("찾았다")], work=False)
+    assert run()["answer"] == "찾았다" and run.phases.count("retry:endless") == 1
+    assert "되풀이되어 끊고" in run.texts()[-1] and not any(piece * 9 in t for t in run.texts())
+    cut = Run(ws, [says(piece * 900), says(piece * 900, finish="length"), says("찾았다")], work=False)        # it runs into the limit the second time
+    assert cut()["answer"] == "찾았다" and "이어서 써라" not in "".join(cut.texts())
+
+
+def test_what_the_user_wants_over_and_over_is_written(ws):
+    wanted = Run(ws, [says("0" * 1000), says("0" * 1000)], work=False, task="0 을 1000개 써줘")
+    assert wanted()["answer"] == "0" * 1000
+    for text in (f"```\n{'0 0 0 1 ' * 400}\n```\n끝.", "| 이름 | 값 |\n|" + "-" * 300 + "|" + "-" * 200 + "|\n| a | 1 |", "\n".join(f"{i}. 항목" for i in range(400))):
+        once = Run(ws, [says(text)], work=False)
+        assert once()["answer"] == text and "retry:endless" not in once.phases
 
 
 def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_written(ws):
