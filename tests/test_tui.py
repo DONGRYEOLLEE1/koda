@@ -2551,6 +2551,36 @@ def test_a_second_window_leaves_the_session_of_the_one_at_work_alone(tmp_path):
     asyncio.run(go())
 
 
+def test_a_turn_ends_with_its_answer_on_the_screen(tmp_path):
+    """Its steps are folded then, and Textual moves the view to whatever is folded."""
+    diff = "수정함: a.py\n@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60))
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
+        for i in range(4):
+            for name, output in (("read_file", "1| x"), ("edit_file", diff)):
+                handler.on_tool_start({"name": name}, "", run_id=f"{name}{i}", inputs={"path": "a.py"})
+                handler.on_tool_end(output, run_id=f"{name}{i}")
+            await asyncio.sleep(0.05)
+        on_token("다 고쳤습니다.")
+        return _result(final="다 고쳤습니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, _turn_done(app)) and len(app.conv.query(ProcessGroup)) == 4
+            for _ in range(8):
+                await asyncio.sleep(0.05)
+                await pilot.pause()
+            assert app.conv.max_scroll_y > 100 and app.conv.scroll_y == app.conv.max_scroll_y
+            first = app.conv.query(ProcessGroup).first()        # one the user opens or folds is still brought into view
+            first.collapsed = False
+            await _wait(pilot, lambda: app.conv.scroll_y < 10)
+            assert app.conv.scroll_y < 10
+    asyncio.run(go())
+
+
 def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)

@@ -229,6 +229,7 @@ class ProcessGroup(Collapsible):
     def __init__(self) -> None:
         self._t0 = time.monotonic()
         self._added = 0
+        self._folding = False
         super().__init__(title="과정", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
 
     @property
@@ -255,7 +256,13 @@ class ProcessGroup(Collapsible):
         parts = [f"{k} {n}" for k, n in counts.items() if n]
         elapsed = int(time.monotonic() - self._t0)
         self.title = " · ".join(["과정", *parts, f"{elapsed}s"])
-        self.collapsed = True
+        self._folding, self.collapsed = not self.collapsed, True
+
+    def scroll_visible(self, *args, **kwargs) -> None:
+        """Textual moves the view to what was opened or folded. At the end of a turn it is koda that folds, and the user wants to see the answer."""
+        if not self._folding:
+            super().scroll_visible(*args, **kwargs)
+        self._folding = False
 
 
 class Question(ModalScreen[object]):
