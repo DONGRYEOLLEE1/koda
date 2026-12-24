@@ -150,6 +150,7 @@ def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int, list[
     korean = "\n".join(line for line in known.split("\n") if _HANGUL.search(line))
     around = lambda spans, at: spans[n - 1] if (n := bisect(spans, (at, len(answer)))) > 0 and at < spans[n - 1][1] else None
     is_known, out = lru_cache(None)(lambda word, text=known: bool(re.search(rf"(?<![A-Za-z]){word}(?![A-Za-z])", text)) if word.isascii() else word in text), []
+    last = 0
     for m in sorted([*_FOREIGN.finditer(answer), *_slips(answer)], key=lambda m: m.start()):
         gloss = around(glosses, m.start())
         if gloss and _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1]):         # "검색结果为 없습니다" is no gloss
@@ -160,7 +161,8 @@ def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int, list[
         if gloss or around(code, m.start()) or used:
             continue
         start, end = m.start() - len(_TOKEN_END.search(answer[max(m.start() - _TOKEN, 0):m.start()])[0]), m.end() + len(_TOKEN_START.match(answer[m.end():m.end() + _TOKEN])[0])
-        if out and start <= out[-1][1]:
+        phrase, last = not answer[last:m.start()].strip(" "), m.end()         # bình thường: neither half of it says anything
+        if out and (start <= out[-1][1] or phrase):
             out[-1] = out[-1][0], max(end, out[-1][1]), [*out[-1][2], m[0]]
         elif len(out) == _MOST_SPOTS:
             break
@@ -245,7 +247,10 @@ async def in_korean(answer: str, known: str, model, config=None, own: str = "") 
             model = model.model_copy(update={"temperature": 0.7})       # at 0 the same question gets the same answer
         fixed = {n: new for part in await asyncio.gather(*(ask([i]) for i in items)) for n, new in part.items()} if again else await ask(items)
         for n, (a, b, words) in reversed(list(enumerate(spots, 1))):
-            if new := _trusted(answer[a:b], fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40], words):
+            new, front, behind = fixed.get(n, ""), answer[answer.rfind("\n", 0, a) + 1:a].strip(), answer[b:].split("\n", 1)[0].strip()
+            if len(new) > len(front) + len(behind) and new.startswith(front) and new.endswith(behind):          # the whole line, though it was asked for the spot
+                new = new[len(front):len(new) - len(behind)].strip()
+            if new := _trusted(answer[a:b], new, answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40], words):
                 answer = answer[:a] + new + answer[b:]
     return answer
 

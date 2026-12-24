@@ -363,6 +363,15 @@ def test_what_the_user_has_typed_stays(corrected, answer, known):
     assert corrected(answer, known=known) == answer and corrected.asked == []
 
 
+def test_a_foreign_phrase_is_put_into_korean_as_one(corrected):
+    assert corrected("서버를 bình thường 실행하면 쌓인다", "평소처럼") == "서버를 평소처럼 실행하면 쌓인다" and corrected.asked == ["bình thường"]
+
+
+def test_a_whole_line_that_comes_back_is_taken_for_its_spot(corrected):
+    assert corrected("- 앞줄\n- 즉 `run` 으로 bình thường 실행하면 쌓인다\n끝", "- 즉 `run` 으로 보통 실행하면 쌓인다") == "- 앞줄\n- 즉 `run` 으로 보통 실행하면 쌓인다\n끝"
+    assert corrected("- 즉 `run` 으로 bình thường 실행하면 쌓인다", "- 그러면 `run` 으로 보통 실행하면 쌓인다", None) == "- 즉 `run` 으로 bình thường 실행하면 쌓인다"
+
+
 def test_a_name_the_project_uses_only_lacks_its_space(corrected):
     assert corrected("가상환경에numpy를 설치했다", known="import numpy") == "가상환경에numpy를 설치했다" and corrected.asked == []
 
