@@ -544,7 +544,7 @@ class KodaTui(App):
                 ("엔드포인트", base_url or "(미설정)"),
                 ("추론", f"{self._thinking()} · style={getattr(st, 'reasoning_style', '?')}"
                          f" · 구조화={getattr(st, 'structured_method', '?')}"
-                         + (" · Responses API" if getattr(st, "use_responses_api", False) else "")),
+                         + (" · Responses API" if provider == "openai" and getattr(st, "use_responses_api", False) else "")),
             ]),
             ("환경", [
                 ("승인", self._mode + self._granted_text()),
