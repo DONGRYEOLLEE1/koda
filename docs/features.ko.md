@@ -37,7 +37,7 @@ koda 는 켠 폴더에서 일한다. 원하는 것을 적으면 에이전트가 
 - `explore` 는 읽기 전용 서브에이전트에게 여러 파일을 훑게 하고 요약만 받아 온다. 그래서 읽은 파일이 대화를 채우지 않는다.
 - 기본 예산에서 8,000자를 넘는 도구 출력은 자른다(`read_file`·`recall`·`read_artifact` 는 16,000자, 셸 출력은 12,000자, 웹 검색·크롤 계열은 3,000자). 시크릿을 가린 원문은 koda 의 폴더에 남아 `read_artifact` 로 다시 읽을 수 있고, 잘린 `read_file` 은 대신 이어 읽을 offset 을 알려 준다.
 - 스킬: 워크스페이스에 `skills/<이름>/SKILL.md` 를 두면 에이전트가 목록을 보고 필요할 때 본문을 읽는다.
-- 화면 증거: `render_page` 는 워크스페이스 안 HTML 이나 localhost URL 을 headless chromium 으로 렌더하고, `parse_screen` 은 캡처나 렌더를 비전 모델로 UI 요소 목록으로 바꾸고, `screen_diff` 는 두 화면을 코드로 비교한다. 결과는 `.koda/renders/` 에 남고 verifier 가 읽는다. `visual` extra 가 필요하다: [visual.ko.md](visual.ko.md).
+- 화면 증거: `render_page` 는 워크스페이스 안 HTML 이나 localhost URL 을 창 없이(Chromium, 없으면 macOS 의 WebKit) 렌더해 스크립트 오류까지 알려 주고, `parse_screen` 은 캡처나 렌더를 비전 모델로 UI 요소 목록으로 바꾸고, `screen_diff` 는 두 화면을 코드로 비교한다. 결과는 `.koda/renders/` 에 남고 verifier 가 읽는다. Linux 에서는 `visual` extra 가 필요하다: [visual.ko.md](visual.ko.md).
 
 도구마다 어디까지 건드릴 수 있고 `--yolo` 가 무엇을 바꾸는지는 [safety.ko.md](safety.ko.md).
 

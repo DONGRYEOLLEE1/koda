@@ -37,7 +37,7 @@ The model decides what to call; code enforces gates, caps and the sandbox.
 - `explore` sends a read-only sub-agent through many files and brings back only its summary, so the files don't fill the conversation.
 - At the default budget, tool output over 8,000 characters is cut (16,000 for `read_file`, `recall` and `read_artifact`, 12,000 for shell output, 3,000 for web search and crawl tools). The whole, with credentials masked, stays in koda's own folder for `read_artifact`; a cut `read_file` page names the next offset instead.
 - Skills: put `skills/<name>/SKILL.md` in the workspace; the agent sees the list and loads a body on demand.
-- Screen evidence: `render_page` renders a workspace HTML file or a localhost URL in headless chromium, `parse_screen` turns a capture or a render into a list of UI elements with a vision model, and `screen_diff` compares two screens in code. Results go under `.koda/renders/` and the verifier reads them. Needs the `visual` extra: [visual.md](visual.md).
+- Screen evidence: `render_page` renders a workspace HTML file or a localhost URL without a window (Chromium, or the WebKit of macOS) and names the errors of its scripts, `parse_screen` turns a capture or a render into a list of UI elements with a vision model, and `screen_diff` compares two screens in code. Results go under `.koda/renders/` and the verifier reads them. On Linux it needs the `visual` extra: [visual.md](visual.md).
 
 What each tool may touch, and what `--yolo` changes: [safety.md](safety.md).
 

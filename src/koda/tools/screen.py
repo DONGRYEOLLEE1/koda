@@ -211,9 +211,9 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
 
     @tool
     def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False) -> str:
-        """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 headless
-        chromium 으로 렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장한다. CDN 같은 외부
-        네트워크와 워크스페이스 밖 파일은 차단된다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
+        """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
+        렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
+        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단된다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다."""
         try:
             r = render(ws, target, viewport, name, full_page)

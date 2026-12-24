@@ -29,7 +29,7 @@ Installs [uv](https://docs.astral.sh/uv/) if it is missing, then koda and its TU
 uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/koda"
 ```
 
-Pinning a version, installing from a clone, headless installs and uninstalling: [docs/install.md](docs/install.md). The screen tools need the `visual` extra (`koda[tui,visual]`) and a chromium build: [docs/visual.md](docs/visual.md#install).
+Pinning a version, installing from a clone, headless installs and uninstalling: [docs/install.md](docs/install.md). The screen tools work on macOS as they are; on Linux they need the `visual` extra (`koda[tui,visual]`) and a chromium build: [docs/visual.md](docs/visual.md#install).
 
 > [!NOTE]
 > koda's prompts are written in Korean, so final answers currently come back in Korean even for English requests. The CLI help and TUI labels are Korean as well.
@@ -65,7 +65,7 @@ Headless: `koda run "add a sub() function to calc.py and test it" --yolo`. Exit 
 - **One agent, one conversation.** The same agent answers, investigates, edits and runs commands, and keeps what it has read and done from one request to the next. [How →](docs/architecture.md)
 - **Judges changes from the diff and the tool log.** When a turn has changed or run something, a verifier reads the diff between two workspace snapshots and the tool calls koda recorded; the agent's own summary counts as a claim, not evidence. A fail has to name what is missing and goes back into the conversation once. What the evidence cannot settle is `unverified`, not a fail. The verdict itself is a model call, not a guarantee. [How →](docs/architecture.md#how-a-change-is-judged)
 - **Long sessions.** The prompt only grows at its end, so the server's prompt cache holds. When the window is nearly full, the agent writes down what it still needs, old tool results are shortened, and a record of what was said and done takes the place of the oldest part. Every earlier step can be looked up again. [How →](docs/architecture.md#the-context-window)
-- **Uses the screen as evidence.** For screenshot bug fixes, refactors that must not change the screen and design matching, the agent renders the page headless, parses captures with a vision model and compares two screens in code; the verifier reads that evidence before the agent's claims. Needs the `visual` extra and chromium. [Screen evidence →](docs/visual.md)
+- **Uses the screen as evidence.** For screenshot bug fixes, refactors that must not change the screen and design matching, the agent renders the page headless, parses captures with a vision model and compares two screens in code; the verifier reads that evidence before the agent's claims. It also sees the faults that show only when a page runs. Nothing to install on macOS. [Screen evidence →](docs/visual.md)
 - **A safety floor that `--yolo` can't lift.** A static deny list runs before the approval gate. Commands on it (`sudo`, `curl … | sh`, `git reset --hard`, …) never run, and commands that touch credentials, `.env` or `git push --force` need a person, so `--yolo` refuses them. The gate judges the command line, not what a script does once it runs. An OS sandbox covers the shell on Linux with bubblewrap; on macOS it covers only the commands nobody is asked about. [Safety model →](docs/safety.md)
 - **Parallel sessions in one TUI.** Each session runs on its own worker. A background session keeps working and holds its approval requests until you open it, and `/undo` takes back what the last turn changed. [TUI →](docs/features.md#tui-and-sessions)
 

@@ -25,7 +25,7 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 ### `render_page(target, viewport="1280x800", name="", full_page=False)`
 
 - `target` 은 워크스페이스 안 HTML 파일(`file://` 로 연다)이거나 `http://localhost`, `http://127.0.0.1` 로 시작하는 URL 이다. 그 밖은 거부한다.
-- headless chromium, device scale factor 1, 애니메이션 비활성, 커서 숨김, `Date` 와 `Math.random` 고정. 그래서 같은 소스를 두 번 렌더하면 바이트까지 같다. `viewport` 는 `WxH` 로 각 변 200~2000, 면적 2.4MP 이하다. `full_page=True` 면 문서 전체를 4000px 높이까지 찍는다. 5MB 를 넘는 PNG 는 지우고 오류를 낸다.
+- headless chromium(없으면 macOS 의 WebKit), device scale factor 1, 애니메이션 비활성, 커서 숨김, `Date` 와 `Math.random` 고정. 그래서 같은 소스를 두 번 렌더하면 바이트까지 같다. `viewport` 는 `WxH` 로 각 변 200~2000, 면적 2.4MP 이하다. `full_page=True` 면 문서 전체를 4000px 높이까지 찍는다. 5MB 를 넘는 PNG 는 지우고 오류를 낸다.
 - 네트워크: 대상이 파일이면 워크스페이스 아래 `file:` 요청(`.koda/` 는 `.koda/renders/` 만)과 `data:` URL 만 통과하고, localhost URL 이면 같은 origin 만 통과하며 리다이렉트도 같은 규칙으로 본다. 나머지는 모두 끊고 차단 건수로 센다. 팝업은 닫고, service worker 와 WebSocket 은 연결되지 않는다.
 - 산출물: `<name>.png`, `<name>.dom.json`(보이는 DOM 박스의 타입·글자·픽셀 bbox), `<name>.meta.json`. `name` 을 비우면 대상 경로에서 `/` 를 `_` 로 바꾼 값(`site_index`)이고 URL 은 `host_port` 다. 같은 이름으로 다시 렌더하면 파일을 덮어쓰고 이전 파싱을 지운다.
 - 첫 줄은 `렌더 완료 · .koda/renders/<name>.png · 1280x800 · 콘솔 에러 N건 · 외부 차단 M건 · DOM 요소 K개`, 그 뒤 파일 URL, DOM 파일 경로, 콘솔 에러 최대 10줄이다.
@@ -51,14 +51,14 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 ## 설치
 
-`visual` extra(Playwright)와 chromium 이 필요하다:
+macOS 에서는 아무것도 설치하지 않아도 `render_page` 가 된다. 시스템에 들어 있는 WebKit 으로 1초 안팎에 그리며, 창을 띄우지 않고 사용자의 브라우저도 쓰지 않는다. Chromium 으로 그리려면(설치되어 있으면 이쪽을 쓴다), 그리고 Linux 에서는 `visual` extra(Playwright)와 chromium 이 필요하다:
 
 ```sh
 uv sync --extra tui --extra visual
 .venv/bin/python -m playwright install chromium
 ```
 
-없으면 `render_page` 가 이 두 명령을 적은 오류를 돌려주고, `parse_screen` 과 `screen_diff` 는 이미지에 대해 그대로 동작한다. uv tool 로 설치했다면 extras 에 `visual` 을 더하고(`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) Playwright 가 든 인터프리터로 `python -m playwright install chromium` 을 실행한다.
+둘 다 없으면 `render_page` 는 화면을 보지 않고 계속하라는 오류를 에이전트에게 돌려주고, `parse_screen` 과 `screen_diff` 는 이미지에 대해 그대로 동작한다. uv tool 로 설치했다면 extras 에 `visual` 을 더하고(`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) Playwright 가 든 인터프리터로 `python -m playwright install chromium` 을 실행한다.
 
 ## 설정
 
@@ -81,6 +81,8 @@ uv sync --extra tui --extra visual
 - 비전 모델의 좌표에는 오차가 있다. VLM 비교는 `이동` 과 type 변경도 보고하지만 verifier 는 거기서 누락과 글자 변경만 믿는다. 렌더끼리의 DOM 비교는 정확하다.
 - 모델이 픽셀로 답하면 1000 을 넘는 좌표가 하나라도 있을 때 그 박스를 픽셀로 읽는다. 픽셀로도 1000 을 넘지 않는 작은 박스는 정규화 좌표로 읽혀 엉뚱한 자리에 놓인다.
 - 렌더는 외부 네트워크 요청을 모두 막는다. CDN 에서 CSS·폰트·스크립트를 받는 페이지는 그것 없이 렌더되므로, 그런 파일은 워크스페이스 안으로 vendoring 한다.
+- 파일로 연 페이지는 브라우저가 하는 대로 다룬다. 모듈 `import` 와 옆 파일을 읽는 `fetch` 는 실패하고, 콘솔 줄에 그 까닭이 나온다. 그런 페이지는 로컬 서버로 띄워 렌더한다.
+- WebKit 은 Safari 처럼 그리므로 글꼴과 입력 요소의 모양이 Chromium 과 조금 다르다. 서버가 HTML content-type 없이 보내도 경고하지 않는다.
 - 픽셀이 같으면 동등의 증거지만, 픽셀이 다르다고 레이아웃이 다른 것은 아니다. 비교는 `screen_diff` 로 한다.
 - viewport 보다 긴 시안은 `full_page` 가 아니라 viewport 높이를 시안 높이로 맞춰 렌더한다. 그래야 두 크기가 같다.
 - TUI 는 도구 줄(`렌더 · ...`, `화면 분석 · ...`, `화면 비교 · ...`)만 보여 주고 이미지는 표시하지 않는다.

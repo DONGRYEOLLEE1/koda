@@ -210,6 +210,7 @@ def test_render_inside_a_running_event_loop_moves_to_a_thread(site):
 
 def test_missing_playwright_gives_the_install_hint(site, monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    monkeypatch.setattr("koda.screen.webkit.available", lambda: False)
     with pytest.raises(RenderError) as exc:
         render(site, "site/clean.html", name="nope")
     assert str(exc.value) == PLAYWRIGHT_MISSING

@@ -25,7 +25,7 @@ All three run without approval, like `analyze_image`, and the explorer has them 
 ### `render_page(target, viewport="1280x800", name="", full_page=False)`
 
 - `target` is an HTML file inside the workspace (opened as `file://`) or a URL starting with `http://localhost` or `http://127.0.0.1`. Anything else is refused.
-- Headless chromium, device scale factor 1, animations disabled, caret hidden, `Date` and `Math.random` pinned, so two renders of the same source are byte-identical. `viewport` is `WxH` with each side 200 to 2000 and at most 2.4 megapixels; `full_page=True` captures the document up to 4000px high. A PNG over 5MB is discarded with an error.
+- Headless chromium (without it the WebKit of macOS), device scale factor 1, animations disabled, caret hidden, `Date` and `Math.random` pinned, so two renders of the same source are byte-identical. `viewport` is `WxH` with each side 200 to 2000 and at most 2.4 megapixels; `full_page=True` captures the document up to 4000px high. A PNG over 5MB is discarded with an error.
 - Network: for a file target only `file:` requests under the workspace (minus `.koda/`, except `.koda/renders/`) and `data:` URLs load; for a localhost target only the same origin, with redirects checked against the same rule. Everything else is aborted and counted as blocked; popups are closed, and service workers and WebSockets never connect.
 - Output: `<name>.png`, `<name>.dom.json` (visible DOM boxes with type, text and pixel bbox) and `<name>.meta.json`. `name` defaults to the target path with `/` replaced by `_` (`site_index`), or `host_port` for a URL. Rendering over the same name replaces the files and drops the old parse.
 - First line: `렌더 완료 · .koda/renders/<name>.png · 1280x800 · 콘솔 에러 N건 · 외부 차단 M건 · DOM 요소 K개`, then the file URL, the DOM file path and up to ten console errors.
@@ -51,14 +51,14 @@ Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json
 
 ## Install
 
-The tools need the `visual` extra (Playwright) and a chromium build:
+On macOS `render_page` works without installing anything: it draws the page with the WebKit that comes with the system, in about a second, without a window and without your own browser. For renders in Chromium, which are used when they are there, and on Linux the tools need the `visual` extra (Playwright) and a chromium build:
 
 ```sh
 uv sync --extra tui --extra visual
 .venv/bin/python -m playwright install chromium
 ```
 
-Without them `render_page` returns an error naming those two commands; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `python -m playwright install chromium` with the interpreter that has Playwright.
+Without either, `render_page` returns an error that tells the agent to go on without seeing the screen; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `python -m playwright install chromium` with the interpreter that has Playwright.
 
 ## Settings
 
@@ -81,6 +81,8 @@ Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280
 - Vision model coordinates carry error. A VLM diff reports `moved` and type changes, but the verifier trusts only missing elements and text changes from it; DOM diffs between two renders are exact.
 - If the model answers in pixels, any coordinate above 1000 makes koda read the box as pixels; a small box that stays under 1000 in pixels is read as normalized and lands in the wrong place.
 - The render blocks every external network request. A page that loads CSS, fonts or scripts from a CDN renders without them; vendor those files into the workspace.
+- A page opened as a file is treated as a browser treats it: `import` of a module and `fetch` of a file next to it fail. The console line says so. Render the page from a local server instead.
+- WebKit draws as Safari does, so fonts and form controls look a little different from Chromium. It gives no warning when a server sends the page without an HTML content type.
 - Pixel-identical renders prove equality, but a pixel difference is not evidence of a layout difference. Compare with `screen_diff`.
 - A design taller than the viewport is rendered with the viewport height set to the design height, not with `full_page`, so that the two sizes match.
 - The TUI shows the tool lines (`렌더 · ...`, `화면 분석 · ...`, `화면 비교 · ...`) but does not display images.

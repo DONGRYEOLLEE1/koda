@@ -12,8 +12,9 @@ from urllib.request import url2pathname
 
 from ..diffscan import snapshot
 from ..workspace import SandboxError, Workspace
-from . import store
-from .dom import EVALUATE_TIMEOUT_MS, DomBox, evaluate_isolated, extract_dom_boxes
+from . import store, webkit
+from .dom import DOM_BOXES_JS, EVALUATE_TIMEOUT_MS, DomBox, boxes_from_raw, evaluate_isolated, extract_dom_boxes
+from .webkit import Shot
 
 DEFAULT_VIEWPORT = "1280x800"
 MIN_SIDE = 200
@@ -61,6 +62,10 @@ INIT_SCRIPT = f"""(() => {{
 
 class RenderError(Exception):
     """A render that could not be made. The message is the Korean text the tool returns after '오류: '."""
+
+
+class _NoBrowser(RenderError):
+    """Playwright or its chromium is not installed."""
 
 
 @dataclass
@@ -198,11 +203,11 @@ def _first_line(text: str) -> str:
     return (str(text).strip().splitlines() or [""])[0][:MAX_CONSOLE_CHARS]
 
 
-def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int, int], full_page: bool) -> RenderResult:
+def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool) -> Shot:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as e:
-        raise RenderError(PLAYWRIGHT_MISSING) from e
+        raise _NoBrowser(PLAYWRIGHT_MISSING) from e
 
     vw, vh = viewport
     blocked: list[str] = []
@@ -210,7 +215,6 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     page_errors: list[str] = []
     document_type: dict[str, str] = {}
     height_capped = False
-    digest = source_digest(ws)
 
     def on_route(route):
         url = route.request.url
@@ -260,8 +264,9 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
             browser = p.chromium.launch(headless=True, timeout=LAUNCH_TIMEOUT_MS)
         except Exception as e:
             detail = _first_line(e)
-            hint = f" {PLAYWRIGHT_MISSING}" if "xecutable" in detail or "install" in detail else ""
-            raise RenderError(f"브라우저 실행 실패({type(e).__name__}): {detail}.{hint}") from e
+            if "xecutable" in detail or "install" in detail:
+                raise _NoBrowser(PLAYWRIGHT_MISSING) from e
+            raise RenderError(f"브라우저 실행 실패({type(e).__name__}): {detail}.") from e
         try:
             context = browser.new_context(
                 viewport={"width": vw, "height": vh}, device_scale_factor=1, timezone_id="UTC", locale="en-US",
@@ -300,19 +305,12 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
                 png = page.screenshot(**shot)
             except Exception as e:
                 raise RenderError(f"스크린샷 실패({type(e).__name__}): {_first_line(e)}") from e
-            size = store.png_size(png) or (vw, vh)
             try:
-                boxes = extract_dom_boxes(page, size, EVALUATE_TIMEOUT_MS)
+                boxes = extract_dom_boxes(page, store.png_size(png) or (vw, vh), EVALUATE_TIMEOUT_MS)
             except Exception as e:
                 raise RenderError(f"DOM 추출 실패({type(e).__name__}): {_first_line(e)}") from e
         finally:
             browser.close()
-
-    if len(png) > MAX_PNG_BYTES:
-        for path in (store.png_path(ws, name), store.dom_path(ws, name), store.meta_path(ws, name),
-                     store.render_path(ws, name, store.PARSE_SUFFIX)):
-            path.unlink(missing_ok=True)
-        raise RenderError(f"렌더 결과가 5MB 를 넘는다({size[0]}x{size[1]}). 뷰포트를 줄여라")
 
     blocked_set = set(blocked)
     errors: list[str] = []
@@ -322,13 +320,40 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
         if text.startswith("Failed to load resource") and url in blocked_set:
             continue
         errors.append(_first_line(text))
-    errors += page_errors
-    errors = errors[:MAX_CONSOLE_ERRORS]
+    return Shot(png, boxes, errors + page_errors, len(blocked), height_capped, content_type, "original" in document_type)
 
-    png_file = store.save_png(ws, name, png)
+
+def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool) -> Shot:
+    try:
+        shot = webkit.shoot(target.url, ws.root, viewport, full_page, origin="" if target.kind == "file" else f"http://{urlparse(target.url).netloc}", init=INIT_SCRIPT, measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
+                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000)
+        shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
+        return shot
+    except ConnectionError as e:
+        raise RenderError(f"페이지를 열 수 없다: {target.url}") from e
+    except RuntimeError as e:
+        raise RenderError(f"macOS 의 WebKit 으로도 그리지 못했다({e}). {PLAYWRIGHT_MISSING}") from e
+
+
+def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int, int], full_page: bool) -> RenderResult:
+    digest = source_digest(ws)
+    try:
+        shot = _with_chromium(ws, target, viewport, full_page)
+    except _NoBrowser:
+        if not webkit.available():
+            raise
+        shot = _with_webkit(ws, target, viewport, full_page)
+    size, boxes, errors = store.png_size(shot.png) or viewport, shot.boxes, [_first_line(e) for e in shot.errors[:MAX_CONSOLE_ERRORS]]
+    if len(shot.png) > MAX_PNG_BYTES:
+        for path in (store.png_path(ws, name), store.dom_path(ws, name), store.meta_path(ws, name),
+                     store.render_path(ws, name, store.PARSE_SUFFIX)):
+            path.unlink(missing_ok=True)
+        raise RenderError(f"렌더 결과가 5MB 를 넘는다({size[0]}x{size[1]}). 뷰포트를 줄여라")
+
+    png_file = store.save_png(ws, name, shot.png)
     dom_file = store.save_dom(ws, name, boxes, size)
     meta = store.RenderMeta(
-        target=target.target, source_digest=digest, viewport=f"{vw}x{vh}", full_page=full_page,
+        target=target.target, source_digest=digest, viewport=f"{viewport[0]}x{viewport[1]}", full_page=full_page,
         png_sha256=store.file_sha256(png_file), ordinal=store.next_ordinal(),
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
@@ -337,8 +362,8 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     store.render_path(ws, name, store.PARSE_SUFFIX).unlink(missing_ok=True)
     return RenderResult(
         name=name, png=png_file, dom=dom_file, meta=meta_file, width=size[0], height=size[1], viewport=viewport,
-        full_page=full_page, height_capped=height_capped, console_errors=errors, blocked=len(blocked), boxes=boxes,
-        content_type=content_type, content_type_overridden="original" in document_type,
+        full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked=shot.blocked, boxes=boxes,
+        content_type=shot.content_type, content_type_overridden=shot.overridden,
     )
 
 
