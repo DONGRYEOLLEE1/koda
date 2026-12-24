@@ -162,6 +162,136 @@ def test_what_koda_never_records_stays_in_the_folder_that_stays(session):
     assert (session.root / "settings" / ".env").exists() and (session.root / "settings" / "app.py").read_text() == "port = 2\n"
 
 
+def tree(root) -> dict:
+    """What lies in the workspace: files with their content and whether they can be run, links, empty folders."""
+    out = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if name.split("/")[0] in (".koda", ".git"):
+            continue
+        if path.is_symlink():
+            out[name] = f"-> {os.readlink(path)}"
+        elif path.is_file():
+            out[name] = path.read_text() + (" (x)" if os.access(path, os.X_OK) else "")
+        elif not any(path.iterdir()):
+            out[name + "/"] = "folder"
+    return out
+
+
+def shell(command):
+    return calls(("run_command", {"command": f"sleep 0.15; {command}; sleep 0.15"}))        # as far from the call before it as with a model
+
+
+def put(session, **files):
+    for name, text in files.items():
+        path = session.root / name.replace("__", "/").replace("_dot_", ".").replace("_env", ".env")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+@pytest.mark.parametrize("git", [False, True])
+@pytest.mark.parametrize("steps", [
+    [calls(edit("old", "new", "web/index.html")), shell("mv web site")],                    # the page is worked on, then its folder gets another name
+    [calls(("write_file", {"path": "web/new.html", "content": "n"})), shell("mv web site")],
+    [calls(("write_file", {"path": "web/new.html", "content": "n"})), shell("mv web site && ln -s site web")],
+    [calls(edit("old", "new", "web/index.html")), shell("mv web/index.html web/main.html")],
+    [shell("mkdir -p shared && mv web shared/web && ln -s shared/web web")],
+    [shell("mv web Web")], [shell("chmod +x web/index.html")],
+])
+def test_a_request_goes_back_whole_and_comes_again_whole(session, steps, git):
+    put(session, web__index_dot_html="old", web__b_dot_css="css", web___env="KEY=1")
+    if git:
+        (session.root / ".gitignore").write_text(".env\n")
+        os.system(f"cd '{session.root}' && git init -q . && git add -A && git -c user.name=a -c user.email=a@b.c commit -qm x")
+    first = tree(session.root)
+    play(session, "고쳐줘", [*steps, says("했다")])
+    done = tree(session.root)
+    assert done != first
+    undoing(session, 1)
+    assert tree(session.root) == first
+    undoing(session, 2, task="다시 살려줘")
+    assert tree(session.root) == done
+    undoing(session, 3, task="역시 되돌려줘")
+    assert tree(session.root) == first and "이미 되돌렸다. 다시 살리려면 4번" in undoing(session, task="뭐 했지?").texts(1)[-1]
+
+
+def test_an_edited_page_in_a_renamed_folder_is_shown_to_the_verifier(session):
+    put(session, web__index_dot_html="<p>줄</p>\n" * 40 + "old")
+    run = play(session, "고치고 이름도 바꿔줘", [calls(edit("old", "new", "web/index.html")), shell("mv web site"), says("했다")])
+    assert "R web/index.html → site/index.html (이름과 내용이 바뀜)" in run.model.judged[0] and "다른 곳에서도" not in run.model.judged[0]
+
+
+def test_what_nobody_records_goes_back_although_another_file_stays(session):
+    put(session, conf__app_dot_py="port = 1\n", conf___env="KEY=1", README_dot_md="a\n")
+    play(session, "이름을 바꿔줘", [calls(edit("a", "b", "README.md")), shell("mv conf settings"), says("했다")])
+    (session.root / "README.md").write_text("mine\n")
+    said = undoing(session, 1).texts(2)[-1]
+    assert (session.root / "conf/.env").exists() and not (session.root / "settings").exists() and "README.md" in said and "폴더와 함께 돌아간 것: conf/.env" in said
+
+
+def test_what_nobody_records_waits_for_the_rest_of_its_folder(session):
+    put(session, conf__app_dot_py="port = 1\n", conf___env="KEY=1")
+    play(session, "settings 로", [shell("mv conf settings"), says("했다")])
+    play(session, "포트를 2 로", [calls(edit("port = 1", "port = 2", "settings/app.py")), says("했다")])
+    said = undoing(session, 1).texts(2)[-1]
+    assert (session.root / "settings/.env").exists() and "settings/.env" in said
+    undoing(session, 2, 1)
+    assert tree(session.root) == {"a.py": "x = 1\n", "conf/.env": "KEY=1", "conf/app.py": "port = 1\n"}
+
+
+def test_bringing_back_takes_what_nobody_records_along_again(session):
+    put(session, conf__app_dot_py="port = 1\n", conf___env="KEY=1")
+    play(session, "settings 로", [shell("mv conf settings"), says("했다")])
+    put(session, settings__new_dot_py="mine")
+    undoing(session, 1)
+    assert (session.root / "conf/.env").exists()
+    undoing(session, 2, task="다시 살려줘")
+    assert tree(session.root) == {"a.py": "x = 1\n", "settings/.env": "KEY=1", "settings/app.py": "port = 1\n", "settings/new.py": "mine"}
+
+
+def test_the_list_says_of_which_request_a_part_is_left(three):
+    undoing(three, 2)           # a.py has changed since, so only b.py goes back
+    listed = undoing(three, 3).texts(1)[-1]
+    assert '2. "3 으로": 일부만 되돌렸다. 그대로 남은 것: a.py (그 뒤의 요청을 먼저 되돌려야 한다). 다시 살리려면 4번' in listed
+    undoing(three, 2)
+    assert (three.root / "a.py").read_text() == "x = 2\n" and '2. "3 으로": 이미 되돌렸다. 다시 살리려면 6, 4번' in undoing(three).texts(1)[-1]
+
+
+def test_who_really_holds_a_request_down_is_named(three):
+    undoing(three, 3, then=[calls(edit("x = 3", "x = 4"))], task="되돌려서 돌려 보고 원래대로")          # request 4 has changed nothing in the end
+    undoing(three, 3)
+    assert '3. "4 로": 이미 되돌렸다. 다시 살리려면 5번을' in undoing(three).texts(1)[-1]
+
+
+def test_nobody_is_asked_about_an_undo_that_cannot_happen(three):
+    three.turns[0]["undo"], asked = {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"}, []
+    run = undoing(three, 1, approver=lambda name, args: asked.append(name) or True)
+    assert asked == [] and run.texts(2)[-1].startswith("실패")
+
+
+def test_a_new_folder_that_has_got_something_in_it_stays_and_is_named(session):
+    play(session, "assets 폴더 만들어줘", [calls(("create_dir", {"path": "assets"})), says("했다")])
+    assert Undo(session).plan() == ([("A", "assets/")], [])
+    (session.root / "assets" / "logo.png").write_text("png")
+    assert Undo(session).plan() == ([], ["assets/"])
+
+
+def test_a_folder_gets_the_case_of_its_name_back_whatever_lies_in_it(session):
+    put(session, components__Button_dot_tsx="x")
+    play(session, "Components 로", [shell("mv components tmp && mv tmp Components"), says("했다")])
+    (session.root / "Components" / ".DS_Store").write_text("finder")
+    undoing(session, 1)
+    assert [p.name for p in session.root.iterdir() if p.is_dir() and p.name != ".koda"] == ["components"] or (session.root / "components/Button.tsx").exists()
+    assert "components" in os.listdir(session.root)
+
+
+def test_a_file_whose_place_is_taken_is_named_as_left(session):
+    put(session, config="B=2\n")
+    play(session, "config 를 폴더로 나눠줘", [shell("mkdir c && mv config c/base && echo KEY=1 > c/.env && mv c config"), says("했다")])
+    said = undoing(session, 1).texts(2)[-1]
+    assert (session.root / "config/.env").exists() and "config" in said and ("그대로 둠" in said or said.startswith("실패"))
+
+
 def test_the_list_says_when_it_is_not_the_whole_of_it(session):
     for i in range(1, 15):
         play(session, f"{i + 1} 로", [calls(edit(f"x = {i}\n", f"x = {i + 1}\n")), says("했다")])

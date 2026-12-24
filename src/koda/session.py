@@ -16,7 +16,7 @@ from .config import store_of
 from .proc import Jobs
 from .seen import Seen
 from .tools import SAFE_TOOLS
-from .transcript import Transcript, text_of
+from .transcript import Transcript
 
 
 def _older(root: Path) -> Path:
@@ -139,6 +139,8 @@ class Session:
         for t in turns:
             own = have.get(t.get("at")) or {}
             t.update({mark: True for mark in ("undone", "skipped") if own.get(mark)})
+            if "kept" in own:
+                t["kept"] = own["kept"]
             if own.get("undone_by"):
                 t["undone_by"] = sorted({*t.get("undone_by", ()), *own["undone_by"]})
         known = {(t.get("at"), t.get("cut_off")) for t in turns}
@@ -239,7 +241,7 @@ class Session:
             answer, verdict = "\n\n".join(filter(None, [log.answered, log.answer])), "unverified" if changed else None
         else:
             refused = log.rejected
-            said = [log.answered_before(refused.n), text_of(refused.data["content"]).strip()] if refused else [log.answered]
+            said = [log.answered_before(refused.n), log.answer_in(start, refused.n + 1).strip()] if refused else [log.answered]
             when = "그 뒤의 일을 하던 도중에" if any(said) else f"도구를 {len(steps)}번 쓴 뒤 답이 나오기 전에" if steps else "답이 나오기 전에"
             answer, verdict = "\n\n".join(filter(None, [*said, f"({when} koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"])), "fail" if refused else None
         self.turns.append({"task": log.asked, "answer": answer, "verdict": verdict, "record": "", "worked": [], "cut_off": start,

@@ -172,8 +172,11 @@ class Loop:
         limits = self.calls.limits
         told = False
         while True:
+            half = self.transcript.answer_in(self.turn.start).strip() if self._half else ""
             if self.heard():
                 self._half = False
+                if half:        # the first part of an answer stands on the screen. Whether the model goes on with it or begins anew, it is not lost
+                    self.turn.said, self.turn.said_at = "\n\n".join(filter(None, [self.turn.said, half])), time.time()
                 if not self.turn.said:      # its one answer is for all of it. Left alone, the model speaks of the last wish and not of what it has made
                     self.transcript.note("added", _ALL_OF_IT)
             if limits.over and not told:

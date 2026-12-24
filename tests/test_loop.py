@@ -1177,7 +1177,7 @@ def test_an_answer_goes_on_where_it_was_cut_although_its_next_part_went_in_circl
 def test_words_of_the_user_end_the_wait_for_the_second_half(ws):
     said = iter([[], ["짧게 세 줄로만 해줘"]])
     run = Run(ws, [says("1장. 처음은 이렇", finish="length"), says("그리고 " * 400), says("짧은 답.")], work=False, inbox=lambda: next(said, []))
-    assert run()["answer"] == "짧은 답." and "끝없이 되풀이되어" in run.texts()[-1]
+    assert run()["answer"] == "1장. 처음은 이렇\n\n짧은 답." and "끝없이 되풀이되어" in run.texts()[-1]
 
 
 def test_a_server_that_never_says_how_a_reply_ended_is_not_doubted_for_a_reply_koda_left(ws, no_wait):

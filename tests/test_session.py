@@ -231,6 +231,7 @@ def test_what_was_read_of_an_answer_stays_when_koda_is_killed_afterwards(tmp_pat
     assert shown(*first, ("user", "2 로"), ("call", "edit_file")) == (f"설정이다\n\n{off}", None)
     assert shown(*first, *second) == ("설정이다\n\n바꿨다", "unverified")
     assert shown(*first, *second, ("verify", "테스트가 없다")) == (f"설정이다\n\n바꿨다\n\n{off}", "fail")      # koda was repairing it
+    assert shown(("user", "바꿔줘"), ("call", "edit_file"), ("ai", "파일을 바꿨고 테스트도 통"), ("cut", "이어서 써라"), ("ai", "과했습니다."), ("verify", "아니다")) == (f"파일을 바꿨고 테스트도 통과했습니다.\n\n{off}", "fail")
     assert shown(*second, ("no_work", "써라"), ("call", "list_files")) == ("(도구를 2번 쓴 뒤 답이 나오기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)", None)       # koda has taken it back
 
 

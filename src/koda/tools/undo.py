@@ -48,9 +48,12 @@ class UndoTool:
         number = int(args.get("request") or 0)
         if not (back := self._chosen(number)):
             return None
-        _, todo, left, why = self._state(back.turn)
-        if why:
-            return {"about": f"요청 {number} {_name(back.turn)} 에서 바꾼 파일을 되돌립니다. 무엇이 바뀔지는 확인하지 못했습니다: {why}"}
+        try:
+            todo, left = back.plan()
+        except TimeoutError as e:
+            return {"about": f"요청 {number} {_name(back.turn)} 에서 바꾼 파일을 되돌립니다. 무엇이 바뀔지는 확인하지 못했습니다: {e}"}
+        except (OSError, ValueError):
+            todo = []
         if not todo:
             return None         # the tool says why
         lines = [f"요청 {number} {_name(back.turn)} 에서 바꾼 파일 {len(todo)}개를 되돌립니다.", *self._files(todo, 10)]
@@ -65,13 +68,14 @@ class UndoTool:
         from ..session_turn import standing
         self._listed = self._reply()
         turns = self._session.turns
-        numbers, there = {t.get("request"): n for n, t in enumerate(turns, 1)}, {id(t) for t in standing(turns)}
+        numbers, there = {t.get("request"): n for n, t in enumerate(turns, 1)}, {id(t) for t in standing(turns) if t.get("undo")}
         changed, lines = [(n, t) for n, t in reversed([*enumerate(turns, 1)]) if t.get("undo")], []
         for n, t in changed[:_LISTED]:
             is_open, todo, left, why = self._state(t)
             if not is_open:
-                by = next((numbers[b] for b in t.get("undone_by", ()) if b in numbers and id(turns[numbers[b] - 1]) in there), 0)
-                lines.append(f"{n}. {_name(t)}: 이미 되돌렸다" + (f". 다시 살리려면 {by}번을 되돌린다" if by else ""))
+                by = sorted({numbers[b] for b in t.get("undone_by", ()) if b in numbers and id(turns[numbers[b] - 1]) in there}, reverse=True)
+                done = f"일부만 되돌렸다. 그대로 남은 것: {_few(t['kept'], 3)} (그 뒤의 요청을 먼저 되돌려야 한다)" if t.get("kept") else "이미 되돌렸다"
+                lines.append(f"{n}. {_name(t)}: {done}" + (f". 다시 살리려면 {', '.join(map(str, by))}번을 되돌린다" if by else ""))
                 continue
             what = f"되돌릴 수 없다({why})" if why else _few([path for _, path in todo], 4) or "이 도구로는 되돌릴 수 없다(그 뒤에 또 바뀌었거나 내용이 기록되지 않았다)"
             took = [m for m, u in enumerate(turns, 1) if t.get("request") in u.get("undone_by", ()) and m < n]
@@ -97,7 +101,8 @@ class UndoTool:
         if not restored:
             return f"실패: 요청 {number} {_name(back.turn)} 에서 되돌린 파일이 없다. {kept} 사용자가 원하면 직접 고쳐서 되돌려라."
         return "\n".join([f"{PUT_BACK}: 요청 {number} {_name(back.turn)} 이 바꾼 파일을 그 전으로 돌렸다.", *([kept] if left else []),
-                          *self._files([(mark, path) for mark, path in todo if path in restored], _NAMED), *([f"되돌리기 직전의 파일은 {back.aside} 에 있다."] if back.aside else [])])
+                          *self._files([(mark, path) for mark, path in todo if path in restored], _NAMED), *([f"폴더와 함께 돌아간 것: {_few(back.along, _NAMED)}"] if back.along else []),
+                          *([f"되돌리기 직전의 파일은 {back.aside} 에 있다."] if back.aside else [])])
 
     def tools(self) -> list:
         @tool

@@ -177,6 +177,7 @@ class ToolLog(BaseCallbackHandler):
         self._full: dict[int, str] = {}             # ... by position in calls
         self._spans: dict[str, tuple[float, float | None, bool]] = {}       # start, end and whether it only reads, of the commands and the tools of servers
         self._sights: dict[str, list[Sight]] = {}
+        self.along: dict[str, tuple[str, str]] = {}         # what it has moved without a snapshot, as in checkpoint.Work.along
         self.returned: set[str] = set()             # paths the undo tool has been at, letter by letter: two names can differ in their case alone
         self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call

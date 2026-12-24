@@ -769,6 +769,16 @@ def test_store_recovers_from_a_stale_lock_and_a_new_repository(tmp_path):
     assert Checkpoints(tmp_path).undo(record)[:2] == (["lib/b"], [])
 
 
+def test_the_index_of_an_earlier_koda_is_used_also_when_the_store_may_not_start_over(tmp_path):
+    _write(tmp_path, {"a": "1\n"})
+    store = Checkpoints(tmp_path)
+    store.take()
+    (store.dir / f"index-{os.getpid()}").rename(store.dir / "index-999999")         # of a process that is gone
+    known = (store.dir / "index-999999").stat().st_ino
+    Checkpoints(tmp_path).take(may_empty=False)
+    assert [p.name for p in store.dir.glob("index-*")] == [f"index-{os.getpid()}"] and known
+
+
 def test_unreadable_files_and_sockets_do_not_stop_a_snapshot(tmp_path):
     _write(tmp_path, {"a": "1\n", "locked": "1\n"})
     (tmp_path / "locked").chmod(0)

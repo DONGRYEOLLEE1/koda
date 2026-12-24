@@ -110,6 +110,7 @@ class Undo:
         self.session = session
         self.turn = turn or self._newest()
         self.aside = ""         # after run(): the folder that holds the files as they were until then
+        self.along: list[str] = []          # and what went back with a folder although nobody has its content, such as a .env
 
     def _newest(self) -> dict | None:
         return next((t for t in reversed(standing(self.session.turns)) if t.get("undo") and not t.get("skipped")), None)
@@ -141,10 +142,16 @@ class Undo:
         """(restored, left alone). by, log: the request and the log of the turn that is doing it, when the agent was asked to."""
         start, checkpoints = time.time(), Checkpoints(self.session.root)
         with self.session.moving:
-            found = {c.path: c.new for c in checkpoints.files(self._record())} if log else {}
+            found = {c.path: c.new for c in checkpoints.files(self._record())}
+            in_files = any(t is self.turn for t in standing(self.session.turns))
             restored, left, self.aside = checkpoints.undo(self._record())
+            self.along = [readable(path) for path in checkpoints.along]
+            if log:
+                log.along.update(checkpoints.along)
             for path in restored if log else ():
                 log.was_put_back(path, found[path], start)
+            if restored:
+                self.turn["kept"] = sorted({*(map(readable, found) if in_files else self.turn.get("kept", ()))} - {*map(readable, restored)})
             if restored and by is None:
                 self.turn["undone"] = True
             elif restored:
