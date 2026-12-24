@@ -97,7 +97,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 
 # Chinese and Japanese, which are nearly all of it, Russian, Thai, and words with the letters only Vietnamese has
 _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u052f]+|[\u0530-\u10ff\u1200-\u18af]+|(?<![A-Za-z\u00c0-\u00ff])[A-Za-z\u00c0-\u00ff]*[\u0110\u0111\u01a0\u01a1\u01af\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")       # the lookbehind keeps a run of 100,000 letters, as in base64, from being read anew at each of them
-_ENDING = re.compile(f"(?:{_FOREIGN.pattern})[a-z]+")       # 一目ly: the letters belong to the slip
+_ENDING = re.compile(f"(?:{_FOREIGN.pattern})(?:(?:{_FOREIGN.pattern})[a-z]+|(?:ly|ing|ed|er|es|s|tion)(?![A-Za-z0-9_.]))")       # 一目ly, and three scripts in one word: the letters belong to the slip. Those of 重启nginx are a name
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
@@ -107,7 +107,7 @@ _WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]"
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
 _NAMED = re.compile(f"[(\\[「『“‘\"'`](?:{_FOREIGN.pattern}|\\s)++[)\\]」』”’\"'`]")       # "中文" in a list of languages, 각주구검(刻舟求劍): it stands for itself
 _SLIPPED = "방금 쓴 한국어에 다른 나라 말이 섞였다"
-_MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
+_MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|고사성어|천자문|히라가나|가타카나|병음|외국어|부수(?![입적])|언어 ?(?:선택|메뉴|설정|변경)|jlpt|hsk|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
 _TOKEN, _TOKEN_END, _TOKEN_START = 300, re.compile(r"[^ \n\t]*\Z"), re.compile(r"[^ \n\t]*")        # what is written together, and how long that can be
 _MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
@@ -129,14 +129,16 @@ def _rest(text: str) -> str:
     return re.sub(r"(?<!\d),|,(?!\d)", "", re.sub(r"[가-힣\s]", "", _FOREIGN.sub("", text)).translate(_WIDE))
 
 
-def _spots(answer: str, known: str) -> list[tuple[int, int]]:
-    """Where foreign words stand that neither the user nor a file has used, each with what is written together with it."""
+def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int]]:
+    """Where foreign words stand that neither the user nor a file has used, each with what is written together with it. own: what the agent has written itself. A name it has made up stands in quotes as it stands there."""
     code, glosses = ([m.span() for m in pattern.finditer(answer)] for pattern in (_CODE, _GLOSS))
-    inside = lambda spans, at: (n := bisect(spans, (at, len(answer)))) > 0 and at < spans[n - 1][1]
+    around = lambda spans, at: spans[n - 1] if (n := bisect(spans, (at, len(answer)))) > 0 and at < spans[n - 1][1] else None
     is_known, out = lru_cache(None)(known.__contains__), []
     for m in _FOREIGN.finditer(answer):
-        written_into = _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1])        # "검색结果为 없습니다" is no gloss
-        if inside(code, m.start()) or not written_into and inside(glosses, m.start()) or is_known(m[0]):
+        gloss = around(glosses, m.start())
+        if gloss and _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1]):         # "검색结果为 없습니다" is no gloss
+            gloss = answer[gloss[0] + 1:gloss[1] - 1] in own
+        if gloss or around(code, m.start()) or is_known(m[0]):
             continue
         start, end = m.start() - len(_TOKEN_END.search(answer[max(m.start() - _TOKEN, 0):m.start()])[0]), m.end() + len(_TOKEN_START.match(answer[m.end():m.end() + _TOKEN])[0])
         if out and start <= out[-1][1]:
@@ -191,7 +193,7 @@ def _trusted(old: str, new: str, before: str, after: str) -> str:
     return new if not front or front[0][:2] in new else ""
 
 
-async def in_korean(answer: str, known: str, model, config=None) -> str:
+async def in_korean(answer: str, known: str, model, config=None, own: str = "") -> str:
     """The answer with stray foreign words put into Korean. Qwen models mix them into a third of their Korean answers, whatever the prompt says. known: what was said and read, which an answer may quote."""
     async def ask(items: list[dict]) -> dict[int, str]:
         brief = model.model_copy(update={"max_tokens": 200 + 150 * len(items)}) if getattr(model, "max_tokens", None) else model       # it can go on without end
@@ -199,7 +201,7 @@ async def in_korean(answer: str, known: str, model, config=None) -> str:
         return {s.n: s.fixed.strip() for s in reversed(got.spots)} if got else {}
 
     for again in (False, True):         # once more for what was not taken, one by one: in a list the model goes on copying
-        spots = _spots(answer, known)[:_MOST_ALONE if again else None] if is_korean(answer) else []
+        spots = _spots(answer, known, own)[:_MOST_ALONE if again else None] if is_korean(answer) else []
         if not spots:
             break
         items = [{"n": n, "line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b], "foreign": " ".join(_FOREIGN.findall(answer[a:b]))} for n, (a, b) in enumerate(spots, 1)]
@@ -210,6 +212,11 @@ async def in_korean(answer: str, known: str, model, config=None) -> str:
             if new := _trusted(answer[a:b], fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40]):
                 answer = answer[:a] + new + answer[b:]
     return answer
+
+
+def own_words(entries) -> str:
+    """What the agent has put into its calls: files, commands, questions."""
+    return "\n".join(json.dumps(c["args"], ensure_ascii=False) for e in entries if e.kind == "ai" for c in e.data["calls"])
 
 
 def quotable(entries) -> str:

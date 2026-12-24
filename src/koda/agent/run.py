@@ -56,7 +56,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, quotable, remark, strays
+from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
@@ -294,11 +294,13 @@ class Agent:
     async def polish(self, answer: str, reason: str) -> dict[str, str]:
         """{line: the same without stray foreign words}, for the answer, for the reason of the verdict and for what the agent said on its way. What the user or a file has used stays."""
         entries = self.loop.transcript.entries
-        said = "\n".join([answer, reason, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
-        if not has_foreign(said) or not self._in_korean():
+        said = "\n".join([answer, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
+        if not (has_foreign(said) or has_foreign(reason)) or not self._in_korean():
             return {}
-        put = await in_korean(said, quotable(entries), self.fast, self.aside)
-        return {old: new for old, new in zip(said.split("\n"), put.split("\n")) if old != new}
+        known, own = quotable(entries), own_words(entries)
+        put = await in_korean(said, known, self.fast, self.aside, own)
+        why = await in_korean(reason, f"{known}\n{own}", self.fast, self.aside)        # it may complain of the very word the agent has slipped into a file
+        return {old: new for old, new in zip(f"{said}\n{reason}".split("\n"), f"{put}\n{why}".split("\n")) if old != new}
 
     async def _verified(self, stop: Stop) -> str:
         turn, log, before = self.loop.turn, self.log, self.log.checkpoint

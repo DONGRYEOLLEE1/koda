@@ -14,11 +14,11 @@ from langchain_core.messages import AIMessage, SystemMessage
 from ..llm import effort_instead, is_overflow, is_transient, named_window, output_limit, remember_effort, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
-from ..transcript import ADDED, Transcript, text_of
+from ..transcript import ADDED, MESSAGES, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
-from .replies import GO_ON, believes_again, broken_off, endless, in_circles, receive, sort_out, was_cut
+from .replies import GO_ON, believes_again, broken_off, endless, left, receive, sort_out, was_cut
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
@@ -172,16 +172,18 @@ class Loop:
         limits = self.calls.limits
         told = False
         while True:
-            if self.heard() and not self.turn.said:     # its one answer is for all of it. Left alone, the model speaks of the last wish and not of what it has made
-                self.transcript.note("added", _ALL_OF_IT)
+            if self.heard():
+                self._half = False
+                if not self.turn.said:      # its one answer is for all of it. Left alone, the model speaks of the last wish and not of what it has made
+                    self.transcript.note("added", _ALL_OF_IT)
             if limits.over and not told:
                 told = True
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
-            got = sort_out(reply, self.calls.tools)
+            got = sort_out(reply, self.calls.tools, self._circled)
             if endless(reply) or got.bad and got.keep is None and reply.text.strip():       # what was dropped goes from the screen too
                 self.on_phase("retry:endless")
-            self._circled = in_circles(reply)
+            self._circled = got.circles
             self._half = got.note == GO_ON or self._half and got.bad and got.keep is None       # the first part of an answer stands and waits for its end
             if got.keep is not None:
                 self.transcript.ai(got.keep)
@@ -232,6 +234,8 @@ class Loop:
                 if not alone or not believes_again(reply):
                     return reply
                 misled += 1
+                if misled <= _MISLED and (reply.text or reply.tool_calls):      # it came in one piece, and what it says is on the screen
+                    self.on_phase("retry:endless")
                 if misled > _MISLED:        # it can not be talked out of it, but the next step need not read it
                     return reply.model_copy(update={"additional_kwargs": {k: v for k, v in reply.additional_kwargs.items() if k != "reasoning_content"}})
             except Exception as e:
@@ -255,7 +259,9 @@ class Loop:
     def _nobody_spoke(self) -> bool:
         """Whether the user has said nothing since the last reply, and never the same thing twice."""
         said = [" ".join(e.data["text"].split()) for e in self.transcript.entries if e.kind == "user"]
-        return self.transcript.entries[-1].kind == "tool" and said.count(said[-1]) == 1
+        last = next((e for e in reversed(self.transcript.entries) if e.kind in MESSAGES), None)
+        at_work = last is not None and (last.kind == "tool" or last.kind == "note" and last.data["note"] == "jotted")
+        return at_work and bool(said) and said.count(said[-1]) == 1
 
     def _other_effort(self, e: Exception) -> bool:
         """Whether the model refused only the name of the effort of thinking. Every call from now on asks for the one it has instead."""
@@ -282,7 +288,8 @@ class Loop:
                 if broken_off(reply, self._ends_well and not no_end):
                     no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")
-                self._ends_well = bool((reply.response_metadata or {}).get("finish_reason"))
+                if not left(reply):
+                    self._ends_well = bool((reply.response_metadata or {}).get("finish_reason"))
                 return reply
             except Exception as e:
                 if wait is None or not is_transient(e):

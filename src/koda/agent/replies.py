@@ -27,10 +27,13 @@ _SAME_AGAIN = "(koda: 방금 응답은 같은 말이 끝없이 되풀이되어 �
 _ROUND, _ROUNDS, _ROUND_CHARS, _WANTED_CHARS = 600, 4, 600, 12_000       # characters one round of it may have, how many there are at least, characters in all, and as many as somebody may have asked for
 _BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
 _AS_IF_SENT_AGAIN = "again"
-# How such a thought begins, see believes_again(). It found all 61 of them among 9,396 recorded thoughts, and no other.
-_SENT_AGAIN = re.compile(r"""(?:\A|[.!?:;)\n]\s+)\W*(?:(?:oops|hmm+|wait|oh|ok(?:ay)?|so|now|but|alright|well)\b\W*)*the\ user\b (?:(?!\b(?:to|should|must|wants?|asked\ me|don't|not)\b)[^.\n]){0,60}?
-    (?:\brepeat(?:s|ed|ing)\b | \bre-?s(?:en[dt]|ending|ubmit\w*)\b
-     | \b(?:sen[dt]|sending|ask(?:ed|ing)|sa(?:id|ys|ying)|typed|wrote)\b (?:(?:(?!\b(?:to|that|not|if|whether)\b)[^.\n]){0,40}? \b(?:again\b|same\ (?:message|request|question|thing|instruction)) | [^\n]{0,200}? \b(?:second|third|fourth|fifth|2nd|3rd|\dth)\ time\b))""", re.I | re.X)
+_ITSELF = r"(?:message|request|question|instruction|prompt|task|command|thing)s?\b"
+# How such a thought begins, see believes_again(). It has to be the message that came again, and not what the message asks for: "run the tests again", "a resend button". The pattern found all 61 of them among 9,396 recorded thoughts, and no other.
+_SENT_AGAIN = re.compile(rf"""(?:\A|[.!?:;)\n]\s+)\W*(?:(?:oops|hmm+|wait|oh|ok(?:ay)?|so|now|but|alright|well)\b\W*)*the\ user\b(?:\s+(?:has|have|had|is|was|just|now|simply|apparently|already|keeps?|again))*\s+
+    (?:(?:repeat(?:s|ed|ing)|re-?s(?:en[dt]s?|ending|ubmit\w*))\s+(?:["“'‘]|(?:the|this|that|their|his|her|its|an?|my)\s+(?:(?:same|exact|very|previous|original|earlier|first|last|identical)\s+)*{_ITSELF})
+     |(?:sen[dt]|sending|ask(?:ed|ing)|sa(?:id|ying)|typed|wrote)\s+(?:(?:me|us)\s+)?(?:again\b(?!\s+(?:to|for|with|about|if|whether)\b)
+       |(?:the|this|that)\s+(?:exact\s+|very\s+)?same\s+(?:exact\s+)?{_ITSELF}(?:\s+(?:again|for\ the|once|twice|over|\w+\ times)\b|\s*[.:;,"(\n]|\s*$)
+       |["“'‘][^\n]{{0,200}}?\bfor\ the\ (?:second|third|fourth|fifth|\d+(?:nd|rd|th))\ time\b))""", re.I | re.X)
 _FIRST_WORDS = 240          # characters of a thought in which it says so
 _KEPT_ARG_CHARS = 400
 _NO_NAME = re.compile(r"[^A-Za-z0-9_-]+")
@@ -43,7 +46,7 @@ def _in_circles(text: str) -> bool:
 
 
 async def receive(stream, on_token, on_phase, most: int = 0, circles: bool = True, alone: bool = False) -> AIMessage:
-    """One reply from the model, passed on piece by piece while it arrives. It is broken off, see endless(), when its text outside of code blocks grows longer than most characters before a call, or goes in circles. circles: the last try did too, so it may be what the user wants, for a while. alone: nobody has spoken since the model did, so a thought that begins with it, see believes_again(), is broken off as well."""
+    """One reply from the model, passed on piece by piece while it arrives. It is broken off, see endless(), when its text outside of code blocks grows longer than most characters before a call, or goes in circles. circles: the last try did too, so it may be what the user wants. It stands then, up to an end. alone: nobody has spoken since the model did, so a thought that begins with it, see believes_again(), is broken off as well."""
     async def leave(why: str) -> AIMessage:
         if close := getattr(stream, "aclose", None):
             await close()       # or the server would write on
@@ -62,8 +65,9 @@ async def receive(stream, on_token, on_phase, most: int = 0, circles: bool = Tru
             written += text
             if len(written) >= look_at and not called and not getattr(chunk, "tool_calls", None):
                 prose = _BLOCK.sub("", written)
-                if why := _ENDLESS if 0 < most < len(prose) else _IN_CIRCLES if _in_circles(prose) and (not circles or len(prose) > _WANTED_CHARS) else "":
-                    return await leave(why)
+                if why := _ENDLESS if 0 < most < len(prose) else _IN_CIRCLES if (not circles or len(prose) > _WANTED_CHARS) and _in_circles(prose) else "":
+                    left = await leave(why)
+                    return AIMessage(written, response_metadata={"finish_reason": "stop"}) if why == _IN_CIRCLES and circles else left
                 look_at = len(written) + 300
         elif isinstance(chunk, AIMessageChunk) and chunk.chunk_position != "last":      # thinking, or arguments of a call: a sign of life once a second
             thinking += 1
@@ -90,22 +94,27 @@ def broken_off(message, ends_well: bool = False) -> bool:
     return finish in ("insufficient_system_resource", "error") or ends_well and not finish
 
 
+def _reason(message) -> str:
+    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") or ""
+
+
 def thought_of(message) -> str:
     return (getattr(message, "additional_kwargs", None) or {}).get("reasoning_content") or ""
 
 
 def believes_again(message) -> bool:
     """Whether the model thinks, in the middle of its work, that the user has sent the request once more. It does so in one step of 150, then does finished work anew or answers that there is nothing left to do, and with such a thought in the conversation it comes back in every second step."""
-    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") == _AS_IF_SENT_AGAIN or bool(_SENT_AGAIN.search(thought_of(message)[:_FIRST_WORDS]))
+    return _reason(message) == _AS_IF_SENT_AGAIN or bool(_SENT_AGAIN.search(thought_of(message)[:_FIRST_WORDS]))
 
 
-def in_circles(message) -> bool:
-    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") == _IN_CIRCLES
+def left(message) -> bool:
+    """Whether koda has broken the reply off, so that its end says nothing about the server."""
+    return _reason(message) in (_ENDLESS, _IN_CIRCLES, _AS_IF_SENT_AGAIN)
 
 
 def endless(message) -> bool:
-    """Whether koda has broken the reply off. A model whose thought ran into its limit can go on thinking in the text, page after page, until the output limit ends it."""
-    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") in (_ENDLESS, _IN_CIRCLES)
+    """Whether koda has done so because there was no end to it. A model whose thought ran into its limit can go on thinking in the text, page after page, until the output limit ends it."""
+    return _reason(message) in (_ENDLESS, _IN_CIRCLES)
 
 
 def was_cut(message) -> bool:
@@ -129,6 +138,7 @@ class Sorted:
     answers: list[ToolMessage] = field(default_factory=list)    # to the calls that must not run
     note: str = ""                                              # what the model is told next
     bad: bool = False
+    circles: bool = False                                       # dropped, because it said the same thing over and over
 
 
 def _names(reply: AIMessage, tools) -> AIMessage:
@@ -156,10 +166,11 @@ def _own_ids(calls: list[dict]) -> list[dict]:
     return out
 
 
-def sort_out(reply: AIMessage, tools=()) -> Sorted:
-    """tools: the names there are."""
+def sort_out(reply: AIMessage, tools=(), circled: bool = False) -> Sorted:
+    """tools: the names there are. circled: the last try went in circles."""
     if endless(reply):
-        return Sorted(None, note=_SAME_AGAIN if in_circles(reply) else _TOO_MUCH_TEXT, bad=True)
+        circles = _reason(reply) == _IN_CIRCLES
+        return Sorted(None, note=_SAME_AGAIN if circles else _TOO_MUCH_TEXT, bad=True, circles=circles)
     reply = _names(reply, tools)
     if (said := text_of(reply.content)) != reply.text:      # a refusal. Its block comes without the id the Responses API expects back, and other servers do not know it, so it stays as plain words
         reply = reply.model_copy(update={"content": said})
@@ -172,8 +183,8 @@ def sort_out(reply: AIMessage, tools=()) -> Sorted:
             reply = reply.model_copy(update={"tool_calls": calls})
         return Sorted(reply if calls or reply.text.strip() else None, calls=calls)
     if not reply.tool_calls and not broken:
-        if _in_circles(_BLOCK.sub("", reply.text)):     # to go on where it was cut would be to go round once more
-            return Sorted(None, note=_SAME_AGAIN, bad=True)
+        if _in_circles(_BLOCK.sub("", reply.text)) or not circled and _in_circles(reply.text):      # to go on where it was cut would be to go round once more. Equal rows in a block can be meant, and then they come again
+            return Sorted(None, note=_SAME_AGAIN, bad=True, circles=True)
         return Sorted(reply, note=GO_ON, bad=True) if reply.text.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
     names = _own_ids([*reply.tool_calls, *broken])
     whole, broken = names[:len(reply.tool_calls)], names[len(reply.tool_calls):]

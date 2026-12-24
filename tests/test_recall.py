@@ -294,11 +294,18 @@ def test_a_long_foreign_sentence_takes_no_time(tmp_path):
     assert time.monotonic() - started < 2
 
 
+def test_a_name_the_agent_has_made_up_stays_as_it_stands_in_the_page(corrected):
+    page = json.dumps({"path": "index.html", "content": "<title>東京타워</title>"}, ensure_ascii=False)
+    text = "가게 이름은 '東京타워' 로 했고 배경은明亮한 색이다"
+    assert R._spots(text, "", page) == [(text.index("배경은"), text.index(" 색이다"))] and len(R._spots(text, "")) == 2
+
+
 def test_chinese_that_is_meant_stays(corrected):
     for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다", "인사(일본어로 ありがとう)는 넣었다"):
         assert corrected(text) == text and corrected.asked == []
     assert corrected('0건이면 "검색结果为 없습니다." 가 나온다', '"검색 결과가') == '0건이면 "검색 결과가 없습니다." 가 나온다'       # in quotes, but no quotation
     assert R.about_foreign("'안녕' 을 중국어로 뭐라고 해?") and R.about_foreign("错误 가 무슨 뜻이야?") and not R.about_foreign("로그인을 고쳐줘")
+    assert all(map(R.about_foreign, ("히라가나 퀴즈 앱 만들어줘", "천자문 외우기 페이지", "JLPT 단어장", "외국어 단어장", "언어 선택 메뉴를 넣어줘")))
     assert all(map(R.about_foreign, ("화면을 다국어로 만들어줘", "일어도 넣어줘", "영문/중문 메뉴", "우크라이나어로 감사합니다가 뭐야?")))
     assert not any(map(R.about_foreign, ("오류가 일어났어", "왜 일어납니까?", "일어서지 않아", "동일문자열을 지워줘", "이중문을 합쳐줘", "일문일답으로")))
     assert all(map(R.about_foreign, ("한자로 써줘", "한자표기도 넣어줘", "상용한자 목록을 만들어줘", "국한문혼용으로", "한문을 읽어줘", "간체와 번체를 지원해줘", "번체자", "단어 어원 사전", "일본문화 소개")))
@@ -307,6 +314,8 @@ def test_chinese_that_is_meant_stays(corrected):
 
 def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
     assert corrected("버튼임을一目ly 알 수 있다", "버튼임을 한눈에") == "버튼임을 한눈에 알 수 있다"
+    for text, short in (("배포가 끝나면重启nginx한다", "배포가 끝나면 재시작한다"), ("디버그 모드는默认false이다", "디버그 모드는 기본값이다")):          # a name or a value is none of its ending
+        assert corrected(text, short.split(" ", 2)[-1]) == text
     assert corrected("HTML文件을 연다", "파일을") == "HTML文件을 연다" and corrected("HTML文件을 연다", "HTML 파일을") == "HTML 파일을 연다"
 
 

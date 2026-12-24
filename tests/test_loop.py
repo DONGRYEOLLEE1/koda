@@ -1104,9 +1104,10 @@ def test_a_reply_that_goes_in_circles_is_broken_off(ws, piece):
     run = Run(ws, [calls(READ), says("값은 이렇다." + piece * 900), says("찾았다")], work=False)
     assert run()["answer"] == "찾았다" and run.phases.count("retry:endless") == 1
     assert "되풀이되어 끊고" in run.texts()[-1] and not any(piece * 9 in t for t in run.texts())
-    many = Run(ws, [says(piece * 900), says(piece * 9000), says("찾았다")], work=False)       # what somebody may want over and over has an end too
-    assert many()["answer"] == "찾았다" and many.phases.count("retry:endless") == 2
-    cut = Run(ws, [says(piece * 900), says(piece * 900, finish="length"), says("찾았다")], work=False)        # it runs into the limit the second time
+    many = Run(ws, [says(piece * 900), says(piece * 9000), says("찾았다")], work=False)       # asked whether it means to, it says so
+    assert many()["answer"] == (piece * 9000).strip("\n") and many.phases.count("retry:endless") == 1
+    some = piece * (9000 // len(piece))
+    cut = Run(ws, [says(some), says(some, finish="length"), says("찾았다")], work=False)        # it runs into the limit the second time
     assert cut()["answer"] == "찾았다" and "이어서 써라" not in "".join(cut.texts()) and cut.phases.count("retry:endless") == 2      # both go from the screen
 
 
@@ -1117,7 +1118,7 @@ def test_a_request_the_model_only_believes_to_be_sent_again_is_worked_on(ws):
     read = ("read_file", {"path": "a.py"})
     run = Run(ws, [calls(read), says("이미 끝난 일입니다.", reasoning_content=RESENT), calls(EDIT, reasoning_content="Now the edit."), says("x 를 2 로 바꿨다.", reasoning_content="The user wants x to be 2. Done.")])
     assert run()["answer"] == "x 를 2 로 바꿨다." and run.texts(1) == run.texts(2)       # asked the same once more
-    assert not any("resent" in (e.data.get("thinking") or "") for e in run.transcript.entries) and not [p for p in run.phases if p.startswith("retry")]
+    assert not any("resent" in (e.data.get("thinking") or "") for e in run.transcript.entries) and [p for p in run.phases if p.startswith("retry")] == ["retry:endless"]     # its words came with it
     stubborn = Run(ws, [calls(read), says("이미 끝난 일입니다.", reasoning_content=RESENT)], work=False)
     assert stubborn()["answer"] == "이미 끝난 일입니다." and len(stubborn.model.requests) == 5 and not stubborn.transcript.last("ai").data["thinking"]
 
@@ -1136,6 +1137,9 @@ def test_a_user_who_does_say_it_twice_is_believed(ws):
     ("The user keeps resending the same message over and over", True), ("The user resubmitted the request.", True),
     ("The file already contains long sentences. The user repeated the same request.", True), ("The user has now sent \"너무 쉬워. 문장으로 해줘\" (Too easy. Sentences, please) for the third time.", True),
     ("The user wants me to repeat the test.", False), ("The user is asking for a function that converts sizes. Let me read it again.", False), ("The user's request is only about peekable.", False),
+    ("The user repeated \"서버 띄워줘\" (start the server).", True), ("The user has sent the same message three times.", True),
+    ("The user asked me to run the tests again.", False), ("The user wants a resend button.", False), ("The user asked for a 'play again' button.", False), ("The user says items are repeated in the list.", False),
+    ("The user said the same request is sent twice. So the click handler is wrong.", False), ("The user sent a second file.", False), ("The user asked for the same thing in the footer.", False),
     ("The user said the total is wrong. The same request in the log shows 3.", False), ("The user said not to send the same request twice.", False), ("The user should be asked again.", False),
     ("The log is long. " * 20 + "The user resent the same request.", False),       # too late to be what it begins with
 ])
@@ -1155,7 +1159,7 @@ def test_such_a_thought_is_broken_off_in_its_first_words():
             yield AIMessageChunk("", additional_kwargs={"reasoning_content": word + " "})
 
     reply = asyncio.run(receive(stream(), lambda t: None, lambda p: None, alone=True))
-    assert believes_again(reply) and len(sent) == 3 and not reply.additional_kwargs
+    assert believes_again(reply) and len(sent) == 6 and not reply.additional_kwargs
     whole = asyncio.run(receive(stream(), lambda t: None, lambda p: None))
     assert whole.additional_kwargs["reasoning_content"].endswith("more ") and len(sent) > 500
 
@@ -1164,8 +1168,21 @@ def test_an_answer_goes_on_where_it_was_cut_although_its_next_part_went_in_circl
     run = Run(ws, [says("1장. 처음은 이렇", finish="length"), says("그리고 " * 400), says("습니다. 2장. 끝.")], work=False)
     assert run()["answer"] == "1장. 처음은 이렇습니다. 2장. 끝." and "끊긴 자리부터" in run.texts()[-1]
     rows = "0 0 0 0 0 0 0 0\n" * 200
-    table = Run(ws, [says(f"```\n{rows}", finish="length"), says(f"{rows}```\n끝.")], work=False, task="0 으로 된 표를 보여줘")
-    assert table()["answer"] == f"```\n{rows}{rows}```\n끝."
+    table = Run(ws, [says(f"```\n{rows}", finish="length"), says(f"```\n{rows}", finish="length"), says(f"{rows}```\n끝.")], work=False, task="0 으로 된 표를 보여줘")
+    assert table()["answer"] == f"```\n{rows}{rows}```\n끝." and "그런 되풀이를 청한 것이면" in table.texts(1)[-1]
+    stuck = Run(ws, [says("이렇게 쓴다.\n```python\n" + "    pass\n" * 400, finish="length"), says("이렇게 쓴다: `x = 1`")], work=False)
+    assert stuck()["answer"] == "이렇게 쓴다: `x = 1`"
+
+
+def test_words_of_the_user_end_the_wait_for_the_second_half(ws):
+    said = iter([[], ["짧게 세 줄로만 해줘"]])
+    run = Run(ws, [says("1장. 처음은 이렇", finish="length"), says("그리고 " * 400), says("짧은 답.")], work=False, inbox=lambda: next(said, []))
+    assert run()["answer"] == "짧은 답." and "끝없이 되풀이되어" in run.texts()[-1]
+
+
+def test_a_server_that_never_says_how_a_reply_ended_is_not_doubted_for_a_reply_koda_left(ws, no_wait):
+    run = Run(ws, [calls(("read_file", {"path": "a.py"}), finish=None), says("", finish=None, reasoning_content=RESENT), calls(EDIT, finish=None), says("바꿨다", finish=None)])
+    assert run()["answer"] == "바꿨다" and len(run.model.requests) == 4 and not [p for p in run.phases if "Error" in p]
 
 
 def test_what_the_user_wants_over_and_over_is_written(ws):
