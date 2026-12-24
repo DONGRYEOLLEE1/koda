@@ -67,7 +67,7 @@ function run(argv) {
   window.contentView.addSubview(web);
   window.makeFirstResponder(web);
 
-  const told = { blocked: [], answers: {}, broken: {}, heard: hears ? [] : null };
+  const told = { blocked: [], answers: {}, refused: [], broken: {}, heard: hears ? [] : null };
   const keep = (list, what) => { if (list.length < 300 && !list.includes(what)) list.push(what); };
   const address = (url) => ObjC.unwrap(url.absoluteString);
   const listener = (name, methods) => {
@@ -80,7 +80,11 @@ function run(argv) {
     'webView:didFailProvisionalNavigation:withError:': (w, which, error) => { told.stopped = Number(error.code); },
   });
   const loads = listener('KodaLoads', {
-    'webView:resourceLoad:didReceiveResponse:': (w, load, answer) => { if (/^(http|file)/.test(address(answer.URL))) told.answers[address(answer.URL)] = [answer.respondsToSelector('statusCode') ? Number(answer.statusCode) : 0, ObjC.unwrap(answer.MIMEType) || '']; },
+    'webView:resourceLoad:didReceiveResponse:': (w, load, answer) => {
+      const from = address(answer.URL), status = answer.respondsToSelector('statusCode') ? Number(answer.statusCode) : 0;
+      if (/^(http|file)/.test(from)) told.answers[from] = [status, ObjC.unwrap(answer.MIMEType) || ''];
+      if (status >= 400) keep(told.refused, `${status} ${ObjC.unwrap(load.originalHTTPMethod) || 'GET'} ${from}`);          // a GET that goes well must not hide a POST to the same address that did not
+    },
     'webView:resourceLoad:didCompleteWithError:response:': (w, load, error, answer) => { if (error && !error.isNil() && Number(error.code) !== -999) told.broken[address(load.originalURL)] = ObjC.unwrap(error.localizedDescription); },
   });
   const console = listener('KodaConsole', { '_webView:didReceiveConsoleLogForTesting:': (w, line) => { if (hears) keep(told.heard, ObjC.unwrap(line).slice(0, 500)); } });
@@ -236,8 +240,7 @@ def _rules(origin: str) -> str:
     pass_, stop = "ignore-previous-rules", "block"
     rows = [(".*", stop), *((a, pass_) for a in (r"^data:", r"^blob:", r"^about:"))]
     if origin:
-        scheme, host = origin.split("://")
-        rows.append((rf"^{scheme}://([^/?#]*@)?{host.replace('.', chr(92) + '.')}[/?#]", pass_))
+        rows += [(rf"^{scheme}://([^/?#]*@)?{origin.split('://')[1].replace('.', chr(92) + '.')}[/?#]", pass_) for scheme in ("http", "ws")]
     else:
         rows += [("^file:", pass_), (r"^file:.*/\.koda/", stop), (r"^file:.*/\.koda/renders/", pass_)]
     return json.dumps([{"trigger": {"url-filter": pattern}, "action": {"type": action}} for pattern, action in rows])
@@ -296,10 +299,12 @@ def _faults(told: dict, page: str, root: Path) -> tuple[list[str], list[str]]:
     """(what is wrong with the page, the addresses koda has kept it from, which is no fault of the page), from what the page, the network and WebKit's console say. A console that is not passed on is None."""
     said, heard, answers = told.get("said") or [], told.get("heard"), told.get("answers") or {}
     blocked, missing, thrown = dict.fromkeys(told.get("blocked") or []), {}, []
+    refusals = [row.split(" ", 2) for row in told.get("refused") or []]
+    refused, answered = {address for *_, address in refusals}, [f"서버가 {status} 로 답했다: {'' if how == 'GET' else how + ' '}{address}" for status, how, address in refusals]
 
     def absent(address: str, why: str = "") -> None:
         status, kind = answers.get(address) or (0, "")
-        if address in blocked or status >= 400:       # is named as such
+        if address in blocked or address in refused:       # is named as such
             return
         if address.startswith("file:"):
             path = Path(unquote(urlparse(address).path))
@@ -313,7 +318,9 @@ def _faults(told: dict, page: str, root: Path) -> tuple[list[str], list[str]]:
         missing.setdefault(address, why)
 
     for kind, text in said:
-        if kind == "socket":
+        if kind == "socket" and text.startswith(f"ws{_origin(page)[4:]}/"):         # to its own server it may
+            absent(text)
+        elif kind == "socket":
             blocked[text] = None
     for address, why in (told.get("broken") or {}).items():
         absent(address, why)
@@ -322,22 +329,21 @@ def _faults(told: dict, page: str, root: Path) -> tuple[list[str], list[str]]:
             absent(line[len(_ABSENT):])
         elif _THROWN.match(line) and not any(line.removeprefix(_REJECTED).removeprefix("Error: ") in text for kind, text in said if kind == "error"):
             thrown.append(_PROMISE + line[len(_REJECTED):] if line.startswith(_REJECTED) else line)
-    refused = [f"서버가 {status} 로 답했다: {address}" for address, (status, _) in answers.items() if status >= 400]
     imports = []
     for kind, text in said:
         if kind == "resource":
             absent(text)
         elif kind in ("script", "style"):
             own = Path(unquote(urlparse(text).path)) if text.startswith("file:") else None
-            if own and (kind == "script" or not own.is_file()) or text in blocked or (answers.get(text) or (0,))[0] >= 400:
+            if own and (kind == "script" or not own.is_file()) or text in blocked or text in refused:
                 absent(text)
             elif heard is None or not (blocked or missing or thrown or refused):       # else the reason is among them
                 imports.append(f"{text or '페이지'} 의 {'스크립트가 import' if kind == 'script' else '스타일이 @import'} 하는 것을 불러오지 못했다" + (". 차단한 주소 때문일 수 있다" if blocked else f". {_AS_FILE}" if page.startswith("file:") and kind == "script" else ""))
     nameless = "스크립트 오류가 났는데 자리를 알 수 없다(" + ("파일로 연 페이지다. 서버로 띄워 다시 그리면 나온다" if page.startswith("file:") else "iframe 안이거나 다른 주소에서 온 스크립트다") + ")"
     errors = [nameless if text.startswith(_MASKED) else text for kind, text in said if kind == "error" and not (thrown and text.startswith(_MASKED))]
     errors = [text + (" (차단한 주소 때문일 수 있다)" if blocked and "module script failed" in text else "") for text in errors + thrown]
-    first = [refused.pop(0)] if refused and next(iter(answers.values()))[0] >= 400 else []         # of the page itself
-    return [*first, *errors, *refused, *(f"불러오지 못함: {address}" + (f" ({why})" if why else "") for address, why in missing.items()), *imports], list(blocked)
+    first = int(bool(refusals) and refusals[0][2] == next(iter(answers), ""))         # the page itself
+    return [*answered[:first], *errors, *answered[first:], *(f"불러오지 못함: {address}" + (f" ({why})" if why else "") for address, why in missing.items()), *imports], list(blocked)
 
 
 def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float, running: list | None = None) -> Shot:

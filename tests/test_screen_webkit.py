@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import http.server
 import json
 import socket
@@ -111,7 +112,7 @@ def test_a_script_that_fails_or_never_ends_says_so(page, monkeypatch):
 
 @pytest.fixture
 def served(tmp_path):
-    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type."""
+    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type, /chat says hello through a socket."""
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a): pass
 
@@ -127,6 +128,10 @@ def served(tmp_path):
                 self.end_headers()
             elif self.path == "/dies":
                 self.connection.shutdown(socket.SHUT_RDWR)
+            elif self.path == "/chat":
+                accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                self.wfile.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode() + b"\x81\x05hello")
+                threading.Event().wait(1)
             elif self.path.startswith("/kind/"):
                 self.send_response(200)
                 self.send_header("Content-Type", self.path[6:])
@@ -319,11 +324,21 @@ def test_a_script_plays_once_at_a_server(page, served):
     assert served.asked.count("POST /order") == 1 and "콘솔 에러 1건" in out
 
 
+def test_a_page_may_talk_to_its_own_server_through_a_socket(page, served):
+    html = "<body><p id=p>x</p><script>const s = new WebSocket('WHERE'); s.onmessage = (e) => { p.textContent = e.data }</script>"
+    out = page(html.replace("WHERE", "/chat"), target=served, script="await new Promise(r => setTimeout(r, 300)); return p.textContent")
+    assert "콘솔 에러 0건 · 외부 차단 0건" in out and "스크립트 결과: hello" in out
+    assert f"불러오지 못함: ws{served[4:]}nobody" in page(html.replace("WHERE", "/nobody"), target=served)          # there it is a fault
+
+
 def test_a_server_in_trouble_is_named_as_such(page, served, monkeypatch):
     out = page(target=served + "500")
     assert "콘솔 에러 1건" in out and f"서버가 500 로 답했다: {served}500" in out
     out = page("<body><p>x</p><script>fetch('nothing.json')</script>", target=served)
     assert f"서버가 404 로 답했다: {served}nothing.json" in out
+    out = page("<body><p>x</p><script>(async () => { await fetch('index.html'); await fetch('index.html', { method: 'PUT' }); await fetch('index.html') })()</script>", target=served, name="put")
+    assert "콘솔 에러 1건" in out and f"서버가 501 로 답했다: PUT {served}index.html" in out         # what goes well at the same address does not hide it
+    del served.asked[3:]
     assert served.asked == ["/500", "/", "/nothing.json"]         # each once, as from a browser
     out = page(target=served + "to500")
     assert "콘솔 에러 1건" in out and f"서버가 500 로 답했다: {served}500" in out

@@ -303,8 +303,11 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
         route.fulfill(response=response)
 
     def on_web_socket(ws_route):
-        # Not calling connect_to_server leaves the socket mocked, so nothing reaches any server.
-        blocked.append(ws_route.url)
+        # Not calling connect_to_server leaves the socket mocked, so nothing reaches another server.
+        if _allow_request(ws, target, re.sub("^ws", "http", ws_route.url)):
+            ws_route.connect_to_server()
+        else:
+            blocked.append(ws_route.url)
 
     def on_console(msg):
         if msg.type == "error":
