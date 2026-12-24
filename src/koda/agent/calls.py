@@ -23,6 +23,7 @@ from ..tools.edit import MARKS
 from ..tools.filesystem import CUT_MARK, paging_note
 from ..tools.sandbox import can_seal
 from ..transcript import _sendable
+from .toollog import is_error
 
 SHELL_TOOLS = ("run_command", "run_readonly_command")
 
@@ -404,13 +405,13 @@ def _left_out(tool, args: dict) -> str:
 
 
 class Calls:
-    """before_change is awaited once, ahead of the first call that can change files."""
+    """before_change is awaited once, ahead of the first call that can change files. remark(call): what koda has to say behind the result of a call that went well."""
 
-    def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None):
+    def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None, remark=None):
         self.tools = {t.name: t for t in tools}
         self.gate, self.limits, self.output = gate, limits, output
         self._config = {"callbacks": list(callbacks)}
-        self._before_change = before_change
+        self._before_change, self._remark = before_change, remark
 
     async def run(self, calls: list[dict], done) -> None:
         """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones, so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
@@ -473,4 +474,6 @@ class Calls:
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
         result = self.output.fit(result)
         result.content += _left_out(tool, call["args"])
+        if self._remark and not is_error(result.content):
+            result.content += self._remark(call)
         return result

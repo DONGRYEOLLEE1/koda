@@ -254,6 +254,27 @@ def test_a_word_the_agent_has_brought_in_itself_is_no_quotation(tmp_path):
     assert "ログイン" in R.quotable(t.entries)          # what stands in a file of another language is a fact
 
 
+@pytest.mark.parametrize("args, found", [
+    ({"path": "a.py", "content": "# 각 사용자는自分の 메모만 본다\nx = 1\n# 끝"}, ["自分の"]),
+    ({"path": "a.js", "edits": [{"old": "x", "new": "'먹이를吃得면 자란다'"}, {"old": "y", "new": "/// 단계阶段性 전환"}]}, ["吃得", "阶段性"]),
+    ({"path": "a.py", "replacement": "# 행 хо버 배경"}, ["хо"]),
+    ({"path": "a.py", "old": "# 값을返回한다", "new": "# 값을返回한다. 그리고 끝낸다"}, []),         # it stood there before
+    ({"path": "i18n.js", "content": "const NAMES = { ko: '한국어', zh: '中文', ja: \"日本語\" }"}, []),
+    ({"path": "a.md", "content": "각주구검(刻舟求劍)이란\n# 标题\n점심・저녁"}, []),
+    ({"path": "a.py"}, []),
+])
+def test_foreign_words_in_the_korean_of_a_file_are_found(args, found):
+    assert R.strays(args, "") == found and R.strays(args, " ".join(found)) == []
+
+
+@pytest.mark.parametrize("task, told", [("메모 앱 만들어줘", True), ("일본어 단어장 만들어줘", False), ("Make a note app", False)])
+def test_the_agent_hears_of_a_foreign_word_it_has_put_into_a_file(tmp_path, task, told):
+    from harness import Run, calls, says
+    run = Run(tmp_path, [calls(("write_file", {"path": "a.py", "content": "# 사용자는自分の 메모만 본다\n"})), calls(("edit_file", {"path": "a.py", "old": "自分の", "new": " 자기"})), says("했다")], task=task)
+    run()
+    assert ("다른 나라 말이 섞였다: 自分の." in run.texts(1)[-1]) is told and "섞였다" not in run.texts(2)[-1]
+
+
 def test_chinese_that_is_meant_stays(corrected):
     for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
         assert corrected(text) == text and corrected.asked == []

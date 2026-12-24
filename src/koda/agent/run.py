@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
-from ..approvals import is_read_only
+from ..approvals import EDIT_TOOLS, is_read_only
 from ..artifacts import ArtifactStore
 from ..checkpoint import TOO_SLOW, Checkpoints
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_OUTPUT_TOKENS, load_model_settings
@@ -56,7 +56,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, quotable
+from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, quotable, strays
 from .loop import Check, Loop, Stop, Turn
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
@@ -159,11 +159,11 @@ class Agent:
         seen = seen if seen is not None else Seen()
         tools = [*make_all_tools(ws, self.jobs, seen), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
-                               tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None, brief=brief_model, short=short_model, thinks=thinks)
+                               tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None, self._remark, brief=brief_model, short=short_model, thinks=thinks)
         seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
-    def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, **thinking) -> Loop:
-        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)
+    def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, remark=None, **thinking) -> Loop:
+        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark)
         return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, **thinking)
 
     # --- sub-agent ---
@@ -283,6 +283,13 @@ class Agent:
         """Whether the user writes Korean and has not come to speak of another language."""
         said = [e.data["text"] for e in self.loop.transcript.entries if e.kind == "user"]
         return is_korean(self.loop.turn.task) and not any(map(about_foreign, [*said[-3:], self.loop.turn.task]))
+
+    def _remark(self, call: dict) -> str:
+        """Foreign words that slipped into a file would stand on the user's page, where koda does not put them right as it does in an answer."""
+        if call["name"] not in EDIT_TOOLS or not strays(call["args"], "") or not self._in_korean():
+            return ""
+        words = strays(call["args"], quotable(self.loop.transcript.entries))
+        return f"\n(koda: 방금 쓴 한국어에 다른 나라 말이 섞였다: {', '.join(words[:5])}. 뜻한 것이 아니면 한국어로 고쳐라.)" if words else ""
 
     async def polish(self, answer: str) -> dict[str, str]:
         """{line: the same without stray foreign words}, for the answer and for what the agent said on its way. What the user or a file has used stays."""
