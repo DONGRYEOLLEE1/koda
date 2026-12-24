@@ -295,8 +295,9 @@ def test_a_long_foreign_sentence_takes_no_time(tmp_path):
 
 
 def test_chinese_that_is_meant_stays(corrected):
-    for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
+    for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다", "인사(일본어로 ありがとう)는 넣었다"):
         assert corrected(text) == text and corrected.asked == []
+    assert corrected('0건이면 "검색结果为 없습니다." 가 나온다', '"검색 결과가') == '0건이면 "검색 결과가 없습니다." 가 나온다'       # in quotes, but no quotation
     assert R.about_foreign("'안녕' 을 중국어로 뭐라고 해?") and R.about_foreign("错误 가 무슨 뜻이야?") and not R.about_foreign("로그인을 고쳐줘")
     assert all(map(R.about_foreign, ("화면을 다국어로 만들어줘", "일어도 넣어줘", "영문/중문 메뉴", "우크라이나어로 감사합니다가 뭐야?")))
     assert not any(map(R.about_foreign, ("오류가 일어났어", "왜 일어납니까?", "일어서지 않아", "동일문자열을 지워줘", "이중문을 합쳐줘", "일문일답으로")))

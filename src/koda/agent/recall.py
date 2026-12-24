@@ -127,9 +127,10 @@ def _rest(text: str) -> str:
 
 def _spots(answer: str, known: str) -> list[tuple[int, int]]:
     """Where foreign words stand that neither the user nor a file has used, each with what is written together with it."""
-    code, out = [m.span() for pattern in (_CODE, _GLOSS) for m in pattern.finditer(answer)], []
+    code, glosses, out = [m.span() for m in _CODE.finditer(answer)], [m.span() for m in _GLOSS.finditer(answer)], []
     for m in _FOREIGN.finditer(answer):
-        if m[0] in known or any(a <= m.start() < b for a, b in code):
+        written_into = _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1])        # "검색结果为 없습니다" is no gloss
+        if m[0] in known or any(a <= m.start() < b for a, b in (code if written_into else code + glosses)):
             continue
         start = max(answer.rfind(c, 0, m.start()) for c in " \n\t") + 1
         end = min((i for c in " \n\t" if (i := answer.find(c, m.end())) >= 0), default=len(answer))

@@ -291,10 +291,10 @@ class Agent:
         slipped = call["name"] in EDIT_TOOLS and strays(call["args"], "") and self._in_korean()
         return remark(call["args"], self.loop.transcript.entries) if slipped else ""
 
-    async def polish(self, answer: str) -> dict[str, str]:
-        """{line: the same without stray foreign words}, for the answer and for what the agent said on its way. What the user or a file has used stays."""
+    async def polish(self, answer: str, reason: str) -> dict[str, str]:
+        """{line: the same without stray foreign words}, for the answer, for the reason of the verdict and for what the agent said on its way. What the user or a file has used stays."""
         entries = self.loop.transcript.entries
-        said = "\n".join([answer, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
+        said = "\n".join([answer, reason, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
         if not has_foreign(said) or not self._in_korean():
             return {}
         put = await in_korean(said, quotable(entries), self.fast, self.aside)
@@ -411,8 +411,8 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
             turn, stop = await agent.run(task)
             written, corrected = stop.answer, {}
             try:
-                corrected = await agent.polish(stop.answer)
-                stop.answer = "\n".join(corrected.get(line, line) for line in written.split("\n"))
+                corrected = await agent.polish(stop.answer, turn.verify_detail)
+                stop.answer, turn.verify_detail = ("\n".join(corrected.get(line, line) for line in text.split("\n")) for text in (written, turn.verify_detail))
                 if not title and session.title_tries < _TITLE_TRIES:
                     session.title_tries += 1
                     title = await make_title(task, stop.answer, settings, agent.fast)
