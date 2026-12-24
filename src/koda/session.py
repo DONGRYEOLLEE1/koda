@@ -152,7 +152,7 @@ class Session:
         data = json.dumps(
             {"id": self.id, "title": self.title, "title_tries": self.title_tries,
              "title_manual": self.title_manual, "created_at": self.created_at,
-             "updated_at": self.updated_at, "branch": self.branch, "base_commit": self.base_commit, "reviewed": self.reviewed,
+             "updated_at": self.updated_at, "branch": self.branch, "base_commit": self.base_commit, "reviewed": self.reviewed, "seen": self.seen.kept(),
              "turns": [t for t in self.turns if not (elsewhere and "cut_off" in t)]},
             ensure_ascii=False, indent=1,
         )
@@ -186,6 +186,7 @@ class Session:
         s.branch = data.get("branch", "")
         s.base_commit = data.get("base_commit", "")
         s.reviewed = data.get("reviewed", len(s.turns))     # an older koda looked through every turn at once
+        s.seen = Seen(data.get("seen"))
         if log.is_file():
             s.transcript = Transcript.load(log)
         elif (left := _older(s.root) / log.name).is_file():     # by a koda that could not write into its home folder, as in a container
