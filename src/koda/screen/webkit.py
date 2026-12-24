@@ -30,13 +30,11 @@ function run(argv) {
   $.NSApplication.sharedApplication.setActivationPolicy($.NSApplicationActivationPolicyProhibited);
   $.NSUserDefaults.standardUserDefaults.registerDefaults($({AppleShowScrollBars: 'WhenScrolling'}));     // for this process alone: a bar would take its width from the page
   const loop = $.NSRunLoop.currentRunLoop;
-  let aside = '';         // where the page goes next, see leaves()
   const wait = (seconds, done) => {
     const end = Date.now() + seconds * 1000;
     while (Date.now() < end && !(done && done())) {
       loop.runModeBeforeDate($.NSDefaultRunLoopMode, $.NSDate.dateWithTimeIntervalSinceNow(0.02));
       if ($.IsSecureEventInputEnabled()) $.DisableSecureEventInput();        // on for a password field, and then for the whole Mac
-      if (aside) { const to = $.NSURL.URLWithString(aside); aside = ''; web.loadRequest($.NSURLRequest.requestWithURL(to)); }
     }
   };
   const conf = $.WKWebViewConfiguration.alloc.init;
@@ -82,15 +80,22 @@ function run(argv) {
     ObjC.registerSubclass({ name, methods });
     return $[name].alloc.init;
   };
-  // WebKit hands an address of another app to it: mailto: to Mail, a link of Zoom to Zoom. It asks for every other host, so one of a local server is opened from here.
+  // WebKit hands an address of another app to it, as mailto: to Mail. That ends here. For any other host it first asks LSAppLink for an app that opens it, as Zoom does its links. The question is put for an address that no app has, so that WebKit gets its answer and goes on by itself: a form keeps its data, a download is one, and what lies outside is blocked.
   ObjC.bindFunction('class_getInstanceMethod', ['void *', ['id', 'SEL']]); ObjC.bindFunction('class_getClassMethod', ['void *', ['id', 'SEL']]);
   ObjC.bindFunction('method_getImplementation', ['void *', ['void *']]); ObjC.bindFunction('method_setImplementation', ['void *', ['void *', 'void *']]);
-  const leaves = (url) => { const to = address(url); if (/^http:\/\/(localhost|127\.0\.0\.1)([:\/]|$)/.test(to)) aside = to; else keep(/^https?:/.test(to) ? told.blocked : told.apps, to); return false; };
+  ObjC.bindFunction('object_getClass', ['id', ['id']]); ObjC.bindFunction('class_addMethod', ['bool', ['id', 'SEL', 'void *', 'char *']]);
+  const nobodys = $.NSURL.URLWithString('http://localhost/');
   for (const [owner, find, name, type] of [[$.NSWorkspace, $.class_getInstanceMethod, 'openURL:', 'bool'], [$.NSWorkspace, $.class_getInstanceMethod, 'openURL:configuration:completionHandler:', 'void'], [$.LSAppLink, $.class_getClassMethod, 'openWithURL:configuration:completionHandler:', 'void'], [$.LSAppLink, $.class_getClassMethod, 'openWithURL:completionHandler:', 'void']]) {
-    const own = 'KodaKeeps' + owner.description.js + name.replace(/:/g, '');
-    ObjC.registerSubclass({ name: own, methods: { [name]: { types: [type, name.match(/\w+:/g).map((part) => part === 'completionHandler:' ? 'void *' : 'id')], implementation: leaves } } });       // a block taken for an object would be released once too often
-    const place = find(owner, name);
-    if (place) $.method_setImplementation(place, $.method_getImplementation($.class_getInstanceMethod($[own], name)));
+    const own = 'KodaKeeps' + owner.description.js + name.replace(/:/g, ''), place = find(owner, name), parts = name.match(/\w+:/g);
+    if (!place) continue;
+    let does = (url) => { keep(told.apps, address(url)); return false; };
+    if (owner === $.LSAppLink) {
+      const real = 'koda' + name, call = real.replace(/:(\w?)/g, (_, next) => next.toUpperCase());
+      $.class_addMethod($.object_getClass(owner), real, $.method_getImplementation(place), 'v@:' + parts.map((part) => part === 'completionHandler:' ? '^v' : '@').join(''));
+      does = (url, ...more) => { owner[call](nobodys, ...more); };
+    }
+    ObjC.registerSubclass({ name: own, methods: { [name]: { types: [type, parts.map((part) => part === 'completionHandler:' ? 'void *' : 'id')], implementation: does } } });       // a block taken for an object would be released once too often
+    $.method_setImplementation(place, $.method_getImplementation($.class_getInstanceMethod($[own], name)));
   }
   const moves = listener('KodaMoves', {
     '_webView:contentRuleListWithIdentifier:performedAction:forURL:': (w, name, action, url) => { if (action.blockedLoad) keep(told.blocked, address(url)); },
@@ -100,11 +105,12 @@ function run(argv) {
     'webView:resourceLoad:didReceiveResponse:': (w, load, answer) => {
       const from = address(answer.URL), status = answer.respondsToSelector('statusCode') ? Number(answer.statusCode) : 0;
       if (/^(http|file)/.test(from)) told.answers[from] = [status, ObjC.unwrap(answer.MIMEType) || ''];
+      if (status && Number(load.resourceType) === 3 && load.parentFrame.isNil() && /^\s*attachment/i.test(ObjC.unwrap(answer.valueForHTTPHeaderField('Content-Disposition')) || '')) told.saved = from;         // a browser keeps the page and saves the file
       if (status >= 400) keep(told.refused, `${status} ${ObjC.unwrap(load.originalHTTPMethod) || 'GET'} ${from}`);          // a GET that goes well must not hide a POST to the same address that did not
     },
     'webView:resourceLoad:didCompleteWithError:response:': (w, load, error, answer) => { if (error && !error.isNil() && Number(error.code) !== -999) told.broken[address(load.originalURL)] = ObjC.unwrap(error.localizedDescription); },
   });
-  const console = listener('KodaConsole', { '_webView:didReceiveConsoleLogForTesting:': (w, line) => { if (hears) keep(told.heard, ObjC.unwrap(line).slice(0, 500)); } });
+  const console = listener('KodaConsole', { '_webView:didReceiveConsoleLogForTesting:': (w, line) => { if (hears && !ObjC.unwrap(line).startsWith('\u2063')) keep(told.heard, ObjC.unwrap(line).slice(0, 500)); } });
   web.setNavigationDelegate(moves); web.setUIDelegate(console); web._setResourceLoadDelegate(loads);
 
   const ask = (code) => {         // undefined: the page has not answered, so it hangs
@@ -146,7 +152,7 @@ function run(argv) {
     if (played && now && now !== told.at) { played.at = now; wait(job.settle); }
   }
   ask(job.still);
-  Object.assign(told, { played, boxes: ask('(' + job.boxes + ')()'), said: ask('window.__koda_said'), logged: ask('window.__koda_logged') });
+  Object.assign(told, { played, boxes: ask('(' + job.boxes + ')()'), said: ask('window.__koda_said') });
   const shoot = (how, seconds) => {
     let shot;
     web.takeSnapshotWithConfigurationCompletionHandler(how, (image, error) => { shot = image && !image.isNil() ? image : null; });
@@ -170,9 +176,9 @@ function run(argv) {
 
 # What a page says of its own faults, and what it has asked for in vain. koda finds out why.
 _HOOK = r"""(() => {
-  let said = [], logged = [];
-  try { if (top !== window && top.__koda_said) [said, logged] = [top.__koda_said, top.__koda_logged]; } catch (e) {}
-  [window.__koda_said, window.__koda_logged] = [said, logged];
+  let said = [];
+  try { if (top !== window && top.__koda_said) said = top.__koda_said; } catch (e) {}
+  window.__koda_said = said;
   const say = (kind, text) => { if (said.length < 200) said.push([kind, String(text)]); };
   const missed = (what, kind = 'resource') => { try { say(kind, new URL(what && what.url || what, document.baseURI).href); } catch (e) {} };
   addEventListener('error', (e) => {
@@ -197,9 +203,9 @@ _HOOK = r"""(() => {
     const Own = window[name];
     window[name] = { [name]: class extends Own { constructor(...a) { super(...a); this.addEventListener('error', (e) => { if (!e.message) missed(a[0], 'script'); }); } } }[name];
   }
-  for (const name of ['log', 'info', 'warn', 'debug']) {        // WebKit passes them on with the faults
+  for (const name of ['log', 'info', 'warn', 'debug']) {        // WebKit passes them on with the faults, so they get a sign nobody sees
     const own = console[name];
-    console[name] = function (...a) { try { if (logged.length < 300) logged.push(String(a[0]).slice(0, 500)); } catch (e) {} return own.apply(this, a); };
+    console[name] = function (...a) { let first = ''; try { first = String(a[0]); } catch (e) {} return own.call(this, '\u2063' + first, ...a.slice(1)); };
   }
   const old = console.error;
   const plain = (x) => { try { return x instanceof Error ? x.name + ': ' + x.message : typeof x === 'object' ? JSON.stringify(x) : String(x); } catch (e) { return Object.prototype.toString.call(x); } };
@@ -261,6 +267,7 @@ class Shot:
     played: dict | None = None      # what a script came to that was run in the page: {"value": json}, {"error": text} or {"gone": True} when the page was loaded anew under it, and what "dialogs" said
     at: str = ""            # the address of what is shown, when it is not the one that was asked for
     apps: list[str] = field(default_factory=list)       # addresses that another app would have opened
+    saved: str = ""         # the address of a file that a browser would have saved. When the page is gone, here it has taken its place
 
 
 class Hung(Exception):
@@ -279,7 +286,8 @@ def _origin(url: str) -> str:
 
 def _same(one: str, other: str) -> bool:
     """Whether two addresses show the same page. What stands behind a # is a place in it, and some apps have their pages there."""
-    return urlparse(one)._replace(path=urlparse(one).path or "/") == urlparse(other)._replace(path=urlparse(other).path or "/")
+    parts = [tuple(map(unquote, u._replace(path=u.path or "/"))) for u in map(urlparse, (one, other))]
+    return parts[0] == parts[1]
 
 
 def _rules(origins: list[str]) -> str:
@@ -330,6 +338,8 @@ def _unopened(told: dict, seconds: float) -> str:
     if elsewhere := [*(told.get("blocked") or []), *(told.get("apps") or [])]:
         return f"다른 곳으로 넘긴다: {elsewhere[0]}. koda 는 받은 주소의 서버만 연다"
     late = f"서버가 {seconds:.0f}초 안에 답하지 않았다"
+    if told.get("saved"):
+        return "서버가 첨부 파일로 보내 브라우저가 내려받는다"
     if told.get("answers"):
         status, kind = next(iter(told["answers"].values()))
         return f"서버가 내용 없이 {status} 로 답했다" if status in (204, 205) else late if told.get("stopped") is None else f"서버가 content-type {kind or '없이'} 로 보내 브라우저가 내려받는다"
@@ -344,7 +354,7 @@ _THROWN = re.compile(rf"(?:{_REJECTED})?\w*(?:Error|Exception)\b|{_REJECTED}|Ref
 
 def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list[str], list[str]]:
     """(what is wrong with the page, the addresses koda has kept it from, which is no fault of the page), from what the page, the network and WebKit's console say. A console that is not passed on is None. origins: see _rules()."""
-    said, heard, answers, logged = told.get("said") or [], told.get("heard"), told.get("answers") or {}, {*(told.get("logged") or [])}
+    said, heard, answers = told.get("said") or [], told.get("heard"), told.get("answers") or {}
     blocked, missing, thrown = dict.fromkeys(told.get("blocked") or []), {}, []
     refusals = [row.split(" ", 2) for row in told.get("refused") or [] if not row.endswith("/favicon.ico")]         # WebKit asks for it, for a page that plays a sound
     refused, answered = {address for *_, address in refusals}, [f"서버가 {status} 로 답했다: {'' if how == 'GET' else how + ' '}{address}" for status, how, address in refusals]
@@ -373,8 +383,6 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
     for address, why in (told.get("broken") or {}).items():
         absent(address, why)
     for line in heard or []:
-        if line in logged:
-            continue
         if line.startswith(_ABSENT):
             absent(line[len(_ABSENT):])
         elif _THROWN.match(line) and not any(line.removeprefix(_REJECTED).removeprefix("Error: ") in text for kind, text in said if kind == "error"):
@@ -419,7 +427,7 @@ def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, scri
         kind = next(iter((told.get("answers") or {}).values()), (0, ""))[1] if origin else ""
         at = (played or {}).pop("at", "") or told["at"]
         return Shot(png, told.get("boxes") or [], errors, blocked, bool(told.get("capped")), kind, played=played or ({"error": f"{patience_s:.0f}초 안에 끝나지 않았다"} if script else None),
-                    at="" if _same(at, job["url"]) else at, apps=told.get("apps") or [])
+                    at="" if _same(at, job["url"]) else at, apps=told.get("apps") or [], saved=told.get("saved") or "")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         for old in folder.parent.glob("koda-page-*"):       # a process of WebKit can write on for a moment after a render that was stopped

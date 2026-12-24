@@ -4,6 +4,7 @@ import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage
@@ -21,7 +22,7 @@ from ..screen.diff import (
     render_diff,
 )
 from ..screen.dom import MAX_DOM_BOXES
-from ..screen.render import DEFAULT_VIEWPORT, RenderError, render
+from ..screen.render import DEFAULT_VIEWPORT, LOCAL_HOSTS, RenderError, render
 from ..screen.geometry import find_issues
 from ..screen.schema import Issue, ScreenParse, ScreenParseOut, normalize_parse, normalize_text
 from ..proc import sync_version
@@ -79,7 +80,9 @@ class _Input:
 def _play_lines(r) -> list[str]:
     """What a script in the page came to and where the page is now, before anything else: the verifier reads the first lines."""
     lines, played = [], r.played or {}
-    if played.get("gone"):
+    if r.saved:
+        lines.append(f"내려받는 파일이다: {r.saved}. 브라우저에서는 저장되고 페이지는 그대로 남는다" + (". 여기서는 이 파일이 페이지를 밀어냈으니 화면과 DOM 은 보지 마라" if played.get("gone") else ""))
+    elif played.get("gone"):
         lines.append("스크립트 결과: (페이지가 새로 열려 script 의 나머지와 돌려줄 값은 사라졌다. 화면과 DOM 은 새로 열린 페이지의 것이다. 값이 필요하면 다음 render_page 에서 읽어라)")
     elif played:
         said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
@@ -209,14 +212,14 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
         렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
-        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 뒤에서 띄운 것만 통한다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
+        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 뒤에서 띄운 것만 통한다(파일로 연 페이지에 script 를 주면 그것도 막힌다. 그때는 페이지도 서버로 띄운다). 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
         script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
         await 를 쓸 수 있고(10초까지) return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
         렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 진짜 시계가 흐르고, 주지 않으면 늘 오늘 정오에서 시작해 두 렌더를 비교할 수 있다."""
         running: list = []
         try:
-            r = await in_thread(lambda: render(ws, target, viewport, name, full_page, script, running, ports()))
+            r = await in_thread(lambda: render(ws, target, viewport, name, full_page, script, running, ports))
         except asyncio.CancelledError:
             running.append(None)
             for process in filter(None, list(running)):       # a page that hangs would go on for the better part of a minute
@@ -241,7 +244,10 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         elif target.strip().startswith("http") and r.content_type and "html" not in r.content_type.lower():
             lines.append(f"경고: 서버가 문서를 content-type {r.content_type} 으로 보낸다. 사용자의 브라우저에서도 페이지로 보이지 않는다")
         if r.blocked:
-            lines.append("차단한 주소: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES])))
+            lines.append("차단한 주소: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES]))
+                         + ("" if not any(urlparse(u).hostname in LOCAL_HOSTS for u in r.blocked_urls)
+                            else ". 네가 뒤에서 띄운 서버가 아니라서 막았다" if not script or target.strip().startswith("http")
+                            else ". 파일로 연 페이지에 script 를 주면 서버에 요청하지 못한다. 이 페이지도 서버로 띄워 그 주소로 열어라"))
         lines += [f"콘솔: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")

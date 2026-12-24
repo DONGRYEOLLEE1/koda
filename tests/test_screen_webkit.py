@@ -118,7 +118,7 @@ def test_a_script_that_fails_or_never_ends_says_so(page, monkeypatch):
 
 @pytest.fixture
 def served(tmp_path):
-    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type, /chat says hello through a socket."""
+    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type, /export a file to keep, /chat says hello through a socket."""
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a): pass
 
@@ -143,6 +143,12 @@ def served(tmp_path):
                 self.send_header("Content-Type", self.path[6:])
                 self.end_headers()
                 self.wfile.write(b"<h1>x</h1>")
+            elif self.path == "/export":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv")
+                self.send_header("Content-Disposition", "attachment; filename=todos.csv")
+                self.end_headers()
+                self.wfile.write(b"milk,1\n")
             elif self.path == "/204":
                 self.send_response(204)
                 self.end_headers()
@@ -155,11 +161,13 @@ def served(tmp_path):
 
         def do_POST(self):
             served.asked.append("POST " + self.path)
+            served.posted.append(self.rfile.read(int(self.headers["Content-Length"] or 0)).decode())
             self.send_response(204)
             self.end_headers()
 
     class served(str):
         asked: list = []
+        posted: list = []
         slow = 8
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(tmp_path))) as server:
@@ -194,9 +202,10 @@ def test_a_page_that_hangs_is_not_a_missing_browser(page, monkeypatch, html, scr
     ('<script type="importmap">{"imports": {"three": "https://example.invalid/three.js"}}</script><body><p>x</p><script type="module">import * as T from "three"</script>', "https://example.invalid/three.js"),
     ("<body><p>x</p><script>fetch('https://example.invalid/w').catch(() => {})</script>", "https://example.invalid/w"),
     ("<body><p>x</p><script>const r = new XMLHttpRequest(); r.open('GET', 'https://example.invalid/r'); r.send()</script>", "https://example.invalid/r"),
-    ("<body><p>x</p><script>new WebSocket('ws://127.0.0.1:9/chat')</script>", "ws://127.0.0.1:9/chat"),
+    ("<body><p>x</p><script>new WebSocket('ws://127.0.0.1:PORT/chat')</script>", "ws://127.0.0.1:PORT/chat"),
 ])
-def test_whatever_koda_blocks_is_named_as_blocked(page, html, what):
+def test_whatever_koda_blocks_is_named_as_blocked(page, behind, html, what):
+    html, what = html.replace("PORT", behind), what.replace("PORT", behind)
     out = page(html)
     assert "외부 차단 1건" in out.split("\n")[0] and f"차단한 주소: {what}" in out and "서버로 띄우거나" not in out
 
@@ -315,9 +324,57 @@ def test_an_address_of_another_app_opens_none(page, served, ports):
         assert "콘솔 에러 0건 · 외부 차단 0건" in out and "다른 앱이 여는 주소라 열지 않았다: koda-nobody:hello" in out
     out = page("<body><a id=a href='https://example.invalid/j/123'>회의</a>", script="a.click(); await new Promise(r => setTimeout(r, 300)); return 'stays'")
     assert "차단한 주소: https://example.invalid/j/123" in out and "스크립트 결과: stays" in out
-    port = served.split(":")[2].strip("/")
-    ports.add(port)
-    assert f"주소가 바뀌었다: http://localhost:{port}/500." in page(f"<body><a id=a href='http://localhost:{port}/500'>x</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 500))")
+
+
+def test_the_other_name_of_this_machine_leads_on_as_its_own_does(page, served, ports):
+    other = served.replace("127.0.0.1", "localhost")
+    ports.add(served.split(":")[2].strip("/"))
+    assert f"주소가 바뀌었다: {other}500." in page(f"<body><a id=a href='{other}500'>x</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 500))")
+    page(f"<body><form id=f method=post action='{other}order'><input name=who value=철수></form>", target=served, script="f.submit(); await new Promise(r => setTimeout(r, 500))")
+    assert "POST /order" in served.asked and served.posted[-1] == "who=%EC%B2%A0%EC%88%98"
+    out = page(f"<body><a id=a target=_blank href='{other}docs'>문서</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 300)); return 'stays'")
+    assert "스크립트 결과: stays" in out and f"뜬 대화 상자: 새 창: {other}docs" in out and "주소가 바뀌었다" not in out
+
+
+def test_a_button_that_leads_outside_by_way_of_the_server_does_not_hold_the_picture_up(page, served):
+    began = time.monotonic()
+    out = page("<body><a id=a href='/away'>결제</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 300)); return 1")
+    assert "차단한 주소: https://example.invalid/login" in out and "네가 뒤에서" not in out and time.monotonic() - began < 8
+
+
+@pytest.mark.parametrize("save", ["URL.createObjectURL(new Blob(['milk,1'], { type: 'text/csv' }))", "'data:image/png;base64,iVBORw0KGgo='"])
+def test_a_file_the_page_makes_itself_is_saved_without_a_word(page, served, save):
+    out = page("<body><button id=b>내보내기</button>", target=served, script=f"const a = document.createElement('a'); a.href = {save}; a.download = 'todos.csv'; a.click(); await new Promise(r => setTimeout(r, 300)); return 'stays'")
+    assert "콘솔 에러 0건 · 외부 차단 0건" in out and "스크립트 결과: stays" in out and "다른 앱" not in out
+
+
+def test_a_page_that_is_made_in_the_page_is_shown(page, served, tmp_path):
+    out = page("<body><p>x</p>", target=served, name="made", script="location.href = URL.createObjectURL(new Blob(['<h1>영수증</h1>'], { type: 'text/html;charset=utf-8' })); await new Promise(r => setTimeout(r, 500))")
+    assert "주소가 바뀌었다: blob:" in out and "영수증" in (tmp_path / ".koda" / "renders" / "made.dom.json").read_text(encoding="utf-8")
+
+
+def test_a_file_the_server_has_for_keeping_is_named_as_such(page, served):
+    out = page("<body><a id=a href='/export'>CSV 받기</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 500)); return 1")
+    assert f"내려받는 파일이다: {served}export. 브라우저에서는 저장되고 페이지는 그대로 남는다" in out and "새로 열려" not in out
+    assert "첨부 파일로 보내 브라우저가 내려받는다" in page(target=served + "export")
+
+
+def test_a_back_end_that_is_not_there_is_a_fault(page, served, monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    out = page(f"<body><p>x</p><script>fetch('http://localhost:{port}/items').catch(() => {{}})</script>", target=served)
+    assert "콘솔 에러 1건 · 외부 차단 0건" in out and f"불러오지 못함: http://localhost:{port}/items (그 포트에서 듣는 서버가 없었다" in out
+
+
+@pytest.mark.parametrize("url, late, unheard", [("http://localhost:PORT/a", set(), False), ("ws://127.0.0.1:PORT/a", {"PORT"}, True), ("https://example.invalid/a", {"443"}, False)])
+def test_a_server_that_has_come_up_since_was_not_there(behind, url, late, unheard):
+    assert R._unheard(url.replace("PORT", behind), {port.replace("PORT", behind) for port in late}) is unheard
+
+
+def test_a_file_in_a_folder_of_any_name_is_the_page_that_was_asked_for(page, tmp_path):
+    for name in ("landing (1)", "Q&A's + 더, 50%"):
+        (tmp_path / name).mkdir()
+        assert "주소가 바뀌었다" not in page(target=f"{name}/a.html", files={f"{name}/a.html": "<h1>x</h1>"})
 
 
 @pytest.mark.parametrize("html, script, came_to", [
@@ -344,6 +401,12 @@ def test_a_password_field_does_not_take_the_keyboard_of_the_mac(page):
 def test_what_a_page_has_caught_and_logged_is_no_error(page):
     out = page("<body><p>x</p><script>try { JSON.parse('{') } catch (e) { console.warn(e) } console.info('Error count: 0'); new Audio('a.wav').play().catch(e => console.log(e)); Promise.reject(new TypeError('약속'))</script>", files={"a.wav": "x"})
     assert "콘솔 에러 1건" in out and "TypeError: 약속" in out
+
+
+def test_what_a_page_has_logged_is_no_error_of_the_next_one(page, served):
+    html = "<body><a id=a href='/kind/text/html'>들어가기</a><script>for (let i = 0; i < 400; i++) console.log('tick'); try { JSON.parse('{') } catch (e) { console.warn('Error loading:', e) }</script>"
+    out = page(html, target=served, script="a.click(); await new Promise(r => setTimeout(r, 500))")
+    assert "콘솔 에러 0건" in out and "주소가 바뀌었다" in out
 
 
 def test_a_picture_that_cannot_be_read_is_not_a_matter_of_the_server(page, served):
@@ -413,13 +476,14 @@ def test_a_page_reaches_the_other_servers_koda_has_started_and_no_others(page, s
     html = "<body><p id=p>x</p><script>fetch('http://localhost:PORT/WHERE').then(r => r.json()).then(d => { p.textContent = d[0] }).catch(() => {})</script>".replace("PORT", behind)
     look = "await new Promise(r => setTimeout(r, 300)); return p.textContent"
     out = page(html.replace("WHERE", "open"), target=served, script=look)
-    assert "외부 차단 1건" in out and f"차단한 주소: http://localhost:{behind}/open" in out
+    assert "외부 차단 1건" in out and f"차단한 주소: http://localhost:{behind}/open. 네가 뒤에서 띄운 서버가 아니라서" in out
     ports.add(behind)
     assert "스크립트 결과: milk" in page(html.replace("WHERE", "open"), target=served, script=look)
     out = page(html.replace("WHERE", "closed"), target=served)
     assert "콘솔 에러 1건 · 외부 차단 0건" in out and f"http://localhost:{behind}/closed (Origin {served[:-1]} is not allowed by Access-Control-Allow-Origin" in out
     assert "콘솔 에러 0건 · 외부 차단 0건" in page(html.replace("WHERE", "open"))
-    assert "외부 차단 1건" in page(html.replace("WHERE", "open"), script=look)          # nobody was asked about a script in a file
+    out = page(html.replace("WHERE", "open"), script=look)          # nobody was asked about a script in a file
+    assert "외부 차단 1건" in out and "이 페이지도 서버로 띄워" in out
 
 
 def test_a_page_may_talk_to_its_own_server_through_a_socket(page, served):

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hashlib
 import re
+import socket
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -142,9 +143,10 @@ class RenderResult:
     boxes: list[DomBox] = field(default_factory=list)
     content_type: str = ""  # Content-Type the server sent for the document, before any override
     content_type_overridden: bool = False  # the document was fulfilled as text/html because of that value
-    played: dict | None = None  # see webkit.Shot, as for the next two
+    played: dict | None = None  # see webkit.Shot, as for the next three
     at: str = ""
     apps: list[str] = field(default_factory=list)
+    saved: str = ""
 
     @property
     def blocked(self) -> int:
@@ -442,8 +444,22 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     return RenderResult(
         name=name, png=png_file, dom=dom_file, meta=meta_file, width=size[0], height=size[1], viewport=viewport,
         full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked_urls=shot.blocked, boxes=boxes,
-        content_type=shot.content_type, content_type_overridden=shot.overridden, played=shot.played, at=shot.at, apps=shot.apps,
+        content_type=shot.content_type, content_type_overridden=shot.overridden, played=shot.played, at=shot.at, apps=shot.apps, saved=shot.saved,
     )
+
+
+def _unheard(url: str, late: set[str]) -> bool:
+    """Whether a page has asked for an address on this machine at which no server took connections. late: the ports of servers that have come up since."""
+    u = urlparse(url)
+    if u.scheme not in ("http", "ws") or u.hostname not in LOCAL_HOSTS:
+        return False
+    try:
+        socket.create_connection((u.hostname, u.port or 80), 0.5).close()
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+    return str(u.port or 80) in late
 
 
 def _evaluate(page, expression: str):
@@ -454,21 +470,27 @@ def _evaluate(page, expression: str):
         raise RenderError(f"페이지 평가 실패({type(e).__name__}): {_first_line(e)}") from e
 
 
-def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None, ports=()) -> RenderResult:
-    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run(). ports: of the servers koda has started, which the page may ask as well: a front end that is served here has its data from there.
+def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None, ports=set) -> RenderResult:
+    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run(). ports: says at which ports the servers listen that koda has started. The page may ask them as well: a front end that is served here has its data from there.
 
     Raises RenderError with the message to show. The sync Playwright API refuses to run on a thread
     that has a running event loop, so in that case the work moves to a helper thread.
     """
     checked = check_target(ws, target)
-    if checked.kind == "url" or not script:         # nobody was asked about a script in a file, because it can change nothing
-        checked.servers = tuple(f"http://{host}:{port}" for port in sorted(ports) for host in sorted(LOCAL_HOSTS))
+    open_ = ports() if checked.kind == "url" or not script else None        # nobody was asked about a script in a file, because it can change nothing
+    checked.servers = tuple(f"http://{host}:{port}" for port in sorted(open_ or ()) for host in sorted(LOCAL_HOSTS))
     size = parse_viewport(viewport)
     final_name = derive_name(ws, checked, name)
     store.renders_dir(ws)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return _render(ws, checked, final_name, size, full_page, script, running)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_render, ws, checked, final_name, size, full_page, script, running).result()
+        out = _render(ws, checked, final_name, size, full_page, script, running)
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            out = pool.submit(_render, ws, checked, final_name, size, full_page, script, running).result()
+    late = ports() - open_ if open_ is not None else set()
+    if unheard := [url for url in dict.fromkeys(out.blocked_urls) if _unheard(url, late)]:       # nothing there was kept from the page
+        out.blocked_urls = [url for url in out.blocked_urls if url not in unheard]
+        out.console_errors = [*(f"불러오지 못함: {url} (그 포트에서 듣는 서버가 없었다. 떠 있는지, 포트가 맞는지 보라)" for url in unheard), *out.console_errors][:MAX_CONSOLE_ERRORS]
+    return out
