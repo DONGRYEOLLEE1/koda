@@ -32,8 +32,8 @@ LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 HTML_EXTENSIONS = frozenset({".html", ".htm"})
 
 PLAYWRIGHT_MISSING = (
-    "playwright 가 설치되어 있지 않다. uv sync --extra tui --extra visual 뒤 "
-    ".venv/bin/python -m playwright install chromium 을 실행하라"
+    "이 koda 에는 그릴 브라우저가 없다. 설치하지 말고 다른 확인만 한 뒤 화면은 보지 못했다고 답에 적어라. "
+    "사용자가 화면 도구를 쓰고 싶어 하면 koda 저장소의 docs/visual.md 에 설치 방법이 있다"
 )
 NOT_LOCAL = "로컬 파일과 localhost 만 렌더한다"
 

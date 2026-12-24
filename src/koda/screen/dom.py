@@ -26,6 +26,8 @@ TAG_TYPES: dict[str, str] = {
     "textarea": "INPUT",
     "img": "IMAGE",
     "svg": "IMAGE",
+    "canvas": "IMAGE",
+    "video": "IMAGE",
     "nav": "NAV",
     "li": "LIST_ITEM",
 }
@@ -51,7 +53,7 @@ _JS_TEMPLATE = r"""() => {
   const INPUT_TYPES = __INPUT_TYPES__;
   const LIMIT = __LIMIT__;
   const SKIP = new Set(["script", "style", "noscript", "template", "head", "meta", "link", "title", "br", "wbr"]);
-  const SPECIAL = new Set(["button", "a", "input", "select", "textarea", "img", "svg"]);
+  const SPECIAL = new Set(["button", "a", "input", "select", "textarea", "img", "svg", "canvas", "video", "iframe"]);
   const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
   const sx = window.scrollX || 0;
   const sy = window.scrollY || 0;

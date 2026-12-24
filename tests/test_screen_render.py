@@ -213,7 +213,7 @@ def test_missing_playwright_gives_the_install_hint(site, monkeypatch):
     with pytest.raises(RenderError) as exc:
         render(site, "site/clean.html", name="nope")
     assert str(exc.value) == PLAYWRIGHT_MISSING
-    assert "uv sync --extra tui --extra visual" in PLAYWRIGHT_MISSING and "playwright install chromium" in PLAYWRIGHT_MISSING
+    assert "설치하지 말고" in PLAYWRIGHT_MISSING and "docs/visual.md" in PLAYWRIGHT_MISSING        # what a tool says last is what a small model does next
 
     tool = {t.name: t for t in make_screen_tools(site, None, "http://x/props")}["render_page"]
     assert tool.invoke({"target": "site/clean.html"}) == f"오류: {PLAYWRIGHT_MISSING}"

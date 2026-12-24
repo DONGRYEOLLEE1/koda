@@ -214,7 +214,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 headless
         chromium 으로 렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장한다. CDN 같은 외부
         네트워크와 워크스페이스 밖 파일은 차단된다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
-        viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만든다."""
+        viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다."""
         try:
             r = render(ws, target, viewport, name, full_page)
         except RenderError as e:
@@ -321,6 +321,8 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         a, err = _classify(after)
         if err:
             return err
+        if b.rel == a.rel:
+            return f"오류: before 와 after 가 같은 파일이다({b.rel}). 고치기 전과 후를 서로 다른 name 으로 렌더해 넘겨라. 같은 name 은 앞의 렌더를 덮어쓴다"
         source_identical = bool(
             b.meta and a.meta and b.meta.source_digest and b.meta.source_digest == a.meta.source_digest
         )
