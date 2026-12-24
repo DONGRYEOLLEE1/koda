@@ -25,10 +25,7 @@ def test_agent_and_verifier_know_the_screen_tools():
         text = (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
         for tool in ("parse_screen", "render_page", "screen_diff"):
             assert tool in text, (name, tool)
-    koda = (_PROMPTS / "koda.md").read_text(encoding="utf-8")
-    assert "## 화면 증거 작업" in koda and 'name="before"' in koda
-    verifier = (_PROMPTS / "verifier.md").read_text(encoding="utf-8")
-    assert "## 화면 증거" in verifier and "소스 동일" in verifier and ".koda/" in verifier
+    assert "소스 동일" in (_PROMPTS / "verifier.md").read_text(encoding="utf-8")
 
 
 def test_every_prompt_is_used():

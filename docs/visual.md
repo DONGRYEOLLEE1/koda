@@ -8,7 +8,7 @@ koda can use the screen as evidence while it codes. The agent renders a page hea
 
 ## Scenarios
 
-Requests go through the TUI, `koda chat` or `koda run` as usual. An analysis-only question such as "what is broken in this capture?" works too, and changes nothing.
+Requests go through the TUI, `koda chat` or `koda run` as usual. An analysis-only question such as "what is broken in this capture?" works too, and changes nothing. After an ordinary change to a page the agent renders it once to look for console errors and an empty page. Without a browser it checks what it can, says that it has not seen the screen, and leaves your own browser alone. Three kinds of request need more:
 
 | | Request | What the agent does |
 |---|---|---|

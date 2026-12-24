@@ -187,7 +187,8 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         """워크스페이스 안 이미지(png, jpg, jpeg, webp)나 .koda/renders/ 의 렌더 PNG 를 비전 모델로 파싱해
         UI 요소 목록(타입·보이는 글자·0~1000 정규화 bbox)과 코드가 계산한 겹침·범위 이슈를 돌려준다.
         결과는 .koda/renders/<이름>.parse.json 에 저장되며 그 경로나 이미지 경로를 screen_diff 에 넘길 수 있다.
-        같은 이미지를 다시 파싱하면 저장된 결과를 재사용한다. focus 를 주면 그 영역이나 주제를 우선해 빠짐없이 적는다."""
+        같은 이미지를 다시 파싱하면 저장된 결과를 재사용한다. focus 를 주면 그 영역이나 주제를 우선해 빠짐없이 적는다.
+        깨진 화면의 캡처면 이슈에 걸린 요소의 글자로 소스를 찾고, 고친 뒤의 렌더를 다시 파싱해 그 이슈가 사라졌는지 본다."""
         store.next_ordinal()
         try:
             image = store.resolve_image(ws, path)
@@ -310,7 +311,9 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         """두 화면을 비교한다. 입력은 렌더 PNG(.koda/renders/<name>.png), 워크스페이스 이미지, .koda/renders/ 의 .parse.json 경로다.
         픽셀이 같으면 바로 동등이다. 둘 다 렌더면 DOM 박스로 px 단위 비교(tolerance 는 px, 0 이면 2px),
         하나라도 워크스페이스 이미지면 비전 파싱으로 비교한다(tolerance 는 0~1000 좌표의 중심 거리, 0 이면 30).
-        첫 줄이 결론이며 결과는 .koda/renders/<before>__<after>.diff.json 에 저장된다."""
+        첫 줄이 결론이며 결과는 .koda/renders/<before>__<after>.diff.json 에 저장된다.
+        화면이 그대로여야 하는 변경이면 before 는 고치기 전에 찍은 렌더여야 한다. 시안과 비교할 때는 시안과 같은 크기를 viewport 로 준 렌더를 쓴다(full_page 없이).
+        비전 파싱 비교의 이동·type 변경에는 좌표 오차가 섞이니 누락과 글자 변경을 먼저 본다."""
         store.next_ordinal()
         b, err = _classify(before)
         if err:
