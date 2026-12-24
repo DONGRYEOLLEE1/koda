@@ -87,9 +87,9 @@ def _full(path: str) -> str:
 class _Gate:
     """One command line. It follows the cd commands and the variables of the line, because rm -rf build means something else after cd ~."""
 
-    def __init__(self, root: str, here: set[Place] | None = None, known: dict[str, set[str]] | None = None, names: bool = False):
-        """names: the text may be a list of names and no commands, see Command.lists."""
-        self.root, self.names = root, names
+    def __init__(self, root: str, here: set[Place] | None = None, known: dict[str, set[str]] | None = None, names: bool = False, tested: bool = False):
+        """names: the text may be a list of names and no commands, see Command.lists. tested: see Command.tests."""
+        self.root, self.names, self.tested = root, names, tested
         self.walk = Walk(here or {(root, "$OLDPWD")})
         self.known = dict(known or _ALWAYS_SET)     # variables with the values they can have. What is not in it only the shell will know
         self.made: set[str] = set()                 # folders the line itself has made
@@ -179,9 +179,10 @@ class _Gate:
             goes_on = read_on or any(c.piped for c in commands[i + 1:i + 2])
             said = self.only_text(command, goes_on)
             # A group prints for itself, and what $(...) prints becomes a word of the command.
-            own = [self.inner(inner, [*pipeline[:-1], Command(given=command.given)], not any(inner in t for t in said) if command.words else goes_on, listed=inner in command.lists) for inner in command.nested]
+            own = [self.inner(inner, [*pipeline[:-1], Command(given=command.given)], not any(inner in t for t in said) if command.words else goes_on, listed=inner in command.lists, tested=inner in command.tests) for inner in command.nested]
             self.command(command, pipeline[:-1], goes_on)
-            self.files(command, set(map(id, said)))
+            if not (self.tested or command.pattern):        # .env) in a case, or ^(\.env|\.git)$ in a test, keeps away from the file
+                self.files(command, set(map(id, said)))
             words = program(command.words)[0]
             if command.braces and words[:1] == ["function"]:        # it runs later, if ever
                 self.walk.leave(command, self.walk.here | own[0].walk.done | own[0].walk.failed, set())
@@ -192,9 +193,9 @@ class _Gate:
                 self.walk.leave(command, *self.moved(words))
         return self
 
-    def inner(self, text: str, before: list[Command] = (), read_on: bool = False, names: dict[str, str] | None = None, listed: bool = False) -> "_Gate":
+    def inner(self, text: str, before: list[Command] = (), read_on: bool = False, names: dict[str, str] | None = None, listed: bool = False, tested: bool = False) -> "_Gate":
         """Text that a shell of its own runs from here. names: variables set for it alone."""
-        gate = _Gate(self.root, self.walk.here, {**self.known, **self.assigned(names or {})}, listed).check(text, before, read_on)
+        gate = _Gate(self.root, self.walk.here, {**self.known, **self.assigned(names or {})}, listed, tested).check(text, before, read_on)
         self.hits += gate.hits
         return gate
 

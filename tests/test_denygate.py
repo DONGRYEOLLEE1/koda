@@ -422,3 +422,20 @@ def test_wrappers_do_not_hide_the_program(command):
 ])
 def test_which_names_are_secrets_in_a_command(command, asks):
     assert bool(check_command(command)) is asks
+
+
+@pytest.mark.parametrize("line", [
+    'while read -r d; do [[ $d =~ ^(#|$) ]] && continue; {}; done < old.txt', '[[ $msg =~ (#[0-9]+)$ ]] && {}', '[[ -z $d || $d =~ ^(#.*)$ ]] && continue; {}', '[[ $x =~ a|#b ]] && {}',
+    '( [[ $a =~ (#) ]] && {} )', '( [[ -n $a ]]); {}', 'if [[ $l == #* ]]; then :; fi; {}', 'x=$( [[ $l =~ ^(#|$) ]] && {} )', '[[ $({}) =~ (#) ]]', '[[ a ]] # nothing\n{}',
+])
+def test_a_hash_inside_a_shell_test_hides_nothing(line):
+    for command in ("sudo ls", "git reset --hard"):
+        assert tier(line.replace("{}", command)) == "deny", line
+    assert tier(line.replace("{}", "ls")) == "passes" and tier("[[ a == b ]] # sudo ls") == "passes"
+
+
+def test_a_pattern_that_keeps_away_from_a_secret_opens_none():
+    assert tier('for f in *; do case $f in .env|.env.local) continue;; esac; cp "$f" out/; done') == "passes"
+    assert tier('for f in .* *; do [[ "$f" =~ ^(\\.env|\\.git)$ ]] && continue; echo "$f"; done') == "passes"
+    for line in ("[[ ( -n $(cat .env) ) ]]", "case $(cat .env) in a) ;; esac", "case x in a) ;; b) cat .env;; esac"):
+        assert tier(line) == "confirm", line

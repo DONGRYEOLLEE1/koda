@@ -37,6 +37,7 @@ class Command:
     background: bool = False                                # nobody waits for it
     braces: bool = False                                    # nested is a { group; }, which runs in the same shell
     lists: list[str] = field(default_factory=list)          # what of nested may be no commands but words: a=(b c), [[ $x =~ ^(b|c)$ ]]. It is judged all the same, because an array can be run
+    tests: list[str] = field(default_factory=list)          # what of nested stands in parentheses inside [[ ... ]]: a group or a pattern, which names files and opens none
     pattern: bool = False                                   # it may be the pattern of a case
 
     def __bool__(self) -> bool:
@@ -57,9 +58,10 @@ class Line:
     plain: bool                 # the words above are all there is to it
 
 
-def _closing(text: str, i: int, closes: str = ")") -> int:
+def _closing(text: str, i: int, closes: str = ")", test: bool = False) -> int:
     """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote, a heredoc or a comment closes nothing."""
     reader = _Reader(text, i)
+    reader.test = test
     reader.read(closes)
     return min(reader.i, len(text))
 
@@ -82,6 +84,7 @@ class _Reader:
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
         self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
+        self.test = False                   # inside [[ ... ]], where a # begins no comment: [[ $line =~ ^(#|$) ]]
 
     # --- pieces ---
 
@@ -105,6 +108,8 @@ class _Reader:
                 self.blocks.append((self.word, self.list))
             elif self.word in _BLOCK_ENDS and self.blocks:
                 self.list = self.blocks.pop()[1]
+        if self.word in ("[[", "]]") and not self.quoted and not self.into:
+            self.test = self.word == "[["
         self.word, self.into = None, ""
         self.glob = self.wild = self.quoted = self.braces = False
 
@@ -260,13 +265,15 @@ class _Reader:
             elif ch == "(" and self.word is None and self.command.words[-1:] == ["in"] and self.blocks and self.blocks[-1][0] == "case":
                 self.i += 1         # case x in (a) ...: the same without it, and what follows the ) is a command
             elif ch == "(":
-                end = _closing(text, self.i + 1)
+                end = _closing(text, self.i + 1, test=self.test)
                 if (self.word is not None or self.command.words) and not text[self.i + 1:end].strip():
                     self.end_word()
                     self.command.words.insert(len(keywords(self.command.words)), Word("function"))      # f() is function f
                     line.plain = False
                 else:
                     self.nest(text[self.i + 1:end])
+                    if self.test:
+                        self.command.tests.append(text[self.i + 1:end])
                     if self.word is not None:       # a=(b c): what it stands for is not in the word
                         self.command.lists.append(text[self.i + 1:end])
                         self.add("$" + text[self.i:end + 1])
@@ -295,7 +302,7 @@ class _Reader:
                 self.braces |= not pair
                 self.add("{}" if pair else ch)
                 self.i += 2 if pair else 1
-            elif ch == "#" and self.word is None:
+            elif ch == "#" and self.word is None and not self.test:
                 end = text.find("\n", self.i)
                 self.i = n if end < 0 else end
             else:
