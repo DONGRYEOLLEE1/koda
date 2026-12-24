@@ -202,6 +202,28 @@ def test_stray_words_are_put_into_korean(corrected):
     assert corrected("해당别名을 쓴다", "해당 별칭을") == "해당 별칭을 쓴다"              # 别 says "do not" elsewhere
 
 
+def test_a_model_that_went_in_circles_is_put_right(corrected):
+    # One answer began with 没有找到 24 times over and went on with a sentence in Chinese. All of it was one spot, and no correction of it was let through.
+    text = "폴더는 여기에没有找到没有找到没有找到——没有找到没有找到没有找到。等等，让我如实说明情况。\n\n실제로는 이름이 비슷한 폴더가 있습니다."
+    assert corrected(text, "여기에没有找到。") == "폴더는 여기에没有找到。等等，让我如实说明情况。\n\n실제로는 이름이 비슷한 폴더가 있습니다."
+    assert corrected.asked == ["여기에没有找到。", "等等，让我如实说明情况。"]
+    once = "폴더는 여기에没有找到。等等，让我如实说明情况。\n\n실제로는 이름이 비슷한 폴더가 있습니다."
+    assert corrected(once, "여기에 없습니다.", "잠깐, 사실대로 말씀드리겠습니다.").startswith("폴더는 여기에 없습니다. 잠깐, 사실대로 말씀드리겠습니다.\n")
+    kept = "`哈哈哈哈哈哈` 를 찍는 코드이고, 哈哈哈哈哈哈 가 나옵니다."
+    assert corrected(kept, known="哈哈哈哈哈哈") == kept
+
+
+@pytest.mark.parametrize("answer, spot, good", [
+    ("`10/08`(MM/DD)等形式 를 하나로", "등의 형식", "`10/08`(MM/DD) 등의 형식 를 하나로"),         # the word alone, though it was asked for all that is written together
+    ("정정 입력도正确地(正確地) 센다", "입력도 올바르게", "정정 입력도 올바르게 센다"),
+    ("하위 폴더로mis해석하는 문제", "폴더로 잘못 해석하는", "하위 폴더로 잘못 해석하는 문제"),
+    ("오류 처리均正常。", "모두 정상", "오류 처리 모두 정상."), ("오류 처리는均正常。", "처리는 모두 정상", "오류 처리는 모두 정상."),        # the full stop it forgot
+    ("더 SAS硫olis하고 싶으면", "황산", "더 SAS硫olis하고 싶으면"), ("한 번看一眼하고 끝낸다", "보고", "한 번看一眼하고 끝낸다"),        # where the word alone would not fit
+])
+def test_a_correction_that_is_right_but_for_its_form_is_taken(corrected, answer, spot, good):
+    assert corrected(answer, spot) == good
+
+
 @pytest.mark.parametrize("answer, spot", [
     ("이 함수는 음수不允许 수량용이다", "음수 허용"),               # the opposite
     ("기존 테스트无任何 깨짐", "테스트에 아무것도"),
