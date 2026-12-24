@@ -156,6 +156,8 @@ def test_no_way_of_writing_it_hides_a_denied_command(cmd):
 @pytest.mark.parametrize("cmd", [
     "echo x >> ~/.zshrc", "cat a > /etc/hosts", 'rm -rf "$BUILD_DIR/"*', "git ls-files -o | xargs rm -rf", "git stash clear", "git push origin +main", "git push --delete origin x", "git checkout -f main",
     "git switch --discard-changes main", "git stash", "git stash -q && pytest -q; git stash pop -q", "git stash push a.py -m x", "git -C sub stash save", "git stash -u", "rm -rf vendor/lib/.git", "ln -s a ~/bin/a", "cat '.env'", "cp x=$HOME/.ssh/config .", "find . -name x -exec touch {} +",
+    '"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --screenshot=/tmp/a.png http://localhost:5173 2>&1 | tail -2', "npm run dev & sleep 2; google-chrome-stable --headless --dump-dom http://localhost:5173", "chromium-browser http://localhost",
+    "firefox index.html", 'open -na "Google Chrome" --args --remote-debugging-port=9222', "open -b com.google.chrome --args --headless", "osascript -e 'tell application \"Safari\" to get URL of front document'", "osascript <<'EOF'\ntell app \"Mail\" to activate\nEOF",
 ])
 def test_more_that_needs_a_person(cmd):
     got = check_command(cmd, root="/work/repo")
@@ -167,6 +169,8 @@ def test_more_that_needs_a_person(cmd):
     "cat .env.example", "cp .env.example .env.sample", "T=$(mktemp -d) && cp a.py $T/ && rm -rf \"$T\"", "for d in build dist; do rm -rf $d; done", "cd build && rm -rf cache", "cd /work/repo && rm -rf build",
     "cd /work/repo/src && rm -rf ../build", "find . -name '__pycache__' | xargs rm -rf", "curl -s http://x/a.json | python3 -m json.tool", "curl -s http://x | jq .name", "echo x > /tmp/a.log 2>&1", "echo x > out.txt",
     "git clean -nfd", "git stash pop", "git stash list", "git stash show -p", "git checkout -b fix/sudo", "kill -1 123", "chmod +x run.sh", "su_count=1; echo $su_count", "pytest -k 'su and not sudo'", "rm -rf node_modules/.cache",
+    "open index.html", "open -a 'Google Chrome' index.html", "which firefox google-chrome", "google-chrome --version", "npx playwright install chromium", "node shot.js --browser firefox", "osascript -e 'display notification \"done\"'",
+    "'/Users/me/Library/Caches/ms-playwright/chromium-1200/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' --headless",
 ])
 def test_words_that_only_look_dangerous_pass(cmd):
     assert check_command(cmd, root="/work/repo") is None, cmd

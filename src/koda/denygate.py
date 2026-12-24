@@ -12,6 +12,7 @@ import re
 from .shellwords import SHELLS, Command, Walk, program, read_line
 
 SET_ASIDE = "커밋하지 않은 변경을 모두 치움(git stash)"        # with the user's own work. A command line that is stopped before its pop leaves the folder without it
+OWN_BROWSER = "사용자의 브라우저를 직접 실행"       # it holds the user's sign-ins, and on a Mac even a hidden one asks for the keychain
 Hit = tuple[str, str]      # ("deny" | "confirm", reason). deny = 무조건 차단, confirm = 대화형 사용자 승인 필수(--yolo 자동승인 무효)
 
 _FORK_BOMB = re.compile(r"(^|\s)(:\(\)\s*\{.*\};\s*:)")
@@ -36,6 +37,9 @@ _FETCH = {"curl", "wget"}
 _INTERPRETER = re.compile(r"(python|ruby|perl|node|php)[\d.]*")
 _CODE_OPTION = re.compile(r"-[A-Za-z]*[cemr]")          # python -c, python -m, node -e, php -r
 _SHELL_CODE_OPTION = re.compile(r"-[a-z]*c[a-z]*$")
+_BROWSER = re.compile(r"(google[ .-]chrome|chromium|microsoft[ .-]edge|brave[ .-]browser|firefox|vivaldi|opera|safari)([ -](stable|beta|dev|unstable|canary|nightly|browser|esr))?", re.I)     # those that tools bring along have other names: Google Chrome for Testing, chrome-headless-shell
+_ONLY_SAYS = {"--version", "--help"}
+_STEERS = re.compile(r"\btell\s+app|\bApplication\(", re.I)
 _SETTERS = {"export", "local", "declare", "readonly", "typeset"}
 _WRITERS = {"cp", "mv", "tee", "dd", "install", "ln", "rsync"}
 _LAST_IS_TARGET = {"cp", "install", "ln", "rsync"}       # the other names are only read
@@ -228,6 +232,12 @@ class _Gate:
             self.runs_code("sh", ["-c", " ".join(args)], command, before, read_on)
         elif name.startswith(("mkfs", "newfs")) or (name == "diskutil" and args and args[0].lower().startswith(("erase", "partition", "zero", "random"))):
             self.deny("디스크 파괴 명령")
+        elif _BROWSER.fullmatch(name):
+            if not _ONLY_SAYS & set(args):
+                self.confirm(OWN_BROWSER)
+        elif name == "osascript":
+            if any(map(_STEERS.search, [*args, *self.input(command, before)])):
+                self.confirm("다른 앱을 조종(osascript)")
         elif name in ("for", "select"):
             if args:
                 self.known[args[0]] = set().union(*map(self.values, args[2:])) or {_UNKNOWN}       # for x in a b
@@ -352,6 +362,11 @@ class _Gate:
     def _kill(self, args: list[str]) -> None:
         if "-1" in args[1:]:
             self.deny("모든 프로세스 종료(kill -1)")
+
+    def _open(self, args: list[str]) -> None:
+        """open page.html shows the user something. With options of the browser it is another way to run it."""
+        if "--args" in args and any(map(_BROWSER.search, args[:args.index("--args")])):
+            self.confirm(OWN_BROWSER)
 
     def _trap(self, args: list[str]) -> None:
         for text in _targets(args)[:1]:
