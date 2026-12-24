@@ -260,7 +260,13 @@ def _first_line(text: str) -> str:
     return (str(text).strip().splitlines() or [""])[0][:MAX_CONSOLE_CHARS]
 
 
+_absent = Path()        # the browser that Playwright did not find at the last try
+
+
 def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "") -> Shot:
+    global _absent
+    if _absent != Path() and not _absent.exists():          # each try costs time and leaves two empty folders behind
+        raise _NoBrowser(PLAYWRIGHT_MISSING)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as e:
@@ -323,7 +329,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
         try:
             browser = p.chromium.launch(headless=True, timeout=LAUNCH_TIMEOUT_MS)
         except Exception as e:      # not installed, or on a Linux without the libraries it needs
-            detail = " ".join(str(e).split())
+            detail, _absent = " ".join(str(e).split()), Path(str(e).split("\n")[0].partition(" doesn't exist at ")[2].strip())
             raise _NoBrowser(PLAYWRIGHT_MISSING if re.search("xecutable|install|missing", detail, re.I) else f"브라우저를 띄우지 못했다({detail[:MAX_CONSOLE_CHARS]}). {PLAYWRIGHT_MISSING}") from e
         try:
             context = browser.new_context(

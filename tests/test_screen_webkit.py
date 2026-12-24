@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import hashlib
 import http.server
@@ -14,6 +15,8 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -577,6 +580,30 @@ def test_a_page_of_a_local_server(page, tmp_path, served):
         free.bind(("127.0.0.1", 0))
         nobody = f"http://127.0.0.1:{free.getsockname()[1]}/"
     assert page(target=nobody).startswith("오류: 페이지를 열 수 없다") and "떠 있는지 보라" in page(target=nobody)
+
+
+def test_a_browser_that_is_not_there_is_looked_for_once(tmp_path, monkeypatch):
+    tried, where = [], tmp_path / "ms playwright" / "chrome"
+
+    class NotThere:
+        chromium = property(lambda self: self)
+
+        def launch(self, **kw):
+            tried.append(1)
+            raise RuntimeError(f"BrowserType.launch: Executable doesn't exist at {where}\n╔══ Please run: playwright install ══╗")
+
+    @contextlib.contextmanager
+    def start():
+        yield NotThere()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=start))
+    monkeypatch.setattr(R, "_absent", Path())
+    for made, tries in ((False, 1), (False, 1), (True, 2)):
+        if made:            # it was installed meanwhile
+            where.parent.mkdir()
+            where.touch()
+        with pytest.raises(R._NoBrowser):
+            R._with_chromium(None, None, (800, 600), False)
+        assert len(tried) == tries
 
 
 def test_chromium_comes_first_and_without_either_the_agent_is_told(tmp_path, monkeypatch):
