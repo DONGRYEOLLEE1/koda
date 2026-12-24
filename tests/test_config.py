@@ -27,6 +27,11 @@ def _clear_env(monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
 
+@pytest.mark.parametrize("given, kept", [("off", "none"), ("LOW", "low"), ("high", "high"), ("none", "none")])
+def test_an_effort_means_what_it_says(given, kept):
+    assert ModelSettings(_env_file=None, reasoning_effort=given).reasoning_effort == kept
+
+
 def test_no_config_loads_deepseek_defaults():
     # 설정 파일·환경변수 없이도 뜬다 — 기본은 DeepSeek(OpenAI 호환), 키만 비어 있다
     s = ModelSettings(_env_file=None)

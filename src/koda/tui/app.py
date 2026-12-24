@@ -22,7 +22,7 @@ from textual.widgets.option_list import Option
 from ..cli import _err, farewell, open_session, retry_text, server_lost
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
-from ..llm import EFFORTS, coder_thinks, effort_of, match_local_server, select_provider, window_of
+from ..llm import EFFORTS, asks_local_server, coder_thinks, effort_of, match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, write_config)
 from ..memory import SCOPES, Memory, parse_remember
@@ -249,10 +249,10 @@ class KodaTui(App):
     """
 
     def __init__(self, ws, session, memory, mcp_dirs: list | None, auto_yes: bool,
-                 run_task_fn=None, model_name: str = "", settings=None, notice: str = "", window: int = 0):
+                 run_task_fn=None, model_name: str = "", settings=None, notice: str = "", window: int = 0, effort: str = ""):
         super().__init__()
         self._notice = notice          # 화면이 뜨자마자 알릴 것 (꺼져 있는 로컬 서버 등)
-        self._effort = ""               # of thinking, by the name the model in use has for it
+        self._effort = effort           # of thinking, by the name the model in use has for it
         self._window = window          # of the model in use, as its server says. The settings keep what is configured, because the next model can have more
         self._ws = ws
         self._memory = memory
@@ -622,7 +622,7 @@ class KodaTui(App):
         else:
             said = f"사고 강도: {effort}. 다음 요청부터 쓴다. 모델에 없는 이름이면 가까운 것으로 바뀐다(/status)"
         self.notify(said, timeout=6)
-        if self._settings.primary == "local":
+        if asks_local_server(self._settings):
             self._look_at_model()
 
     async def _cmd_model(self, arg: str) -> None:
@@ -1360,7 +1360,7 @@ class KodaTui(App):
         self.refresh_panel()   # 턴 끝의 제목·마지막 답변 시각·상태를 패널에 반영
         if self._mcp_left:
             self._mcp_work(self._close_left)
-        if self._settings is not None and self._settings.primary == "local":
+        if self._settings is not None and asks_local_server(self._settings):
             self._look_at_model()
 
     # --- worker 메시지 핸들러 ---
@@ -1760,14 +1760,14 @@ def run_tui(args) -> int:
     dirs = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
 
     # 설정은 앱이 들고 다닌다(/model 이 교체). statusline 모델명은 PRIMARY 가 아니라 실제로 선택된 provider 기준.
-    settings, model_name, notice, window = None, "", "", 0
+    settings, model_name, notice, window, effort = None, "", "", 0, ""
     try:
         from ..config import load_model_settings
         settings = load_model_settings()
         provider, _ = select_provider(settings)
         if provider == "local":
             fitted, _, notice = match_local_server(settings)        # for the screen. The agent looks for itself, and what is configured has to outlive a /model
-            model_name, window = fitted.local_model, fitted.context_budget_tokens
+            model_name, window, effort = fitted.local_model, fitted.context_budget_tokens, fitted.reasoning_effort
         else:
             model_name = settings.openai_model
     except Exception:
@@ -1775,7 +1775,7 @@ def run_tui(args) -> int:
 
     if left:
         notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록에서 열면 이어서 할 수 있습니다.".strip()
-    app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice, window=window)
+    app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice, window=window, effort=effort)
     # Textual 은 stderr 에 화면을 그린다. fd 2 는 건드리지 않고, stdio MCP 서버의 로그만 파일로 간다(mcp._patch_stdio_errlog).
     log = child_log_path(ws.root)
     before = log.stat().st_size if log.is_file() else 0

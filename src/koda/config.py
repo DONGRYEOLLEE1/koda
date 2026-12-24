@@ -266,6 +266,11 @@ class ModelSettings(BaseSettings):
             raise ValueError("reasoning_coder 는 'auto', 'on', 'off' 중 하나여야 합니다")
         return v
 
+    @field_validator("reasoning_effort")
+    @classmethod
+    def _known_effort(cls, v: str) -> str:
+        return {"off": "none"}.get(v := v.strip().lower(), v)
+
     @field_validator("reasoning_style")
     @classmethod
     def _valid_reasoning_style(cls, v: str) -> str:

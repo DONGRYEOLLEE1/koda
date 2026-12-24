@@ -450,6 +450,7 @@ def test_only_a_refused_effort_is_replaced():
 
     assert L.effort_instead(E("Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', and 'high'."), "none") == "low"
     assert L.effort_instead(E("{'loc': ['body', 'reasoning_effort'], 'msg': \"Input should be 'low' or 'high'\"}"), "medium") == "high"
+    assert L.effort_instead(E("{'loc': ['body', 'reasoning_effort'], 'msg': \"Input should be 'low', 'medium' or 'high'\", 'input': 'xhigh'}"), "xhigh") == "high"       # it repeats what it was given
     assert not L.effort_instead(E("Unexpected reasoning effort low. Supported types are low."), "low") and not L.effort_instead(E("Supported image formats: png"), "medium")
 
 

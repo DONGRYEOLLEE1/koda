@@ -194,8 +194,7 @@ def effort_instead(exc: BaseException, asked: str) -> str:
     said = re.search(r"\b(?:supported|should be)\b(.*)", _message(exc), re.I | re.S)
     if _status(exc) != 400 or not said or not re.search(r"reasoning.?effort", str(exc), re.I):
         return ""
-    found = nearest_effort(asked, re.findall(r"[a-z]+", said[1].lower()))
-    return found if found != asked else ""
+    return nearest_effort(asked, {*re.findall(r"[a-z]+", said[1].lower())} - {asked})      # some refusals repeat what they were given
 
 
 def remember_effort(model, effort: str) -> None:
