@@ -312,6 +312,12 @@ def test_screen_diff_pixel_identical_needs_no_model(ws):
     assert data["method"] == "pixel" and data["pixel_identical"] is True and data["equal"] is True
 
 
+def test_screen_diff_refuses_a_render_that_has_replaced_the_one_before(ws):
+    _render(ws, "index", [_box(1, "HEADING", "제목", [40, 120, 420, 180])], "s1")
+    out = _tools(ws, _FakeVision())["screen_diff"].invoke({"before": ".koda/renders/index.png", "after": ".koda/renders/index.png"})
+    assert out.startswith("오류: before 와 after 가 같은 파일이다") and "서로 다른 name" in out
+
+
 def test_screen_diff_dom_path_for_two_renders(ws):
     _render(ws, "before", [_box(1, "HEADING", "제목", [40, 120, 420, 180]), _box(2, "BUTTON", "받기", [700, 600, 820, 660])], "s1")
     _render(ws, "after", [_box(1, "HEADING", "제목", [40, 120, 420, 180]), _box(2, "BUTTON", "받기", [700, 605, 820, 665])], "s2")
