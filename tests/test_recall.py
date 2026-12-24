@@ -312,6 +312,8 @@ def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
 
 def test_other_languages_slip_in_as_well(corrected):
     assert corrected("형식에 맞게 `x` 로 chỉnh 했고, FAIL был 났던 건 고쳤다", "고쳤고", "고쳤고,", "이었던") != "" and corrected.asked == ["chỉnh", "был"]
+    assert corrected("이게 제일 серьёكانwas한 버그여서 먼저 고쳤다", "심각한") == "이게 제일 심각한 버그여서 먼저 고쳤다"
+    assert corrected("η = Σx / n, α 는 0.1 이다") == "η = Σx / n, α 는 0.1 이다" and corrected.asked == []        # Greek letters are signs
     assert corrected("Müller 와 Dvořák 의 café 는 그대로 두었다") and corrected.asked == []        # names, not slips
 
 
