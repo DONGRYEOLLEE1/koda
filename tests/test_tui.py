@@ -1682,7 +1682,9 @@ def test_what_a_deleted_session_has_running_ends_with_it(tmp_path):
     from koda.tui.widgets import SessionPanel
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        await in_thread(kw["session"].jobs.start, "sleep 42.17", ["sleep", "42.17"], ws.root, {})
+        jobs = kw["session"].jobs
+        await in_thread(jobs.start, "sleep 42.17", ["sleep", "42.17"], ws.root, {})
+        await jobs.run("sleep 42.18 & echo up", ["sh", "-c", "sleep 42.18 & echo up"], ws.root, {"PATH": "/usr/bin:/bin"}, 5)
         return _result(final="켜 두었습니다")
 
     async def go():
@@ -1690,7 +1692,7 @@ def test_what_a_deleted_session_has_running_ends_with_it(tmp_path):
         async with app.run_test(size=(120, 30)) as pilot:
             session = app.runner.session
             await _submit(pilot, "서버 켜줘")
-            assert await _wait(pilot, lambda: session.path.exists() and not app._active.busy) and proc.still_up() == ["sleep 42.17"]
+            assert await _wait(pilot, lambda: session.path.exists() and not app._active.busy) and sorted(proc.still_up()) == ["sleep 42.17", "sleep 42.18 & echo up"]
             await app._cmd_clear("")
             app.post_message(SessionPanel.Delete(session.id))
             await _click(pilot, "#confirm_yes")
@@ -2634,16 +2636,77 @@ def test_an_objection_takes_every_piece_of_an_answer_a_broken_try_its_own(tmp_pa
     asyncio.run(go())
 
 
+def _drawn(app) -> str:
+    """The rows of the conversation as they stand in the window."""
+    region = app.conv.region
+    rows = ["".join(s.text for s in strip)[region.x:region.right].rstrip() for strip in app.screen._compositor.render_strips()][region.y:region.bottom]
+    return "\n".join(row for row in rows if row.strip())
+
+
+@pytest.mark.parametrize("before, broken, after, rows", [
+    ("고친 파일:\n\n- a.py\n- b.py\n- c", ".p", ".py\n- d.py", ["a.py", "b.py", "c.py", "d.py"]),
+    ("이렇게 씁니다.\n\n```python\nx = 1\ny = 2\nz", " =", " = 3\n```\n\n끝.", ["x = 1", "y = 2", "z = 3", "끝."]),
+    ("| 파일 | 일 |\n|---|---|\n| a.py | 고침 |\n| b.py", " | 지", " | 지움 |\n", ["a.py", "고침", "b.py", "지움"]),
+])
+def test_a_broken_try_in_the_middle_of_an_answer_takes_no_line_with_it(tmp_path, before, broken, after, rows):
+    from koda.tui.model import ReplyStart
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))._post
+        for piece in (before, broken, after):
+            post(ReplyStart())
+            for i in range(0, len(piece), 4):
+                on_token(piece[i:i + 4])
+            await asyncio.sleep(0.05)
+            if piece == broken:
+                on_phase("retry:ReadError")
+        return _result(final=before + after)
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await _submit(pilot, "알려줘")
+            assert await _wait(pilot, _turn_done(app))
+            await pilot.pause(0.2)
+            seen = _drawn(app)
+            assert [md.source for md in app.conv.query("Markdown.answer")] == [before + after] and all(seen.count(row) == 1 for row in rows), seen
+    asyncio.run(go())
+
+
+def test_what_follows_a_call_that_never_ran_is_a_paragraph_of_its_own(tmp_path):
+    from koda.tui.model import ReplyStart
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))._post
+        post(ReplyStart())
+        on_token("left-pad 를 설치하겠습니다.")
+        on_phase("tool:run_command")            # the user says no
+        post(ReplyStart())
+        on_token("## 결과\n- 설치하지 않")            # cut
+        post(ReplyStart())
+        on_token("았습니다.")
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await _submit(pilot, "설치해줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert [md.source for md in app.conv.query("Markdown.answer")] == ["left-pad 를 설치하겠습니다.", "## 결과\n- 설치하지 않았습니다."]
+    asyncio.run(go())
+
+
 def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
-    go_on = threading.Event()
+    go_on, step = threading.Event(), threading.Event()
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
+        done = threading.Event()
+        done.set()
         diff = "수정함: a.py\n@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60))
-        for i in range(4):
-            if i == 2:
-                while not go_on.is_set():
-                    await asyncio.sleep(0.02)
+        for i in range(5):
+            while not {2: step, 3: go_on}.get(i, step if i > 2 else done).is_set():
+                await asyncio.sleep(0.02)
             handler.on_tool_start({"name": "edit_file"}, "", run_id=f"e{i}", inputs={"path": "a.py"})
             handler.on_tool_end(diff, run_id=f"e{i}")
             await asyncio.sleep(0.05)
@@ -2658,10 +2721,14 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
             await _submit(pilot, "고쳐줘")
             assert await _wait(pilot, lambda: len(app.conv.query(DiffBlock)) == 2 and app.conv.max_scroll_y > 60)
             assert await _wait(pilot, lambda: app.conv.scroll_y == app.conv.max_scroll_y)       # it follows by itself
+            app.conv.focus()
+            await pilot.press("pagedown", "down")           # more than there is
+            step.set()
+            assert await _wait(pilot, lambda: len(app.conv.query(DiffBlock)) == 3) and await _wait(pilot, lambda: app.conv.scroll_y == app.conv.max_scroll_y)
             app.conv.scroll_to(y=5, animate=False)
             await pilot.pause()
             go_on.set()
-            assert await _wait(pilot, lambda: len(app.conv.query(DiffBlock)) == 4)
+            assert await _wait(pilot, lambda: len(app.conv.query(DiffBlock)) == 5)
             await pilot.pause()
             assert app.conv.scroll_y == 5
             go_on.clear()

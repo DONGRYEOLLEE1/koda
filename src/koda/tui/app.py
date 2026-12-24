@@ -143,6 +143,7 @@ class SessionRun:
         self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
         self.reply_at = self.reply_draft_at = 0
         self.answer_from = self.answer_draft_at = 0     # and where the answer began that it may be a part of
+        self.called = False                 # the running reply has asked for a tool
         self.prose_text = ""             # 열려 있는 산문 세그먼트의 원문
         self.prose_stream = None
         self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
@@ -518,7 +519,7 @@ class KodaTui(App):
             t.append("\n" if i else "")
             t.append(f"{head}\n", style=f"bold {accent}")
             for label, value in rows:
-                t.append("  " + _pad(label, 14), style=muted)
+                t.append("  " + _pad(label, 16), style=muted)
                 t.append(f"{value}\n")
         if footer:
             t.append(f"\n{footer}", style=muted)
@@ -915,8 +916,7 @@ class KodaTui(App):
             if not ok:
                 return
             if run is not None:     # it is open, so its screen goes as well, and a review, which would write the file anew, and what it has running
-                for job in run.session.jobs.running():
-                    self.run_worker(run.session.jobs.stop(job))
+                self.run_worker(run.session.jobs.end())
                 self._runs.pop(msg.session_id, None)
                 run.runner.cancel_review()
                 run.conv.remove()
@@ -1327,6 +1327,7 @@ class KodaTui(App):
         run.draft = run.prose_text = ""
         run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
         run.answer_from = run.answer_draft_at = 0
+        run.called = False
         run.prose_stream = None
         run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
         run.cur_group = run.prose_group = run.cur_explore = None
@@ -1384,8 +1385,11 @@ class KodaTui(App):
         await run.prose_stream.write(msg.text)
 
     @on(ReplyStart)
-    def _on_reply_start(self, msg: ReplyStart) -> None:
+    async def _on_reply_start(self, msg: ReplyStart) -> None:
         run = self._run_of(msg)
+        if run.called:          # a call that ran has closed the paragraph. One that was refused or cut has not
+            await self._close_prose(run)
+            run.called = False
         run.reply_md, run.reply_at, run.reply_draft_at = run.prose_md, len(run.prose_text) if run.prose_md else 0, len(run.draft)
         if run.label != _AWAY:      # the next try at a server that is away begins like any reply. The first word from it ends the wait
             self._goes_on(run)
@@ -1393,6 +1397,7 @@ class KodaTui(App):
     async def _open_prose(self, run: SessionRun) -> None:
         """새 산문 세그먼트(Markdown)를 mount 하고 스트림을 연다. 첫 토큰에 lazy 호출."""
         md = Markdown("", classes="answer")
+        self._keep_up(run)
         await run.conv.mount(md)
         run.turn_widgets.append(md)
         run.prose_md = md
@@ -1450,6 +1455,7 @@ class KodaTui(App):
             name = phase[5:]
             self._goes_on(run)
             run.detail = name
+            run.called = True
             run.tools[name] += 1  # 활동바 롤업 tally
             return
         if phase.startswith("mcp:"):
@@ -1483,8 +1489,10 @@ class KodaTui(App):
             return
         if run.reply_at:        # the next try goes on in the middle of this sentence
             run.prose_text = run.prose_text[:run.reply_at]
-            await md.update(run.prose_text)
-            run.prose_md, run.prose_group, run.prose_stream = md, group, Markdown.get_stream(md)
+            run.prose_md, run.prose_group = md, group
+            await md.update("")
+            run.prose_stream = Markdown.get_stream(md)          # by the way it came: what update() has set, the next piece would take for a single line
+            await run.prose_stream.write(run.prose_text)
         else:
             run.turn_widgets.remove(md)
             await md.remove()
@@ -1584,10 +1592,16 @@ class KodaTui(App):
         run = self._run_of(msg)
         await self._close_prose(run)
         run.cur_group = run.cur_explore = None
+        self._keep_up(run)
         for text in msg.texts:
             await run.conv.mount(Static(f"» {text}", classes="user-turn", markup=False))
         self._answer_starts(run)
-        run.conv.anchor()
+
+    @staticmethod
+    def _keep_up(run: SessionRun) -> None:
+        """Whoever stands at the end goes on following. A key that asks for more than there is lets the view go, and only a change of place takes it back."""
+        if run.conv.is_vertical_scroll_end:
+            run.conv.anchor()
 
     # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
 
@@ -1603,6 +1617,7 @@ class KodaTui(App):
 
     async def _mount_group(self, run: SessionRun, before=None) -> ProcessGroup:
         group = ProcessGroup()
+        self._keep_up(run)
         await run.conv.mount(group, before=before)
         run.turn_widgets.append(group)   # retry 폐기 대상(스텝은 그룹과 함께 제거된다)
         return group
@@ -1612,6 +1627,7 @@ class KodaTui(App):
         # 툴 진입 → 현재 산문 세그먼트를 닫아 다음 토큰이 새 세그먼트를 열게 한다(시간순 인터리브).
         run = self._run_of(msg)
         self._goes_on(run)
+        self._keep_up(run)
         group = await self._group(run)
         self._answer_starts(run)
         # mount(await) 전에 매핑에 넣는다. 그 사이 턴이 끝나면 _end_turn 의 미완 스텝 정리가 이 스텝을 놓친다.
@@ -1642,6 +1658,7 @@ class KodaTui(App):
             group = run.prose_group
         else:
             group = await self._group(run)
+        self._keep_up(run)
         await group.add(ReasoningStep(msg.text))
 
     @on(ToolEnd)
@@ -1669,6 +1686,7 @@ class KodaTui(App):
     async def _mount_diff(self, run: SessionRun, title: str, diff: str) -> None:
         """편집 diff 를 과정 그룹 밖 대화에 붙인다. 결과이므로 턴이 끝나 그룹이 접혀도 그대로 보여야 한다."""
         block = DiffBlock(title, diff)
+        self._keep_up(run)
         await run.conv.mount(block)
         run.turn_widgets.append(block)
         run.cur_group = run.cur_explore = None   # 이후 스텝은 diff 아래 새 그룹으로 (시간순 유지)

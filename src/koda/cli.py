@@ -179,7 +179,7 @@ class MarkdownStreamRenderer:
         self._buffer = ""
         self._replies = [0]        # where in the buffer the replies of the turn begin
         self._answer = 0           # and where what follows the last call
-        self._over = False         # the text so far belongs to a reply that is complete
+        self._over = self._was_over = False         # the text so far belongs to a reply that is complete, now and when the running one began
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
         self._last_flush = 0.0     # 시간 기반 쓰로틀
@@ -196,6 +196,7 @@ class MarkdownStreamRenderer:
     def on_reply(self):
         """The model is asked for the next reply. What it writes from here on is what a retry takes back."""
         self._replies.append(len(self._buffer))
+        self._was_over = self._over
 
     def on_call(self):
         """See PlainRenderer. Here the words are on the screen already."""
@@ -219,7 +220,9 @@ class MarkdownStreamRenderer:
 
     def on_phase(self, phase: str):
         if phase.startswith("retry:"):       # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
-            self._buffer = self._buffer[:self._replies[-1] if _broke(phase) else self._answer]
+            broke = _broke(phase)
+            self._buffer = self._buffer[:self._replies[-1] if broke else self._answer]
+            self._answer, self._over = min(self._answer, len(self._buffer)), self._was_over if broke else True
         elif phase.startswith("tool:") or phase == "edit":
             self._over, self._answer = True, len(self._buffer)
         label = self._status = _format_phase(phase)
@@ -277,11 +280,22 @@ class TerminalAsk:
     def __call__(self, name, args, offers, stop):
         self.asking = True
         try:
-            if self.renderer:
-                self.renderer.finalize()
+            self.write_first()
             return self._question(name, args, offers, stop)
         finally:
             self.asking = False
+
+    def write_first(self) -> None:
+        """What the agent has said stands above the question about its call."""
+        if self.renderer:
+            self.renderer.on_call()
+            self.renderer.finalize()
+
+    def refuse(self, name, args) -> bool:
+        """비대화형 입력에서 승인 질문은 불가 — stdin 을 읽으면 다음 작업 줄을 승인 답변으로 삼킨다. --yolo 없인 안전하게 거부한다."""
+        self.write_first()
+        _err(f"[승인 거부] 비대화형 모드에서 --yolo 없이 위험 도구 '{name}' 는 실행하지 않습니다.")
+        return False
 
     def _question(self, name, args, offers, stop):
         scopes = dict(zip("as", offers))
@@ -443,6 +457,7 @@ def _cmd_run(args) -> int:
     if result is None:
         if session.turns:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
+        farewell()
         return 130 if stopped else 2
     verdict = result.get("verdict")
     with suppress(OSError):         # the reader can be gone, as in _say
@@ -501,12 +516,6 @@ def _preflight_config(need_server: bool = False) -> int | None:
         _err("  서버를 켜거나 LOCAL_OPENAI_BASE_URL 을 확인하세요. 클라우드 모델로 자동 전환하려면 FALLBACK_ENABLED=true 를 설정합니다.")
         return 2 if need_server else None
     return None
-
-
-def _deny_approver(name, args) -> bool:
-    """비대화형 입력에서 승인 질문은 불가 — stdin 을 읽으면 다음 작업 줄을 승인 답변으로 삼킨다. --yolo 없인 안전하게 거부한다."""
-    _err(f"[승인 거부] 비대화형 모드에서 --yolo 없이 위험 도구 '{name}' 는 실행하지 않습니다.")
-    return False
 
 
 def _undo(session, arg: str = "") -> None:
@@ -580,7 +589,7 @@ def _cmd_chat(args) -> int:
     elif sys.stdin.isatty():
         approver = SessionApprover(ask, ws.root)
     else:
-        approver = _deny_approver
+        approver = ask.refuse
     memory = Memory(ws.root)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
@@ -742,7 +751,8 @@ def main(argv=None) -> int:
     # 위치인자로 삼지 않도록 파싱 전에 잘라 둔다(claude·codex 와 같은 문법).
     raw = list(sys.argv[1:] if argv is None else argv)
     after: list[str] = []
-    if "--" in raw and next((a for a in raw if a in sub.choices), "") == "mcp":        # elsewhere it means what it means everywhere: a request may begin with a dash
+    values = {i + 1 for i, a in enumerate(raw) if a in ("--workspace", "--resume", "--mcps-dir")}       # a folder can be called mcp
+    if "--" in raw and next((a for i, a in enumerate(raw) if a in sub.choices and i not in values), "") == "mcp":        # elsewhere it means what it means everywhere: a request may begin with a dash
         i = raw.index("--")
         raw, after = raw[:i], raw[i + 1:]
     args = p.parse_args(raw)

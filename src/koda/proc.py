@@ -11,7 +11,6 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -180,16 +179,20 @@ def _reap() -> None:
 
 
 before_end: list[Callable[[], None]] = []       # what else has to happen then
+_LAST_WORDS_S = 5
 
 
 def _end(sig: int, frame) -> None:
     """A closed terminal and a plain kill end a program without its atexit handlers."""
-    try:
-        with suppress(Exception):       # of a pipe that is full and nobody reads koda does not wait for the end
-            os.set_blocking(sys.stdout.fileno(), False)
+    def last_words() -> None:
         for last in list(before_end):
             with suppress(Exception):
                 last()
+
+    try:
+        saying = threading.Thread(target=last_words, daemon=True)
+        saying.start()
+        saying.join(_LAST_WORDS_S)      # a slow reader gets them, and a full pipe nobody reads does not hold koda
         _reap()
     finally:
         signal.signal(sig, signal.SIG_DFL)
@@ -395,6 +398,7 @@ class Jobs:
         self._jobs: dict[int, Job] = {}
         self._last = 0
         self._kept: list[Job] = []          # all there ever were, also those that are done with
+        self._left: list[Command] = []      # those that have ended and left something running, `server &`
         self._watcher: threading.Thread | None = None
         self.until_answer = False           # koda ends with the answer, as `koda run` does, and these with it
 
@@ -435,6 +439,13 @@ class Jobs:
     def all(self) -> list[Job]:
         return list(self._jobs.values())
 
+    async def end(self) -> None:
+        """Nobody can ask for them any more, so nothing the session has started goes on."""
+        for job in self.running():
+            await self.stop(job)
+        for command in self._left:
+            await command.stop()
+
     def running(self) -> list[Job]:
         return [j for j in list(self._jobs.values()) if j.command.running]      # a copy: the thread that looks after the logs asks too
 
@@ -466,6 +477,8 @@ class Jobs:
             await command.stop()
         result = Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind(), beginning=command.beginning() if reason == "output" else "")
         self._drop(command)
+        if result.left_running:
+            self._left.append(command)
         return result
 
     @staticmethod
@@ -477,7 +490,8 @@ class Jobs:
     def forget(self, job: Job) -> None:
         """A job that ended and whose result has been read."""
         if self._jobs.pop(job.id, None):
-            job.command.left_behind()
+            if job.command.left_behind():
+                self._left.append(job.command)
             self._drop(job.command)
 
     async def stop(self, job: Job) -> None:

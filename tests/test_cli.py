@@ -32,7 +32,7 @@ def cli(monkeypatch, tmp_path):
         steps = iter(steps)
 
         async def run_task(task, ws, approver, on_token, on_phase, **kw):
-            kw.update(approver=approver, on_token=on_token)
+            kw.update(approver=approver, on_token=on_token, on_phase=on_phase)
             given.append((task, kw))
             step = next(steps)
             return step(kw) if callable(step) else step
@@ -655,6 +655,72 @@ def test_an_option_holds_wherever_it_stands(monkeypatch, tmp_path, argv):
     monkeypatch.setattr(C, "run_task", run_task)
     monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
     assert C.main([a.format(app=tmp_path / "app") for a in argv]) == 0 and given == [("app", True)]
+
+
+def test_a_refusal_stands_below_the_words_and_the_call_it_refuses(cli, capsys, monkeypatch):
+    def step(kw):
+        kw["on_token"]("파일을 만들겠습니다.")
+        kw["on_phase"]("tool:run_command")
+        assert kw["approver"]("run_command", {"command": "touch a"}) is False
+        kw["on_token"]("만들지 못했습니다.")
+        return _result("만들지 못했습니다.")
+
+    monkeypatch.setattr(sys, "stderr", sys.stdout)          # as with 2>&1
+    assert cli(["chat"], [step], stdin="만들어줘\n") == 0
+    out = capsys.readouterr().out
+    assert out.index("파일을 만들겠습니다.\n\n") < out.index("도구 실행: run_command") < out.index("[승인 거부]") < out.index("만들지 못했습니다.")
+
+
+def test_a_run_that_fails_says_what_went_down_with_it(cli, tmp_path, capsys):
+    from koda import proc
+
+    def step(kw):
+        kw["session"].jobs.start("sleep 41.27", ["sleep", "41.27"], tmp_path, {})
+        raise RuntimeError("서버가 없다")
+
+    try:
+        assert cli(["run", "서버 켜줘"], [step]) == 2 and "koda 와 함께 껐습니다: sleep 41.27" in capsys.readouterr().err
+    finally:
+        proc._reap()
+
+
+def test_a_folder_may_have_the_name_of_a_command(tmp_path, monkeypatch, home):
+    (tmp_path / "run").mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert C.main(["--workspace", "run", "mcp", "add", "ex", "--scope", "project", "--no-probe", "--", "npx", "pkg", "-y"]) == 0
+    assert '"npx pkg -y"' in next((tmp_path / "run" / "mcps").glob("*.json")).read_text()
+
+
+def test_a_slow_reader_gets_the_last_words_and_the_pipe_stays_as_it_was(tmp_path):
+    import subprocess
+    import threading
+    import time
+    script = f"""if 1:
+        import asyncio, os, signal
+        import koda.cli as C
+        async def run_task(task, ws, approver, on_token, on_phase, **kw):
+            on_token("가" * 100_000)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(9)
+        C.run_task, C._preflight_config = run_task, lambda **k: None
+        C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}])"""
+    ours, theirs = os.pipe()
+    got = []
+
+    def read():
+        time.sleep(1)
+        while piece := os.read(ours, 20_000):
+            got.append(piece)
+
+    reader = threading.Thread(target=read)
+    with subprocess.Popen([sys.executable, "-c", script], stdout=theirs, stderr=subprocess.DEVNULL) as ended:
+        reader.start()
+        assert ended.wait(timeout=20) < 0
+    assert os.get_blocking(theirs)          # it is the pipe of the next command as well
+    os.close(theirs)
+    reader.join(timeout=10)
+    os.close(ours)
+    assert b"".join(got).decode().count("가") == 100_000
 
 
 def test_a_full_pipe_nobody_reads_does_not_keep_koda_alive(tmp_path):

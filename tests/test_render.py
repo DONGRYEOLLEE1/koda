@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from koda.cli import MarkdownStreamRenderer, PlainRenderer
+from koda.cli import MarkdownStreamRenderer, PlainRenderer, TerminalAsk
 
 
 class _FakeLive:
@@ -277,6 +277,24 @@ def test_finalize_answer_overrides_buffer():
 
 
 # --- phase 표시 (plain 모드 stderr 하위 호환 + heartbeat 통합) ---
+
+def test_words_before_a_question_stand_apart_from_what_follows(capsys):
+    ask = TerminalAsk()
+    with PlainRenderer() as ask.renderer:
+        ask.renderer.on_reply()
+        ask.renderer.on_token("먼저 봅니다.")
+        ask.renderer.on_phase("tool:run_command")
+        ask.write_first()
+        assert capsys.readouterr().out == "먼저 봅니다.\n\n"
+
+
+def test_an_objection_leaves_nothing_of_a_refuted_answer_in_the_window():
+    window = _Window()
+    with window.renderer as r:
+        for event in ("먼저 읽습니다.", "tool:read_file", None, "이제 파일을 고치겠습니다. 그리고", "tool:write_file", "retry:ReadError", None, "모든 테스트가 통과했습니다.", "retry:도구 미사용", None, "테스트를 돌려 보겠습니다."):
+            r.on_reply() if event is None else r.on_phase(event) if event.startswith(("tool:", "retry:")) else r.on_token(event)
+        assert r._buffer == "먼저 읽습니다.\n\n테스트를 돌려 보겠습니다."
+
 
 def test_plain_phase_goes_to_stderr_not_stdout(capsys):
     with PlainRenderer() as r:
