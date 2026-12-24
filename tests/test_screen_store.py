@@ -206,12 +206,6 @@ def test_resolve_parse_rejects_oversized_files(ws, monkeypatch):
         resolve_parse(ws, ".koda/renders/bug.parse.json")
 
 
-def test_image_limits_match_analyze_image():
-    # Spec 3.1: the same 5MB cap as analyze_image, and the four extensions without gif.
-    assert store.MAX_IMAGE_BYTES == vision.MAX_IMAGE_BYTES
-    assert store.IMAGE_EXTENSIONS == vision.ALLOWED_IMAGE_EXTENSIONS - {"gif"}
-
-
 def test_stem_strips_image_parse_dom_meta_and_diff_suffixes():
     assert stem("before.png") == "before"
     assert stem("site/before.jpeg") == "before"

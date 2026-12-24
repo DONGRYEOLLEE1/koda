@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,35 +24,20 @@ from ..screen.render import DEFAULT_VIEWPORT, RenderError, render
 from ..screen.geometry import find_issues
 from ..screen.schema import Issue, ScreenParse, ScreenParseOut, normalize_parse, normalize_text
 from ..workspace import SandboxError, Workspace
-from .vision import _MM_PROJ_ERROR, _has_server_error, _vision_supported
+from .vision import _MM_PROJ_ERROR, IMAGE_REJECTED, OUTSIDE_WORKSPACE, _has_server_error, _image_rejected, _vision_supported, picture
 
 MAX_LISTED_ELEMENTS = 80
 MAX_CONSOLE_LINES = 10
 MAX_PLAY_CHARS = 3000        # of what a script in the page has returned
 
-OUTSIDE_WORKSPACE = "오류: 워크스페이스 안으로 복사한 뒤 그 경로를 넘겨라"
 NO_STRUCTURED_OUTPUT = "오류: 이 엔드포인트는 구조화 출력을 지원하지 않는다"
-IMAGE_REJECTED = "오류: 이 모델은 이미지 입력을 받지 않는다. VISION_MODEL 을 설정하라"
 SERVER_ERROR = "오류: 화면 파싱 중 서버 오류가 발생했다. 다시 시도하거나 텍스트 정보로만 진행하라"
 EXTERNALLY_MODIFIED = "오류: .koda/renders 의 파일이 koda 가 만든 것과 다르다(외부 수정)"
 DOM_ONLY_BETWEEN_RENDERS = "오류: dom.json 은 렌더끼리만 비교한다. 렌더 PNG 경로를 넘겨라"
 CACHED_NOTE = "참고: 같은 이미지의 기존 파싱을 재사용"
 STALE_NOTE = f"참고: {STALE_INPUTS_NOTE}"
 
-_MIME = {"jpg": "jpeg"}
 _PERCENT = re.compile(r"(\d+)%")
-# An HTTP 400 in the message, not any "400" (a 400ms timeout, a model named qwen-400b).
-_HTTP_400 = re.compile(r"\b(?:error code|status(?: code)?|http)[: ]+400\b")
-
-
-def _image_rejected(exc: Exception) -> bool:
-    """True when the endpoint refused the image input itself, which no retry will fix."""
-    if getattr(exc, "status_code", None) == 400:
-        return True
-    text = str(exc).lower()
-    return bool(_HTTP_400.search(text)) or "image_url" in text or "image input" in text
-
-
 def _first_line(text: object) -> str:
     return (str(text).strip().splitlines() or [""])[0][:300]
 
@@ -116,18 +100,13 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         source = "render" if store.is_render_path(ws, image) else "image"
         if _vision_supported(props_url) is False:
             return None, _MM_PROJ_ERROR
-        ext = image.suffix.lower().lstrip(".")
         instruction = load_prompt("screen_parse")
         if focus.strip():
             instruction += f"\n이 영역 또는 주제를 우선해 빠짐없이: {focus.strip()}"
         try:
-            b64 = base64.b64encode(image.read_bytes()).decode("ascii")
+            content = [{"type": "text", "text": instruction}, picture(image)]
         except OSError as e:
             return None, f"오류: 이미지 파일을 읽을 수 없다({type(e).__name__})."
-        content = [
-            {"type": "text", "text": instruction},
-            {"type": "image_url", "image_url": {"url": f"data:image/{_MIME.get(ext, ext)};base64,{b64}"}},
-        ]
         errors: list[Exception] = []
         try:
             out = await astructured(vision_model, ScreenParseOut, [HumanMessage(content=content)],

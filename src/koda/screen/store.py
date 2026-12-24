@@ -48,7 +48,7 @@ def renders_dir(ws: Workspace) -> Path:
 
 def is_outside(ws: Workspace, rel: str | Path) -> bool:
     """True when the path resolves outside the workspace root (an absolute path elsewhere, or ../ escapes)."""
-    p = (ws.root / rel).resolve()
+    p = ws.place(rel).resolve()
     return p != ws.root and ws.root not in p.parents
 
 
@@ -56,7 +56,7 @@ def _resolve_inside(ws: Workspace, rel: str | Path) -> Path:
     """Resolve inside the workspace. Workspace.resolve blocks all of .koda, but renders/ is the one
     koda-owned folder the screen tools must read back, so only that subfolder is let through.
     The .koda name compares case-insensitively because APFS and NTFS would otherwise open .KODA/."""
-    p = (ws.root / rel).resolve()
+    p = ws.place(rel).resolve()
     if p != ws.root and ws.root not in p.parents:
         raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
     parts = p.relative_to(ws.root).parts
@@ -78,12 +78,12 @@ def relative_path(ws: Workspace, path: str | Path) -> str:
     return p.relative_to(ws.root).as_posix()
 
 
-def resolve_image(ws: Workspace, rel: str) -> Path:
+def resolve_image(ws: Workspace, rel: str, extensions=frozenset(IMAGE_EXTENSIONS)) -> Path:
     """Path of an image inside the workspace or under .koda/renders/, with extension and size checked."""
     p = _resolve_inside(ws, rel)
     ext = p.suffix.lower().lstrip(".")
-    if ext not in IMAGE_EXTENSIONS:
-        allowed = ", ".join(sorted(IMAGE_EXTENSIONS))
+    if ext not in extensions:
+        allowed = ", ".join(sorted(extensions))
         raise ValueError(f"허용되지 않는 이미지 확장자: .{ext or '없음'}. 지원: {allowed}.")
     if not p.is_file():
         raise FileNotFoundError(f"이미지 파일이 없음: {rel}")

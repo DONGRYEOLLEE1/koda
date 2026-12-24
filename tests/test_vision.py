@@ -2,100 +2,92 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+from langchain_core.messages import AIMessage
+
+from koda.screen import store
 from koda.tools import vision
 from koda.tools.vision import make_vision_tools
 from koda.workspace import Workspace
 
 
-class _NoModel:
-    def with_structured_output(self, *args, **kwargs):  # pragma: no cover - 호출되면 실패 경로가 깨진다
-        raise AssertionError("model must not be called")
+class _Model:
+    """Answers with what it was given, or fails with it."""
+
+    max_tokens = 16384
+
+    def __init__(self, answer="사진이다"):
+        self.answer, self.seen = answer, []
+
+    def model_copy(self, update):
+        self.limit = update["max_tokens"]
+        return self
+
+    async def ainvoke(self, messages):
+        self.seen.append(messages[0].content)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return AIMessage(self.answer)
 
 
-class _tool:
-    def __init__(self, ws: Workspace, props_url: str = "http://llama.test/props"):
-        self._tool = {t.name: t for t in make_vision_tools(ws, _NoModel(), props_url)}["analyze_image"]
-
-    def invoke(self, args):
-        return asyncio.run(self._tool.ainvoke(args))
-
-
-def test_rejects_disallowed_extension(make_workspace):
-    tool = _tool(make_workspace({"note.txt": "not an image"}))
-
-    out = tool.invoke({"path": "note.txt", "question": ""})
-
-    assert "오류" in out
-
-
-def test_rejects_file_over_size_limit(monkeypatch, tmp_path):
-    monkeypatch.setattr(vision, "MAX_IMAGE_BYTES", 4)
-    (tmp_path / "big.png").write_bytes(b"12345")
-    tool = _tool(Workspace(tmp_path))
-
-    out = tool.invoke({"path": "big.png"})
-
-    assert "오류" in out
-
-
-def test_sandbox_escape_returns_error(make_workspace):
-    tool = _tool(make_workspace({}))
-
-    out = tool.invoke({"path": "../x.png"})
-
-    assert "오류" in out
-
-
-def test_probe_false_cached_returns_mmproj_guidance(monkeypatch, tmp_path):
-    vision._VISION_SUPPORT_CACHE.clear()
-    calls = 0
-
-    class _Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"modalities": {"vision": False}}
-
-    def fake_get(url, timeout):
-        nonlocal calls
-        calls += 1
-        assert url == "http://llama.test/props"
-        assert timeout == 3
-        return _Resp()
-
-    monkeypatch.setattr(vision.httpx, "get", fake_get)
-    (tmp_path / "tiny.png").write_bytes(b"png")
-    tool = _tool(Workspace(tmp_path))
-
-    first = tool.invoke({"path": "tiny.png"})
-    second = tool.invoke({"path": "tiny.png"})
-
-    assert "오류" in first and "mmproj" in first
-    assert second == first
-    assert calls == 1
-
-
-def test_probe_none_on_non_llamacpp_server_attempts_analysis(monkeypatch, tmp_path):
-    # LiteLLM·vLLM·OpenAI 처럼 /props 가 없는 서버면 llama.cpp 안내 대신 실제 요청으로 판단한다.
-    vision._VISION_SUPPORT_CACHE.clear()
-
-    def fake_get(url, timeout):
+@pytest.fixture
+def look(tmp_path, monkeypatch):
+    """Asks the tool about a picture of the workspace. The server is none of llama.cpp."""
+    def no_props(url, timeout):
         raise vision.httpx.HTTPError("404")
 
-    monkeypatch.setattr(vision.httpx, "get", fake_get)
-    async def seen(model, schema, messages, **kw):
-        return schema(summary="화면 캡처", details=["로고"])
+    vision._VISION_SUPPORT_CACHE.clear()
+    monkeypatch.setattr(vision.httpx, "get", no_props)
+    ws = Workspace(tmp_path)
 
-    monkeypatch.setattr(vision, "astructured", seen)
-    (tmp_path / "shot.png").write_bytes(b"png")
-    out = _tool(Workspace(tmp_path), "http://gateway.test/props").invoke({"path": "shot.png"})
-    assert "mmproj" not in out and "화면 캡처" in out
+    def ask(path, model=None, question=""):
+        look.model = model or _Model()
+        return asyncio.run(make_vision_tools(ws, look.model, "http://llama.test/props")[0].ainvoke({"path": path, "question": question}))
 
-    # 요청이 실패하면 llama.cpp 를 지목하지 않는 일반 오류로 돌아온다
-    async def boom(model, schema, messages, **kw):
-        raise RuntimeError("image input not supported")
+    look = ask
+    ask.ws = ws
+    return ask
 
-    monkeypatch.setattr(vision, "astructured", boom)
-    out = _tool(Workspace(tmp_path), "http://gateway.test/props").invoke({"path": "shot.png"})
-    assert "오류" in out and "llama.cpp" not in out and "RuntimeError" in out
+
+def test_a_picture_of_the_workspace_is_described_in_words(look):
+    (look.ws.root / "shot.jpg").write_bytes(b"jpg")
+    assert look("shot.jpg", _Model("1. 제목이 있다\n2. 버튼이 파랗다"), "버튼 색은?") == "1. 제목이 있다\n2. 버튼이 파랗다"
+    (words, image), = look.model.seen
+    assert "질문: 버튼 색은?" in words["text"] and image["image_url"]["url"].startswith("data:image/jpeg;base64,") and look.model.limit == 2048
+
+
+def test_a_screen_koda_has_rendered_can_be_looked_at(look):
+    (store.renders_dir(look.ws) / "before.png").write_bytes(b"png")
+    assert look(".koda/renders/before.png") == look(str(look.ws.root / ".koda/renders/before.png")) == "사진이다"
+    (look.ws.root / ".koda" / "x.png").write_bytes(b"png")
+    assert look(".koda/x.png").startswith("오류") and look.model.seen == []
+
+
+@pytest.mark.parametrize("path", ["note.txt", "big.png", "none.png", "../x.png"])
+def test_what_is_no_picture_of_the_workspace_never_reaches_the_model(look, monkeypatch, path):
+    monkeypatch.setattr(store, "MAX_IMAGE_BYTES", 4)
+    (look.ws.root / "note.txt").write_text("a")
+    (look.ws.root / "big.png").write_bytes(b"12345")
+    assert look(path).startswith("오류") and look.model.seen == []
+
+
+@pytest.mark.parametrize("answer, said", [
+    (RuntimeError("image input not supported"), vision.IMAGE_REJECTED),
+    (TimeoutError(), "오류: 이미지 분석 실패(TimeoutError)"),
+    ("", "오류: 이미지에 대한 답을 받지 못했다"),
+    ("Media upload error", "오류: 이미지에 대한 답을 받지 못했다"),
+])
+def test_a_failure_says_what_it_was(look, answer, said):
+    (look.ws.root / "shot.png").write_bytes(b"png")
+    assert look("shot.png", _Model(answer)).startswith(said) and "llama.cpp" not in look("shot.png", _Model(answer))
+
+
+def test_a_llama_server_without_a_projector_is_named_and_asked_once(look, monkeypatch):
+    class _Resp:
+        raise_for_status = staticmethod(lambda: None)
+        json = staticmethod(lambda: {"modalities": {"vision": False}})
+
+    asked = []
+    monkeypatch.setattr(vision.httpx, "get", lambda url, timeout: asked.append((url, timeout)) or _Resp())
+    (look.ws.root / "tiny.png").write_bytes(b"png")
+    assert "mmproj" in look("tiny.png") and look("tiny.png").startswith("오류") and asked == [("http://llama.test/props", 3)]
