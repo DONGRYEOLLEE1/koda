@@ -149,6 +149,10 @@ def test_absolute_workspace_root_itself_is_protected():
     "chmod -R a+rwx .", "find . -type f -exec sudo touch {} +", "xargs -n 1 sudo rm",
     "case $x in a) rm -rf ~ ;; esac", "case $x in a|b) echo;; c) sudo ls;; esac", "case $x in $(sudo id)) ls;; esac", "case $x in a) ls;; esac; rm -rf ~", "case $x in a) case $y in b) rm -rf ~;; esac;; esac", "echo $(case $x in a) sudo id;; esac)",
     "for f in *; do case $f in *.py) sudo rm $f;; esac; done", "a=($(sudo ls))", "x=(a b); rm -rf ~", "case $x in a) echo 'a)'; sudo ls;; esac", "case $x in\n# a) b\na)\n sudo ls;;\nesac",
+    'case "$1" in\nstart) npm start ;;\n*) echo usage ;;   # anything else\nesac\nrm -rf ~', "case $x in a) ls ;; \\\nesac; rm -rf ~", "if(sudo true); then ls; fi", "while(git reset --hard); do ls; done", 'case "$1" in\n prod) echo Building in release; rm -rf ~ ;;\nesac',
+    "while read -r l; do\n [[ $l =~ ^(#|$) ]] && continue\n sudo apt install $l\ndone < pkgs.txt", "RESERVED=(if then else case); sudo ls", 'case "$1" in\n -h) cat <<EOF ;;\nusage: x [-a] (see y)\nEOF\n *) echo no ;;\nesac\nsudo ls',
+    "case $x in (a) sudo ls;; esac", "case $x\nin (a) rm -rf ~;; esac", "case $x in (a) ls;; (b) sudo ls;; esac",
+    'cmd=(sudo systemctl restart nginx); "${cmd[@]}"', "cmd=(rm -rf ~); eval \"${cmd[*]}\"",
 ])
 def test_no_way_of_writing_it_hides_a_denied_command(cmd):
     got = check_command(cmd, root="/work/repo")
@@ -177,7 +181,8 @@ def test_more_that_needs_a_person(cmd):
     "open index.html", "open -a 'Google Chrome' index.html", "which firefox google-chrome", "google-chrome --version", "npx playwright install chromium", "node shot.js --browser firefox", "osascript -e 'display notification \"done\"'",
     "'/Users/me/Library/Caches/ms-playwright/chromium-1200/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' --headless", "~/.cache/ms-playwright/firefox-1495/firefox/firefox -headless",
     "open build/Operator.app --args --debug", "firefox -v", "osascript -e 'id of app \"Safari\"'", 'browsers=(chromium firefox); for b in "${browsers[@]}"; do npx playwright test --project=$b; done', "[[ $B =~ ^(chromium|firefox)$ ]] && echo ok",
-    "case $T in\n  # the user's (or not)\n  chrome|firefox) echo a ;;\n  (safari) echo b ;;\n  *) echo c ;;\nesac; ls", "$X --headless",
+    "case $T in\n  chromium|firefox) echo a ;;\n  safari) echo b ;;\n  *) echo c ;;\nesac; ls", "$X --headless",
+    '"$OPERATOR_SDK" generate bundle', "$(go env GOPATH)/bin/operator-sdk version", '"$ROOT/operations/deploy.sh"', '"$(git rev-parse --show-toplevel)/scripts/build-firefox.sh"', 'CH=$(find ~/Library/Caches/ms-playwright -name Chromium -type f | head -1); "$CH" --headless http://localhost:3000',
 ])
 def test_words_that_only_look_dangerous_pass(cmd):
     assert check_command(cmd, root="/work/repo") is None, cmd

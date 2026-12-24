@@ -38,7 +38,7 @@ _INTERPRETER = re.compile(r"(python|ruby|perl|node|php)[\d.]*")
 _CODE_OPTION = re.compile(r"-[A-Za-z]*[cemr]")          # python -c, python -m, node -e, php -r
 _SHELL_CODE_OPTION = re.compile(r"-[a-z]*c[a-z]*$")
 _BROWSER = re.compile(r"(google[ .-]chrome|chromium|microsoft[ .-]edge|brave[ .-]browser|firefox|vivaldi|opera|safari)([ -](stable|beta|dev|unstable|canary|nightly|browser|esr))?", re.I)
-_OF_TOOLS = re.compile(r"/(ms-playwright|puppeteer|\.cache/selenium)/|for testing", re.I)       # browsers that tools bring along, without anybody's sign-ins
+_OF_TOOLS = re.compile(r"/(ms-playwright|puppeteer|\.cache/selenium)\b|for testing", re.I)       # browsers that tools bring along, without anybody's sign-ins
 _LINUX_CHROME = re.compile(r"/opt/google/chrome[^/]*/chrome")
 _ONLY_SAYS = {"--version", "--help", "-v", "-V", "-h"}
 _STEERS = re.compile(r"\btell\s+app|\b(activate|quit|launch|reopen|run|(?<!\bid )(?<!\bversion )of)\s+app(lication)?\s+(id\s+)?\\?[\"$]|\bopen\s+location\b|\bApplication\s*\(", re.I)
@@ -87,8 +87,9 @@ def _full(path: str) -> str:
 class _Gate:
     """One command line. It follows the cd commands and the variables of the line, because rm -rf build means something else after cd ~."""
 
-    def __init__(self, root: str, here: set[Place] | None = None, known: dict[str, set[str]] | None = None):
-        self.root = root
+    def __init__(self, root: str, here: set[Place] | None = None, known: dict[str, set[str]] | None = None, names: bool = False):
+        """names: the text may be a list of names and no commands, see Command.lists."""
+        self.root, self.names = root, names
         self.walk = Walk(here or {(root, "$OLDPWD")})
         self.known = dict(known or _ALWAYS_SET)     # variables with the values they can have. What is not in it only the shell will know
         self.made: set[str] = set()                 # folders the line itself has made
@@ -178,7 +179,7 @@ class _Gate:
             goes_on = read_on or any(c.piped for c in commands[i + 1:i + 2])
             said = self.only_text(command, goes_on)
             # A group prints for itself, and what $(...) prints becomes a word of the command.
-            own = [self.inner(inner, [*pipeline[:-1], Command(given=command.given)], not any(inner in t for t in said) if command.words else goes_on) for inner in command.nested]
+            own = [self.inner(inner, [*pipeline[:-1], Command(given=command.given)], not any(inner in t for t in said) if command.words else goes_on, listed=inner in command.lists) for inner in command.nested]
             self.command(command, pipeline[:-1], goes_on)
             self.files(command, set(map(id, said)))
             words = program(command.words)[0]
@@ -191,9 +192,9 @@ class _Gate:
                 self.walk.leave(command, *self.moved(words))
         return self
 
-    def inner(self, text: str, before: list[Command] = (), read_on: bool = False, names: dict[str, str] | None = None) -> "_Gate":
+    def inner(self, text: str, before: list[Command] = (), read_on: bool = False, names: dict[str, str] | None = None, listed: bool = False) -> "_Gate":
         """Text that a shell of its own runs from here. names: variables set for it alone."""
-        gate = _Gate(self.root, self.walk.here, {**self.known, **self.assigned(names or {})}).check(text, before, read_on)
+        gate = _Gate(self.root, self.walk.here, {**self.known, **self.assigned(names or {})}, listed).check(text, before, read_on)
         self.hits += gate.hits
         return gate
 
@@ -234,7 +235,7 @@ class _Gate:
             self.runs_code("sh", ["-c", " ".join(args)], command, before, read_on)
         elif name.startswith(("mkfs", "newfs")) or (name == "diskutil" and args and args[0].lower().startswith(("erase", "partition", "zero", "random"))):
             self.deny("디스크 파괴 명령")
-        elif not _ONLY_SAYS & set(args) and any(map(self.is_browser, self.values(words[0]))):
+        elif not (self.names or command.pattern or _ONLY_SAYS & set(args)) and any(map(self.is_browser, self.values(words[0]))):      # the names of browsers often stand in a list, for a test run
             self.confirm(OWN_BROWSER)
         elif name == "osascript":
             if any(map(_STEERS.search, [*args, *self.input(command, before)])):
@@ -259,10 +260,12 @@ class _Gate:
 
     @staticmethod
     def is_browser(program: str) -> bool:
-        """Of the user. program: a word that starts one, also one that only the shell will fill in: $(which chromium), ${CHROME:-google-chrome}."""
+        """Of the user. program: a word that starts one, also one that only the shell will fill in: $(which chromium), ${CHROME:-google-chrome}, but not $ROOT/firefox/build.sh."""
         if _OF_TOOLS.search(program):
             return False
-        return bool(_BROWSER.search(program) if program.startswith(_UNSEEN) else _BROWSER.fullmatch(_name([program])) or _LINUX_CHROME.fullmatch(program))
+        if program.startswith(_UNSEEN) and "/" not in re.sub(r"^(.*[)}`]|\$\w+)", "", program, flags=re.S):
+            return bool(re.search(f"(?<![A-Za-z])(?:{_BROWSER.pattern})(?![A-Za-z])", program, re.I))
+        return bool(_BROWSER.fullmatch(_name([program])) or _LINUX_CHROME.fullmatch(program))
 
     @staticmethod
     def input(command: Command, before: list[Command]) -> list[str]:

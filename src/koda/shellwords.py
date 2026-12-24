@@ -36,6 +36,8 @@ class Command:
     in_pipe: bool = False                                   # a cd or a variable there ends with it
     background: bool = False                                # nobody waits for it
     braces: bool = False                                    # nested is a { group; }, which runs in the same shell
+    lists: list[str] = field(default_factory=list)          # what of nested may be no commands but words: a=(b c), [[ $x =~ ^(b|c)$ ]]. It is judged all the same, because an array can be run
+    pattern: bool = False                                   # it may be the pattern of a case
 
     def __bool__(self) -> bool:
         return any((self.words, self.writes, self.reads, self.given, self.nested))
@@ -53,10 +55,6 @@ class Command:
 class Line:
     commands: list[Command]
     plain: bool                 # the words above are all there is to it
-
-
-_ESAC = re.compile(r"[\s;]*esac\b")
-_BEFORE_PATTERN = re.compile(r"(?:\s|#[^\n]*\n)*\(?")
 
 
 def _closing(text: str, i: int, closes: str = ")") -> int:
@@ -84,7 +82,6 @@ class _Reader:
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
         self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
-        self.subject, self.pattern = 0, False       # words of a command up to its "case", and whether a pattern of it comes next
 
     # --- pieces ---
 
@@ -106,11 +103,8 @@ class _Reader:
         if keywords(c.words) == c.words:
             if self.word in _BLOCKS:
                 self.blocks.append((self.word, self.list))
-                self.subject = len(c.words)
             elif self.word in _BLOCK_ENDS and self.blocks:
                 self.list = self.blocks.pop()[1]
-        elif self.word == "in" and self.blocks and self.blocks[-1][0] == "case" and len(c.words) == self.subject + 2:
-            self.pattern = True         # of a case: what stands in front of its ) is no command
         self.word, self.into = None, ""
         self.glob = self.wild = self.quoted = self.braces = False
 
@@ -138,11 +132,6 @@ class _Reader:
 
     def nest(self, text: str) -> None:
         self.command.nested.append(text)
-        self.line.plain = False
-
-    def words_in(self, text: str) -> None:
-        """Text of words. Only the $(...) in it runs."""
-        self.command.nested += [n for c in _Reader(text).read().commands for n in c.nested]
         self.line.plain = False
 
     def expansion(self) -> None:
@@ -218,14 +207,6 @@ class _Reader:
         """closes: what ends the text, when it is part of a longer one."""
         text, n, line = self.text, len(self.text), self.line
         while self.i < n:
-            if self.pattern and not _ESAC.match(text, self.i):
-                start = _BEFORE_PATTERN.match(text, self.i).end()
-                end = _closing(text, start)
-                self.words_in(text[start:end])
-                self.i, self.pattern = end + 1, False
-                self.end_command()
-                continue
-            self.pattern = False
             ch = text[self.i]
             if ch == "'" or text.startswith("$'", self.i):
                 start = self.i + (2 if ch == "$" else 1)
@@ -271,29 +252,32 @@ class _Reader:
                     self.to_background()
                 self.i += 2 if two in ("||", "&&", "|&", ";;") else 1
                 self.end_command("|" if ch == "|" and two != "||" else two if two in ("||", "&&") else ";")
-                self.pattern |= two == ";;" and bool(self.blocks) and self.blocks[-1][0] == "case"
                 if ch == "\n" and self.heredocs:
                     self.bodies()
             elif ch in " \t":
                 self.end_word()
                 self.i += 1
+            elif ch == "(" and self.word is None and self.command.words[-1:] == ["in"] and self.blocks and self.blocks[-1][0] == "case":
+                self.i += 1         # case x in (a) ...: the same without it, and what follows the ) is a command
             elif ch == "(":
                 end = _closing(text, self.i + 1)
                 if (self.word is not None or self.command.words) and not text[self.i + 1:end].strip():
                     self.end_word()
                     self.command.words.insert(len(keywords(self.command.words)), Word("function"))      # f() is function f
                     line.plain = False
-                elif self.word is not None:         # a=(b c), ^(b|c)$: words and no commands. What they stand for is not in this one
-                    self.words_in(text[self.i + 1:end])
-                    self.add("$" + text[self.i:end + 1])
                 else:
                     self.nest(text[self.i + 1:end])
+                    if self.word is not None:       # a=(b c): what it stands for is not in the word
+                        self.command.lists.append(text[self.i + 1:end])
+                        self.add("$" + text[self.i:end + 1])
                 self.i = end + 1
             elif ch == ")":
                 self.end_word()
                 if closes == ch and not (self.blocks and self.blocks[-1][0] == "case"):
                     break
                 line.plain = False              # behind the pattern of a case
+                for c in line.commands[self.list[0]:]:
+                    c.pattern = True
                 self.i += 1
                 self.end_command()
             elif ch in "{}" and self.word is None and text[self.i:self.i + 2] != "{}" and (text[self.i + 1:self.i + 2] or " ") in " \t\n;|&)":
