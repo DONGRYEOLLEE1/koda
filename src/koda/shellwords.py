@@ -58,10 +58,10 @@ class Line:
     plain: bool                 # the words above are all there is to it
 
 
-def _closing(text: str, i: int, closes: str = ")", test: bool = False) -> int:
-    """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote, a heredoc or a comment closes nothing."""
+def _closing(text: str, i: int, closes: str = ")", test: bool = False, pattern: bool = False) -> int:
+    """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote, a heredoc or a comment closes nothing. test, pattern: see _Reader."""
     reader = _Reader(text, i)
-    reader.test = test
+    reader.test, reader.pattern = test, pattern
     reader.read(closes)
     return min(reader.i, len(text))
 
@@ -84,7 +84,8 @@ class _Reader:
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
         self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
-        self.test = False                   # inside [[ ... ]], where a # begins no comment: [[ $line =~ ^(#|$) ]]
+        self.test = False                   # inside [[ ... ]]. A # behind a blank begins a comment there too, but not one behind | or (
+        self.pattern = False                # inside the parentheses of what stands behind =~, where no # does: [[ $line =~ ^( #|$) ]]
 
     # --- pieces ---
 
@@ -108,8 +109,10 @@ class _Reader:
                 self.blocks.append((self.word, self.list))
             elif self.word in _BLOCK_ENDS and self.blocks:
                 self.list = self.blocks.pop()[1]
-        if self.word in ("[[", "]]") and not self.quoted and not self.into:
-            self.test = self.word == "[["
+        if self.word == "[[" and keywords(c.words[:-1]) == c.words[:-1] and not self.quoted and not self.into:
+            self.test = True
+        elif self.word == "]]" and not self.quoted:
+            self.test = False
         self.word, self.into = None, ""
         self.glob = self.wild = self.quoted = self.braces = False
 
@@ -265,7 +268,7 @@ class _Reader:
             elif ch == "(" and self.word is None and self.command.words[-1:] == ["in"] and self.blocks and self.blocks[-1][0] == "case":
                 self.i += 1         # case x in (a) ...: the same without it, and what follows the ) is a command
             elif ch == "(":
-                end = _closing(text, self.i + 1, test=self.test)
+                end = _closing(text, self.i + 1, test=self.test, pattern=self.pattern or self.test and (self.word is not None or self.command.words[-1:] == ["=~"]))
                 if (self.word is not None or self.command.words) and not text[self.i + 1:end].strip():
                     self.end_word()
                     self.command.words.insert(len(keywords(self.command.words)), Word("function"))      # f() is function f
@@ -283,8 +286,10 @@ class _Reader:
                 if closes == ch and not (self.blocks and self.blocks[-1][0] == "case"):
                     break
                 line.plain = False              # behind the pattern of a case
-                for c in line.commands[self.list[0]:]:
+                for c in reversed(line.commands[self.list[0]:]):
                     c.pattern = True
+                    if "case" in keywords(c.words):
+                        break
                 self.i += 1
                 self.end_command()
             elif ch in "{}" and self.word is None and text[self.i:self.i + 2] != "{}" and (text[self.i + 1:self.i + 2] or " ") in " \t\n;|&)":
@@ -302,7 +307,7 @@ class _Reader:
                 self.braces |= not pair
                 self.add("{}" if pair else ch)
                 self.i += 2 if pair else 1
-            elif ch == "#" and self.word is None and not self.test:
+            elif ch == "#" and self.word is None and not self.pattern and not (self.test and text[self.i - 1:self.i] in ("(", "|")):
                 end = text.find("\n", self.i)
                 self.i = n if end < 0 else end
             else:

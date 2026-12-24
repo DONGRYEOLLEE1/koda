@@ -426,7 +426,8 @@ def test_which_names_are_secrets_in_a_command(command, asks):
 
 @pytest.mark.parametrize("line", [
     'while read -r d; do [[ $d =~ ^(#|$) ]] && continue; {}; done < old.txt', '[[ $msg =~ (#[0-9]+)$ ]] && {}', '[[ -z $d || $d =~ ^(#.*)$ ]] && continue; {}', '[[ $x =~ a|#b ]] && {}',
-    '( [[ $a =~ (#) ]] && {} )', '( [[ -n $a ]]); {}', 'if [[ $l == #* ]]; then :; fi; {}', 'x=$( [[ $l =~ ^(#|$) ]] && {} )', '[[ $({}) =~ (#) ]]', '[[ a ]] # nothing\n{}',
+    '( [[ $a =~ (#) ]] && {} )', '( [[ -n $a ]]); {}', '[[ $l =~ ^( #|$) ]] && {}', 'x=$( [[ $l =~ ^(#|$) ]] && {} )', '[[ $({}) =~ (#) ]]', '[[ a ]] # nothing\n{}',
+    "if [[ -f a &&   # don't run it twice\n -f b ]]; then\n {}\nfi", "[[ ( -n $a # it's there\n ) ]] && {}", "echo [[ start # it's on\n{}", "grep -c [[ notes.txt  # don't count twice\n{}",
 ])
 def test_a_hash_inside_a_shell_test_hides_nothing(line):
     for command in ("sudo ls", "git reset --hard"):
@@ -437,5 +438,6 @@ def test_a_hash_inside_a_shell_test_hides_nothing(line):
 def test_a_pattern_that_keeps_away_from_a_secret_opens_none():
     assert tier('for f in *; do case $f in .env|.env.local) continue;; esac; cp "$f" out/; done') == "passes"
     assert tier('for f in .* *; do [[ "$f" =~ ^(\\.env|\\.git)$ ]] && continue; echo "$f"; done') == "passes"
-    for line in ("[[ ( -n $(cat .env) ) ]]", "case $(cat .env) in a) ;; esac", "case x in a) ;; b) cat .env;; esac"):
+    for line in ("[[ ( -n $(cat .env) ) ]]", "case $(cat .env) in a) ;; esac", "case x in a) ;; b) cat .env;; esac", "source .env && case $MODE in dev) npm run dev;; esac", "echo 'export X=1' >> ~/.zshrc || case $SHELL in *zsh) echo ok;; esac",
+                 "cat .env | case x in (x) ;; esac", "for f in a; do cat .env && case $f in a|b) ;; esac; done"):
         assert tier(line) == "confirm", line
