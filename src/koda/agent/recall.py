@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from bisect import bisect
+from functools import lru_cache
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -106,6 +108,7 @@ _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']
 _NAMED = re.compile(f"[(\\[「『“‘\"'`](?:{_FOREIGN.pattern}|\\s)++[)\\]」』”’\"'`]")       # "中文" in a list of languages, 각주구검(刻舟求劍): it stands for itself
 _SLIPPED = "방금 쓴 한국어에 다른 나라 말이 섞였다"
 _MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
+_TOKEN, _TOKEN_END, _TOKEN_START = 300, re.compile(r"[^ \n\t]*\Z"), re.compile(r"[^ \n\t]*")        # what is written together, and how long that can be
 _MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
 
@@ -128,18 +131,21 @@ def _rest(text: str) -> str:
 
 def _spots(answer: str, known: str) -> list[tuple[int, int]]:
     """Where foreign words stand that neither the user nor a file has used, each with what is written together with it."""
-    code, glosses, out = [m.span() for m in _CODE.finditer(answer)], [m.span() for m in _GLOSS.finditer(answer)], []
+    code, glosses = ([m.span() for m in pattern.finditer(answer)] for pattern in (_CODE, _GLOSS))
+    inside = lambda spans, at: (n := bisect(spans, (at, len(answer)))) > 0 and at < spans[n - 1][1]
+    is_known, out = lru_cache(None)(known.__contains__), []
     for m in _FOREIGN.finditer(answer):
         written_into = _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1])        # "검색结果为 없습니다" is no gloss
-        if m[0] in known or any(a <= m.start() < b for a, b in (code if written_into else code + glosses)):
+        if inside(code, m.start()) or not written_into and inside(glosses, m.start()) or is_known(m[0]):
             continue
-        start = max(answer.rfind(c, 0, m.start()) for c in " \n\t") + 1
-        end = min((i for c in " \n\t" if (i := answer.find(c, m.end())) >= 0), default=len(answer))
+        start, end = m.start() - len(_TOKEN_END.search(answer[max(m.start() - _TOKEN, 0):m.start()])[0]), m.end() + len(_TOKEN_START.match(answer[m.end():m.end() + _TOKEN])[0])
         if out and start <= out[-1][1]:
             out[-1] = out[-1][0], max(end, out[-1][1])
+        elif len(out) == _MOST_SPOTS:
+            break
         else:
             out.append((start, end))
-    return out[:_MOST_SPOTS]
+    return out
 
 
 def has_foreign(text: str) -> bool:

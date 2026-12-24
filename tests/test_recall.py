@@ -317,6 +317,13 @@ def test_other_languages_slip_in_as_well(corrected):
     assert corrected("Müller 와 Dvořák 의 café 는 그대로 두었다") and corrected.asked == []        # names, not slips
 
 
+@pytest.mark.parametrize("piece", ['"あ い" ', "漢字仮名交じり文です。", "Điều này rất quan trọng ", "错误`x`", "가(刻舟求劍)는 错误다\n"])
+def test_a_long_text_full_of_foreign_words_takes_no_time(piece):
+    start = time.monotonic()
+    R._spots(piece * 20_000, "x" * 1_000_000)
+    assert time.monotonic() - start < 2
+
+
 def test_a_long_run_of_letters_is_looked_through_at_once():
     start = time.monotonic()
     assert R._FOREIGN.findall("A" * 300_000 + " chỉnh Đà x" + "b" * 300_000) == ["chỉnh", "Đà"] and time.monotonic() - start < 2
