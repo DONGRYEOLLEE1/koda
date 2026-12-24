@@ -48,7 +48,7 @@ def cli(monkeypatch, tmp_path):
         if screen:      # stdout and stderr in the order in which a terminal gets them, with the answer drawn by Rich
             monkeypatch.setattr(C, "_use_rich_renderer", lambda: True)
             monkeypatch.setattr(sys, "stderr", sys.stdout)
-        return C.main([*argv, "--workspace", str(tmp_path), "--no-mcp"])
+        return C.main([argv[0], "--workspace", str(tmp_path), "--no-mcp", *argv[1:]])
 
     go.given = given
     return go
@@ -78,7 +78,7 @@ def test_answers_of_a_batch_stay_apart(cli, capsys):
     assert capsys.readouterr().out == "하나 끝.\n\n## 둘\n\n"
 
 
-@pytest.mark.parametrize("when, code, left, kept", [("during the answer", 130, 2, []), ("after the answer", 130, 2, ["먼저 설정부터 보면"]), ("nobody stops it", 2, 1, ["먼저 설정부터 보면"])])
+@pytest.mark.parametrize("when, code, left, kept", [("during the answer", 130, 2, []), ("after the answer", 130, 2, ["먼저 설정부터 보면"]), ("nobody stops it", 0, 0, ["먼저 설정부터 보면", "답", "답"])])
 def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, monkeypatch, capsys, when, code, left, kept):
     # Ctrl+C ends `tee` as well as the turn, and `head` leaves when it has enough.
     ours, theirs = os.pipe()
@@ -92,10 +92,10 @@ def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, mon
 
     pipe = open(theirs, "w", encoding="utf-8")
     monkeypatch.setattr(sys, "stdout", pipe)
-    assert cli(["chat"], [step, _result("답")], stdin="하나\n둘\n셋\n") == code
+    assert cli(["chat"], [step, _result("답"), _result("답")], stdin="하나\n둘\n셋\n") == code        # what was asked for is done all the same
     with suppress(OSError):
         pipe.close()
-    assert f"실행하지 않은 요청 {left}건" in capsys.readouterr().err
+    assert (f"실행하지 않은 요청 {left}건" in capsys.readouterr().err) is bool(left)
     assert [t["answer"] for name in Session.list_ids(tmp_path) for t in Session.load(tmp_path, name).turns] == kept
 
 
@@ -304,7 +304,7 @@ def test_a_request_typed_before_a_question_waits_for_its_turn(cli, capsys):
     assert answers == [True] and [t for t, _ in cli.given] == ["하나", "둘"] and "» 둘" in capsys.readouterr().err
 
 
-def test_a_claim_koda_takes_back_is_marked_in_plain_output(tmp_path, monkeypatch, capsys):
+def test_a_claim_koda_takes_back_is_not_in_plain_output(tmp_path, monkeypatch, capsys):
     # The judge that finds it out is asked in between, and its call is no reply.
     import koda.agent.run as G
     from koda.config import ModelSettings
@@ -320,7 +320,7 @@ def test_a_claim_koda_takes_back_is_marked_in_plain_output(tmp_path, monkeypatch
         server.http.shutdown()
         server.http.server_close()
     out = capsys.readouterr().out
-    assert out.startswith("a.py 를 고쳤습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n이제 씁니다.\n\n파일을 만들었습니다.\n\n--- 세션")
+    assert out.startswith("이제 씁니다.\n\n파일을 만들었습니다.\n\n--- 세션")
 
 
 def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path):
@@ -514,13 +514,9 @@ def test_what_was_written_before_a_turn_broke_off_stays(cli, capsys, end, code, 
     assert out.count("이미 읽고 있던 설명") == 1 and out.index("이미 읽고") < out.index(said)
 
 
-def test_text_that_does_not_count_is_marked_in_plain_output(capsys):
-    r = C.MarkdownStreamRenderer(use_rich=False)
-    r.on_token("절반만 온 답")
-    r.on_phase("retry:RemoteProtocolError")
-    r.on_token("온전한 답")
-    out = capsys.readouterr().out
-    assert out.index("절반만") < out.index("버리고 다시") < out.index("온전한 답")
+@pytest.mark.parametrize("argv, task", [(["run", "--yolo", "--", "--verbose 옵션을 추가해줘"], "--verbose 옵션을 추가해줘"), (["run", "--", "고쳐줘"], "고쳐줘")])
+def test_a_request_may_begin_with_a_dash(cli, argv, task):
+    assert cli(argv, [_result("답")]) == 0 and cli.given[0][0] == task
 
 
 def test_chat_undo_names_the_way_on(tmp_path, capsys):

@@ -81,13 +81,15 @@ def _md_prints(r):
 
 # --- 본문 단일 출력 불변식 ---
 
-def test_plain_mode_streams_once_finalize_no_reprint(capsys):
+def test_plain_output_has_each_reply_once_and_whole(capsys):
     with MarkdownStreamRenderer(use_rich=False) as r:
         r.on_token("hello ")
+        r.on_phase("heartbeat:30s")
         r.on_token("world")
+        assert capsys.readouterr().out == ""        # koda may still take it back or put a word right
         r.finalize("hello world")
-    out = capsys.readouterr().out
-    assert out == "hello world\n"  # on_token 1회 통과 출력, finalize 재출력 없음
+        r.finalize("hello world")
+    assert capsys.readouterr().out == "hello world\n"
 
 
 def test_rich_mode_finalize_prints_rendered_body_exactly_once():
@@ -204,11 +206,24 @@ def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
         r.on_token("테스트를 돌리고 있습니다.")
         r.on_phase("retry:job")                     # and then the server is gone, so there is no other answer
         r.finalize("테스트를 돌리고 있습니다.")
-    assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n[koda: 위의 답은 버리고 다시 씁니다]\n테스트를 돌리고 있습니다.\n"
+    assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n"
+
+
+def test_plain_output_has_the_corrected_words(capsys):
     with MarkdownStreamRenderer(use_rich=False) as r:
+        r.on_token("먼저 읽습니다.")
+        r.on_phase("tool:read_file")
+        assert capsys.readouterr().out == "먼저 읽습니다.\n\n"
         r.on_token("원인을找到了")
-        r.finalize("원인을 찾았다", "원인을找到了")          # it stands there already, but for a word
-    assert capsys.readouterr().out == "원인을找到了\n"
+        r.finalize("원인을 찾았다", "원인을找到了")
+    assert capsys.readouterr().out == "원인을 찾았다\n"
+
+
+def test_plain_output_of_a_turn_that_breaks_off_has_what_was_written(capsys):
+    with pytest.raises(KeyboardInterrupt), MarkdownStreamRenderer(use_rich=False) as r:
+        r.on_token("절반만 온")
+        raise KeyboardInterrupt
+    assert capsys.readouterr().out == "절반만 온\n"
 
 
 def test_finalize_answer_overrides_buffer():

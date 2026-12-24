@@ -91,23 +91,26 @@ class _Tail:
             yield Segment.line()
 
 
-def _end_line() -> None:
-    """Keeps an answer apart from what follows it, while somebody reads: Ctrl+C ends `tee` as well, and `head` leaves when it has enough. That is no failure of the turn, and a line end that cannot be written would change koda's exit code."""
+def _say(text: str) -> None:
+    """On stdout, while somebody reads: Ctrl+C ends `tee` as well, and `head` leaves when it has enough. That is no failure of the turn, and what cannot be written would change koda's exit code."""
     with suppress(OSError, ValueError):         # no file behind it
         pipe = select.poll()
         pipe.register(sys.stdout, select.POLLOUT)
         if any(state & (select.POLLERR | select.POLLHUP) for _, state in pipe.poll(0)):
             return
-    print(flush=True)
+    with suppress(BrokenPipeError):
+        sys.stdout.write(text)
+        sys.stdout.flush()
 
 
 class MarkdownStreamRenderer:
-    """The answer while it is written: on a terminal a Markdown region that is drawn over again, elsewhere plain text as it comes. Either way the text stays on the screen exactly once; a region leaves it there in finalize()."""
+    """The answer while it is written: on a terminal a Markdown region that is drawn over again. Elsewhere, as in a pipe, what is written cannot be taken back, so each reply waits there until it is complete and koda has put its words right. Either way the text comes out exactly once."""
 
     def __init__(self, use_rich: bool):
         self._rich = use_rich
         self._buffer = ""
         self._replies = [0]        # where in the buffer the replies of the turn begin
+        self._out = 0              # how much of the buffer is written, where there is no region
         self._over = False         # the text so far belongs to a reply that is complete
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
@@ -128,8 +131,16 @@ class MarkdownStreamRenderer:
     def __exit__(self, *args):
         self.finalize()         # a turn that breaks off keeps what it has written so far
         if not self._rich and self._buffer and not self._buffer.endswith("\n"):
-            _end_line()
+            _say("\n")
         return False
+
+    def _write(self, end: str = "") -> None:
+        """What waits. end: the line ends that stand behind it."""
+        if self._buffer[self._out:].strip():
+            if end:
+                self._buffer = self._buffer.rstrip("\n") + end
+            _say(self._buffer[self._out:])
+            self._out = len(self._buffer)
 
     def on_reply(self):
         """The model is asked for the next reply. What it writes from here on is what a retry takes back."""
@@ -142,8 +153,6 @@ class MarkdownStreamRenderer:
         self._over = False
         self._buffer += text
         if not self._rich:
-            sys.stdout.write(text)
-            sys.stdout.flush()
             return
         if self._status != self._phase_status:
             self._status = self._phase_status  # 내용 생성 시작 → "생각 중" 표시 해제
@@ -162,6 +171,8 @@ class MarkdownStreamRenderer:
             self._buffer = self._buffer[:self._replies[-1]]
         elif phase.startswith("tool:") or phase == "edit":
             self._over = True
+            if not self._rich:
+                self._write("\n\n")
         if phase.startswith("think:"):
             # Only the status line: a label for each would fill the scrollback. Plain output stays silent, the heartbeat is its sign of life.
             if self._rich:
@@ -176,9 +187,6 @@ class MarkdownStreamRenderer:
             self._console.print(label, style="dim italic")
             self._render()
         else:
-            if dropped:         # what was printed cannot be taken back, so say that it does not count
-                sys.stdout.write("\n[koda: 위의 답은 버리고 다시 씁니다]\n")
-                sys.stdout.flush()
             prefix = "\n\n" if phase in _PHASE else "  "
             sys.stderr.write(f"{prefix}{label}\n")
             sys.stderr.flush()
@@ -186,9 +194,9 @@ class MarkdownStreamRenderer:
     def finalize(self, answer: str | None = None, written: str | None = None):
         """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one. written: the answer as it was streamed, when koda has corrected words in it since."""
         if not self._rich:
-            if answer and answer.strip() and not self._buffer.rstrip().endswith((written or answer).strip()):       # koda fell back on an answer it had already taken back
-                self._over = True
-                self.on_token(answer)
+            if answer and answer.strip() and not self._buffer[:self._out].rstrip().endswith((written or answer).strip()):
+                self._buffer = self._buffer[:self._out] + answer
+            self._write()
             return
         text, self._buffer, self._replies = answer if answer and answer.strip() else self._buffer, "", [0]
         if self._live:
@@ -400,7 +408,7 @@ def _cmd_run(args) -> int:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
         return 130 if stopped else 2
     verdict = result.get("verdict")
-    with suppress(OSError):         # the reader can be gone, as in _end_line
+    with suppress(OSError):         # the reader can be gone, as in _say
         print(f"\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
         if result.get("verify_detail"):
             print(f"판정 근거: {result['verify_detail']}")
@@ -606,7 +614,7 @@ def _cmd_chat(args) -> int:
             _err("실행하지 않은 요청: " + " · ".join(t.strip()[:200] for t in ask.typed))
             ask.typed.clear()
         if not interactive:
-            _end_line()
+            _say("\n")
         if result:
             if not interactive:
                 code = max(code, _exit_code(result), key=(0, _UNVERIFIED, 1).index)
@@ -695,7 +703,7 @@ def main(argv=None) -> int:
     # 위치인자로 삼지 않도록 파싱 전에 잘라 둔다(claude·codex 와 같은 문법).
     raw = list(sys.argv[1:] if argv is None else argv)
     after: list[str] = []
-    if "--" in raw:
+    if raw[:1] == ["mcp"] and "--" in raw:          # elsewhere it means what it means everywhere: a request may begin with a dash
         i = raw.index("--")
         raw, after = raw[:i], raw[i + 1:]
     args = p.parse_args(raw)

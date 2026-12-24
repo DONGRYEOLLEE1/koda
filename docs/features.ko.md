@@ -18,7 +18,7 @@ koda 는 켠 폴더에서 일한다. 원하는 것을 적으면 에이전트가 
 - 편집 diff 는 대화에 색상 그대로 남고, 도구 스텝은 한 줄로 접힌다. 긴 턴에서는 도는 동안에도 40개씩 접는다. DeepSeek·vLLM 이 주는 `reasoning_content` 는 사고 줄로 보인다.
 - 세션은 워크스페이스가 아니라 [koda 의 폴더](architecture.ko.md#koda-가-남겨-두는-것)에 있고 에이전트가 일하는 동안 계속 적힌다. 그래서 강제로 꺼진 세션도 멈춘 자리에서 이어 간다. `--continue`(`-c`)는 마지막 세션을, `--resume <id>` 나 `/resume` 은 다른 세션을 연다. 제목은 첫 실질 턴이 끝난 뒤 모델이 짓는다.
 - 명령: `/help` `/status` `/context` `/model` `/mcp` `/resume` `/rename` `/clear` `/compact` `/undo` `/memory` `/remember` `/thinking` `/theme` `/exit`.
-- TUI 밖의 `koda run`·`koda chat` 은 TTY 에서 Rich 마크다운으로 실시간 렌더한다. `koda chat` 에서도 `/undo`·`/compact`·`/memory`·`/remember` 를 쓸 수 있고, 표준입력을 파이프로 넘기면 한 줄씩 배치로 실행한다. 배치는 도중에 끊긴 요청에서 멈추고, 실행하지 않은 요청을 알린 뒤 종료 코드 2(사용자가 중단했으면 130)로 끝난다. 끝까지 돌면 가장 나쁜 결과를 따른다. 판정이 fail 이거나 응답이 비면 1, verifier 가 확인하지 못한 변경이면 3, 그 밖에는 0 이다.
+- TUI 밖의 `koda run`·`koda chat` 은 TTY 에서 Rich 마크다운으로 실시간 렌더한다. 한번 쓴 것을 되돌릴 수 없는 파이프나 파일에는 답이 다 되었을 때 쓴다. `koda chat` 에서도 `/undo`·`/compact`·`/memory`·`/remember` 를 쓸 수 있고, 표준입력을 파이프로 넘기면 한 줄씩 배치로 실행한다. 배치는 도중에 끊긴 요청에서 멈추고, 실행하지 않은 요청을 알린 뒤 종료 코드 2(사용자가 중단했으면 130)로 끝난다. 끝까지 돌면 가장 나쁜 결과를 따른다. 판정이 fail 이거나 응답이 비면 1, verifier 가 확인하지 못한 변경이면 3, 그 밖에는 0 이다.
 
 화면 구성과 표시 규칙 전체: [tui.md](tui.md).
 

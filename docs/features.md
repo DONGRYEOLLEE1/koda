@@ -18,7 +18,7 @@ koda works in the folder you start it in: you write what you want, and its agent
 - Edit diffs stay inline in color; tool steps fold into single lines, during a long turn in groups of 40; `reasoning_content` from DeepSeek or vLLM shows as thinking lines.
 - Sessions lie in [koda's own folder](architecture.md#what-koda-keeps), not in the workspace, and are written while the agent works. So one that was killed goes on where it stopped: `--continue` (`-c`) opens the last one, `--resume <id>` or `/resume` any other. The model writes the title after the first real turn.
 - Commands: `/help` `/status` `/context` `/model` `/mcp` `/resume` `/rename` `/clear` `/compact` `/undo` `/memory` `/remember` `/thinking` `/theme` `/exit`.
-- Outside the TUI, `koda run` and `koda chat` stream Rich-rendered Markdown on a TTY; `koda chat` also has `/undo`, `/compact`, `/memory` and `/remember`, and takes piped stdin as a batch. A batch ends at a request that breaks off, names the ones it did not run and exits with code 2, or 130 when you stopped it. At its end the worst result counts: 1 for a failed verdict or an empty answer, 3 for a change the verifier could not confirm, else 0.
+- Outside the TUI, `koda run` and `koda chat` stream Rich-rendered Markdown on a TTY. In a pipe or a file, where nothing can be taken back, each reply is written when it is complete. `koda chat` also has `/undo`, `/compact`, `/memory` and `/remember`, and takes piped stdin as a batch. A batch ends at a request that breaks off, names the ones it did not run and exits with code 2, or 130 when you stopped it. At its end the worst result counts: 1 for a failed verdict or an empty answer, 3 for a change the verifier could not confirm, else 0.
 
 Full guide: [tui.md](tui.md) (Korean).
 
