@@ -344,7 +344,7 @@ class Checkpoints:
         was, now, ours, commands = self._about(before), self._about(after), self._clock(log), log.busy()
         sights = {fold(path): s for path, s in log.sights.items()}
         emptied = tuple(path + "/" for path, s in sights.items() if s[0].found in ("folder", None))
-        fresh = {fold(c.path) for c in raw if not c.old}
+        fresh, before_it = {fold(c.path) for c in raw if not c.old}, {fold(c.path): c.old for c in raw if c.old}
         had = {folder for path in (*was["left_out"], *was["empty"], *(c.path for c in raw if c.old)) for folder in _folders(path)}       # a folder that is missing here holds files that did not change, so it is neither empty nor gone
 
         def happened(c: Change) -> Change | None:
@@ -357,7 +357,7 @@ class Checkpoints:
 
         def alone(c: Change, edits: list) -> bool:
             """Whether nobody else was at a file: each time an edit tool came to it, and at the end, it was as the turn had left it, or had changed while a command ran."""
-            known = c.old
+            known = c.old or ("" if c.path.rstrip("/") in log.returned else before_it.get(fold(c.path), ""))         # a name that only changed its case is a new one here, and the file was there
             for s in edits:
                 if None not in (known, s.found) and s.found != known and not ours(s.times):
                     return False

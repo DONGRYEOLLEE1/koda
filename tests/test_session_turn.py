@@ -196,7 +196,7 @@ def put(session, **files):
     [calls(("write_file", {"path": "web/new.html", "content": "n"})), shell("mv web site && ln -s site web")],
     [calls(edit("old", "new", "web/index.html")), shell("mv web/index.html web/main.html")],
     [shell("mkdir -p shared && mv web shared/web && ln -s shared/web web")],
-    [shell("mv web Web")], [shell("chmod +x web/index.html")],
+    [shell("mv web Web")], [shell("chmod +x web/index.html")], [calls(edit("old", "new", "web/index.html")), shell("mv web tmp && mv tmp Web")],
 ])
 def test_a_request_goes_back_whole_and_comes_again_whole(session, steps, git):
     put(session, web__index_dot_html="old", web__b_dot_css="css", web___env="KEY=1")
