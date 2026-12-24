@@ -16,14 +16,20 @@ _no_sandbox_warned = False
 
 
 def _warn_no_sandbox_once():
+    """Only where the user can do something about it. guard() says it everywhere."""
     global _no_sandbox_warned
-    if not _no_sandbox_warned:
+    if not _no_sandbox_warned and sys.platform.startswith("linux"):
         _no_sandbox_warned = True
         sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
 
 
 def _has_bwrap() -> bool:
     return os.environ.get("BH_SANDBOX") != "off" and bool(shutil.which("bwrap"))
+
+
+def guard() -> str:
+    """What the operating system itself keeps commands from, for /status."""
+    return "bubblewrap" if _has_bwrap() else "묻지 않고 돌리는 명령에만 (sandbox-exec)" if _has_seatbelt() else "없음 (정적 차단과 승인만)"
 
 
 # Where package managers keep what they have downloaded. Without these no `npm install` works.

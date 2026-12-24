@@ -265,7 +265,7 @@ docker compose up -d        # 웹 UI: http://localhost:28900
 | TUI 테스트가 `No module named 'textual'` | `uv sync` 가 extra 를 지웠다 → `uv sync --extra tui` |
 | `로컬 모델 서버가 응답하지 않습니다` | 서버가 꺼졌거나 주소가 다르다 → 서버를 켜거나 `LOCAL_OPENAI_BASE_URL` 을 고친다. 클라우드 모델로 넘어가게 하려면 `FALLBACK_ENABLED=true` |
 | `서버의 컨텍스트 창이 …토큰뿐이라` 알림 | 로컬 서버의 창이 32,000 토큰보다 작다 → 서버를 더 큰 창으로 띄운다(llama.cpp 는 `-c`) |
-| `OS 샌드박스(bubblewrap) 비활성` 경고 | `run_command` 에 정적 차단과 승인만 적용된다. Linux 는 `apt install bubblewrap`, macOS 에는 bubblewrap 이 없으니 그대로 쓴다 |
+| `OS 샌드박스(bubblewrap) 비활성` 경고 | Linux 에서만 나온다. `run_command` 에 정적 차단과 승인만 적용된다 → `apt install bubblewrap`. 지금 어떤 보호가 걸려 있는지는 `/status` 의 `OS 샌드박스` 에 나온다 |
 | `세션 … 은(는) 다른 koda 창에서 작업 중입니다` | 같은 세션을 다른 창이 쓰고 있다 → 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 한다 |
 | 컨테이너 안에서 셸 명령이 모두 실패한다 | bwrap 은 있지만 네임스페이스를 만들 권한이 없다 → `BH_SANDBOX=off` 로 샌드박스를 끈다(정적 차단·승인 게이트는 그대로 적용) |
 | 설치가 `does not satisfy Python>=3.13` 으로 실패한다 | uv 의 기본 인터프리터가 3.12 이하다 → `uv tool install` 에 `--python 3.13` 을 붙인다(3절) |

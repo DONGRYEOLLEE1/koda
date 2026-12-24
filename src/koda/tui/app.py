@@ -29,6 +29,7 @@ from ..mcp import (check_server, child_log_path, config_path, connect_mcp, conne
 from ..memory import SCOPES, Memory, parse_remember
 from ..session import Session, SessionBusy
 from ..session_turn import UNDO_MARKS, Undo
+from ..tools.sandbox import guard
 from ..workspace import Workspace
 from .paths import index_paths, match_paths
 from .model import (
@@ -546,6 +547,7 @@ class KodaTui(App):
             ]),
             ("환경", [
                 ("승인", self._mode + self._granted_text()),
+                ("OS 샌드박스", guard()),
                 ("MCP", mcp),
                 ("워크스페이스", str(self._ws.root)),
                 ("뒤에서 도는 것", " · ".join(still_up()) or "없음"),

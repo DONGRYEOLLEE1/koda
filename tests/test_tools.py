@@ -296,6 +296,20 @@ def test_large_edit_counts_accurate_despite_truncation(make_workspace):
     assert "줄 더" in out               # 본문은 실제로 절단됨
 
 
+@pytest.mark.parametrize("platform, tools, warned, guard", [
+    ("linux", {}, True, "없음"), ("linux", {"bwrap"}, False, "bubblewrap"), ("darwin", {"sandbox-exec"}, False, "sandbox-exec"),
+])
+def test_a_missing_sandbox_is_a_warning_only_where_one_can_be_installed(monkeypatch, tmp_path, capsys, platform, tools, warned, guard):
+    from koda.tools import sandbox
+    monkeypatch.setattr(sandbox, "_no_sandbox_warned", False)
+    monkeypatch.setattr(sandbox.sys, "platform", platform)
+    monkeypatch.setattr(sandbox, "_has_bwrap", lambda: "bwrap" in tools)
+    monkeypatch.setattr(sandbox, "_has_seatbelt", lambda: "sandbox-exec" in tools)
+    for _ in range(2):
+        sandbox._bwrap_prefix(Workspace(tmp_path))
+    assert capsys.readouterr().err.count("bubblewrap") == int(warned) and guard in sandbox.guard()
+
+
 def test_bwrap_prefix_disabled_paths(monkeypatch, tmp_path):
     # 미설치/BH_SANDBOX=off 면 빈 접두 — 기존 실행 경로와 동일(비활성 smoke)
     import shutil as _shutil
