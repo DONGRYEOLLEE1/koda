@@ -95,6 +95,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 
 # Chinese and Japanese, which are nearly all of it, Russian, Thai, and words with the letters only Vietnamese has
 _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u04ff]+|[\u0e00-\u0e7f]+|(?<![A-Za-z\u00c0-\u00ff])[A-Za-z\u00c0-\u00ff]*[\u0110\u0111\u01a0\u01a1\u01af\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")       # the lookbehind keeps a run of 100,000 letters, as in base64, from being read anew at each of them
+_ENDING = re.compile(f"(?:{_FOREIGN.pattern})[a-z]+")       # 一目ly: the letters belong to the slip
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
@@ -176,7 +177,7 @@ def _trusted(old: str, new: str, before: str, after: str) -> str:
         new = new.partition(word)[2].strip()
     if (word := re.match("[가-힣]*", after)[0]) and word not in old and new.split()[-1:] == [word]:
         new = new.rpartition(word)[0].strip()
-    if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) != _rest(old) or len(new) > 3 * len(old) + 10:
+    if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) not in (_rest(old), _rest(_ENDING.sub("", old))) or len(new) > 3 * len(old) + 10:
         return ""
     if _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new):
         return ""

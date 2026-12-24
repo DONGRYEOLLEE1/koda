@@ -305,6 +305,11 @@ def test_chinese_that_is_meant_stays(corrected):
     assert not any(map(R.about_foreign, ("접근 제한자를 private 로 바꿔줘", "소수점 한자리까지", "한자씩 읽어줘", "최대한자세히 설명해줘", "한문장으로 요약해줘", "한문제만 더", "동일한문자열을 지워줘", "시간체크 로직을 고쳐줘", "한번체크해줘", "1번체크박스가 안 눌려", "제어원리를 설명해줘", "영어원문을 지워줘", "메일본문을 고쳐줘")))
 
 
+def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
+    assert corrected("버튼임을一目ly 알 수 있다", "버튼임을 한눈에") == "버튼임을 한눈에 알 수 있다"
+    assert corrected("HTML文件을 연다", "파일을") == "HTML文件을 연다" and corrected("HTML文件을 연다", "HTML 파일을") == "HTML 파일을 연다"
+
+
 def test_other_languages_slip_in_as_well(corrected):
     assert corrected("형식에 맞게 `x` 로 chỉnh 했고, FAIL был 났던 건 고쳤다", "고쳤고", "고쳤고,", "이었던") != "" and corrected.asked == ["chỉnh", "был"]
     assert corrected("Müller 와 Dvořák 의 café 는 그대로 두었다") and corrected.asked == []        # names, not slips

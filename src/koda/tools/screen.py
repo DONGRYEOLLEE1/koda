@@ -118,8 +118,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             if any(_image_rejected(e) for e in errors):
                 return None, IMAGE_REJECTED
             if errors:
-                return None, (f"오류: 화면 파싱 실패({type(errors[-1]).__name__}). "
-                              "이 모델이나 엔드포인트가 이미지 입력을 지원하지 않을 수 있다")
+                return None, f"오류: 화면 파싱 실패({type(errors[-1]).__name__}). 다시 시도하거나 analyze_image 로 물어보라"
             return None, NO_STRUCTURED_OUTPUT
         if _has_server_error(out.model_dump_json()):
             return None, SERVER_ERROR
