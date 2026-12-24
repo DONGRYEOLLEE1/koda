@@ -1104,11 +1104,20 @@ def test_a_reply_that_goes_in_circles_is_broken_off(ws, piece):
     run = Run(ws, [calls(READ), says("값은 이렇다." + piece * 900), says("찾았다")], work=False)
     assert run()["answer"] == "찾았다" and run.phases.count("retry:endless") == 1
     assert "되풀이되어 끊고" in run.texts()[-1] and not any(piece * 9 in t for t in run.texts())
-    many = Run(ws, [says(piece * 900), says(piece * 9000), says("찾았다")], work=False)       # asked whether it means to, it says so
-    assert many()["answer"] == (piece * 9000).strip("\n") and many.phases.count("retry:endless") == 1
+    again = Run(ws, [says(piece * 900), says(piece * 9000), says("찾았다")], work=False)       # a model that is caught in it twice gets out of it at the third try
+    assert again()["answer"] == "찾았다" and again.phases.count("retry:endless") == 2
     some = piece * (9000 // len(piece))
     cut = Run(ws, [says(some), says(some, finish="length"), says("찾았다")], work=False)        # it runs into the limit the second time
     assert cut()["answer"] == "찾았다" and "이어서 써라" not in "".join(cut.texts()) and cut.phases.count("retry:endless") == 2      # both go from the screen
+
+
+@pytest.mark.parametrize("ending", ["stop", "length", None])
+def test_what_goes_round_at_every_try_is_what_the_user_wants(ws, ending):
+    text = "사랑해 " * 4000
+    run = Run(ws, [says(text, finish=ending)] * 4, work=False, task="사랑해를 4000번 써줘")
+    assert run()["answer"] == text and run.phases.count("retry:endless") == 3 and len(run.model.requests) == 4
+    after = Run(ws, [says("뒤의 답", finish=None)], work=False, transcript=run.transcript)          # koda's own word for how that reply ended says nothing about the server
+    assert after()["answer"] == "뒤의 답" and len(after.model.requests) == 1
 
 
 RESENT = "The user resent the same request. The file has already been changed, so I should just report completion."
@@ -1140,7 +1149,7 @@ def test_a_user_who_does_say_it_twice_is_believed(ws):
     ("The user repeated \"서버 띄워줘\" (start the server).", True), ("The user has sent the same message three times.", True),
     ("The user asked me to run the tests again.", False), ("The user wants a resend button.", False), ("The user asked for a 'play again' button.", False), ("The user says items are repeated in the list.", False),
     ("The user said the same request is sent twice. So the click handler is wrong.", False), ("The user sent a second file.", False), ("The user asked for the same thing in the footer.", False),
-    ("The user said the total is wrong. The same request in the log shows 3.", False), ("The user said not to send the same request twice.", False), ("The user should be asked again.", False),
+    ("The user said the total is wrong. The same request in the log shows 3.", False), ("The user said not to send the same request twice.", False), ("The user should be asked again.", False), ("The user said again that the button does not work.", False), ('The user asked "timer". It rings for the second time at 10:00.', False),
     ("The log is long. " * 20 + "The user resent the same request.", False),       # too late to be what it begins with
 ])
 def test_how_such_a_thought_begins(thought, misled):
@@ -1159,7 +1168,12 @@ def test_such_a_thought_is_broken_off_in_its_first_words():
             yield AIMessageChunk("", additional_kwargs={"reasoning_content": word + " "})
 
     reply = asyncio.run(receive(stream(), lambda t: None, lambda p: None, alone=True))
-    assert believes_again(reply) and len(sent) == 6 and not reply.additional_kwargs
+    assert believes_again(reply) and len(sent) == 8 and not reply.additional_kwargs         # two words later, because "asked again" can go on with "to run the build"
+    for plain in ("The user said the same question appears twice in the quiz, so the shuffle is wrong.", "The user asked again to run the build, so I run it.", "The user said again that it does not work."):
+        async def word_by_word():
+            for word in plain.split(" "):
+                yield AIMessageChunk("", additional_kwargs={"reasoning_content": word + " "})
+        assert asyncio.run(receive(word_by_word(), lambda t: None, lambda p: None, alone=True)).additional_kwargs["reasoning_content"].strip() == plain
     whole = asyncio.run(receive(stream(), lambda t: None, lambda p: None))
     assert whole.additional_kwargs["reasoning_content"].endswith("more ") and len(sent) > 500
 

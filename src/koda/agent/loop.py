@@ -18,7 +18,7 @@ from ..transcript import ADDED, MESSAGES, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
-from .replies import GO_ON, believes_again, broken_off, endless, left, receive, sort_out, was_cut
+from .replies import GO_ON, MAYBE_CHARS, WANTED_CHARS, believes_again, broken_off, endless, receive, says_its_end, sort_out, was_cut
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
@@ -89,7 +89,7 @@ class Loop:
         self.local = False          # the model runs on the user's own server, which is worth waiting for
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
-        self._ends_well = any(e.kind == "ai" and (e.data.get("meta") or {}).get("finish_reason") for e in transcript.entries[-50:])
+        self._ends_well = any(e.kind == "ai" and says_its_end(e.data.get("meta")) for e in transcript.entries[-50:])
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
         self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
@@ -183,7 +183,7 @@ class Loop:
                 told = True
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
-            got = sort_out(reply, self.calls.tools, self._circled)
+            got = sort_out(reply, self.calls.tools, self._circled, self._last_round)
             if endless(reply) or got.bad and got.keep is None and reply.text.strip():       # what was dropped goes from the screen too
                 self.on_phase("retry:endless")
             self._circled = got.circles
@@ -209,6 +209,11 @@ class Loop:
                 if not stop.empty:      # an answer to what was asked so far. What comes now answers the words that came in between
                     self.turn.said, self.turn.said_at = stop.answer, time.time()
 
+    @property
+    def _last_round(self) -> bool:
+        """Whether a text that goes in circles may stand now. The tries before went round as well, so it is what the user wants, or all there will be."""
+        return self._circled and self._bad >= _BAD_IN_A_ROW
+
     def heard(self) -> bool:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""
         texts = self.inbox()
@@ -229,11 +234,12 @@ class Loop:
             await self.jot()
             self.make_room()
         refused, misled, alone = 0, 0, self._nobody_spoke()
+        circles = WANTED_CHARS if self._last_round else MAYBE_CHARS if self._circled else 0
         while True:
             try:
                 after_a_cut = self._thought_long() and not answer_only
                 most = _MOST_TEXT if after_a_cut and not self._bad else 0       # once: a second long text is what the model means to say, such as a whole script the user wants to see
-                reply = await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=self._circled, alone=alone and misled < _MISLED)
+                reply = await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=circles, stands=self._last_round, alone=alone and misled < _MISLED)
                 if not alone or not believes_again(reply):
                     return reply
                 misled += 1
@@ -281,18 +287,18 @@ class Loop:
         used = ((last.data.get("usage") or {}).get("output_token_details") or {}).get("reasoning") if last else 0
         return bool(self._thinks) and (used or 0) >= self._thinks * 0.99
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, most: int = 0, circles: bool = True, alone: bool = False):
-        """One reply to these messages. A dropped or overloaded connection repeats only this call."""
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, **bounds):
+        """One reply to these messages. A dropped or overloaded connection repeats only this call. bounds: see receive()."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, most, circles, alone)
+                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, **bounds)
                 if broken_off(reply, self._ends_well and not no_end):
                     no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")
-                if not left(reply):
-                    self._ends_well = bool((reply.response_metadata or {}).get("finish_reason"))
+                if (said := says_its_end(reply.response_metadata)) is not None:
+                    self._ends_well = said
                 return reply
             except Exception as e:
                 if wait is None or not is_transient(e):
@@ -316,7 +322,7 @@ class Loop:
         while True:
             question = load_prompt(kind).format(chars=room * 3 // 2)
             try:
-                reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside)
+                reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside, stands=True)        # one that ends in circles has said something before
             except Exception as e:      # a help, not a condition: the cut has to come either way
                 if self._other_effort(e):
                     continue
