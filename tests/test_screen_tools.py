@@ -23,7 +23,6 @@ from koda.tools.screen import (
     OUTSIDE_WORKSPACE,
     SERVER_ERROR,
     STALE_NOTE,
-    _image_rejected,
     make_screen_tools,
 )
 from koda.workspace import Workspace
@@ -213,18 +212,6 @@ def test_parse_screen_refuses_a_tampered_cached_parse_and_notes_an_old_one(ws):
     assert out.splitlines()[1] == "참고: type 변경 0 · 컨테이너 차이 0 · 이전 실행 산출물"
 
 
-def test_image_rejected_only_on_a_real_http_400_or_image_input_refusal():
-    for text in ("Error code: 400 - {'error': 'image input is not supported'}", "HTTP 400 Bad Request",
-                 "status 400", "Invalid image_url", "this model has no image input"):
-        assert _image_rejected(Exception(text)), text
-    coded = Exception("rejected")
-    coded.status_code = 400
-    assert _image_rejected(coded)
-    for text in ("Request timed out after 400ms", "model qwen-400b not found", "connection reset",
-                 "Error code: 500 - image service down"):
-        assert not _image_rejected(Exception(text)), text
-
-
 def test_parse_screen_render_input_keeps_the_stem_and_marks_the_source(ws):
     store.save_png(ws, "after", png_bytes(640, 480))
     out = _tools(ws)["parse_screen"].invoke({"path": ".koda/renders/after.png"})
@@ -240,7 +227,8 @@ def test_parse_screen_structured_none_and_image_rejection(ws):
     assert _tools(ws, _FakeVision(exc=rejected))["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
     assert not _UNSUPPORTED_METHODS                      # remember=False: the text calls keep their method
 
-    assert _tools(ws, _FakeVision(exc=RuntimeError("Invalid image_url")))["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
+    out = _tools(ws, _FakeVision(exc=RuntimeError("Error code: 400 - Failed to load image or audio file")))["parse_screen"].invoke({"path": "shots/bug.png"})
+    assert out.startswith("오류: 서버가 이 이미지를 거절했다(Error code: 400 - Failed to load image")
 
     out = _tools(ws, _FakeVision(exc=RuntimeError("connection reset")))["parse_screen"].invoke({"path": "shots/bug.png"})
     assert out.startswith("오류: 화면 파싱 실패(RuntimeError)")
@@ -251,7 +239,7 @@ def test_parse_screen_raising_structured_is_handled(ws, monkeypatch):
     async def boom(*a, **kw):
         raise RuntimeError("HTTP 400 Bad Request")
     monkeypatch.setattr(screen_tools, "astructured", boom)
-    assert _tools(ws)["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
+    assert _tools(ws)["parse_screen"].invoke({"path": "shots/bug.png"}).startswith("오류: 서버가 이 이미지를 거절했다(HTTP 400 Bad Request)")
 
 
 def test_parse_screen_server_error_marker_and_mmproj(ws, monkeypatch):

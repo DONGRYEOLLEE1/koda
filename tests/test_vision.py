@@ -82,6 +82,30 @@ def test_a_failure_says_what_it_was(look, answer, said):
     assert look("shot.png", _Model(answer)).startswith(said) and "llama.cpp" not in look("shot.png", _Model(answer))
 
 
+class _Refused(Exception):
+    def __init__(self, text, status):
+        super().__init__(text)
+        self.status_code = status
+
+
+@pytest.mark.parametrize("text, status, said", [
+    ("image input is not supported - hint: you may need to provide the mmproj", 500, "이 모델은"),
+    ("Invalid content type. image_url is only supported by certain models.", 400, "이 모델은"),
+    ("messages[0]: unknown variant `image_url`, expected `text`", 422, "이 모델은"),
+    ("No endpoints found that support image input", 404, "이 모델은"),
+    ("This model does not support images. Please use a model that does.", 400, "이 모델은"),
+    ("llava is not a multimodal model", 400, "이 모델은"),
+    ("At most 0 image(s) may be provided in one request.", 400, "이 모델은"),
+    ("Invalid base64 image_url.", 400, "서버가 이 이미지를 거절했다"),
+    ("Failed to load image or audio file", 400, "서버가 이 이미지를 거절했다"),
+    ('model "llama3.2-vision" not found, try pulling it first', 404, "이미지 분석 실패"),
+    ("Rate limit reached for gpt-4-vision-preview in organization x", 429, "이미지 분석 실패"),
+    ("Request timed out after 400ms", None, "이미지 분석 실패"),
+])
+def test_a_model_without_eyes_is_not_a_damaged_picture_or_a_missing_model(text, status, said):
+    assert vision.why_not(_Refused(text, status)).startswith("오류: " + said)
+
+
 def test_a_llama_server_without_a_projector_is_named_and_asked_once(look, monkeypatch):
     class _Resp:
         raise_for_status = staticmethod(lambda: None)

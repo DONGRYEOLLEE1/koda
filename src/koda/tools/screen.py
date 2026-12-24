@@ -27,7 +27,7 @@ from ..screen.schema import Issue, ScreenParse, ScreenParseOut, normalize_parse,
 from ..proc import sync_version
 from ..threads import in_thread
 from ..workspace import SandboxError, Workspace
-from .vision import _MM_PROJ_ERROR, IMAGE_REJECTED, OUTSIDE_WORKSPACE, _has_server_error, _image_rejected, _vision_supported, picture
+from .vision import _MM_PROJ_ERROR, IMAGE_REJECTED, OUTSIDE_WORKSPACE, _has_server_error, _vision_supported, picture, why_not
 
 MAX_LISTED_ELEMENTS = 80
 MAX_CONSOLE_LINES = 10
@@ -82,7 +82,8 @@ def _play_lines(played: dict | None) -> list[str]:
         return []
     said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
     dialogs = played.get("dialogs") or []
-    return [said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""), *([f"뜬 대화 상자: {' / '.join(dialogs[:5])}"[:400]] if dialogs else [])]
+    return [said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""), *([f"뜬 대화 상자: {' / '.join(dialogs[:5])}"[:400]] if dialogs else []),
+            *([f"주소가 바뀌었다: {played['at']}. 화면과 DOM 은 이 주소의 것이다"[:400]] if played.get("at") else [])]
 
 
 def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_methods=None) -> list:
@@ -118,11 +119,8 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             errors.append(e)
             out = None
         if out is None:
-            if any(_image_rejected(e) for e in errors):
-                return None, IMAGE_REJECTED
-            if errors:
-                return None, f"오류: 화면 파싱 실패({type(errors[-1]).__name__}). 다시 시도하거나 analyze_image 로 물어보라"
-            return None, NO_STRUCTURED_OUTPUT
+            said = [why_not(e, "화면 파싱") for e in errors] or [NO_STRUCTURED_OUTPUT]
+            return None, IMAGE_REJECTED if IMAGE_REJECTED in said else said[-1]
         if _has_server_error(out.model_dump_json()):
             return None, SERVER_ERROR
         parse = normalize_parse(out, rel, store.image_size(image), image_sha256=sha, source=source)
@@ -208,12 +206,13 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
         script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
         await 를 쓸 수 있고(10초까지) return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
-        렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 시계가 실제로 흐르고, 주지 않으면 오늘 정오에 멈춰 있어 두 렌더를 비교할 수 있다."""
+        렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 진짜 시계가 흐르고, 주지 않으면 늘 오늘 정오에서 시작해 두 렌더를 비교할 수 있다."""
         running: list = []
         try:
             r = await in_thread(render, ws, target, viewport, name, full_page, script, running)
         except asyncio.CancelledError:
-            for process in list(running):       # a page that hangs would go on for the better part of a minute
+            running.append(None)
+            for process in filter(None, list(running)):       # a page that hangs would go on for the better part of a minute
                 process.kill()
             raise
         except RenderError as e:

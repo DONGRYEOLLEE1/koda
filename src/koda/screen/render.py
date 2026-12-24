@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
-import http.client
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -47,19 +48,19 @@ _DICE = """(() => {
     return seed / 4294967296;
   };
 })();"""
-# ... and so do those that print the time.
-_STOPPED_CLOCK = """(() => {
-  const fixed = %d;
-  const NativeDate = Date;
-  const FixedDate = function (...args) {
-    if (!(this instanceof FixedDate)) return new NativeDate(fixed).toString();
-    return args.length ? new NativeDate(...args) : new NativeDate(fixed);
-  };
-  FixedDate.prototype = NativeDate.prototype;
-  FixedDate.now = () => fixed;
-  FixedDate.UTC = NativeDate.UTC;
-  FixedDate.parse = NativeDate.parse;
-  window.Date = FixedDate;
+# ... and so do those that print the time. The clock begins at noon and goes on with what the page does: a frame, a timer that has come, a loop that waits. One that stood still would leave a chart at the start of its growth.
+_OWN_CLOCK = """(() => {
+  let now = %d, asked = 0, moved = -1000;
+  const until = now + 1500, Real = Date, frame = window.requestAnimationFrame, later = window.setTimeout, often = window.setInterval;
+  const reach = (t) => { if (t > now) { now = t; asked = 0; } };
+  Real.now = () => { if (++asked > 1000) now++; return now; };
+  window.Date = new Proxy(Real, { construct: (_, a, as) => Reflect.construct(Real, a.length ? a : [Real.now()], as), apply: () => new Real(now).toString() });
+  Real.prototype.constructor = window.Date;
+  const run = (f, a) => typeof f === 'function' ? f(...a) : (0, eval)(f);
+  window.requestAnimationFrame = (f) => { const due = now + 16; return frame((t) => { reach(due); moved = performance.now(); f(t); }); };
+  window.setTimeout = (f, ms, ...a) => { const due = now + (+ms || 0); return later(() => { reach(due); run(f, a); }, ms); };
+  window.setInterval = (f, ms, ...a) => { let due = now + (+ms || 0); return often(() => { reach(due); due = now + (+ms || 0); run(f, a); }, ms); };
+  window.__koda_moving = () => performance.now() - moved < 100 && (now < until || performance.now() < 1500);        // the picture waits for it
 })();"""
 
 
@@ -69,8 +70,8 @@ def noon_ms() -> int:
 
 
 def _init(script: str) -> str:
-    """What runs before anything of the page. The clock stands still for a picture that may be compared with another one, but where a script plays with the page a stopped timer looks like a fault of the page."""
-    return _DICE if script else _DICE + _STOPPED_CLOCK % noon_ms()
+    """What runs before anything of the page. A picture that may be compared with another one has a clock of its own, but where a script plays with the page the real one runs."""
+    return _DICE if script else _DICE + _OWN_CLOCK % noon_ms()
 
 
 PLAY_MS = 10_000
@@ -79,29 +80,30 @@ PLAY_MS = 10_000
 def _played(script: str) -> str:
     """An expression that runs a script in the page and leaves in __koda_played what it came to. Dialogs would wait for somebody: they are answered with yes, and what they said is kept. A second window is only said to be open."""
     return f"""(async () => {{
-  const dialogs = [], own = [window.alert, window.confirm, window.prompt, window.open];
-  window.alert = (m) => {{ dialogs.push(String(m)); }};
-  window.confirm = (m) => {{ dialogs.push(String(m)); return true; }};
-  window.prompt = (m, given) => {{ dialogs.push(String(m)); return given === undefined ? "" : String(given); }};
+  const __koda = {{ dialogs: [], own: [window.alert, window.confirm, window.prompt, window.open], hint: (e) => __koda.dialogs.push("입력란이 비었거나 맞지 않다(" + (e.target.id || e.target.name || e.target.type) + "): " + e.target.validationMessage) }};
+  window.alert = (m) => {{ __koda.dialogs.push(String(m)); }};
+  window.confirm = (m) => {{ __koda.dialogs.push(String(m)); return true; }};
+  window.prompt = (m, given) => {{ __koda.dialogs.push(String(m)); return given === undefined ? "" : String(given); }};
+  addEventListener("invalid", __koda.hint, true);
   window.open = (where) => {{
-    dialogs.push("새 창: " + (where || "빈 창"));
+    __koda.dialogs.push("새 창: " + (where || "빈 창"));
     const nothing = () => {{}};
     return {{ closed: false, close() {{ this.closed = true; }}, focus: nothing, blur: nothing, print: nothing, postMessage: nothing, addEventListener: nothing,
       location: {{ href: String(where || "") }}, document: {{ write: nothing, writeln: nothing, open: nothing, close: nothing, title: "", head: document.createElement("head"), body: document.createElement("body") }} }};
   }};
   window.__koda_played = null;
-  let done;
   try {{
-    const work = (async () => {{
+    __koda.work = (async () => {{
 {script}
     }})();
-    const value = await Promise.race([work, new Promise((_, no) => setTimeout(() => no(new Error("{PLAY_MS // 1000}초 안에 끝나지 않았다")), {PLAY_MS}))]);
-    done = {{ value: value === undefined ? null : typeof value === "string" ? value : JSON.stringify(value) }};
+    __koda.value = await Promise.race([__koda.work, new Promise((_, no) => setTimeout(() => no(new Error("{PLAY_MS // 1000}초 안에 끝나지 않았다")), {PLAY_MS}))]);
+    __koda.done = {{ value: __koda.value === undefined ? null : typeof __koda.value === "string" ? __koda.value : JSON.stringify(__koda.value) }};
   }} catch (e) {{
-    done = {{ error: (e && e.name ? e.name + ": " : "") + (e && e.message || e) }};
+    __koda.done = {{ error: (e && e.name ? e.name + ": " : "") + (e && e.message || e) }};
   }}
-  [window.alert, window.confirm, window.prompt, window.open] = own;
-  return window.__koda_played = {{ ...done, dialogs }};
+  [window.alert, window.confirm, window.prompt, window.open] = __koda.own;
+  removeEventListener("invalid", __koda.hint, true);
+  return window.__koda_played = {{ ...__koda.done, dialogs: __koda.dialogs }};
 }})()"""
 
 
@@ -340,13 +342,23 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
             else:
                 content_type = (response.headers.get("content-type", "") if response else "").strip()
             page.wait_for_timeout(SETTLE_MS)
-            played = None
+            played, at = None, page.url
             if script:
                 try:
                     played = evaluate_isolated(page, _played(script), PLAY_MS + 5000, own_world=True)
                 except Exception as e:
-                    played = {"error": _first_line(e)}
+                    played = {"value": None} if re.search("navigated|context was destroyed", str(e)) else {"error": _first_line(e)}
+                    with contextlib.suppress(Exception):
+                        page.wait_for_load_state(timeout=GOTO_TIMEOUT_MS)
                 page.wait_for_timeout(SETTLE_MS)
+                if page.url != at:
+                    played["at"] = page.url
+            else:
+                with contextlib.suppress(Exception):        # a picture of what moves is better than none
+                    for _ in range(25):
+                        if not evaluate_isolated(page, "!!window.__koda_moving && window.__koda_moving()", own_world=True):
+                            break
+                        page.wait_for_timeout(100)
             shot: dict = {
                 "full_page": full_page, "scale": "css", "animations": "disabled", "caret": "hide",
                 "timeout": SCREENSHOT_TIMEOUT_MS,
@@ -374,42 +386,20 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
             continue
         if text.startswith("Failed to load resource") and url in blocked_set:
             continue
-        errors.append(_first_line(text))
+        errors.append(_first_line(text) + (f" ({url})" if url and text.startswith("Failed to load resource") else ""))
     return Shot(png, boxes, errors + page_errors, blocked, height_capped, content_type, "original" in document_type, played)
 
 
-def _status(url: str) -> tuple[int, str]:
-    """(status, content type) the server gives a page, which WebKit keeps to itself. (0, "") when it is no HTTP."""
-    u, wait_s = urlparse(url), GOTO_TIMEOUT_MS / 1000
-    connection = http.client.HTTPConnection(u.hostname or "localhost", u.port or 80, timeout=wait_s)
-    try:
-        connection.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""), headers={"Accept": "text/html,*/*"})
-        answer = connection.getresponse()
-        return answer.status, (answer.getheader("content-type") or "").strip()
-    except TimeoutError as e:
-        raise RenderError(f"페이지를 열 수 없다: {url} (서버가 {wait_s:.0f}초 안에 답하지 않았다)") from e
-    except OSError as e:
-        raise RenderError(f"페이지를 열 수 없다: {url} (서버에 연결되지 않는다. 떠 있는지 보라)") from e
-    except http.client.HTTPException:
-        return 0, ""
-    finally:
-        connection.close()
-
-
 def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> Shot:
-    status, content_type = _status(target.url) if target.kind == "url" else (0, "")
     try:
-        shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", origin="" if target.kind == "file" else f"http://{urlparse(target.url).netloc}", init=_init(script), measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
+        shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", init=_init(script), measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
                             tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000, running=running)
         shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
-        if status >= 400:
-            shot.errors.insert(0, f"서버가 {status} 로 답했다: {target.url}")
-        shot.content_type = content_type
         return shot
     except webkit.Hung as e:
         raise RenderError(f"페이지가 멈춰 그리지 못했다: {'script 나 그것이 부른 코드' if str(e) == 'script' else '페이지의 스크립트'}가 끝나지 않는 반복에 빠졌다. 사용자의 브라우저도 멈출 결함이니 반복이 끝나는 조건을 보라") from e
     except ConnectionError as e:
-        raise RenderError(f"페이지를 열 수 없다: {target.url}" + (f" (서버가 content-type {content_type or '없이'} 로 보내 브라우저가 내려받는다)" if status and "html" not in content_type.lower() else "")) from e
+        raise RenderError(f"페이지를 열 수 없다: {target.url}" + (f" ({e})" if str(e) else "")) from e
     except RuntimeError as e:
         raise RenderError(f"macOS 의 WebKit 으로도 그리지 못했다({e}). {PLAYWRIGHT_MISSING}") from e
 
@@ -422,7 +412,10 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
         if not webkit.available():
             raise
         shot = _with_webkit(ws, target, viewport, full_page, script, running)
-    size, boxes, errors = store.png_size(shot.png) or viewport, shot.boxes, [_first_line(e) for e in shot.errors[:MAX_CONSOLE_ERRORS]]
+    if running and None in running:         # stopped: nothing is written for somebody who has gone
+        raise RenderError("중단됐다")
+    size, boxes, often = store.png_size(shot.png) or viewport, shot.boxes, Counter(_first_line(e) for e in shot.errors)
+    errors = [text + (f" ({n}번)" if n > 1 else "") for text, n in often.items()][:MAX_CONSOLE_ERRORS]
     if len(shot.png) > MAX_PNG_BYTES:
         for path in (store.png_path(ws, name), store.dom_path(ws, name), store.meta_path(ws, name),
                      store.render_path(ws, name, store.PARSE_SUFFIX)):

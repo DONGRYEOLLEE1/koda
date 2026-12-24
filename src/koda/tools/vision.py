@@ -40,23 +40,18 @@ def _vision_supported(props_url: str) -> bool | None:
     return _VISION_SUPPORT_CACHE[props_url]
 
 
-def _image_rejected(exc: Exception) -> bool:
-    """True when the endpoint refused the image input itself, which no retry will fix."""
-    text = str(exc).lower()
-    return _is_400(exc) or "image_url" in text or "image input" in text
+# How servers say that a model has no eyes. "image_url" alone also stands in the refusal of a damaged picture.
+_NO_EYES = re.compile(r"image input|mmproj|multimodal|(?:image|vision)[^.]*(?:not|n't|only)[^.]*support|support[^.]*(?:image|vision)|(?:unknown variant|unexpected)[^.]*image_url|at most 0 image|content must be a string", re.I)
 
 
-def _is_400(exc: Exception) -> bool:
-    return getattr(exc, "status_code", None) == 400 or bool(_HTTP_400.search(str(exc).lower()))
-
-
-def why_not(exc: Exception) -> str:
+def why_not(exc: Exception, doing: str = "이미지 분석") -> str:
     """What the agent reads of a request with an image that failed. Not every 400 is a model without eyes: a picture can be damaged, of a kind the server does not know, or too large."""
-    if re.search(r"image_url|image input|multimodal|vision|mmproj", str(exc), re.I):
+    text = " ".join(str(exc).split())
+    if _NO_EYES.search(text):
         return IMAGE_REJECTED
-    if _is_400(exc):
-        return f"오류: 서버가 이 이미지를 거절했다({' '.join(str(exc).split())[:200]}). 다른 이미지면 될 수 있다"
-    return f"오류: 이미지 분석 실패({type(exc).__name__}). 다시 시도하거나 텍스트 정보로만 진행하라."
+    if getattr(exc, "status_code", None) == 400 or _HTTP_400.search(text.lower()):
+        return f"오류: 서버가 이 이미지를 거절했다({text[:200]}). 다른 이미지면 될 수 있다"
+    return f"오류: {doing} 실패({type(exc).__name__}). 다시 시도하거나 텍스트 정보로만 진행하라."
 
 
 def _has_server_error(output: str) -> bool:

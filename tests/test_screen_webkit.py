@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import http.server
 import json
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -48,7 +51,7 @@ def test_a_fault_that_only_shows_when_the_page_runs_is_named_with_its_line(page)
 
 def test_what_a_file_may_not_do_in_a_browser_it_may_not_do_here(page):
     out = page('<body><h1>앱</h1><script type="module">import {x} from "./m.js"; document.title = x</script>', files={"m.js": "export const x = 1"})
-    assert "콘솔 에러 1건" in out and "서버로 띄우거나" in out
+    assert "콘솔 에러 1건" in out and "m.js (파일은 있다" in out and "서버로 띄우거나" in out
 
 
 def test_nothing_from_outside_is_loaded_and_that_is_no_fault(page):
@@ -108,14 +111,27 @@ def test_a_script_that_fails_or_never_ends_says_so(page, monkeypatch):
 
 @pytest.fixture
 def served(tmp_path):
-    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow never answers."""
+    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type."""
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a): pass
 
         def do_GET(self):
             served.asked.append(self.path)
             if self.path == "/slow":
-                threading.Event().wait(8)
+                threading.Event().wait(served.slow)
+                self.send_response(200)
+                self.end_headers()
+            elif self.path in ("/to500", "/away"):
+                self.send_response(302)
+                self.send_header("Location", "/500" if self.path == "/to500" else "https://example.invalid/login")
+                self.end_headers()
+            elif self.path == "/dies":
+                self.connection.shutdown(socket.SHUT_RDWR)
+            elif self.path.startswith("/kind/"):
+                self.send_response(200)
+                self.send_header("Content-Type", self.path[6:])
+                self.end_headers()
+                self.wfile.write(b"<h1>x</h1>")
             elif self.path == "/500":
                 self.send_response(500)
                 self.end_headers()
@@ -130,6 +146,7 @@ def served(tmp_path):
 
     class served(str):
         asked: list = []
+        slow = 8
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(tmp_path))) as server:
         server.daemon_threads = True
@@ -157,6 +174,9 @@ def test_a_page_that_hangs_is_not_a_missing_browser(page, monkeypatch, html, scr
 
 @pytest.mark.parametrize("html, what", [
     ("<style>@import url('https://example.invalid/font.css');</style><body><p>x</p>", "https://example.invalid/font.css"),
+    ("<style>@font-face { font-family: Z; src: url(https://example.invalid/z.woff2) } p { font-family: Z }</style><body><p>x</p>", "https://example.invalid/z.woff2"),
+    ("<style>p { background: url(https://example.invalid/hero.jpg) }</style><body><p>x</p>", "https://example.invalid/hero.jpg"),
+    ("<body><p>x</p><iframe src='https://example.invalid/map'></iframe>", "https://example.invalid/map"),
     ('<script type="importmap">{"imports": {"three": "https://example.invalid/three.js"}}</script><body><p>x</p><script type="module">import * as T from "three"</script>', "https://example.invalid/three.js"),
     ("<body><p>x</p><script>fetch('https://example.invalid/w').catch(() => {})</script>", "https://example.invalid/w"),
     ("<body><p>x</p><script>const r = new XMLHttpRequest(); r.open('GET', 'https://example.invalid/r'); r.send()</script>", "https://example.invalid/r"),
@@ -169,12 +189,37 @@ def test_whatever_koda_blocks_is_named_as_blocked(page, html, what):
 
 def test_a_fault_only_a_page_opened_as_a_file_has_is_a_fault(page):
     out = page("<body><ul id=menu></ul><script>let menu; fetch('menu.json').then(r => r.json()).then(m => { menu = m }).catch(() => {}); setTimeout(() => { menu.items.map(String) }, 100)</script>", files={"menu.json": '{"items": []}'})
-    assert "콘솔 에러 0건" not in out and "스크립트 오류가 났는데 자리를 알 수 없다(파일로" in out and "menu.json (파일은 있다." in out
+    assert "콘솔 에러 2건" in out and "콘솔: TypeError: undefined is not an object (evaluating 'menu.items')" in out and "menu.json (파일은 있다." in out
 
 
 def test_what_is_there_but_may_not_be_loaded_says_why(page):
     out = page('<body><img src=""><p>x</p><script type="module" src="./main.js"></script>', files={"main.js": "export {}"})
     assert "콘솔 에러 1건" in out and "main.js (파일은 있다. 파일로 연 페이지에서는" in out         # and an image without an address is no fault
+
+
+@pytest.mark.parametrize("html, files, said", [
+    ("<script type=module>import {draw} from './draw.js'; draw('https://example.invalid/v1')</script>", {"draw.js": "export const draw = 1"}, "draw.js (파일은 있다"),
+    ("<script type=module>import './nope.js'</script>", {}, "/nope.js"),
+    ("<script type=module>import * as T from 'three'</script>", {}, "'three' does not resolve"),
+    ("<style>p { background: url(nope.png) }</style>", {}, "/nope.png"),
+    ("<link rel=stylesheet href=a.css>", {"a.css": "@import 'reset.css'; p { color: red }"}, "/reset.css"),
+    ("<script>new Image().src = 'plyer.png'</script>", {}, "/plyer.png"),
+])
+def test_what_is_missing_is_named_and_not_who_asked_for_it(page, html, files, said):
+    out = page(f"<body><p>x</p>{html}", files=files)
+    assert "콘솔 에러 1건 · 외부 차단 0건" in out and said in out.split("콘솔: ")[1]
+
+
+def test_a_file_of_the_page_that_leans_on_the_outside_is_no_fault(page, served):
+    files = {"a.css": "@import url('https://example.invalid/font.css'); p { width: 321px }", "main.js": "import 'https://example.invalid/three.js'"}
+    for target, body in (("index.html", ""), (served, "<script type=module src=main.js></script>")):
+        out = page(f"<link rel=stylesheet href=a.css><body><p id=p>x</p>{body}", files=files, target=target, script="return p.offsetWidth")
+        assert "콘솔 에러 0건" in out and "스크립트 결과: 321" in out and "https://example.invalid/font.css" in out and ("three.js" in out) == bool(body)
+
+
+def test_a_fault_that_comes_again_and_again_is_one_line(page):
+    out = page("<body><p>x</p><script>let n = 0; const t = setInterval(() => { if (++n > 11) clearInterval(t); null.x }, 5); setTimeout(() => { undefined.other }, 100)</script>")
+    assert "콘솔 에러 2건" in out and "(evaluating 'null.x') (index.html:1) (12번)" in out and "undefined.other" in out
 
 
 def test_a_whole_page_is_laid_out_for_the_viewport_it_is_asked_for(page, tmp_path):
@@ -205,10 +250,63 @@ def test_events_come_as_in_front_of_a_person(page):
     assert '스크립트 결과: ["blur","came","faded","focus"]' in out
 
 
+_SILENCE = "data:audio/wav;base64," + base64.b64encode(b"RIFF" + struct.pack("<I", 8036) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) + b"data" + struct.pack("<I", 8000) + b"\x80" * 8000).decode()
+
+
+@pytest.mark.parametrize("html, script, came_to", [
+    ("<ul id=u><li id=a>우유</li></ul><script>a.onclick = () => { a.animate([{opacity: 1}, {opacity: 0}], 200).onfinish = () => a.remove() }</script>", "a.click(); await rest(600); return u.children.length", "0"),
+    ("<style>input:focus { width: 300px } .m ul { display: none } .m:focus-within ul { display: block }</style><div class=m><input id=a><ul id=u><li>메뉴</ul></div>", "a.focus(); return [a.offsetWidth > 300, u.offsetHeight > 0]", "[true,true]"),
+    (f"<h1 id=t>대기</h1><button id=b></button><script>const bell = new Audio('{_SILENCE}'), ctx = new AudioContext(); b.onclick = async () => {{ await bell.play(); await ctx.resume(); t.textContent = '진행 중' }}</script>", "b.click(); await rest(900); return t.textContent", "진행 중"),
+    ("<button id=b></button><script>b.onclick = async () => { const v = document.startViewTransition(() => { document.body.className = 'dark' }); await v.ready; window.ready = true }</script>", "b.click(); await rest(500); return [document.body.className, window.ready]", '["dark",true]'),
+    ("<button id=b></button><p id=o>재생</p><script>b.onclick = () => navigator.clipboard.writeText('#f00'); document.addEventListener('visibilitychange', () => { if (document.hidden) o.textContent = '일시정지' })</script>",
+     "let copied; navigator.clipboard.writeText = async (t) => { copied = t }; b.click(); Object.defineProperty(document, 'hidden', { get: () => true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); return [copied, o.textContent]", '["#f00","일시정지"]'),
+    ("<h2 id=done>끝난 일</h2><script>let value = 0, work = 25, own = 'x', dialogs = [1]</script>", "value++; return [value, work, own, dialogs, done.innerText]", '[1,25,"x",[1],"끝난 일"]'),
+])
+def test_what_works_in_front_of_a_person_works_here(page, html, script, came_to):
+    out = page("<body>" + html, script="const rest = (ms) => new Promise(r => setTimeout(r, ms)); " + script)
+    assert f"스크립트 결과: {came_to}\n" in out and "콘솔 에러 0건" in out
+
+
+def test_frames_come_also_from_a_display_that_sleeps(page, monkeypatch):
+    monkeypatch.setattr(W, "_GUARD", W._GUARD.replace("const frame = window.requestAnimationFrame", "let n = 0; const frame = () => ++n"))
+    assert "스크립트 결과: 3" in page("<body><p>x</p>", script="let n = 0; for (; n < 3; n++) await new Promise(requestAnimationFrame); return n")
+
+
+def test_no_window_is_ever_shown(page):
+    watch = subprocess.Popen([W._OSASCRIPT, "-l", "JavaScript", "-e", """ObjC.import('CoreGraphics'); const shown = new Set(), end = Date.now() + 5000;
+        while (Date.now() < end) { for (const w of ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))) || []) if (/osascript/.test(w.kCGWindowOwnerName)) shown.add(JSON.stringify(w.kCGWindowBounds)); delay(0.05) } [...shown].join(' ')"""], stdout=subprocess.PIPE, text=True)
+    out = page("<body><form id=f><input id=need required><button id=go>보내기</button></form><input id=c type=color><input id=d type=date><input id=u type=file><select id=s><option>1</select><input id=l list=o><datalist id=o><option>사과</datalist>",
+               script="go.click(); for (const x of [c, d, u]) { x.click(); x.showPicker() } s.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); print(); l.focus(); document.execCommand('insertText', false, '사'); await new Promise(r => setTimeout(r, 800)); return l.value")
+    assert "스크립트 결과: 사" in out and "뜬 대화 상자: 입력란이 비었거나 맞지 않다(need): " in out and watch.communicate()[0].strip() == ""
+
+
+def test_the_clock_of_a_page_goes_on_with_what_it_does(page, tmp_path):
+    def shown(html):
+        page("<body><h1 id=t>x</h1><script>" + html + "</script>")
+        return json.loads((tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8"))["boxes"][0]["text"]
+    assert shown("const t0 = Date.now(); (function f() { const part = Math.min(1, (Date.now() - t0) / 1000); t.textContent = part; if (part < 1) requestAnimationFrame(f) })()") == "1"         # a chart that grows
+    assert shown("const at = Date.now(); const due = () => { const left = 50 - (Date.now() - at); left > 0 ? setTimeout(due, left) : t.textContent = '그렸다' }; setTimeout(due, 50)") == "그렸다"         # as lodash waits
+    assert shown("const t0 = Date.now(); while (Date.now() - t0 < 100); t.textContent = '끝'") == "끝"
+    assert shown("class Day extends Date { name() { return 'day' } } t.textContent = [new Day().name(), new Date() instanceof Date, new Date().constructor === Date, new Date(0).getTime()]") == "day,true,true,0"
+
+
+def test_a_component_with_a_tree_of_its_own_is_seen(page, tmp_path):
+    out = page("<body><my-app></my-app><script>customElements.define('my-app', class extends HTMLElement { connectedCallback() { this.attachShadow({ mode: 'open' }).innerHTML = '<h1>할 일</h1><button>추가</button>' } })</script>")
+    assert "DOM 요소 2개" in out and "할 일" in (tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8")
+
+
+def test_a_page_that_leads_elsewhere_says_where(page, served):
+    html = "<title>처음</title><body><a id=a href='500'>x</a><form id=f action=index.html><input name=q value=1></form>"
+    for script, where in (("a.click(); await new Promise(() => {})", "500"), ("f.submit(); return 1", "index.html?q=1"), ("location.hash = 'more'; return document.title", "#more")):
+        began = time.monotonic()
+        out = page(html, target=served, script=script)
+        assert f"주소가 바뀌었다: {served}{where}. 화면과 DOM 은" in out and "스크립트 오류" not in out and time.monotonic() - began < 6
+
+
 def test_what_a_page_logs_or_shows_does_not_change_it(page, tmp_path, served):
     out = page(target=served, name="index", html="<body><h1 id=t>x</h1><iframe srcdoc='<script>null.inside</script>'></iframe><script>const me = {}; me.me = me; try { console.error('고리', me) } catch (e) { t.textContent = '깨짐' } t.append(' 😀'.slice(0, 2))</script>")
     boxes = (tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8")
-    assert "콘솔: 고리 [object Object]" in out and "깨짐" not in boxes and "스크립트 오류가 났는데 자리를 알 수 없다(iframe" in out and out.startswith("렌더 완료")
+    assert "콘솔: 고리 [object Object]" in out and "깨짐" not in boxes and "콘솔: TypeError: null is not an object (evaluating 'null.inside')" in out and out.startswith("렌더 완료")
 
 
 def test_nothing_of_the_user_is_touched(page, served):
@@ -226,13 +324,36 @@ def test_a_server_in_trouble_is_named_as_such(page, served, monkeypatch):
     assert "콘솔 에러 1건" in out and f"서버가 500 로 답했다: {served}500" in out
     out = page("<body><p>x</p><script>fetch('nothing.json')</script>", target=served)
     assert f"서버가 404 로 답했다: {served}nothing.json" in out
+    assert served.asked == ["/500", "/", "/nothing.json"]         # each once, as from a browser
+    out = page(target=served + "to500")
+    assert "콘솔 에러 1건" in out and f"서버가 500 로 답했다: {served}500" in out
     monkeypatch.setattr(R, "GOTO_TIMEOUT_MS", 1000)
-    assert "답하지 않았다" in page(target=served + "slow")
+    for path, why in (("slow", "답하지 않았다"), ("dies", "연결을 끊었다"), ("away", "다른 곳으로 넘긴다: https://example.invalid/login"), ("kind/application/x-tar", "content-type application/x-tar 로 보내")):
+        assert why in page(target=served + path)
 
 
-def test_a_render_that_is_stopped_ends_at_once(page, tmp_path):
+@pytest.mark.parametrize("address, stands_for", [("http://localhost:80/x", "http://localhost"), ("http://127.0.0.1:3000/", "http://127.0.0.1:3000"), ("http://me:pw@127.0.0.1:3000/x?y", "http://127.0.0.1:3000"), ("file:///a/b.html", "")])
+def test_an_origin_is_written_as_webkit_writes_it(address, stands_for):
+    assert W._origin(address) == stands_for
+
+
+def test_an_address_with_korean_letters_is_opened(page, served, tmp_path):
+    (tmp_path / "할일.html").write_text("<!DOCTYPE html><meta charset=utf-8><h1>할 일</h1>", encoding="utf-8")
+    assert "콘솔 에러 0건 · 외부 차단 0건 · DOM 요소 1개" in page(target=served + "할일.html?q=우유")
+
+
+def test_a_console_that_is_not_passed_on_leaves_what_the_page_says(tmp_path):
+    told = {"said": [["error", W._MASKED], ["script", ""], ["resource", "file:///no/where.png"]], "heard": None, "blocked": ["https://x.invalid/a.js"]}
+    errors, blocked = W._faults(told, "file:///w/index.html", tmp_path)
+    assert [e.split("(")[0].strip() for e in errors] == ["스크립트 오류가 났는데 자리를 알 수 없다", "불러오지 못함: file:///no/where.png", "페이지 의 스크립트가 import 하는 것을 불러오지 못했다. 차단한 주소 때문일 수 있다"] and blocked == ["https://x.invalid/a.js"]
+
+
+def test_a_render_that_is_stopped_ends_at_once(page, tmp_path, served, monkeypatch):
     page("<body><p>x</p><script>while (true) {}</script>", target="index.htm")          # writes the file, and that target is not there
     tool = next(t for t in make_screen_tools(Workspace(tmp_path), None, "http://x/props") if t.name == "render_page")
+
+    started, popen = [], subprocess.Popen
+    monkeypatch.setattr(W.subprocess, "Popen", lambda *a, **kw: started.append(popen(*a, **kw)) or started[-1])
 
     async def stopped():
         task = asyncio.ensure_future(tool.ainvoke({"target": "index.html"}))
@@ -242,17 +363,30 @@ def test_a_render_that_is_stopped_ends_at_once(page, tmp_path):
             await task
         await asyncio.sleep(0.5)
 
+    async def stopped_before_the_server_answers():
+        served.slow = 1.5
+        task = asyncio.ensure_future(tool.ainvoke({"target": served + "slow", "name": "slow", "script": "await fetch('/pressed')"}))
+        await asyncio.sleep(0.7)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(2)
+
+    asyncio.run(stopped_before_the_server_answers())
+    assert served.asked == ["/slow"] and not (tmp_path / ".koda" / "renders" / "slow.png").exists()
     began = time.monotonic()
     asyncio.run(stopped())
-    left = [line for line in subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout.splitlines() if line.startswith(W._OSASCRIPT) and "koda-page" in line]
-    assert time.monotonic() - began < 5 and left == []
+    assert time.monotonic() - began < 5 and not [p for p in started if p.poll() is None]
 
 
 def test_a_page_of_a_local_server(page, tmp_path, served):
     out = page('<body><script type="module">import {x} from "./m.js"; const d = await (await fetch("d.json")).json(); document.body.innerHTML = `<h1>${x} ${d.a}</h1>`</script>',
                target=served, name="served", files={"m.js": "export const x = '모듈'", "d.json": '{"a": "데이터"}'})
     assert "콘솔 에러 0건" in out and "모듈 데이터" in (tmp_path / ".koda" / "renders" / "served.dom.json").read_text(encoding="utf-8")
-    assert page(target="http://127.0.0.1:9/").startswith("오류: 페이지를 열 수 없다") and "떠 있는지 보라" in page(target="http://127.0.0.1:9/")
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        nobody = f"http://127.0.0.1:{free.getsockname()[1]}/"
+    assert page(target=nobody).startswith("오류: 페이지를 열 수 없다") and "떠 있는지 보라" in page(target=nobody)
 
 
 def test_chromium_comes_first_and_without_either_the_agent_is_told(tmp_path, monkeypatch):

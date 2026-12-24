@@ -72,7 +72,7 @@ _JS_TEMPLATE = r"""() => {
   const visible = (el) => {
     const cs = getComputedStyle(el);
     if (cs.display === "none" || cs.visibility === "hidden") return false;
-    for (let a = el; a; a = a.parentElement) {
+    for (let a = el; a; a = a.parentElement || (a.getRootNode().host || null)) {
       if (parseFloat(getComputedStyle(a).opacity) <= 0) return false;
     }
     if (!el.getClientRects().length) return false;
@@ -90,8 +90,13 @@ _JS_TEMPLATE = r"""() => {
     return norm(el.innerText !== undefined ? el.innerText : el.textContent);
   };
   const out = [];
-  const root = document.body || document.documentElement;
-  for (const el of root.querySelectorAll("*")) {
+  const all = function* (root) {
+    for (const el of root.querySelectorAll("*")) {
+      yield el;
+      if (el.shadowRoot) yield* all(el.shadowRoot);
+    }
+  };
+  for (const el of all(document.body || document.documentElement)) {
     if (out.length >= LIMIT) break;
     const tag = el.tagName.toLowerCase();
     if (SKIP.has(tag)) continue;
