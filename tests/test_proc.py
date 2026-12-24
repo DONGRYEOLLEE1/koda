@@ -122,6 +122,7 @@ def with_bwrap(monkeypatch):
     monkeypatch.delenv("BH_SANDBOX", raising=False)
     monkeypatch.setattr(sandbox, "_seatbelt_works", lambda: False)
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_bwrap_refuses", lambda *apart: "")
     started = []
 
     async def record(self, text, argv, *rest):
@@ -140,6 +141,35 @@ def test_commands_see_the_machine_under_bwrap(make_workspace, with_bwrap, comman
     assert "--ro-bind / /" in argv and "--unshare" not in argv and (f" --bind {ws.root} " in argv) is writes
     assert writes or " --bind " not in argv
     assert "--unshare-all" in sandbox.sealed_prefix(ws)         # the shell that runs anything without asking stays apart
+
+
+@pytest.fixture
+def bwrap_that(tmp_path, monkeypatch):
+    """bwrap_that(refuses) -> one in PATH that takes its options as the real one does, runs the command, and refuses what a system does not allow."""
+    monkeypatch.delenv("BH_SANDBOX", raising=False)
+    monkeypatch.setattr(sandbox, "_has_seatbelt", lambda: False)
+
+    def make(refuses: str) -> None:
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/bwrap").write_text(f"""#!/bin/bash
+case "$*" in {refuses}) echo "bwrap: No permissions to create new namespace" >&2; exit 1;; esac
+while [ "$1" != -- ]; do shift; done; shift; exec "$@"
+""")
+        (tmp_path / "bin/bwrap").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        sandbox._bwrap_refuses.cache_clear()
+    yield make
+    sandbox._bwrap_refuses.cache_clear()
+
+
+@pytest.mark.parametrize("refuses, inside, sealed", [("*", False, False), ("*--unshare-all*", True, False), ("nothing", True, True)])
+def test_a_bwrap_that_the_system_does_not_allow_stops_no_command(make_workspace, bwrap_that, refuses, inside, sealed):
+    # As in a container, and on Ubuntu 24.04: it is installed, and may not make namespaces, or not all of them.
+    bwrap_that(refuses)
+    ws = make_workspace()
+    assert "hi" in make_shell_tools(ws)[0].invoke({"command": "echo hi > a.txt && cat a.txt"}) and "a.txt" in make_shell_tools(ws)[0].invoke({"command": "ls"})
+    assert bool(sandbox._bwrap_prefix(ws)) == inside and bool(sandbox.sealed_prefix(ws)) == sealed == sandbox.can_seal()
+    assert sandbox.guard() == "bubblewrap" if inside else "허용하지 않는다: bwrap: No permissions" in sandbox.guard()
 
 
 def test_workspace_in_the_temp_folder_is_not_hidden_by_the_new_one(with_bwrap):

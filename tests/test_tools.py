@@ -335,6 +335,7 @@ def test_bwrap_prefix_shape_when_available(monkeypatch, tmp_path):
     ws = Workspace(tmp_path)
     monkeypatch.delenv("BH_SANDBOX", raising=False)
     monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr("koda.tools.sandbox._bwrap_refuses", lambda *apart: "")
     prefix = shell._bwrap_prefix(ws)
     assert prefix[0] == "bwrap" and prefix[-1] == "--"
     assert "--ro-bind" in prefix                       # 루트 read-only

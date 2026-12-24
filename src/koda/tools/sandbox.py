@@ -20,16 +20,35 @@ def _warn_no_sandbox_once():
     global _no_sandbox_warned
     if not _no_sandbox_warned and sys.platform.startswith("linux"):
         _no_sandbox_warned = True
-        sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
+        sys.stderr.write(f"  · OS 샌드박스(bubblewrap) 비활성{_why_not()}. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다\n")
+
+
+@lru_cache(maxsize=None)
+def _bwrap_refuses(*apart: str) -> str:
+    """What bubblewrap says when it cannot do its work here, "" when it can. A container, and a distribution with rules of its own, does not let a user make namespaces, and then every command would fail. apart: the options of the closed form, which needs more rights."""
+    try:
+        tried = subprocess.run(["bwrap", *apart, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true"],
+                               capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return type(e).__name__
+    return "" if tried.returncode == 0 else (tried.stderr.strip().splitlines() or [f"exit_code={tried.returncode}"])[0][:200]
+
+
+def _installed() -> bool:
+    return os.environ.get("BH_SANDBOX") != "off" and bool(shutil.which("bwrap"))
 
 
 def _has_bwrap() -> bool:
-    return os.environ.get("BH_SANDBOX") != "off" and bool(shutil.which("bwrap"))
+    return _installed() and not _bwrap_refuses()
+
+
+def _why_not() -> str:
+    return f" (설치돼 있지만 이 시스템이 허용하지 않는다: {_bwrap_refuses()})" if _installed() else ""
 
 
 def guard() -> str:
     """What the operating system itself keeps commands from, for /status."""
-    return "bubblewrap" if _has_bwrap() else "묻지 않고 돌리는 명령에만 (sandbox-exec)" if _has_seatbelt() else "없음 (정적 차단과 승인만)"
+    return "bubblewrap" if _has_bwrap() else "묻지 않고 돌리는 명령에만 (sandbox-exec)" if _has_seatbelt() else f"없음{_why_not()}. 정적 차단과 승인만 있다"
 
 
 # Where package managers keep what they have downloaded. Without these no `npm install` works.
@@ -137,7 +156,7 @@ def _ro_binds(paths) -> list[str]:
 
 def _readonly_bwrap_prefix(ws: Workspace) -> list[str] | None:
     """있으면 read-only 심층방어 샌드박스: 호스트 루트는 노출하지 않고 필요한 경로만 읽기 전용으로 들인다. 부재/off 면 None."""
-    if not _has_bwrap():
+    if not _has_bwrap() or _bwrap_refuses("--unshare-all"):
         return None
     prefix = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
@@ -197,7 +216,7 @@ def readonly_prefix(ws: Workspace) -> list[str] | None:
 
 
 def can_seal() -> bool:
-    return _has_bwrap() or _has_seatbelt()
+    return _has_bwrap() and not _bwrap_refuses("--unshare-all") or _has_seatbelt()
 
 
 def sealed_prefix(ws: Workspace) -> list[str] | None:
