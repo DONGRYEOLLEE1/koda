@@ -27,10 +27,10 @@ _SAME_AGAIN = "(koda: 방금 응답은 같은 말이 끝없이 되풀이되어 �
 _ROUND, _ROUNDS, _ROUND_CHARS, _WANTED_CHARS = 600, 4, 600, 12_000       # characters one round of it may have, how many there are at least, characters in all, and as many as somebody may have asked for
 _BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
 _AS_IF_SENT_AGAIN = "again"
-# How such a thought begins, see believes_again(). It found all 59 of them among 9,548 recorded thoughts, and no other.
-_SENT_AGAIN = re.compile(r"""\W*(?:(?:oops|hmm+|wait|oh|ok(?:ay)?|so|now|alright|well)\b\W*)*the\ user\b (?:(?!\bto\ (?:repeat|re-?send)\b)[^.\n]){0,60}?
+# How such a thought begins, see believes_again(). It found all 61 of them among 9,396 recorded thoughts, and no other.
+_SENT_AGAIN = re.compile(r"""(?:\A|[.!?:;)\n]\s+)\W*(?:(?:oops|hmm+|wait|oh|ok(?:ay)?|so|now|but|alright|well)\b\W*)*the\ user\b (?:(?!\b(?:to|should|must|wants?|asked\ me|don't|not)\b)[^.\n]){0,60}?
     (?:\brepeat(?:s|ed|ing)\b | \bre-?s(?:en[dt]|ending|ubmit\w*)\b
-     | \b(?:sen[dt]|sending|ask(?:ed|ing)|sa(?:id|ys|ying)|typed|wrote)\b [^.\n]{0,40}? \b(?:again\b|same\ (?:message|request|question|thing|instruction)|(?:second|third|fourth|fifth|2nd|3rd|\dth)\ time))""", re.I | re.X)
+     | \b(?:sen[dt]|sending|ask(?:ed|ing)|sa(?:id|ys|ying)|typed|wrote)\b (?:(?:(?!\b(?:to|that|not|if|whether)\b)[^.\n]){0,40}? \b(?:again\b|same\ (?:message|request|question|thing|instruction)) | [^\n]{0,200}? \b(?:second|third|fourth|fifth|2nd|3rd|\dth)\ time\b))""", re.I | re.X)
 _FIRST_WORDS = 240          # characters of a thought in which it says so
 _KEPT_ARG_CHARS = 400
 _NO_NAME = re.compile(r"[^A-Za-z0-9_-]+")
@@ -69,7 +69,7 @@ async def receive(stream, on_token, on_phase, most: int = 0, circles: bool = Tru
             thinking += 1
             if alone and len(thought) < _FIRST_WORDS and (more := thought_of(chunk)):
                 thought += more
-                if _SENT_AGAIN.match(thought):
+                if _SENT_AGAIN.search(thought[:_FIRST_WORDS]):
                     return await leave(_AS_IF_SENT_AGAIN)
             if (now := time.monotonic()) - told >= 1.0:
                 on_phase(f"think:{thinking}")
@@ -96,7 +96,7 @@ def thought_of(message) -> str:
 
 def believes_again(message) -> bool:
     """Whether the model thinks, in the middle of its work, that the user has sent the request once more. It does so in one step of 150, then does finished work anew or answers that there is nothing left to do, and with such a thought in the conversation it comes back in every second step."""
-    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") == _AS_IF_SENT_AGAIN or bool(_SENT_AGAIN.match(thought_of(message)[:_FIRST_WORDS]))
+    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") == _AS_IF_SENT_AGAIN or bool(_SENT_AGAIN.search(thought_of(message)[:_FIRST_WORDS]))
 
 
 def in_circles(message) -> bool:

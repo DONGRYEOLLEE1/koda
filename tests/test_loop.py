@@ -1134,8 +1134,10 @@ def test_a_user_who_does_say_it_twice_is_believed(ws):
 @pytest.mark.parametrize("thought, misled", [
     ("The user repeated the same message: \"문장으로 해줘\".", True), ("Wait — the user has now sent the same message for the 4th time", True), ("The user is asking again (3rd time).", True),
     ("The user keeps resending the same message over and over", True), ("The user resubmitted the request.", True),
+    ("The file already contains long sentences. The user repeated the same request.", True), ("The user has now sent \"너무 쉬워. 문장으로 해줘\" (Too easy. Sentences, please) for the third time.", True),
     ("The user wants me to repeat the test.", False), ("The user is asking for a function that converts sizes. Let me read it again.", False), ("The user's request is only about peekable.", False),
-    ("The user said the total is wrong. The same request in the log shows 3.", False), ("I read the file. The user resent the same request.", False),
+    ("The user said the total is wrong. The same request in the log shows 3.", False), ("The user said not to send the same request twice.", False), ("The user should be asked again.", False),
+    ("The log is long. " * 20 + "The user resent the same request.", False),       # too late to be what it begins with
 ])
 def test_how_such_a_thought_begins(thought, misled):
     from koda.agent.replies import believes_again
