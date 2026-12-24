@@ -66,7 +66,8 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
         try:
             if background:
                 job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env)
-                return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). koda 가 끝날 때 함께 정리된다. 기동은 포트로 확인하라"
+                ends = "koda 는 이번 답을 내면 바로 끝나고 이 작업도 그때 함께 꺼진다. 사용자가 이어서 쓸 서버면 켜 두었다고 하지 말고 직접 띄울 명령을 알려 줘라." if jobs.until_answer else "koda 가 끝날 때 함께 정리된다."
+                return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). {ends} 기동은 포트로 확인하라"
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             prefix = None
             if reads:       # nobody was asked, so it runs where it could not write either

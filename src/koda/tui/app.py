@@ -19,7 +19,7 @@ from textual.theme import Theme
 from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from ..cli import _err, open_session, retry_text, server_lost
+from ..cli import _err, farewell, open_session, retry_text, server_lost
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
 from ..llm import EFFORTS, coder_thinks, effort_of, match_local_server, select_provider, window_of
@@ -1782,7 +1782,8 @@ def run_tui(args) -> int:
     app.run()
     final = app.runner.session      # the one on the screen at the end, not the one koda started with
     if final.history:
-        _err(f"세션을 저장하지 못했습니다: {final.id}" if app.runner.unsaved else f"세션 저장됨: {final.id}  (재개: koda 실행 후 /resume {final.id})")
+        _err(f"세션을 저장하지 못했습니다: {final.id}" if app.runner.unsaved else f"세션 저장됨: {final.id}  (재개: koda --resume {final.id})")
+    farewell(*(run.session for run in app._runs.values()))
     if log.is_file() and log.stat().st_size > before:
         _err(f"MCP 서버 로그: {log}")
     return 0

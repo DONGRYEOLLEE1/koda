@@ -399,6 +399,7 @@ def _cmd_run(args) -> int:
     ws = Workspace(args.workspace)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
+    session.jobs.until_answer = True
     ask = TerminalAsk()
     approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
@@ -416,7 +417,14 @@ def _cmd_run(args) -> int:
             print(f"langfuse trace: {result['trace_url']}")
     if result.get("empty_final"):
         _err(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})")
+    farewell(session)
     return _exit_code(result)
+
+
+def farewell(*sessions: Session) -> None:
+    """A server the agent has started goes with koda, and its answer may have said that it is up."""
+    for command in dict.fromkeys(c for s in sessions for c in s.jobs.servers()):
+        _err(f"koda 와 함께 껐습니다: {command}")
 
 
 def _err(msg: str) -> None:
@@ -645,6 +653,7 @@ def _cmd_chat(args) -> int:
             pass
     if session.turns:
         _err(f"세션을 저장하지 못했습니다: {session.id}" if unsaved else f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
+    farewell(session)
     return code
 
 

@@ -514,6 +514,34 @@ def test_what_was_written_before_a_turn_broke_off_stays(cli, capsys, end, code, 
     assert out.count("이미 읽고 있던 설명") == 1 and out.index("이미 읽고") < out.index(said)
 
 
+@pytest.mark.parametrize("argv, stdin", [(["run", "서버 띄워줘", "--yolo"], ""), (["chat", "--yolo"], "서버 띄워줘\n")])
+def test_the_user_hears_that_a_server_ends_with_koda(cli, tmp_path, capsys, argv, stdin):
+    from koda import proc
+    from koda.tools import make_shell_tools
+    from koda.workspace import Workspace
+    told = []
+
+    async def start(kw):
+        tool = next(t for t in make_shell_tools(Workspace(tmp_path), kw["session"].jobs) if t.name == "run_command")
+        told.append(await tool.ainvoke({"command": "sleep 41.17", "background": True}))
+        await tool.ainvoke({"command": "true"})
+
+    def step(kw):
+        import asyncio
+        import threading
+        worker = threading.Thread(target=lambda: asyncio.run(start(kw)))       # the loop of the turn is running here
+        worker.start()
+        worker.join()
+        return _result("켜 두었습니다")
+
+    try:
+        assert cli(argv, [step], stdin=stdin) == 0
+        assert capsys.readouterr().err.rstrip().endswith("koda 와 함께 껐습니다: sleep 41.17")
+        assert ("직접 띄울 명령을 알려 줘라" in told[0]) is (argv[0] == "run")
+    finally:
+        proc._reap()
+
+
 @pytest.mark.parametrize("argv, task", [(["run", "--yolo", "--", "--verbose 옵션을 추가해줘"], "--verbose 옵션을 추가해줘"), (["run", "--", "고쳐줘"], "고쳐줘")])
 def test_a_request_may_begin_with_a_dash(cli, argv, task):
     assert cli(argv, [_result("답")]) == 0 and cli.given[0][0] == task

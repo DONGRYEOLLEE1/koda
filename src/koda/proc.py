@@ -380,6 +380,7 @@ class Jobs:
         self._last = 0
         self._kept: list[Job] = []          # all there ever were, also those that are done with
         self._watcher: threading.Thread | None = None
+        self.until_answer = False           # koda ends with the answer, as `koda run` does, and these with it
 
     def _keep(self, text: str, command: Command, background: bool) -> Job:
         self._last += 1
@@ -419,6 +420,10 @@ class Jobs:
 
     def running(self) -> list[Job]:
         return [j for j in list(self._jobs.values()) if j.command.running]      # a copy: the thread that looks after the logs asks too
+
+    def servers(self) -> list[str]:
+        """What is up for the user to visit."""
+        return [" ".join(j.text.split())[:200] for j in self.running() if j.runs_on()]
 
     def get(self, id: int) -> Job | None:
         return self._jobs.get(id)
