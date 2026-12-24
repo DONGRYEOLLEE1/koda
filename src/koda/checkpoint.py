@@ -571,7 +571,7 @@ class Checkpoints:
         told |= {path for path in self._about(after)["left_out"] - self._about(before)["left_out"] - moved - work.had if _may_hold_work(path)}
         told -= {c.path for c in files} | moved
         came = {path: st.st_mtime_ns for path in work.found.came if path not in moved and path.startswith(carried) and (st := stat_of(self.root, path))} if len(work.found.came) <= _MOST_INSIDE else {}
-        return self._store({"files": files, "modes": {path: mode for path, mode in modes.items() if path in paths}, "made": sorted(work.made), "quiet": [c.path for c in work.quiet], "shared": [c.path for c in work.shared],
+        return self._store({"files": files, "renamed": {new: old for new, old in work.renamed.items() if {new, old} <= paths}, "modes": {path: mode for path, mode in modes.items() if path in paths}, "made": sorted(work.made), "quiet": [c.path for c in work.quiet], "shared": [c.path for c in work.shared],
                             "moves": [m for m in work.along if m.now not in work.found.over], "over": {m.now: m.old for m in work.along if m.now in work.found.over}, "came": came,
                             "left": sorted({c.path for c in work.shared + work.others} | work.found.changed | stays | {path for _, path in work.lost} | told)})
 
@@ -581,7 +581,7 @@ class Checkpoints:
 
     def _kept(self, record: str) -> dict:
         try:
-            return {"quiet": [], "shared": [], "moves": [], "over": {}, "came": {}, **json.loads(self._git("cat-file", "blob", record))}
+            return {"renamed": {}, "quiet": [], "shared": [], "moves": [], "over": {}, "came": {}, **json.loads(self._git("cat-file", "blob", record))}
         except TimeoutError:
             raise
         except OSError:
@@ -621,8 +621,9 @@ class Checkpoints:
         moves = [Move(*m) for m in kept["moves"]]
         single, whole = {m.now for m in moves}, tuple(m.now for m in moves if m.now.endswith("/"))
         waits = lambda c: not c.new and (c.path in single or c.path.startswith(whole))        # something that was moved has its place
-        todo = [c for c in files if as_left(c)]
-        going = {c.path for c in todo}
+        going = {c.path for c in files if as_left(c)}
+        going -= {new for new, old in kept["renamed"].items() if old not in going}         # somebody has taken the old name since, so the file would be nowhere
+        todo = [c for c in files if c.path in going]
         work = [c for c in files if c.path not in kept["quiet"] and not _APP_DATA.search(c.path)]       # a log or a database the app has written since says nothing: the app needs its .env where its code is
         stays = [c for c in work if c.path not in going and not waits(c) and os.path.lexists(self.root / c.path)]
 

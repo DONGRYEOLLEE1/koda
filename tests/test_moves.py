@@ -117,3 +117,11 @@ def test_a_place_behind_a_link_of_the_user_is_not_written_to(tmp_path):
     (tmp_path / "ws/old").symlink_to(tmp_path / "elsewhere")
     move = Move("new/a.jpg", "old/a.jpg")
     assert take_back(tmp_path / "ws", [move]) == ([], {move: "new/a.jpg"}) and (tmp_path / "ws/new/a.jpg").exists() and not list((tmp_path / "elsewhere").iterdir())
+
+
+def test_a_new_name_stays_when_somebody_has_taken_the_old_one(tmp_path):
+    _repo(tmp_path, {"app.py": "app\n" * 9, "b.py": "1\n"})
+    turn = Turn(tmp_path).run(moving(tmp_path, ("app.py", "src/app.py"))).edit("b.py", "2\n").end()
+    record = turn.record()
+    (tmp_path / "app.py").write_text("mine")
+    assert turn.store.undo(record)[:2] == (["b.py"], ["app.py", "src/app.py"]) and _tree(tmp_path) == as_bytes({"app.py": "mine", "b.py": "1\n", "src/app.py": "app\n" * 9})
