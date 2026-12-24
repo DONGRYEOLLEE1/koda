@@ -25,7 +25,7 @@ def test_tool_names_are_namespaced(make_workspace):
     # 승인 게이트 대상: 셸 + 편집 도구
     assert DANGEROUS_TOOLS == {
         "run_command", "write_file", "edit_file", "multi_edit", "patch_file",
-        "create_dir", "delete_path",
+        "create_dir", "delete_path", "undo",
     }
 
 

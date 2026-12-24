@@ -100,6 +100,8 @@ def preview(name: str, args) -> str:
                 lines += [f"- {line}" for line in str(e.get("old") or "").splitlines()]
                 lines += [f"+ {line}" for line in str(e.get("new") or e.get("content") or e.get("replacement") or "").splitlines()]
         text = "\n".join(lines)
+    elif name == "undo":
+        text = str(args.get("about") or "")
     else:
         text = repr({k: "[REDACTED]" if _SECRET_KEY.search(str(k)) else v for k, v in args.items()})
     text = _printable(text)
@@ -375,7 +377,7 @@ class Grants:
         """What a person may allow beyond this one call, narrowest first."""
         if name in EDIT_TOOLS:
             return [Scope("edits", "파일 만들기와 고치기")]
-        if name == "delete_path":
+        if name in ("delete_path", "undo"):
             return []
         if name not in SHELLS_ASKED:
             return [Scope("tool", f"{name} 도구", (name,))]

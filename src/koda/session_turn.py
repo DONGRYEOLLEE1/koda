@@ -7,6 +7,7 @@ from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
 from .files import readable
 from .session import Session
+from .tools import SAFE_TOOLS
 from .transcript import text_of
 
 
@@ -69,6 +70,9 @@ class SessionTurn:
 
     def _store(self, answer: str, verdict: str | None) -> None:
         self.session.add_turn(self.asked or self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())
+        did = [out if name == "undo" else "" for name, _, ok, out in self.log.calls if ok and name not in SAFE_TOOLS]
+        if did and all(did):        # nothing but the agent's undo tool
+            self.session.turns[-1]["only"] = "redo" if all(out.startswith(BROUGHT_BACK) for out in did) else "undo"
         self.session.save()
 
     def _checkpoints(self) -> dict | None:
@@ -84,6 +88,7 @@ class SessionTurn:
         return {"record": record} if record else None
 
 
+BROUGHT_BACK = "다시 살림"      # how the agent's undo tool begins its report when it did the opposite
 UNDO_MARKS = {"A": "없앰", "M": "이전 내용으로", "D": "복구"}
 _NAMED = 30        # files listed by name in a record: it becomes part of the next request
 
@@ -91,13 +96,23 @@ _NAMED = 30        # files listed by name in a record: it becomes part of the ne
 class Undo:
     """The newest turn that changed something and has not been taken back. Each use goes one turn further, never past a turn that could not be undone: skip() does that."""
 
-    def __init__(self, session: Session):
-        self.session = session
+    def __init__(self, session: Session, of: str = "any"):
+        """of: "work" passes over turns in which the agent did nothing but take back others or bring them back, "undo" looks for one that took back."""
+        self.session, self._of = session, of
         self.turn = self._newest()
         self.aside = ""         # after run(): the folder that holds the files as they were until then
 
     def _newest(self) -> dict | None:
-        return next((t for t in reversed(self.session.turns) if t.get("undo") and not t.get("undone")), None)
+        """A turn is gone when the user took it back, or when a turn in which the agent did so still stands itself."""
+        turns, standing = self.session.turns, set()
+        stored = {t.get("request") for t in turns}      # without the turn that is running
+        for t in reversed(turns):
+            if t.get("undone") or any(by in standing or by not in stored for by in t.get("undone_by", ())):
+                continue
+            standing.add(t.get("request"))
+            if t.get("undo") and self._of in ("any", t.get("only", "work")):
+                return t
+        return None
 
     @contextmanager
     def _held(self):
@@ -122,12 +137,19 @@ class Undo:
         todo, left = Checkpoints(self.session.root).plan(self._record())
         return [(mark, readable(path)) for mark, path in todo], list(map(readable, left))
 
+    def take_back(self, by: int | None = None) -> tuple[list[str], list[str]]:
+        """(restored, left alone). by: the request of the turn that is doing it, when the agent was asked to."""
+        restored, left, self.aside = Checkpoints(self.session.root).undo(self._record())
+        if restored and by is None:
+            self.turn["undone"] = True
+        elif restored:
+            self.turn.setdefault("undone_by", []).append(by)
+        return list(map(readable, restored)), list(map(readable, left))
+
     def run(self) -> tuple[list[str], list[str]]:
         with self._held():
-            restored, left, self.aside = Checkpoints(self.session.root).undo(self._record())
-            restored, left = list(map(readable, restored)), list(map(readable, left))
+            restored, left = self.take_back()
             if restored:        # the next turn would otherwise count on edits that are gone
-                self.turn["undone"] = True
                 names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
                 with suppress(OSError):         # the files are back, whatever a full disk says. What could not be written goes with the next save
                     self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))

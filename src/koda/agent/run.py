@@ -49,6 +49,7 @@ from ..tools.recall import make_recall_tool
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
+from ..tools.undo import about_undo, make_undo_tool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
@@ -143,12 +144,12 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
-        self.callbacks = [*callbacks, *([] if self.log in callbacks else [self.log])]
+        self.callbacks, self._about = [*callbacks, *([] if self.log in callbacks else [self.log])], about
         self.aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
@@ -162,7 +163,7 @@ class Agent:
         seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, **thinking) -> Loop:
-        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)
+        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change)
         return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, **thinking)
 
     # --- sub-agent ---
@@ -381,7 +382,8 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
+        own_tools=[*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *make_undo_tool(session)],
+        about={"undo": lambda args: about_undo(session, args)}, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 

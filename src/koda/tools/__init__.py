@@ -7,7 +7,7 @@ from .shell import DANGEROUS_TOOLS as _SHELL_DANGER
 from .shell import make_shell_tools
 
 # 승인 게이트 대상 도구 이름 (내장 위험 도구)
-DANGEROUS_TOOLS = _SHELL_DANGER | _EDIT_DANGER
+DANGEROUS_TOOLS = _SHELL_DANGER | _EDIT_DANGER | {"undo"}
 
 # 이 목록 밖은 모두 게이트 대상(MCP 포함) — 경계는 denygate(유한 재앙 리스트) + (가용 시) bwrap.
 SAFE_TOOLS = {

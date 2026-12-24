@@ -55,6 +55,8 @@ def tool_title(name: str, args: dict) -> str:
         return f"디렉토리 · {path}" if path else "디렉토리 생성"
     if name == "delete_path":
         return f"삭제 · {path}" if path else "삭제"
+    if name == "undo":
+        return "앞 요청 되돌리기"
     if name == "explore":
         return "탐색 위임"
     if name == "parse_screen":

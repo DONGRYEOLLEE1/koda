@@ -144,8 +144,9 @@ _INSTEAD = {
 class Gate:
     """approver: (tool name, args) -> bool. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at shell commands before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None):
-        self._approver = approver
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None):
+        """about: {tool: function}. What the user is asked about a call whose arguments do not tell."""
+        self._approver, self._about = approver, about or {}
         self.root = root
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
         self._log = log
@@ -182,11 +183,14 @@ class Gate:
             return blocked
         if not self.asks(call):
             return None
+        shown = call["args"]
         if getattr(self._approver, "auto", False):
-            ok = self._approver(call["name"], call["args"])
+            ok = self._approver(call["name"], shown)
         else:       # a person may take minutes, and on the event loop the question would also hold up cancelling the turn
             try:
-                ok = await in_thread(self._approver, call["name"], call["args"])
+                if tell := self._about.get(call["name"]):
+                    shown = await in_thread(tell, call["args"] or {})
+                ok = await in_thread(self._approver, call["name"], shown)
             except asyncio.CancelledError:
                 if stop := getattr(self._approver, "cancel", None):
                     stop()

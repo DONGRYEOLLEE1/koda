@@ -137,6 +137,8 @@ class Session:
         for t in turns:
             if (own := have.get(t.get("at"))) and own.get("undone"):
                 t["undone"] = True
+            if own and own.get("undone_by"):
+                t["undone_by"] = sorted({*t.get("undone_by", ()), *own["undone_by"]})
         known = {(t.get("at"), t.get("cut_off")) for t in turns}
         self.turns[:] = [*turns, *(t for t in self.turns if (t.get("at"), t.get("cut_off")) not in known and (self._held or "cut_off" not in t))]       # for a window that only looks on, what was cut off may be finished by now
         self.reviewed = max(self.reviewed, theirs.get("reviewed", 0))
