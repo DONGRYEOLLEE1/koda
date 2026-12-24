@@ -546,6 +546,7 @@ class KodaTui(App):
                 ("승인", self._mode + self._granted_text()),
                 ("MCP", mcp),
                 ("워크스페이스", str(self._ws.root)),
+                ("켜 둔 서버", " · ".join(c for run in self._runs.values() for c in run.session.jobs.servers()) or "없음"),
                 ("메모리", f"{items}개 항목"),
             ]),
         ]
