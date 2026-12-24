@@ -7,7 +7,6 @@ import math
 import os
 import re
 import shlex
-import threading
 
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
@@ -18,6 +17,7 @@ from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
 from ..denygate import OWN_BROWSER, SET_ASIDE, check_command
 from ..notes import DECLINED
 from ..textfile import printable
+from ..threads import in_thread
 from ..tools import OWN_TOOLS, SAFE_TOOLS
 from ..tools.edit import MARKS
 from ..tools.filesystem import CUT_MARK, paging_note
@@ -111,30 +111,6 @@ def normalize_args(call: dict, root=None) -> dict:
 
 
 # --- permission ---
-
-async def in_thread(fn, *args):
-    """Runs fn in a daemon thread. A question to a person can stay open for ever, and a worker of asyncio's pool would keep koda from exiting."""
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-
-    def settle(value, error):
-        if not future.done():
-            future.set_exception(error) if error else future.set_result(value)
-
-    def work():
-        value, error = None, None
-        try:
-            value = fn(*args)
-        except BaseException as e:  # noqa: BLE001
-            error = e
-        try:
-            loop.call_soon_threadsafe(settle, value, error)
-        except RuntimeError:
-            pass        # the turn is over and its loop is closed
-
-    threading.Thread(target=work, daemon=True, name="koda-approval").start()
-    return await future
-
 
 _INSTEAD = {
     SET_ASIDE: " 고치기 전 코드와 비교하려던 것이면 임시 폴더를 만들어 `git archive HEAD | tar -x -C <폴더>` 로 원본을 꺼내 거기서 실행해라.",

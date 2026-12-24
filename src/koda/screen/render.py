@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import http.client
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -76,11 +77,18 @@ PLAY_MS = 10_000
 
 
 def _played(script: str) -> str:
-    """An expression that runs a script in the page and leaves in __koda_played what it came to. Dialogs would wait for somebody: they are answered with yes, and what they said is kept."""
+    """An expression that runs a script in the page and leaves in __koda_played what it came to. Dialogs would wait for somebody: they are answered with yes, and what they said is kept. A second window is only said to be open."""
     return f"""(async () => {{
-  const dialogs = [], own = [window.alert, window.confirm];
+  const dialogs = [], own = [window.alert, window.confirm, window.prompt, window.open];
   window.alert = (m) => {{ dialogs.push(String(m)); }};
   window.confirm = (m) => {{ dialogs.push(String(m)); return true; }};
+  window.prompt = (m, given) => {{ dialogs.push(String(m)); return given === undefined ? "" : String(given); }};
+  window.open = (where) => {{
+    dialogs.push("새 창: " + (where || "빈 창"));
+    const nothing = () => {{}};
+    return {{ closed: false, close() {{ this.closed = true; }}, focus: nothing, blur: nothing, print: nothing, postMessage: nothing, addEventListener: nothing,
+      location: {{ href: String(where || "") }}, document: {{ write: nothing, writeln: nothing, open: nothing, close: nothing, title: "", head: document.createElement("head"), body: document.createElement("body") }} }};
+  }};
   window.__koda_played = null;
   let done;
   try {{
@@ -92,7 +100,7 @@ def _played(script: str) -> str:
   }} catch (e) {{
     done = {{ error: (e && e.name ? e.name + ": " : "") + (e && e.message || e) }};
   }}
-  [window.alert, window.confirm] = own;
+  [window.alert, window.confirm, window.prompt, window.open] = own;
   return window.__koda_played = {{ ...done, dialogs }};
 }})()"""
 
@@ -125,11 +133,15 @@ class RenderResult:
     full_page: bool = False
     height_capped: bool = False
     console_errors: list[str] = field(default_factory=list)
-    blocked: int = 0
+    blocked_urls: list[str] = field(default_factory=list)
     boxes: list[DomBox] = field(default_factory=list)
     content_type: str = ""  # Content-Type the server sent for the document, before any override
     content_type_overridden: bool = False  # the document was fulfilled as text/html because of that value
     played: dict | None = None  # see webkit.Shot
+
+    @property
+    def blocked(self) -> int:
+        return len(self.blocked_urls)
 
     @property
     def rel_png(self) -> str:
@@ -300,11 +312,9 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
     with sync_playwright() as p:
         try:
             browser = p.chromium.launch(headless=True, timeout=LAUNCH_TIMEOUT_MS)
-        except Exception as e:
-            detail = _first_line(e)
-            if "xecutable" in detail or "install" in detail:
-                raise _NoBrowser(PLAYWRIGHT_MISSING) from e
-            raise RenderError(f"브라우저 실행 실패({type(e).__name__}): {detail}.") from e
+        except Exception as e:      # not installed, or on a Linux without the libraries it needs
+            detail = " ".join(str(e).split())
+            raise _NoBrowser(PLAYWRIGHT_MISSING if re.search("xecutable|install|missing", detail, re.I) else f"브라우저를 띄우지 못했다({detail[:MAX_CONSOLE_CHARS]}). {PLAYWRIGHT_MISSING}") from e
         try:
             context = browser.new_context(
                 viewport={"width": vw, "height": vh}, device_scale_factor=1, timezone_id="UTC", locale="en-US",
@@ -365,29 +375,53 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
         if text.startswith("Failed to load resource") and url in blocked_set:
             continue
         errors.append(_first_line(text))
-    return Shot(png, boxes, errors + page_errors, len(blocked), height_capped, content_type, "original" in document_type, played)
+    return Shot(png, boxes, errors + page_errors, blocked, height_capped, content_type, "original" in document_type, played)
 
 
-def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "") -> Shot:
+def _status(url: str) -> tuple[int, str]:
+    """(status, content type) the server gives a page, which WebKit keeps to itself. (0, "") when it is no HTTP."""
+    u, wait_s = urlparse(url), GOTO_TIMEOUT_MS / 1000
+    connection = http.client.HTTPConnection(u.hostname or "localhost", u.port or 80, timeout=wait_s)
+    try:
+        connection.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""), headers={"Accept": "text/html,*/*"})
+        answer = connection.getresponse()
+        return answer.status, (answer.getheader("content-type") or "").strip()
+    except TimeoutError as e:
+        raise RenderError(f"페이지를 열 수 없다: {url} (서버가 {wait_s:.0f}초 안에 답하지 않았다)") from e
+    except OSError as e:
+        raise RenderError(f"페이지를 열 수 없다: {url} (서버에 연결되지 않는다. 떠 있는지 보라)") from e
+    except http.client.HTTPException:
+        return 0, ""
+    finally:
+        connection.close()
+
+
+def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> Shot:
+    status, content_type = _status(target.url) if target.kind == "url" else (0, "")
     try:
         shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", origin="" if target.kind == "file" else f"http://{urlparse(target.url).netloc}", init=_init(script), measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
-                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000)
+                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000, running=running)
         shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
+        if status >= 400:
+            shot.errors.insert(0, f"서버가 {status} 로 답했다: {target.url}")
+        shot.content_type = content_type
         return shot
+    except webkit.Hung as e:
+        raise RenderError(f"페이지가 멈춰 그리지 못했다: {'script 나 그것이 부른 코드' if str(e) == 'script' else '페이지의 스크립트'}가 끝나지 않는 반복에 빠졌다. 사용자의 브라우저도 멈출 결함이니 반복이 끝나는 조건을 보라") from e
     except ConnectionError as e:
-        raise RenderError(f"페이지를 열 수 없다: {target.url}") from e
+        raise RenderError(f"페이지를 열 수 없다: {target.url}" + (f" (서버가 content-type {content_type or '없이'} 로 보내 브라우저가 내려받는다)" if status and "html" not in content_type.lower() else "")) from e
     except RuntimeError as e:
         raise RenderError(f"macOS 의 WebKit 으로도 그리지 못했다({e}). {PLAYWRIGHT_MISSING}") from e
 
 
-def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int, int], full_page: bool, script: str = "") -> RenderResult:
+def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> RenderResult:
     digest = source_digest(ws)
     try:
         shot = _with_chromium(ws, target, viewport, full_page, script)
     except _NoBrowser:
         if not webkit.available():
             raise
-        shot = _with_webkit(ws, target, viewport, full_page, script)
+        shot = _with_webkit(ws, target, viewport, full_page, script, running)
     size, boxes, errors = store.png_size(shot.png) or viewport, shot.boxes, [_first_line(e) for e in shot.errors[:MAX_CONSOLE_ERRORS]]
     if len(shot.png) > MAX_PNG_BYTES:
         for path in (store.png_path(ws, name), store.dom_path(ws, name), store.meta_path(ws, name),
@@ -407,7 +441,7 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     store.render_path(ws, name, store.PARSE_SUFFIX).unlink(missing_ok=True)
     return RenderResult(
         name=name, png=png_file, dom=dom_file, meta=meta_file, width=size[0], height=size[1], viewport=viewport,
-        full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked=shot.blocked, boxes=boxes,
+        full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked_urls=shot.blocked, boxes=boxes,
         content_type=shot.content_type, content_type_overridden=shot.overridden, played=shot.played,
     )
 
@@ -420,8 +454,8 @@ def _evaluate(page, expression: str):
         raise RenderError(f"페이지 평가 실패({type(e).__name__}): {_first_line(e)}") from e
 
 
-def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> RenderResult:
-    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken.
+def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None) -> RenderResult:
+    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run().
 
     Raises RenderError with the message to show. The sync Playwright API refuses to run on a thread
     that has a running event loop, so in that case the work moves to a helper thread.
@@ -433,6 +467,6 @@ def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: s
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return _render(ws, checked, final_name, size, full_page, script)
+        return _render(ws, checked, final_name, size, full_page, script, running)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_render, ws, checked, final_name, size, full_page, script).result()
+        return pool.submit(_render, ws, checked, final_name, size, full_page, script, running).result()

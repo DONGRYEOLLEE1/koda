@@ -83,7 +83,7 @@ Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280
 - If the model answers in pixels, any coordinate above 1000 makes koda read the box as pixels; a small box that stays under 1000 in pixels is read as normalized and lands in the wrong place.
 - The render blocks every external network request. A page that loads CSS, fonts or scripts from a CDN renders without them; vendor those files into the workspace.
 - A page opened as a file is treated as a browser treats it: `import` of a module and `fetch` of a file next to it fail. The console line says so. Render the page from a local server instead.
-- WebKit draws as Safari does, so fonts and form controls look a little different from Chromium. It gives no warning when a server sends the page without an HTML content type.
+- WebKit draws as Safari does, so fonts and form controls look a little different from Chromium. Before it opens a page of a server koda asks for the address once itself, because WebKit does not tell the status, so the server sees two requests.
 - Pixel-identical renders prove equality, but a pixel difference is not evidence of a layout difference. Compare with `screen_diff`.
 - A design taller than the viewport is rendered with the viewport height set to the design height, not with `full_page`, so that the two sizes match.
 - The TUI shows the tool lines (`렌더 · ...`, `화면 분석 · ...`, `화면 비교 · ...`) but does not display images.

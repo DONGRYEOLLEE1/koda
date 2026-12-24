@@ -42,10 +42,21 @@ def _vision_supported(props_url: str) -> bool | None:
 
 def _image_rejected(exc: Exception) -> bool:
     """True when the endpoint refused the image input itself, which no retry will fix."""
-    if getattr(exc, "status_code", None) == 400:
-        return True
     text = str(exc).lower()
-    return bool(_HTTP_400.search(text)) or "image_url" in text or "image input" in text
+    return _is_400(exc) or "image_url" in text or "image input" in text
+
+
+def _is_400(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) == 400 or bool(_HTTP_400.search(str(exc).lower()))
+
+
+def why_not(exc: Exception) -> str:
+    """What the agent reads of a request with an image that failed. Not every 400 is a model without eyes: a picture can be damaged, of a kind the server does not know, or too large."""
+    if re.search(r"image_url|image input|multimodal|vision|mmproj", str(exc), re.I):
+        return IMAGE_REJECTED
+    if _is_400(exc):
+        return f"오류: 서버가 이 이미지를 거절했다({' '.join(str(exc).split())[:200]}). 다른 이미지면 될 수 있다"
+    return f"오류: 이미지 분석 실패({type(exc).__name__}). 다시 시도하거나 텍스트 정보로만 진행하라."
 
 
 def _has_server_error(output: str) -> bool:
@@ -85,7 +96,7 @@ def make_vision_tools(ws: Workspace, model, props_url: str) -> list:
             # Words and no schema: in 4 of 9 recorded answers a list came as a string, and all the model had seen was lost.
             reply = await brief.ainvoke([HumanMessage(content=[{"type": "text", "text": load_prompt("vision_analyze").format(question=question.strip() or "무엇이 보이는가?")}, picture(image)])])
         except Exception as e:
-            return IMAGE_REJECTED if _image_rejected(e) else f"오류: 이미지 분석 실패({type(e).__name__}). 다시 시도하거나 텍스트 정보로만 진행하라."
+            return why_not(e)
         said = text_of(reply.content).strip()
         if not said or _has_server_error(said):
             return "오류: 이미지에 대한 답을 받지 못했다. 다시 시도하거나 텍스트 정보로만 진행하라."

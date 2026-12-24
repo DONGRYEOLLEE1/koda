@@ -147,9 +147,19 @@ def normalize_box(bbox_px: list[int], size: tuple[int, int]) -> list[int]:
     return out
 
 
+def whole(value: Any) -> Any:
+    """What a page has said without halves of characters, as a text has that is typed letter by letter through an emoji. No file could hold them."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, dict):
+        return {k: whole(v) for k, v in value.items()}
+    return [whole(v) for v in value] if isinstance(value, list) else value
+
+
 def boxes_from_raw(raw: Any, size: tuple[int, int]) -> list[DomBox]:
     """Turn the evaluate() result into DomBox records, dropping malformed entries."""
     boxes: list[DomBox] = []
+    raw = whole(raw)
     if not isinstance(raw, list):
         return boxes
     for item in raw:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,8 @@ from ..screen.dom import MAX_DOM_BOXES
 from ..screen.render import DEFAULT_VIEWPORT, RenderError, render
 from ..screen.geometry import find_issues
 from ..screen.schema import Issue, ScreenParse, ScreenParseOut, normalize_parse, normalize_text
+from ..proc import sync_version
+from ..threads import in_thread
 from ..workspace import SandboxError, Workspace
 from .vision import _MM_PROJ_ERROR, IMAGE_REJECTED, OUTSIDE_WORKSPACE, _has_server_error, _image_rejected, _vision_supported, picture
 
@@ -198,16 +201,21 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         return _parse_text(parse, cached=False)
 
     @tool
-    def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
+    async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
         렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
         쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단된다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
         script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
-        await 를 쓸 수 있고 return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
+        await 를 쓸 수 있고(10초까지) return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
         렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 시계가 실제로 흐르고, 주지 않으면 오늘 정오에 멈춰 있어 두 렌더를 비교할 수 있다."""
+        running: list = []
         try:
-            r = render(ws, target, viewport, name, full_page, script)
+            r = await in_thread(render, ws, target, viewport, name, full_page, script, running)
+        except asyncio.CancelledError:
+            for process in list(running):       # a page that hangs would go on for the better part of a minute
+                process.kill()
+            raise
         except RenderError as e:
             return f"오류: {e}"
         except SandboxError as e:
@@ -224,6 +232,10 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         if r.content_type_overridden:
             lines.append(f"경고: 서버가 문서를 content-type {r.content_type or '(없음)'} 으로 보내 text/html 로 간주해 "
                          "렌더했다. 서버 설정을 확인하거나 HTML 파일 경로를 직접 넘겨라")
+        elif target.strip().startswith("http") and r.content_type and "html" not in r.content_type.lower():
+            lines.append(f"경고: 서버가 문서를 content-type {r.content_type} 으로 보낸다. 사용자의 브라우저에서도 페이지로 보이지 않는다")
+        if r.blocked:
+            lines.append("차단한 주소: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES])))
         lines += [f"콘솔: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")
@@ -350,4 +362,5 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             return f"오류: {e}"
         return render_diff(result)
 
+    render_page.func = sync_version(render_page.coroutine)
     return [parse_screen, render_page, screen_diff]
