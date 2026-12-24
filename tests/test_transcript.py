@@ -49,8 +49,14 @@ def test_an_answer_that_was_cut_and_went_on_is_one(tmp_path):
     t.note("cut", "이어서 써라")
     t.ai(AIMessage("0 이다."))
     assert t.answer == "값은 10 이다."
+    t.user("단위도 알려줘")
+    assert t.answered == "값은 10 이다."
+    t.ai(AIMessage("단위는 m"))
+    t.note("cut", "이어서 써라")
+    t.ai(AIMessage("m 다."))
+    assert t.answer == "단위는 mm 다."
     t.note("verify", "아니다")
-    assert t.answer == ""
+    assert t.answer == "" and t.answer_in(t.unfinished, t.rejected.n + 1) == "단위는 mm 다."
 
 
 def test_what_is_read_back_is_what_was_sent(tmp_path):

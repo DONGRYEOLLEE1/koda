@@ -275,6 +275,25 @@ def test_the_agent_hears_of_a_foreign_word_it_has_put_into_a_file(tmp_path, task
     assert ("다른 나라 말이 섞였다: 自分の." in run.texts(1)[-1]) is told and "섞였다" not in run.texts(2)[-1]
 
 
+def test_a_word_the_agent_keeps_is_not_named_again(tmp_path):
+    from harness import Run, calls, says
+    page = "<option>한국어</option><option>日本語</option>"
+    run = Run(tmp_path, [calls(("write_file", {"path": "a.html", "content": page})), calls(("write_file", {"path": "a.html", "content": page + "<p>끝</p>"})), says("했다")], task="언어를 고르는 메뉴를 만들어줘")
+    run()
+    assert "섞였다: 日本語." in run.texts(1)[-1] and "섞였다" not in run.texts(2)[-1]
+    later = Run(tmp_path, [calls(("write_file", {"path": "b.html", "content": page + "<p>完了 했다</p>"})), says("했다")], task="같은 메뉴로 하나 더", transcript=run.transcript)
+    later()
+    assert "섞였다: 完了." in later.texts(1)[-1]
+
+
+def test_a_long_foreign_sentence_takes_no_time(tmp_path):
+    import time
+    started = time.monotonic()
+    line = '{ ko: "로그인이 필요합니다.", ja: "' + "私は毎朝七時に起きて朝ごはんを食べてから電車で学校へ行きます。" * 20 + '" }'
+    R.strays({"path": "a.js", "content": "\n".join([line] * 200)}, "")
+    assert time.monotonic() - started < 2
+
+
 def test_chinese_that_is_meant_stays(corrected):
     for text in ("각주구검(刻舟求劍)이라는 말이 있다", "인사는 '你好' 라고 한다"):
         assert corrected(text) == text and corrected.asked == []

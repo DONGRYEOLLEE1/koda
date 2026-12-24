@@ -18,13 +18,13 @@ from .calls import tool_error
 _CUT_CALL = ("오류: 응답이 출력 한도에서 잘려 이 도구 호출은 실행하지 않았다. 파일은 바뀌지 않았다. "
              "내용을 나눠라: write_file 로 앞부분을 먼저 만들고, 나머지는 patch_file 의 파일 끝 삽입이나 edit_file 로 이어 붙여라.")
 _BAD_JSON = "오류: 도구 인자가 올바른 JSON 이 아니라 실행하지 않았다({error}). 따옴표와 역슬래시를 이스케이프해 같은 호출을 다시 하라."
-_GO_ON = "(koda: 답이 출력 한도에서 잘렸다. 같은 내용을 되풀이하지 말고 끊긴 자리부터 이어서 써라.)"
+GO_ON = "(koda: 답이 출력 한도에서 잘렸다. 같은 내용을 되풀이하지 말고 끊긴 자리부터 이어서 써라.)"
 _THOUGHT_TOO_LONG = "(koda: 생각이 출력 한도를 다 써서 답도 도구 호출도 나오지 않았다. 다음 한 단계만 짧게 정하고 바로 도구를 호출하거나 답하라.)"
 _ENDLESS = "endless"        # as the finish reason of a reply that koda has broken off
 _TOO_MUCH_TEXT = "(koda: 방금 응답은 버렸다. 생각을 답에 길게 늘어놓았고 끝날 기미가 없었다. 더 따지지 말고, 지금 아는 것으로 다음 한 단계를 정해 바로 도구를 호출하라. 정말 할 수 없는 일이면 무엇이 왜 안 되는지 짧게 답하라. 사용자가 청한 긴 글이나 코드를 쓰던 중이었으면 처음부터 다시 써라.)"
 _IN_CIRCLES = "circles"     # ... because it said the same thing over and over
 _SAME_AGAIN = "(koda: 방금 응답은 같은 말이 끝없이 되풀이되어 끊고 버렸다. 지금 할 일로 돌아가 다음 도구를 호출하거나, 처음부터 다시 짧게 답하라. 사용자가 그런 되풀이를 청한 것이면 다시 써라.)"
-_ROUND, _ROUNDS, _ROUND_CHARS = 600, 4, 600      # characters one round of it may have, how many there are at least, and characters in all
+_ROUND, _ROUNDS, _ROUND_CHARS, _WANTED_CHARS = 600, 4, 600, 12_000       # characters one round of it may have, how many there are at least, characters in all, and as many as somebody may have asked for
 _BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
 _KEPT_ARG_CHARS = 400
 _NO_NAME = re.compile(r"[^A-Za-z0-9_-]+")
@@ -37,7 +37,7 @@ def _in_circles(text: str) -> bool:
 
 
 async def receive(stream, on_token, on_phase, most: int = 0, circles: bool = True) -> AIMessage:
-    """One reply from the model, passed on piece by piece while it arrives. It is broken off, see endless(), when its text outside of code blocks goes in circles, which circles lets pass, or grows longer than most characters before a call."""
+    """One reply from the model, passed on piece by piece while it arrives. It is broken off, see endless(), when its text outside of code blocks grows longer than most characters before a call, or goes in circles. circles: the last try did too, so it may be what the user wants, for a while."""
     chunks: list = []
     thinking, told, written, look_at, called = 0, 0.0, "", _ROUND_CHARS, False
     async for chunk in stream:
@@ -51,7 +51,7 @@ async def receive(stream, on_token, on_phase, most: int = 0, circles: bool = Tru
             written += text
             if len(written) >= look_at and not called and not getattr(chunk, "tool_calls", None):
                 prose = _BLOCK.sub("", written)
-                if why := _ENDLESS if 0 < most < len(prose) else _IN_CIRCLES if not circles and _in_circles(prose) else "":
+                if why := _ENDLESS if 0 < most < len(prose) else _IN_CIRCLES if _in_circles(prose) and (not circles or len(prose) > _WANTED_CHARS) else "":
                     if close := getattr(stream, "aclose", None):
                         await close()       # or the server would write on
                     return AIMessage("", response_metadata={"finish_reason": why})
@@ -75,6 +75,10 @@ def broken_off(message, ends_well: bool = False) -> bool:
         return not meta.get("status") or meta["status"] == "failed"
     finish = meta.get("finish_reason")
     return finish in ("insufficient_system_resource", "error") or ends_well and not finish
+
+
+def in_circles(message) -> bool:
+    return (getattr(message, "response_metadata", None) or {}).get("finish_reason") == _IN_CIRCLES
 
 
 def endless(message) -> bool:
@@ -133,7 +137,7 @@ def _own_ids(calls: list[dict]) -> list[dict]:
 def sort_out(reply: AIMessage, tools=()) -> Sorted:
     """tools: the names there are."""
     if endless(reply):
-        return Sorted(None, note=_SAME_AGAIN if reply.response_metadata["finish_reason"] == _IN_CIRCLES else _TOO_MUCH_TEXT, bad=True)
+        return Sorted(None, note=_SAME_AGAIN if in_circles(reply) else _TOO_MUCH_TEXT, bad=True)
     reply = _names(reply, tools)
     if (said := text_of(reply.content)) != reply.text:      # a refusal. Its block comes without the id the Responses API expects back, and other servers do not know it, so it stays as plain words
         reply = reply.model_copy(update={"content": said})
@@ -146,9 +150,9 @@ def sort_out(reply: AIMessage, tools=()) -> Sorted:
             reply = reply.model_copy(update={"tool_calls": calls})
         return Sorted(reply if calls or reply.text.strip() else None, calls=calls)
     if not reply.tool_calls and not broken:
-        if _in_circles(reply.text):     # to go on where it was cut would be to go round once more
+        if _in_circles(_BLOCK.sub("", reply.text)):     # to go on where it was cut would be to go round once more
             return Sorted(None, note=_SAME_AGAIN, bad=True)
-        return Sorted(reply, note=_GO_ON, bad=True) if reply.text.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
+        return Sorted(reply, note=GO_ON, bad=True) if reply.text.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
     names = _own_ids([*reply.tool_calls, *broken])
     whole, broken = names[:len(reply.tool_calls)], names[len(reply.tool_calls):]
     refused_at = {i for i, c in enumerate(reply.tool_calls) if c in refused}

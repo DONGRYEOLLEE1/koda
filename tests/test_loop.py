@@ -785,6 +785,17 @@ def test_answer_waits_for_a_command_that_still_runs(ws):
     assert "A r.txt" in run.model.judged[0]                                    # what it wrote after its call is still the work of this turn
 
 
+def test_an_answer_the_user_already_reads_is_not_asked_for_again(ws):
+    slow = ("run_command", {"command": "sleep 1.6; echo ok", "timeout": 1})
+    said = iter([[], ["테스트도 돌려줘"]])
+    run = Run(ws, [says("이름을 바꿨다"), calls(slow), says("돌려 두었다"), says("통과했다")], inbox=lambda: next(said, []))
+    r = run()
+    assert r["answer"] == "이름을 바꿨다\n\n통과했다" and "요청 전체에 대한 보고" not in run.texts()[-1] and "exit_code=0" in run.texts()[-1]
+    alone = Run(ws, [calls(slow), says("돌려 두었다"), says("통과했다")])
+    alone()
+    assert "요청 전체에 대한 보고" in alone.texts()[-1]
+
+
 def test_result_of_a_job_counts_as_the_check_it_was(ws):
     slow = ("run_command", {"command": "sleep 1.3; python3 -m py_compile a.py", "timeout": 1})
     run = Run(ws, [calls(EDIT), calls(slow), calls(("job", {"action": "wait"})), says("끝")])
@@ -1093,8 +1104,18 @@ def test_a_reply_that_goes_in_circles_is_broken_off(ws, piece):
     run = Run(ws, [calls(READ), says("값은 이렇다." + piece * 900), says("찾았다")], work=False)
     assert run()["answer"] == "찾았다" and run.phases.count("retry:endless") == 1
     assert "되풀이되어 끊고" in run.texts()[-1] and not any(piece * 9 in t for t in run.texts())
+    many = Run(ws, [says(piece * 900), says(piece * 9000), says("찾았다")], work=False)       # what somebody may want over and over has an end too
+    assert many()["answer"] == "찾았다" and many.phases.count("retry:endless") == 2
     cut = Run(ws, [says(piece * 900), says(piece * 900, finish="length"), says("찾았다")], work=False)        # it runs into the limit the second time
-    assert cut()["answer"] == "찾았다" and "이어서 써라" not in "".join(cut.texts())
+    assert cut()["answer"] == "찾았다" and "이어서 써라" not in "".join(cut.texts()) and cut.phases.count("retry:endless") == 2      # both go from the screen
+
+
+def test_an_answer_goes_on_where_it_was_cut_although_its_next_part_went_in_circles(ws):
+    run = Run(ws, [says("1장. 처음은 이렇", finish="length"), says("그리고 " * 400), says("습니다. 2장. 끝.")], work=False)
+    assert run()["answer"] == "1장. 처음은 이렇습니다. 2장. 끝." and "끊긴 자리부터" in run.texts()[-1]
+    rows = "0 0 0 0 0 0 0 0\n" * 200
+    table = Run(ws, [says(f"```\n{rows}", finish="length"), says(f"{rows}```\n끝.")], work=False, task="0 으로 된 표를 보여줘")
+    assert table()["answer"] == f"```\n{rows}{rows}```\n끝."
 
 
 def test_what_the_user_wants_over_and_over_is_written(ws):

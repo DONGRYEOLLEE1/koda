@@ -8,7 +8,6 @@ from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
 from .files import readable
 from .session import Session
-from .transcript import text_of
 
 
 class SessionTurn:
@@ -56,7 +55,7 @@ class SessionTurn:
         begin = f"앞 요청의 답은 나왔지만 검증에서 걸렸고, 그것을 고치던 도중에 멈췄다({why}). 그 답은 확인되지 않은 것으로 다뤄라." if rejected else f"앞 요청은 답이 나오기 전에 멈췄다({why})."
         added = rejected and any(e.kind == "user" for e in log.entries[rejected.n:])
         if rejected:
-            self._store("\n\n".join(filter(None, [first, text_of(rejected.data["content"]).strip(), added and f"({why}. 덧붙인 요청의 답은 없다.)"])), "fail")
+            self._store("\n\n".join(filter(None, [first, log.answer_in(log.unfinished, rejected.n + 1).strip(), added and f"({why}. 덧붙인 요청의 답은 없다.)"])), "fail")
         elif did or first:
             self._store(f"{first}\n\n({why}. 덧붙인 요청의 답은 없다.)" if first else f"({why}. 답은 없다.)", None)
         self._tell("stopped", f"(koda: {begin} " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))

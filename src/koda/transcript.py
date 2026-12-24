@@ -13,7 +13,7 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
-from .notes import note, note_kind
+from .notes import MEMOS, note, note_kind
 
 def hide(folder: Path) -> None:
     """Keeps koda's own data in a workspace out of the user's git status."""
@@ -224,17 +224,28 @@ class Transcript:
             request = n
         return request
 
+    def answer_in(self, start: int, end: int | None = None) -> str:
+        """The answer that ends entries[start:end]. One that was cut by the output limit and went on is a single one; words in front of a call are none."""
+        since = self.entries[start:end]
+        entries = [e for before, e in zip([None, *since], since) if e.kind in MESSAGES
+                   and not (e.kind == "note" and e.data["note"] in (*MEMOS, "jotted")) and not (before and before.kind == "note" and before.data["note"] in MEMOS)]
+        cut = lambda: bool(entries) and entries[-1].kind == "note" and entries[-1].data["note"] == "cut"
+        pieces: list[str] = []
+        while cut():        # it ended on a reply that was dropped
+            entries.pop()
+        while entries and entries[-1].kind == "ai" and not entries[-1].data["calls"]:
+            pieces.insert(0, text_of(entries.pop().data["content"]))
+            if not cut():
+                break
+            while cut():
+                entries.pop()
+        return "".join(pieces)
+
     @property
     def answer(self) -> str:
-        """The answer to that request, when it is the last thing in the conversation: only its check was missing. One that was cut by the output limit and went on is a single one."""
-        since, pieces = [e for e in self.entries[self.unfinished + 1:] if e.kind in MESSAGES] if self.unfinished >= 0 else [], []
-        while since and since[-1].kind == "ai" and not since[-1].data["calls"]:
-            pieces.insert(0, text_of(since.pop().data["content"]))
-            if not since or since[-1].kind != "note" or since[-1].data["note"] != "cut":
-                break
-            while since and since[-1].kind == "note" and since[-1].data["note"] == "cut":
-                since.pop()
-        return "".join(pieces).strip()
+        """The answer to that request, when it is the last thing in the conversation: only its check was missing."""
+        last = next((e for e in reversed(self.entries) if e.kind in MESSAGES), None)
+        return self.answer_in(self.unfinished).strip() if last and last.n > self.unfinished >= 0 and last.kind == "ai" and not last.data["calls"] else ""
 
     @property
     def answered(self) -> str:
@@ -247,7 +258,7 @@ class Transcript:
             return ""
         refuted = [e.n for e in self.entries[start:entry] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify") and not e.data.get("stands")]
         since = self.entries[max([start, *refuted]):entry + 1]
-        parts = [text_of(e.data["content"]).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
+        parts = [self.answer_in(start, e.n + 1).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
         return "\n\n".join(filter(None, parts))
 
     @property

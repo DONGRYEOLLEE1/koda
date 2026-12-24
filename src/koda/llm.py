@@ -189,12 +189,12 @@ def nearest_effort(wanted: str, offered) -> str:
     return next((e for e in known if ranks.index(e) >= least), known[-1] if known else "")
 
 
-def effort_instead(exc: BaseException, asked: str) -> str:
+def effort_instead(exc: BaseException, asked: str, refused=()) -> str:
     """The effort to ask for when the model has none of that name, which its server says with those it has. "" for any other error."""
     said = re.search(r"\b(?:supported|should be)\b(.*)", _message(exc), re.I | re.S)
     if _status(exc) != 400 or not said or not re.search(r"reasoning.?effort", str(exc), re.I):
         return ""
-    return nearest_effort(asked, {*re.findall(r"[a-z]+", said[1].lower())} - {asked})      # some refusals repeat what they were given
+    return nearest_effort(asked, {*re.findall(r"[a-z]+", said[1].lower())} - {asked, *refused})      # some refusals repeat what they were given
 
 
 def remember_effort(model, effort: str) -> None:

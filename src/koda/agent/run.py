@@ -56,7 +56,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, quotable, strays
+from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
@@ -217,12 +217,14 @@ class Agent:
         if len(running) == len(waiting) and not spoken and all([await in_thread(j.runs_on) for j in running]):
             self.jobs.let_go()
             return ""           # a server that is up is a result, and the answer can stand
-        said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라. 방금 쓴 답은 사용자에게 보이지 않으니, 마지막 답에는 이 결과만이 아니라 요청 전체에 대한 보고를 다시 적어라."
+        if any(j.command.started < self.loop.turn.said_at for j in waiting):        # what was said before the user added something came too early as well. An answer from before the command stays
+            self.loop.turn.said = ""
+        said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라."
+        if not self.loop.turn.said:
+            said += " 방금 쓴 답은 사용자에게 보이지 않으니, 마지막 답에는 이 결과만이 아니라 요청 전체에 대한 보고를 다시 적어라."
         if running and not spoken:
             said += (" '실행 중' 인 것은 더 기다리지 않는다. 서버처럼 계속 돌 것이면 그대로 두고 답하라. 끝나야 하는 것이면 job(action=\"wait\") 로 더 기다리거나, "
                      "멈춘 채 아무것도 하지 않으면 job(action=\"stop\") 으로 멈추고 원인을 찾아라.")
-        if any(j.command.started < self.loop.turn.said_at for j in waiting):        # what was said before the user added something came too early as well. An answer from before the command stays
-            self.loop.turn.said = ""
         return f"(koda: {said})\n\n{self._results(waiting)}"
 
     def _results(self, jobs: list) -> str:
@@ -286,10 +288,8 @@ class Agent:
 
     def _remark(self, call: dict) -> str:
         """Foreign words that slipped into a file would stand on the user's page, where koda does not put them right as it does in an answer."""
-        if call["name"] not in EDIT_TOOLS or not strays(call["args"], "") or not self._in_korean():
-            return ""
-        words = strays(call["args"], quotable(self.loop.transcript.entries))
-        return f"\n(koda: 방금 쓴 한국어에 다른 나라 말이 섞였다: {', '.join(words[:5])}. 뜻한 것이 아니면 한국어로 고쳐라.)" if words else ""
+        slipped = call["name"] in EDIT_TOOLS and strays(call["args"], "") and self._in_korean()
+        return remark(call["args"], self.loop.transcript.entries) if slipped else ""
 
     async def polish(self, answer: str) -> dict[str, str]:
         """{line: the same without stray foreign words}, for the answer and for what the agent said on its way. What the user or a file has used stays."""

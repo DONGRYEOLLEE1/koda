@@ -102,7 +102,8 @@ _NOT = (re.compile("不(?![同过過断斷])|[无無未没勿]|非(?!常)|(?<![�
         re.compile("않|없|못|아니|아닌|금지|제외|말고|말아|지 [마말]|(?<![가-힣])[안불비무미부]"))
 _WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]")
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
-_NAMED = re.compile(f"[(\\[「『“‘\"'`](?:{_FOREIGN.pattern}|\\s)+[)\\]」』”’\"'`]")       # "中文" in a list of languages, 각주구검(刻舟求劍): it stands for itself
+_NAMED = re.compile(f"[(\\[「『“‘\"'`](?:{_FOREIGN.pattern}|\\s)++[)\\]」』”’\"'`]")       # "中文" in a list of languages, 각주구검(刻舟求劍): it stands for itself
+_SLIPPED = "방금 쓴 한국어에 다른 나라 말이 섞였다"
 _MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
 _MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
@@ -149,6 +150,13 @@ def strays(args: dict, known: str) -> list[str]:
     said = [(str(e.get("content") or e.get("new") or e.get("replacement") or ""), str(e.get("old") or "")) for e in edits if isinstance(e, dict)]
     words = [w for new, old in said for line in new.split("\n") if _HANGUL.search(line) for w in _FOREIGN.findall(_NAMED.sub("", line)) if w.strip("・ー") and w not in old and w not in known]
     return list(dict.fromkeys(words))
+
+
+def remark(args: dict, entries) -> str:
+    """What koda says behind such an edit. Once for each word: one that stays after that is meant."""
+    told = [words for e in entries if e.kind == "tool" for words in re.findall(rf"{_SLIPPED}: (.+?)\. ", text_of(e.data["content"]))]
+    words = strays(args, "\n".join([quotable(entries), *told]))[:5]
+    return f"\n(koda: {_SLIPPED}: {', '.join(words)}. 뜻한 것이 아니면 한국어로 고쳐라.)" if words else ""
 
 
 def about_foreign(words: str) -> bool:

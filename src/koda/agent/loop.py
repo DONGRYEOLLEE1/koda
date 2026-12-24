@@ -18,14 +18,14 @@ from ..transcript import ADDED, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
-from .replies import broken_off, endless, receive, sort_out, was_cut
+from .replies import GO_ON, broken_off, endless, in_circles, receive, sort_out, was_cut
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
-_ALL_OF_IT = "(koda: 작업하는 도중에 사용자가 덧붙인 말이다. 하던 일도 마저 끝내고, 답에는 앞의 요청에서 한 일까지 함께 적어라.)"
+_ALL_OF_IT = "(koda: 작업하는 도중에 사용자가 한 말이다. 그만두거나 바꾸라는 말이면 그대로 따르고, 덧붙인 말이면 하던 일도 마저 끝내라. 답에는 앞의 요청에서 한 일까지 함께 적어라.)"
 _MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
@@ -95,6 +95,8 @@ class Loop:
         self._brief = (brief or model).bind_tools(tools, tool_choice="none") if tools else brief or model
         self._short, self._thinks = (short.bind_tools(tools) if tools else short) if short else None, thinks
         self._effort = ""           # of thinking, once the model has refused the one it was set to
+        self._refused: set[str] = set()         # all it has refused
+        self._circled = self._half = False
 
     # --- a request ---
 
@@ -176,8 +178,10 @@ class Loop:
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
             got = sort_out(reply, self.calls.tools)
-            if endless(reply):
+            if endless(reply) or got.bad and got.keep is None and reply.text.strip():       # what was dropped goes from the screen too
                 self.on_phase("retry:endless")
+            self._circled = in_circles(reply)
+            self._half = got.note == GO_ON or self._half and got.bad and got.keep is None       # the first part of an answer stands and waits for its end
             if got.keep is not None:
                 self.transcript.ai(got.keep)
             for answer in got.answers:
@@ -185,7 +189,7 @@ class Loop:
             self._bad = self._bad + 1 if got.bad else 0
             stuck = self._bad > _BAD_IN_A_ROW
             if got.note and not stuck:
-                self.transcript.note("cut", got.note)
+                self.transcript.note("cut", GO_ON if self._half else got.note)
             if got.calls:
                 if report or limits.over:
                     ignored += 1
@@ -208,25 +212,8 @@ class Loop:
         return bool(texts)
 
     def _stop(self, reply) -> Stop:
-        meta, answer = reply.response_metadata or {}, self._answer().strip("\n")
+        meta, answer = reply.response_metadata or {}, self.transcript.answer_in(self.turn.start).strip("\n")
         return Stop("\n\n".join(filter(None, [self.turn.said, answer])) if answer.strip() else "", meta.get("finish_reason") or "unknown")
-
-    def _answer(self) -> str:
-        """The text of the last reply. One that was cut by the output limit and continued is a single answer; words in front of a call are none."""
-        since = self.transcript.entries[self.turn.start:]
-        entries = [e for before, e in zip(since, since[1:]) if e.kind in ("ai", "note", "tool", "user")
-                   and not (e.kind == "note" and e.data["note"] in (*MEMOS, "jotted")) and not (before.kind == "note" and before.data["note"] in MEMOS)]
-        text, i = "", len(entries) - 1
-        while i >= 0 and entries[i].kind == "note" and entries[i].data["note"] == "cut":        # the run ended on a reply that was dropped
-            i -= 1
-        while i >= 0 and entries[i].kind == "ai" and not entries[i].data["calls"]:
-            text = text_of(entries[i].data["content"]) + text
-            if not (i and entries[i - 1].kind == "note" and entries[i - 1].data["note"] == "cut"):
-                break
-            while i and entries[i - 1].kind == "note" and entries[i - 1].data["note"] == "cut":
-                i -= 1
-            i -= 1
-        return text
 
     # --- one reply ---
 
@@ -240,7 +227,7 @@ class Loop:
             try:
                 after_a_cut = self._thought_long() and not answer_only
                 most = _MOST_TEXT if after_a_cut and not self._bad else 0       # once: a second long text is what the model means to say, such as a whole script the user wants to see
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=bool(self._bad))
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=self._circled)
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -261,7 +248,9 @@ class Loop:
 
     def _other_effort(self, e: Exception) -> bool:
         """Whether the model refused only the name of the effort of thinking. Every call from now on asks for the one it has instead."""
-        if effort := effort_instead(e, self._effort or getattr(self.model, "reasoning_effort", None) or ""):
+        asked = self._effort or getattr(self.model, "reasoning_effort", None) or ""
+        if effort := effort_instead(e, asked, self._refused):
+            self._refused.add(asked)
             self._effort = effort
             remember_effort(self.model, effort)
         return bool(effort)
