@@ -99,6 +99,10 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u052f]+|[\u0530-\u10ff\u1200-\u18af]+|(?<![A-Za-z\u00c0-\u00ff])[A-Za-z\u00c0-\u00ff]*[\u0110\u0111\u01a0\u01a1\u01af\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")       # the lookbehind keeps a run of 100,000 letters, as in base64, from being read anew at each of them
 _ENDING = re.compile(f"(?>{_FOREIGN.pattern})(?:(?:{_FOREIGN.pattern})[a-z]+|(?:ly|ing|ed|er|es|s|tion)(?![A-Za-z0-9_.]))")       # 一目ly, and three scripts in one word: the letters belong to the slip. Those of 重启nginx are a name
 _HANGUL = re.compile("[가-힣]")
+# English and what is near it, which slips into every tenth answer: 클릭given, an adverb or a conjunction between Korean words, a word with an accent. Not a term with a space in front, which can be meant.
+_LOOSE = "correctly|incorrectly|completely|properly|entirely|totally|exactly|directly|immediately|automatically|naturally|currently|finally|initially|originally|previously|recently|usually|normally|generally|typically|clearly|successfully|safely|easily|quickly|gracefully|smoothly|separately|together|instead|however|therefore|thus|moreover|furthermore|additionally|meanwhile|otherwise|although|though|because|since|while|until|whether|given|therein|then|so|and|but|with|which|that|this|these|those|had|has|have|was|were|been|being|would|could|should|also|just|even|still|already|again|several|such|actually|basically|simply|really|quite"
+_MIXED = re.compile(f"(?<=[가-힣])[a-z]{{3,}}(?![A-Za-z0-9_./(-])|(?<![A-Za-z0-9_./@#$-])(?:{_LOOSE})(?![A-Za-z0-9_./(-])|(?<![A-Za-z\u00c0-\u024f])(?!caf\u00e9|r\u00e9sum\u00e9|na\u00efve)[a-z\u00df-\u00ff]*[\u00e0-\u00f6\u00f8-\u00ff][a-z\u00df-\u00ff]*(?![A-Za-z])")
+_BESIDE = re.compile(r"[가-힣]\W{0,3}$|^\W*$"), re.compile(r"\W{0,3}[가-힣]|\s*`")        # what has to stand on both sides of a loose one: in an English sentence it is no slip
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
 _NOT = (re.compile("不(?![同过過断斷])|[无無未没勿]|非(?!常)|(?<![个個分区區特类類级級差识識辨判告])[别別](?![名的途人处處样樣致])"),
@@ -129,29 +133,45 @@ def _rest(text: str) -> str:
     return re.sub(r"(?<!\d),|,(?!\d)", "", re.sub(r"[가-힣\s]", "", _FOREIGN.sub("", text)).translate(_WIDE))
 
 
-def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int]]:
-    """Where foreign words stand that neither the user nor a file has used, each with what is written together with it. own: what the agent has written itself. A name it has made up stands in quotes as it stands there."""
+def _slips(answer: str) -> list[re.Match]:
+    """English words that have slipped into the Korean of an answer."""
+    found = []
+    for m in _MIXED.finditer(answer):
+        before, after = answer[max(m.start() - 100, 0):m.start()].rpartition("\n")[2], answer[m.end():m.end() + 100].partition("\n")[0]
+        if _HANGUL.search(before + after) and (not m[0].isascii() or _HANGUL.match(before[-1:]) or _BESIDE[0].search(before[-40:]) and _BESIDE[1].match(after)):
+            found.append(m)
+    return found
+
+
+def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int, list[str]]]:
+    """Where foreign words stand that neither the user nor a file has used, each with what is written together with it: (start, end, the words). own: what the agent has written itself. A name it has made up stands in quotes as it stands there."""
     code, glosses = ([m.span() for m in pattern.finditer(answer)] for pattern in (_CODE, _GLOSS))
     around = lambda spans, at: spans[n - 1] if (n := bisect(spans, (at, len(answer)))) > 0 and at < spans[n - 1][1] else None
     is_known, out = lru_cache(None)(known.__contains__), []
-    for m in _FOREIGN.finditer(answer):
+    for m in sorted([*_FOREIGN.finditer(answer), *_slips(answer)], key=lambda m: m.start()):
         gloss = around(glosses, m.start())
         if gloss and _HANGUL.search(answer[max(m.start() - 1, 0):m.end() + 1]):         # "검색结果为 없습니다" is no gloss
             gloss = answer[gloss[0] + 1:gloss[1] - 1] in own
-        if gloss or around(code, m.start()) or is_known(m[0]):
+        used = is_known(m[0]) if m.re is _FOREIGN else m[0].isascii() and _HANGUL.match(answer[m.start() - 1:m.start()]) and (is_known(m[0]) or m[0] in own)        # 폴더src: a name that lacks its space
+        if gloss or around(code, m.start()) or used:
             continue
         start, end = m.start() - len(_TOKEN_END.search(answer[max(m.start() - _TOKEN, 0):m.start()])[0]), m.end() + len(_TOKEN_START.match(answer[m.end():m.end() + _TOKEN])[0])
         if out and start <= out[-1][1]:
-            out[-1] = out[-1][0], max(end, out[-1][1])
+            out[-1] = out[-1][0], max(end, out[-1][1]), [*out[-1][2], m[0]]
         elif len(out) == _MOST_SPOTS:
             break
         else:
-            out.append((start, end))
+            out.append((start, end, [m[0]]))
     return out
 
 
 def has_foreign(text: str) -> bool:
     return bool(_FOREIGN.search(_CODE.sub("", text)))
+
+
+def has_slips(text: str) -> bool:
+    """Whether words of another language, English among them, may stand in the Korean of a text where they do not belong."""
+    return has_foreign(text) or bool(_slips(_CODE.sub("`", text)))
 
 
 def strays(args: dict, known: str) -> list[str]:
@@ -179,17 +199,23 @@ def is_korean(text: str) -> bool:
     return len(_HANGUL.findall(text)) > sum(map(len, _FOREIGN.findall(text)))
 
 
-def _trusted(old: str, new: str, before: str, after: str) -> str:
-    """A correction that only puts the foreign words into Korean, or "". One that may do more is dropped: a foreign word is better than a wrong one. before, after: the words that stand beside it."""
+def _trusted(old: str, new: str, before: str, after: str, words: list[str]) -> str:
+    """A correction that only puts these words into Korean, or "". One that may do more is dropped: a foreign word is better than a wrong one. before, after: the words that stand beside it."""
+    bare = old
+    for word in words:
+        bare = bare.replace(word, "", 1)
     if (word := re.search("[가-힣]*$", before)[0]) and word not in old and new.split()[:1] == [word]:        # it took a word along, which would stand there twice
         new = new.partition(word)[2].strip()
     if (word := re.match("[가-힣]*", after)[0]) and word not in old and new.split()[-1:] == [word]:
         new = new.rpartition(word)[0].strip()
-    if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) not in (_rest(old), _rest(_ENDING.sub("", old))) or len(new) > 3 * len(old) + 10:
+    if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) not in (_rest(old), _rest(bare), _rest(_ENDING.sub("", old))) or len(new) > 3 * len(old) + 10:
         return ""
     if _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new):
         return ""
-    front = re.search("[가-힣]{2,}", old[:_FOREIGN.search(old).start()])
+    said = re.findall("[가-힣]{2,}", new)
+    if len(said) > 1 and any(word[:2] not in old and word[:2] in before[-20:] + after[:20] for word in said):       # it has written on into what stands there already
+        return ""
+    front = re.search("[가-힣]{2,}", old[:old.find(words[0])])
     return new if not front or front[0][:2] in new else ""
 
 
@@ -204,12 +230,12 @@ async def in_korean(answer: str, known: str, model, config=None, own: str = "") 
         spots = _spots(answer, known, own)[:_MOST_ALONE if again else None] if is_korean(answer) else []
         if not spots:
             break
-        items = [{"n": n, "line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b], "foreign": " ".join(_FOREIGN.findall(answer[a:b]))} for n, (a, b) in enumerate(spots, 1)]
+        items = [{"n": n, "line": answer[answer.rfind("\n", 0, a) + 1:].split("\n", 1)[0][:600], "spot": answer[a:b], "foreign": " ".join(words)} for n, (a, b, words) in enumerate(spots, 1)]
         if again and getattr(model, "temperature", None) is not None:
             model = model.model_copy(update={"temperature": 0.7})       # at 0 the same question gets the same answer
         fixed = {n: new for part in await asyncio.gather(*(ask([i]) for i in items)) for n, new in part.items()} if again else await ask(items)
-        for n, (a, b) in reversed(list(enumerate(spots, 1))):
-            if new := _trusted(answer[a:b], fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40]):
+        for n, (a, b, words) in reversed(list(enumerate(spots, 1))):
+            if new := _trusted(answer[a:b], fixed.get(n, ""), answer[:a].rstrip()[-40:], answer[b:].lstrip()[:40], words):
                 answer = answer[:a] + new + answer[b:]
     return answer
 

@@ -56,7 +56,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
-from .recall import about_foreign, has_foreign, in_korean, is_korean, make_title, own_words, quotable, remark, strays
+from .recall import about_foreign, has_foreign, has_slips, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
@@ -295,7 +295,7 @@ class Agent:
         """{line: the same without stray foreign words}, for the answer, for the reason of the verdict and for what the agent said on its way. What the user or a file has used stays."""
         entries = self.loop.transcript.entries
         said = "\n".join([answer, *(text_of(e.data["content"]) for e in entries[self.loop.turn.start:] if e.kind == "ai" and e.data["calls"])])        # the answer first: there is a limit
-        if not (has_foreign(said) or has_foreign(reason)) or not self._in_korean():
+        if not (has_slips(said) or has_slips(reason)) or not self._in_korean():
             return {}
         known, own = quotable(entries), own_words(entries)
         put = await in_korean(said, known, self.fast, self.aside, own)

@@ -187,7 +187,7 @@ def corrected(monkeypatch):
 
     def go(answer, *spots, known=""):
         go.asked, go.calls = [], 0
-        go.spots = None if spots == (None,) else dict(zip((answer[a:b] for a, b in R._spots(answer, known)), spots))
+        go.spots = None if spots == (None,) else dict(zip((answer[a:b] for a, b, _ in R._spots(answer, known)), spots))
         return asyncio.run(R.in_korean(answer, known, None))
 
     monkeypatch.setattr(R, "astructured", judge)
@@ -297,7 +297,7 @@ def test_a_long_foreign_sentence_takes_no_time(tmp_path):
 def test_a_name_the_agent_has_made_up_stays_as_it_stands_in_the_page(corrected):
     page = json.dumps({"path": "index.html", "content": "<title>東京타워</title>"}, ensure_ascii=False)
     text = "가게 이름은 '東京타워' 로 했고 배경은明亮한 색이다"
-    assert R._spots(text, "", page) == [(text.index("배경은"), text.index(" 색이다"))] and len(R._spots(text, "")) == 2
+    assert [s[:2] for s in R._spots(text, "", page)] == [(text.index("배경은"), text.index(" 색이다"))] and len(R._spots(text, "")) == 2
 
 
 def test_chinese_that_is_meant_stays(corrected):
@@ -317,6 +317,31 @@ def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
     for text, short in (("배포가 끝나면重启nginx한다", "배포가 끝나면 재시작한다"), ("디버그 모드는默认false이다", "디버그 모드는 기본값이다")):          # a name or a value is none of its ending
         assert corrected(text, short.split(" ", 1)[1]) == text
     assert corrected("HTML文件을 연다", "파일을") == "HTML文件을 연다" and corrected("HTML文件을 연다", "HTML 파일을") == "HTML 파일을 연다"
+
+
+@pytest.mark.parametrize("answer, asked, fixed, result", [
+    ("실제 클릭에서는 correctly 동작합니다.", "correctly", "올바르게", "실제 클릭에서는 올바르게 동작합니다."),
+    ("- 참고: previously `index.html` 을 열었다", "previously", "이전에", "- 참고: 이전에 `index.html` 을 열었다"),
+    ("정답을 보여given 채 머문다", "given", "보여 준", "정답을 보여 준 채 머문다"),
+    ("첫 방문 então OS 설정을 따른다", "então", "이면", "첫 방문 이면 OS 설정을 따른다"),
+    ("설정은 폴더config에 있다", "config", "폴더 config에", "설정은 폴더 config에 있다"),
+    ("충돌 so 생길 수 있다", "so", "충돌이 생길 수 있어", "충돌 so 생길 수 있다"),         # it has written on
+    ("값numpy를 바꿨다", "numpy", "값을", "값을 바꿨다"),
+])
+def test_english_slips_in_too(corrected, answer, asked, fixed, result):
+    assert corrected(answer, fixed) == result and asked in corrected.asked[0]
+
+
+@pytest.mark.parametrize("answer", [
+    "`correctly` 라는 함수를 고쳤다", "TypeError: undefined is not an object 라고 나온다. so what 도 마찬가지다", "숫자-only 형식으로 바꿨다", "commit 메시지와 placeholder 를 고쳤다", "버튼(clearly 라는 이름)을 옮겼다",
+    "서버는 http://a.b/그리고/then 에 있다", "Then 그 다음에는", "useState를 썼고 값useState를 읽는다",
+])
+def test_english_that_belongs_there_stays(corrected, answer):
+    assert corrected(answer) == answer and corrected.asked == []
+
+
+def test_a_name_the_project_uses_only_lacks_its_space(corrected):
+    assert corrected("가상환경에numpy를 설치했다", known="import numpy") == "가상환경에numpy를 설치했다" and corrected.asked == []
 
 
 def test_other_languages_slip_in_as_well(corrected):
