@@ -194,8 +194,8 @@ class Checkpoints:
 
     # --- snapshots ---
 
-    def take(self, like=None):
-        """An id for the current state, an in-memory snapshot when git cannot do it, or TOO_SLOW. like: the snapshot this one will be compared with."""
+    def take(self, like=None, may_empty: bool = True):
+        """An id for the current state, an in-memory snapshot when git cannot do it, or TOO_SLOW. like: the snapshot this one will be compared with. may_empty: False in front of an undo, whose record lies in the store."""
         if isinstance(like, dict):
             return snapshot(self.root)
         if like == TOO_SLOW or like is None and _too_large.get(self.root, 0) > time.monotonic():
@@ -205,7 +205,7 @@ class Checkpoints:
                 try:
                     if again:       # A lock left by a killed git, an index that names objects of a repository that is gone: start clean and keep the objects here.
                         self._forget_index()
-                    return self._take(like is None, not again)
+                    return self._take(like is None and may_empty, not again)
                 except TimeoutError:        # nor would a second try or the in-memory snapshot be any faster
                     if like is None:
                         return TOO_SLOW
@@ -464,6 +464,10 @@ class Checkpoints:
         paths, modes = {c.path for c in files}, self._about(before)["modes"]
         return self._store({"files": files, "modes": {path: mode for path, mode in modes.items() if path in paths}, "along": work.along, "made": sorted(work.made),
                             "left": sorted({c.path for c in work.shared + work.others} | lost)})
+
+    def files(self, record: str) -> list[Change]:
+        """What a turn has changed itself."""
+        return [Change(*c) for c in json.loads(self._git("cat-file", "blob", record))["files"]]
 
     def _open(self, record: str) -> tuple[list[Change], list[str], dict]:
         """(the changes that can be taken back now, paths to leave alone, the record)."""

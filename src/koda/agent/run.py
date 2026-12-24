@@ -49,7 +49,7 @@ from ..tools.recall import make_recall_tool
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
-from ..tools.undo import about_undo, make_undo_tool
+from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
@@ -234,7 +234,8 @@ class Agent:
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
         if self.log.checkpoint is None:
-            self.log.checkpoint = await in_thread(self.checkpoints.take)
+            undoes = any(c["name"] == "undo" for c in self.loop.transcript.open_calls())
+            self.log.checkpoint = await in_thread(self.checkpoints.take, None, not undoes)
             if self.log.checkpoint == TOO_SLOW:
                 self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
 
@@ -380,7 +381,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
     vision = build_vision_model(settings, fast, provider)
     base_url = settings.vision_base_url or (settings.local_base_url if provider == "local" else settings.openai_base_url)
     props_url = base_url.rstrip("/").removesuffix("/v1") + "/props"
-    skills, project, memory = load_skills(ws.root), load_project(ws.root, model_name, settings.context_budget_tokens), Memory(ws.root)
+    skills, project, memory, undo = load_skills(ws.root), load_project(ws.root, model_name, settings.context_budget_tokens), Memory(ws.root), UndoTool(session, log)
     agent = Agent(
         thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
         head=Head(session, skills, project, memory),
@@ -389,8 +390,8 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=[*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *make_undo_tool(session)],
-        about={"undo": lambda args: about_undo(session, args)}, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
+        own_tools=[*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *undo.tools()],
+        about={"undo": undo.about}, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 

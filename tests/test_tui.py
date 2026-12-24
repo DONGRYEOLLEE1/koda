@@ -2560,7 +2560,7 @@ def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
             assert await _wait(pilot, lambda: any("읽을 수 없다" in n.message and "/undo skip" in n.message for n in app._notifications))
             assert not app.screen.query("#question_body")
             await _submit(pilot, "/undo skip")
-            assert await _wait(pilot, lambda: app._active.session.turns[0].get("undone"))
+            assert await _wait(pilot, lambda: app._active.session.turns[0].get("skipped"))
             await _submit(pilot, "/undo")
             assert await _wait(pilot, lambda: any("되돌릴 수정이 없습니다" in n.message for n in app._notifications))
     asyncio.run(go())

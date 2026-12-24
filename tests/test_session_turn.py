@@ -14,7 +14,7 @@ from koda.checkpoint import Checkpoints
 from koda.config import store_of
 from koda.session import Session, SessionBusy
 from koda.session_turn import SessionTurn, Undo
-from koda.tools.undo import about_undo, make_undo_tool
+from koda.tools.undo import UndoTool
 
 
 def edit(old, new, path="a.py"):
@@ -62,70 +62,113 @@ def test_undo_goes_back_one_turn_at_a_time(session):
     assert Undo(loaded).turn is None
 
 
-def undoing(session, *calls_of_it, **kw):
-    """A turn in which the user asks for it in words."""
-    tools = {"own_tools": make_undo_tool(session), "about": {"undo": lambda args: about_undo(session, args)}}
-    return play(session, "방금 거 되돌려줘", [*(calls(("undo", args)) for args in calls_of_it or [{}]), says("되돌렸다")], **tools, **kw)
+def undoing(session, *numbers, task="방금 거 되돌려줘", then=(), **kw):
+    """A turn in which the user asks for it in words: the agent looks at the list and names the requests one after the other."""
+    turn = SessionTurn(session, task)
+    tool = UndoTool(session, turn.log)
+    run = Run(session.root, [calls(("undo", {})), *(calls(("undo", {"request": n})) for n in numbers), *then, says("되돌렸다")], task=task, transcript=session.transcript, log=turn.log, own_tools=tool.tools(), about={"undo": tool.about}, **kw)
+    out = run()
+    turn.finish({"task": task, "final": out["answer"], "verdict": out["verdict"], "verify_detail": "", "empty_final": False, "tool_calls": len(turn.log.calls), "title": ""})
+    return run
 
 
-def test_the_agent_takes_back_one_request_after_the_other(session):
-    a = session.root / "a.py"
+@pytest.fixture
+def three(session):
+    """x = 1, then 2, 3 and 4, the third with a file of its own."""
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
     play(session, "3 으로", [calls(edit("x = 2", "x = 3"), ("write_file", {"path": "b.py", "content": "y"})), says("했다")])
-    run = undoing(session)
-    told = run.texts(1)[-1]
-    assert a.read_text() == "x = 2\n" and not (session.root / "b.py").exists()
-    assert '"3 으로"' in told and "a.py (이전 내용으로)" in told and "b.py (없앰)" in told and '그 앞의 요청 "2 로"' in told
-    assert "-x = 3" in run.model.judged[0] and "이 턴 말고" not in run.model.judged[0]      # it is the turn's own doing
-    session = Session.load(session.root, session.id)
-    undoing(session)
-    assert a.read_text() == "x = 1\n"
-    assert "되돌릴 것이 없다" in undoing(session).texts(1)[-1]
-    undoing(session, {"bring_back": True}, {"bring_back": True})
-    assert a.read_text() == "x = 3\n" and (session.root / "b.py").exists()
-    assert "다시 살릴 것이 없다" in undoing(session, {"bring_back": True}).texts(1)[-1]
-    undoing(session, {}, {})
-    assert a.read_text() == "x = 1\n" and not (session.root / "b.py").exists()
+    play(session, "4 로", [calls(edit("x = 3", "x = 4")), says("했다")])
+    return session
 
 
-def test_what_is_done_in_the_same_breath_goes_back_with_the_undo(session):
-    a = session.root / "a.py"
-    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
-    own = {"own_tools": make_undo_tool(session)}
-    play(session, "그거 취소하고 7 로", [calls(("undo", {})), calls(edit("x = 1", "x = 7")), says("했다")], **own)
-    undoing(session)
-    assert a.read_text() == "x = 2\n" and Undo(session, "work").turn["task"] == "2 로"
+def test_the_agent_takes_back_requests_by_number_in_any_order(three):
+    a, b = three.root / "a.py", three.root / "b.py"
+    run = undoing(three, 3)
+    listed, told = run.texts(1)[-1], run.texts(2)[-1]
+    assert listed.split("\n")[1:] == ['3. "4 로": a.py', '2. "3 으로": b.py', '1. "2 로": 그 뒤에 또 바뀌어 이 도구로는 되돌릴 수 없다']
+    assert a.read_text() == "x = 3\n" and told.startswith('되돌림: 요청 3 "4 로"') and "a.py (이전 내용으로)" in told and "undone" in told
+    assert "-x = 4" in run.model.judged[0] and "이 턴 말고" not in run.model.judged[0]      # it is the turn's own doing
+    session = Session.load(three.root, three.id)
+    one_more = undoing(session, 2, then=[calls(("run_command", {"command": "python3 -c 'import a'"}))])     # looking at the result changes nothing of what the turn was
+    assert a.read_text() == "x = 2\n" and not b.exists() and "4. " in one_more.texts(1)[-1] and "(3번을 되돌린 요청이라" in one_more.texts(1)[-1]
+    assert "3. \"4 로\": 이미 되돌렸다. 다시 살리려면 4번을" in one_more.texts(1)[-1]
+    undoing(session, 5, 4, task="아니다, 둘 다 다시 살려줘")
+    assert a.read_text() == "x = 4\n" and b.exists()
+    undoing(session, 3, 2, 1, task="다 되돌려줘")
+    assert a.read_text() == "x = 1\n" and not b.exists()
 
 
-def test_slash_undo_takes_back_what_the_agent_took_back(session):
-    a = session.root / "a.py"
-    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
-    undoing(session)
-    Undo(session).run()
-    assert a.read_text() == "x = 2\n"
-    Undo(session).run()
-    assert a.read_text() == "x = 1\n" and Undo(session).turn is None
+def test_a_number_nobody_has_been_shown_changes_nothing(three):
+    turn = SessionTurn(three, "되돌려줘")
+    tool, asked = UndoTool(three, turn.log), []
+    run = Run(three.root, [calls(("undo", {"request": 1})), calls(("undo", {"request": 9})), calls(("undo", {"path": "a.py"})), says("못 했다")], task="되돌려줘", transcript=three.transcript, log=turn.log, own_tools=tool.tools(), about={"undo": tool.about},
+              approver=lambda name, args: asked.append(name) or True)
+    run()
+    assert (three.root / "a.py").read_text() == "x = 4\n" and asked == [] and all("새것부터" in run.texts(i)[-1] for i in (1, 2, 3)) and "9번은 바로 되돌릴 수 없다" in run.texts(2)[-1]
+    empty = Session(three.root)
+    assert "되돌릴 것이 없다" in undoing(empty).texts(1)[-1]
 
 
-def test_slash_undo_of_bringing_back_leaves_the_work_taken_back(session):
-    a = session.root / "a.py"
-    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
-    play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")])
-    undoing(session)
-    undoing(session, {"bring_back": True})
-    assert a.read_text() == "x = 3\n"
-    Undo(session).run()
-    assert a.read_text() == "x = 2\n"
-    session = Session.load(session.root, session.id)
-    assert Undo(session, "work").turn["task"] == "2 로" and Undo(session, "undo").turn is not None
+def test_what_is_done_in_the_same_breath_goes_back_with_the_undo(three):
+    undoing(three, 3, then=[calls(edit("x = 3", "x = 7"))], task="그거 취소하고 7 로")
+    assert (three.root / "a.py").read_text() == "x = 7\n"
+    undoing(three, 4)
+    assert (three.root / "a.py").read_text() == "x = 4\n"
 
 
-def test_the_user_is_shown_what_an_undo_would_change(session):
+def test_slash_undo_takes_back_what_the_agent_took_back(three):
+    a = three.root / "a.py"
+    undoing(three, 3)
+    Undo(three).run()
+    assert a.read_text() == "x = 4\n" and '요청 "방금 거 되돌려줘" 이전의 내용' in three.transcript.entries[-1].data["text"]
+    Undo(three).run()
+    assert a.read_text() == "x = 3\n" and Undo(three).turn["task"] == "3 으로"
+    undoing(three, 2)
+    Undo(three).skip()          # leaves it as it is, so the way goes on to the one before what it took back
+    assert Undo(three).turn["task"] == "2 로" and Undo(Session.load(three.root, three.id)).turn["task"] == "2 로"
+
+
+def test_the_user_is_shown_what_an_undo_would_change(three):
     from koda.approvals import SessionApprover, preview
-    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    (three.root / "b.py").write_text("mine")
     asked = []
-    undoing(session, approver=SessionApprover(lambda name, args, offers, stop: asked.append((preview(name, args), offers)), session.root))
-    assert asked == [("되돌릴 요청: 2 로\na.py (이전 내용으로)", [])] and (session.root / "a.py").read_text() == "x = 2\n"
+    undoing(three, 3, 2, approver=SessionApprover(lambda name, args, offers, stop: asked.append((preview(name, args), offers)) or True, three.root))
+    assert asked == [('요청 3 "4 로" 에서 바꾼 파일 1개를 되돌립니다.\na.py (이전 내용으로)', []), ('요청 2 "3 으로" 에서 바꾼 파일 1개를 되돌립니다.\na.py (이전 내용으로)\n그대로 두는 파일: b.py', [])]
+    assert (three.root / "a.py").read_text() == "x = 2\n" and (three.root / "b.py").read_text() == "mine"
+
+
+def test_an_undo_of_a_file_git_ignores_is_the_turn_s_own_doing(session):
+    import subprocess
+    subprocess.run(["git", "init", "-q", "."], cwd=session.root, check=True)
+    (session.root / ".gitignore").write_text("*.local.json\n")
+    play(session, "포트 바꿔줘", [calls(("write_file", {"path": "app.local.json", "content": '{"port": 2}'})), says("했다")])
+    run = undoing(session, 1)
+    assert not (session.root / "app.local.json").exists() and "app.local.json" in run.model.judged[0]
+    undoing(session, 2, task="다시 살려줘")
+    assert (session.root / "app.local.json").read_text() == '{"port": 2}'
+
+
+def test_a_turn_that_breaks_off_after_an_undo_says_so(three):
+    turn = SessionTurn(three, "방금 거 되돌려줘")
+    tool = UndoTool(three, turn.log)
+
+    def gone(messages):
+        raise ValueError("the model server is gone")
+
+    run = Run(three.root, [calls(("undo", {})), calls(("undo", {"request": 3})), gone], task=turn.task, transcript=three.transcript, log=turn.log, own_tools=tool.tools(), about={"undo": tool.about})
+    with pytest.raises(ValueError):
+        run()
+    assert '요청 3 "4 로"' in turn.interrupted("오류로 끝남")
+    session = Session.load(three.root, three.id)
+    assert "되돌림" in session.transcript.entries[-1].data["text"] and session.turns[2]["undone_by"] and Undo(session).turn["task"] == "방금 거 되돌려줘"
+    assert "3. \"4 로\": 이미 되돌렸다" in undoing(session, 2).texts(1)[-1] and (three.root / "a.py").read_text() == "x = 2\n"
+
+
+def test_the_store_does_not_start_over_in_front_of_an_undo(three, monkeypatch):
+    import koda.checkpoint as K
+    monkeypatch.setattr(K, "_MAX_STORE_KB", 0)
+    undoing(three, 3)
+    assert (three.root / "a.py").read_text() == "x = 3\n"
 
 
 def test_undo_says_what_it_did_when_the_session_cannot_be_saved(session, monkeypatch):

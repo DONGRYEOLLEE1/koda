@@ -57,7 +57,7 @@ def _brief(name: str, args) -> str:
         cmd = args.get("command") or ""
         return _cut(" ".join(str(cmd).split()), _ARG_LIMIT)
     target = ""
-    for key in ("path", "target", "query", "question"):
+    for key in ("path", "target", "query", "question", "request"):
         if args.get(key):
             target = str(args[key])
             break
@@ -220,6 +220,8 @@ class ToolLog(BaseCallbackHandler):
         call, now = str(run_id), time.time()
         if span := self._spans.get(call):
             self._spans[call] = span[0], now, span[2]
+            if ok and self._pending.get(call, ("",))[0] == "undo":      # it has said of each file what it did
+                del self._spans[call]
         if look := self._looks.pop(call, None):
             path, sight = look
             left = self._content(path)
@@ -228,6 +230,14 @@ class ToolLog(BaseCallbackHandler):
                 _last[self.root, fold(path)] = self, left, now
                 if self.root:
                     _tell_others(self.root, path, left, now)
+
+    def was_put_back(self, path: str, found: str, start: float) -> None:
+        """The undo tool has been at this file, which is as certain as a call of an edit tool."""
+        path, now = path.rstrip("/"), time.time()
+        left = self._content(path)
+        self._sights.setdefault(path, []).append(Sight(found, [], left, start, now))
+        _last[self.root, fold(path)] = self, left, now
+        _tell_others(self.root, path, left, now)
 
     @property
     def sights(self) -> dict[str, list[Sight]]:
@@ -320,6 +330,11 @@ class ToolLog(BaseCallbackHandler):
         """Paths changed through the edit tools, in order, each once."""
         return list(dict.fromkeys(self.calls[i][1] for i in self._edits()))
 
+    @property
+    def put_back(self) -> list[str]:
+        """What the undo tool has reported, of the calls that put files back."""
+        return [out for name, _, ok, out in self.calls if name == "undo" and ok and out.startswith("되돌림")]
+
     def last_check(self) -> str:
         """The newest test, lint or build, with what its exit code and its place in the turn say. Facts for the verifier, so nothing is guessed: "" when there was none."""
         found = None
@@ -329,7 +344,7 @@ class ToolLog(BaseCallbackHandler):
         if not found:
             return ""
         at, arg, outcome = found
-        edits = self._edits()
+        edits = sorted([*self._edits(), *(i for i, (name, _, ok, out) in enumerate(self.calls) if name == "undo" and out in self.put_back)])
         others = sum(name == "run_command" and not is_read_only(self._full.get(i, a)) and not check_result(self._full.get(i, a)) for i, (name, a, *_) in enumerate(self.calls) if i > at)
         place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if self._since.get(at, at) > edits[-1] else "그 뒤에 파일이 더 수정됨"
         return f"{arg} → {outcome}, {place}" + (f". 그 뒤 다른 명령이 {others}건 더 실행됨" if others else "")
@@ -339,6 +354,7 @@ class ToolLog(BaseCallbackHandler):
         parts = []
         if self.edited:
             parts.append("수정한 파일: " + ", ".join(self.edited))
+        parts += [_cut(out, _OUT_LIMIT) for out in self.put_back]
         commands = [f"`{_cut(arg, 90)}` ({m.group(0)})" if (m := _EXIT_IN_SUMMARY.match(out)) else f"`{_cut(arg, 90)}`"
                     for name, arg, _, out in self.calls if name == "run_command"]
         if commands:

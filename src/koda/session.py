@@ -4,6 +4,7 @@ import fcntl
 import json
 import re
 import shutil
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -71,6 +72,7 @@ class Session:
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
         self.seen = Seen()              # and what the agent has read of the files
+        self.moving = threading.Lock()  # held while an undo puts files back
         self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo","request"}], request: its entry in the log
         self.reviewed = 0               # turns that have been looked through for things to remember
         self.title = ""                 # LLM 이 지은 세션 제목. langfuse trace 이름·세션 패널에 쓴다
@@ -95,7 +97,7 @@ class Session:
             if not ours or self._left != self._lock and _in_use(self._left):
                 raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
             if self.transcript.outdated or not self.transcript.path.is_file() and self._left.with_suffix(".jsonl").is_file():
-                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "seen", "_held")})
+                self.__dict__.update({k: v for k, v in vars(Session.load(self.root, self.id, held=True)).items() if k not in ("jobs", "seen", "moving", "_held")})
             self._held = True
             try:
                 if (start := self.transcript.unfinished) >= 0:      # mend() ends that turn in the log, so what stands here for it has to be on disk first
@@ -135,9 +137,9 @@ class Session:
         have = {t.get("at"): t for t in self.turns}
         turns = theirs.get("turns", [])
         for t in turns:
-            if (own := have.get(t.get("at"))) and own.get("undone"):
-                t["undone"] = True
-            if own and own.get("undone_by"):
+            own = have.get(t.get("at")) or {}
+            t.update({mark: True for mark in ("undone", "skipped") if own.get(mark)})
+            if own.get("undone_by"):
                 t["undone_by"] = sorted({*t.get("undone_by", ()), *own["undone_by"]})
         known = {(t.get("at"), t.get("cut_off")) for t in turns}
         self.turns[:] = [*turns, *(t for t in self.turns if (t.get("at"), t.get("cut_off")) not in known and (self._held or "cut_off" not in t))]       # for a window that only looks on, what was cut off may be finished by now
