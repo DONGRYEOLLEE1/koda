@@ -18,7 +18,7 @@ from ..transcript import ADDED, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
-from .replies import GO_ON, broken_off, endless, in_circles, receive, sort_out, was_cut
+from .replies import GO_ON, believes_again, broken_off, endless, in_circles, receive, sort_out, was_cut
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
@@ -27,6 +27,7 @@ _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down b
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
 _ALL_OF_IT = "(koda: 작업하는 도중에 사용자가 한 말이다. 그만두거나 바꾸라는 말이면 그대로 따르고, 덧붙인 말이면 하던 일도 마저 끝내라. 답에는 앞의 요청에서 한 일까지 함께 적어라.)"
 _MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use
+_MISLED = 3         # replies in a row that koda asks for anew because they begin with a false belief, see believes_again()
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
 REPORT = "report"               # kind of the note that asks for the answer alone, without further tool calls
@@ -222,12 +223,17 @@ class Loop:
         if self.context.full:
             await self.jot()
             self.make_room()
-        refused = 0
+        refused, misled, alone = 0, 0, self._nobody_spoke()
         while True:
             try:
                 after_a_cut = self._thought_long() and not answer_only
                 most = _MOST_TEXT if after_a_cut and not self._bad else 0       # once: a second long text is what the model means to say, such as a whole script the user wants to see
-                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=self._circled)
+                reply = await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most, circles=self._circled, alone=alone and misled < _MISLED)
+                if not alone or not believes_again(reply):
+                    return reply
+                misled += 1
+                if misled > _MISLED:        # it can not be talked out of it, but the next step need not read it
+                    return reply.model_copy(update={"additional_kwargs": {k: v for k, v in reply.additional_kwargs.items() if k != "reasoning_content"}})
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -246,6 +252,11 @@ class Loop:
                 elif not self._other_effort(e):
                     raise
 
+    def _nobody_spoke(self) -> bool:
+        """Whether the user has said nothing since the last reply, and never the same thing twice."""
+        said = [" ".join(e.data["text"].split()) for e in self.transcript.entries if e.kind == "user"]
+        return self.transcript.entries[-1].kind == "tool" and said.count(said[-1]) == 1
+
     def _other_effort(self, e: Exception) -> bool:
         """Whether the model refused only the name of the effort of thinking. Every call from now on asks for the one it has instead."""
         asked = self._effort or getattr(self.model, "reasoning_effort", None) or ""
@@ -261,13 +272,13 @@ class Loop:
         used = ((last.data.get("usage") or {}).get("output_token_details") or {}).get("reasoning") if last else 0
         return bool(self._thinks) and (used or 0) >= self._thinks * 0.99
 
-    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, most: int = 0, circles: bool = True):
+    async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, most: int = 0, circles: bool = True, alone: bool = False):
         """One reply to these messages. A dropped or overloaded connection repeats only this call."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
         options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
         for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
             try:
-                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, most, circles)
+                reply = await receive(model.astream([self.system, *messages], config or self.config, **options), on_token or self.on_token, self.on_phase, most, circles, alone)
                 if broken_off(reply, self._ends_well and not no_end):
                     no_end = True           # twice in a row it is the way of this server, which may be another one than before
                     raise ConnectionError("the server broke off in the middle of a reply")

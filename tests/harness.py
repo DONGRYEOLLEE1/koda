@@ -17,10 +17,10 @@ from koda.notes import note_kind
 from koda.workspace import Workspace
 
 
-def calls(*items, finish="tool_calls", text="") -> AIMessage:
+def calls(*items, finish="tool_calls", text="", **extra) -> AIMessage:
     """A reply with tool calls: calls(("read_file", {"path": "a"}), ...)."""
     return AIMessage(text, tool_calls=[{"name": n, "args": a, "id": f"{n}-{i}-{id(items)}"} for i, (n, a) in enumerate(items)],
-                     response_metadata={"finish_reason": finish})
+                     response_metadata={"finish_reason": finish}, additional_kwargs=extra)
 
 
 def says(text, finish="stop", **extra) -> AIMessage:

@@ -1110,6 +1110,54 @@ def test_a_reply_that_goes_in_circles_is_broken_off(ws, piece):
     assert cut()["answer"] == "찾았다" and "이어서 써라" not in "".join(cut.texts()) and cut.phases.count("retry:endless") == 2      # both go from the screen
 
 
+RESENT = "The user resent the same request. The file has already been changed, so I should just report completion."
+
+
+def test_a_request_the_model_only_believes_to_be_sent_again_is_worked_on(ws):
+    read = ("read_file", {"path": "a.py"})
+    run = Run(ws, [calls(read), says("이미 끝난 일입니다.", reasoning_content=RESENT), calls(EDIT, reasoning_content="Now the edit."), says("x 를 2 로 바꿨다.", reasoning_content="The user wants x to be 2. Done.")])
+    assert run()["answer"] == "x 를 2 로 바꿨다." and run.texts(1) == run.texts(2)       # asked the same once more
+    assert not any("resent" in (e.data.get("thinking") or "") for e in run.transcript.entries) and not [p for p in run.phases if p.startswith("retry")]
+    stubborn = Run(ws, [calls(read), says("이미 끝난 일입니다.", reasoning_content=RESENT)], work=False)
+    assert stubborn()["answer"] == "이미 끝난 일입니다." and len(stubborn.model.requests) == 5 and not stubborn.transcript.last("ai").data["thinking"]
+
+
+def test_a_user_who_does_say_it_twice_is_believed(ws):
+    first = Run(ws, [says("했다")], work=False, task="테스트 돌려줘")
+    first()
+    again = Run(ws, [calls(("read_file", {"path": "a.py"})), says("다시 봤다", reasoning_content=RESENT)], work=False, task="테스트  돌려줘", transcript=first.transcript)
+    assert again()["answer"] == "다시 봤다" and len(again.model.requests) == 2
+    at_once = Run(ws, [says("봤다", reasoning_content=RESENT)], work=False)          # right behind the words of the user it is no belief about the middle of the work
+    assert at_once()["answer"] == "봤다" and len(at_once.model.requests) == 1
+
+
+@pytest.mark.parametrize("thought, misled", [
+    ("The user repeated the same message: \"문장으로 해줘\".", True), ("Wait — the user has now sent the same message for the 4th time", True), ("The user is asking again (3rd time).", True),
+    ("The user keeps resending the same message over and over", True), ("The user resubmitted the request.", True),
+    ("The user wants me to repeat the test.", False), ("The user is asking for a function that converts sizes. Let me read it again.", False), ("The user's request is only about peekable.", False),
+    ("The user said the total is wrong. The same request in the log shows 3.", False), ("I read the file. The user resent the same request.", False),
+])
+def test_how_such_a_thought_begins(thought, misled):
+    from koda.agent.replies import believes_again
+    assert believes_again(says("", reasoning_content=thought)) is misled
+
+
+def test_such_a_thought_is_broken_off_in_its_first_words():
+    from langchain_core.messages import AIMessageChunk
+    from koda.agent.replies import believes_again, receive
+    sent = []
+
+    async def stream():
+        for word in [*RESENT.split(" "), *["more"] * 500]:
+            sent.append(word)
+            yield AIMessageChunk("", additional_kwargs={"reasoning_content": word + " "})
+
+    reply = asyncio.run(receive(stream(), lambda t: None, lambda p: None, alone=True))
+    assert believes_again(reply) and len(sent) == 3 and not reply.additional_kwargs
+    whole = asyncio.run(receive(stream(), lambda t: None, lambda p: None))
+    assert whole.additional_kwargs["reasoning_content"].endswith("more ") and len(sent) > 500
+
+
 def test_an_answer_goes_on_where_it_was_cut_although_its_next_part_went_in_circles(ws):
     run = Run(ws, [says("1장. 처음은 이렇", finish="length"), says("그리고 " * 400), says("습니다. 2장. 끝.")], work=False)
     assert run()["answer"] == "1장. 처음은 이렇습니다. 2장. 끝." and "끊긴 자리부터" in run.texts()[-1]
