@@ -182,6 +182,7 @@ class Agent:
             self.on_phase("tool:explore(위임)")
             tools = [*make_readonly_tools(self.ws), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else [])]
             loop = self._loop(self.explore_model, system_prompt("explore", project=self.project), Transcript(), tools, EXPLORE_CALLS, lambda t: None, lambda p: None)
+            loop.local = self.loop.local
             # Only the summary joins the conversation; the files the explorer has read stay in its own.
             stop = await loop.run(Turn(question), [Check("empty", _answered)])
             return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
