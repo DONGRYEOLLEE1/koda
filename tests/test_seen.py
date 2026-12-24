@@ -29,12 +29,15 @@ def test_a_koda_that_goes_on_with_a_session_knows_the_files_it_has_written(tmp_p
     session = Session(tmp_path)
     for name in ("page.html", "other.html"):
         tool(session, "write_file").invoke({"path": name, "content": "first"})
+    session.transcript.user("만들어줘")
     session.add_turn("만들어줘", "만들었다")
     session.save()
     (tmp_path / "other.html").write_text("the user's")
     later = Session.load(tmp_path, session.id)
     assert tool(later, "write_file").invoke({"path": "page.html", "content": "second"}).startswith("덮어씀")
     assert "바뀌었다" in tool(later, "write_file").invoke({"path": "other.html", "content": "second"})
+    session.transcript.path.unlink()
+    assert "본 기록이 없다" in tool(Session.load(tmp_path, session.id), "write_file").invoke({"path": "page.html", "content": "third"})      # nor has the agent, without its conversation
 
 
 def user(tmp_path, text="one\nthe line of the user\n"):

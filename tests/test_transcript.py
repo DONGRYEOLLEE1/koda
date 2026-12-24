@@ -40,6 +40,19 @@ def test_a_line_that_a_full_disk_has_cut_does_not_spoil_the_next(tmp_path, monke
     assert [e.kind for e in Transcript.load(t.path).entries] == ["user", "ai"] and not t.outdated and len(t.entries) == 2
 
 
+def test_an_answer_that_was_cut_and_went_on_is_one(tmp_path):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("설명해줘")
+    step(t, 1)
+    t.ai(AIMessage("값은 1"))
+    t.note("cut", "이어서 써라")
+    t.note("cut", "이어서 써라")
+    t.ai(AIMessage("0 이다."))
+    assert t.answer == "값은 10 이다."
+    t.note("verify", "아니다")
+    assert t.answer == ""
+
+
 def test_what_is_read_back_is_what_was_sent(tmp_path):
     t = Transcript(tmp_path / "s" / "a.jsonl")
     t.user("고쳐줘 👍")

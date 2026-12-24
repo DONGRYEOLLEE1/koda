@@ -226,9 +226,15 @@ class Transcript:
 
     @property
     def answer(self) -> str:
-        """The answer to that request, when it is the last thing in the conversation: only its check was missing."""
-        last = next((e for e in reversed(self.entries) if e.kind in MESSAGES), None)
-        return text_of(last.data["content"]).strip() if last and last.n > self.unfinished >= 0 and last.kind == "ai" and not last.data["calls"] else ""
+        """The answer to that request, when it is the last thing in the conversation: only its check was missing. One that was cut by the output limit and went on is a single one."""
+        since, pieces = [e for e in self.entries[self.unfinished + 1:] if e.kind in MESSAGES] if self.unfinished >= 0 else [], []
+        while since and since[-1].kind == "ai" and not since[-1].data["calls"]:
+            pieces.insert(0, text_of(since.pop().data["content"]))
+            if not since or since[-1].kind != "note" or since[-1].data["note"] != "cut":
+                break
+            while since and since[-1].kind == "note" and since[-1].data["note"] == "cut":
+                since.pop()
+        return "".join(pieces).strip()
 
     @property
     def answered(self) -> str:

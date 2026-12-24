@@ -188,7 +188,6 @@ class Session:
         s.branch = data.get("branch", "")
         s.base_commit = data.get("base_commit", "")
         s.reviewed = data.get("reviewed", len(s.turns))     # an older koda looked through every turn at once
-        s.seen = Seen(data.get("seen"))
         if log.is_file():
             s.transcript = Transcript.load(log)
         elif (left := _older(s.root) / log.name).is_file():     # by a koda that could not write into its home folder, as in a container
@@ -196,6 +195,8 @@ class Session:
             for e in s.transcript.entries:
                 if e.kind in ("head", "facts"):     # the system prompt is written anew, because this one can have come with the repository. Its place stays: entries point at others by number
                     e.kind, e.data = "gone", {}
+        if s.transcript.entries:        # without them the agent knows nothing of the files either
+            s.seen = Seen(data.get("seen"))
         if data.get("history"):
             s._from_history(data["history"])
         s._show_cut_off(held)
