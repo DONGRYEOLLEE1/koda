@@ -500,18 +500,22 @@ def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
 
 
 def test_cancel_stops_the_command_and_leaves_a_record(ws):
+    command = f"sleep 41.{os.getpid()}"         # no other run of the tests has this one
+    running = lambda: os.popen(f"pgrep -f '[s]{command[1:]}'").read().strip()
+
     async def main():
-        run = Run(ws, [calls(EDIT), calls(("run_command", {"command": "sleep 41.17"})), says("끝")])
+        run = Run(ws, [calls(EDIT), calls(("run_command", {"command": command})), says("끝")])
         task = asyncio.create_task(run.go())
-        await asyncio.sleep(1.5)
+        while not running():
+            await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         return run
 
     run = asyncio.run(main())
-    assert not os.popen("pgrep -f '[s]leep 41.17'").read().strip()
-    assert "수정한 파일: a.py" in run.log.digest() and "도중에 멈춘 호출" in run.log.digest() and "sleep 41.17" in run.log.digest()
+    assert not running()
+    assert "수정한 파일: a.py" in run.log.digest() and "도중에 멈춘 호출" in run.log.digest() and command in run.log.digest()
 
 
 # --- what the model is told ---
