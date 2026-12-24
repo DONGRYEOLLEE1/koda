@@ -208,9 +208,9 @@ def test_images_go_to_the_provider_in_use(run, monkeypatch):
     seen, vision = {}, object()
     monkeypatch.setattr(R, "build_vision_model", lambda s, fallback, provider="": seen.update(provider=provider) or vision)
     monkeypatch.setattr(R, "make_vision_tools", lambda ws, model, url: seen.update(vision=(model, url)) or [])
-    monkeypatch.setattr(R, "make_screen_tools", lambda ws, model, url, methods=None: seen.update(screen=(model, url, methods)) or [])
+    monkeypatch.setattr(R, "make_screen_tools", lambda ws, model, url, methods, ports: seen.update(screen=(model, url, methods), ports=ports()) or [])
     run(says("답"))
-    assert seen == {"provider": "openai", "vision": (vision, "http://localhost:8/props"), "screen": (vision, "http://localhost:8/props", None)}
+    assert seen == {"provider": "openai", "vision": (vision, "http://localhost:8/props"), "screen": (vision, "http://localhost:8/props", None), "ports": set()}
 
 
 def test_vision_methods():

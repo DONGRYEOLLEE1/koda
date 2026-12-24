@@ -86,11 +86,11 @@ def _play_lines(played: dict | None) -> list[str]:
             *([f"주소가 바뀌었다: {played['at']}. 화면과 DOM 은 이 주소의 것이다"[:400]] if played.get("at") else [])]
 
 
-def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_methods=None) -> list:
+def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_methods=None, ports=set) -> list:
     """The three screen evidence tools bound to a workspace and a vision model.
 
     structured_methods pins the structured-output methods tried for the vision model (from
-    VISION_STRUCTURED_METHOD); None keeps the global rule.
+    VISION_STRUCTURED_METHOD); None keeps the global rule. ports: says where the servers koda has started take connections.
     """
     methods = tuple(structured_methods) if structured_methods else None
 
@@ -202,14 +202,14 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
         렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
-        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단된다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
+        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 뒤에서 띄운 것만 통한다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
         script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
         await 를 쓸 수 있고(10초까지) return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
         렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 진짜 시계가 흐르고, 주지 않으면 늘 오늘 정오에서 시작해 두 렌더를 비교할 수 있다."""
         running: list = []
         try:
-            r = await in_thread(render, ws, target, viewport, name, full_page, script, running)
+            r = await in_thread(lambda: render(ws, target, viewport, name, full_page, script, running, ports()))
         except asyncio.CancelledError:
             running.append(None)
             for process in filter(None, list(running)):       # a page that hangs would go on for the better part of a minute

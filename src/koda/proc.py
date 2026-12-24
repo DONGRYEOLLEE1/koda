@@ -430,6 +430,11 @@ class Jobs:
         return [(j.command.started, j.let_go or (None if j.command.running else j.command.ended)) for j in self._kept
                 if not j.background or ends_with_check(j.text) or not j.let_go and j.id not in self._jobs and j.command.code == 0]
 
+    def ports(self) -> set[str]:
+        """Where the servers of this session take connections."""
+        groups = {command.pid for command in (*(j.command for j in self.all()), *self._left) if command.running or command.left_behind()}
+        return _listens(*groups, *(pid for pid, _, group, *_ in _processes() if group in groups)) if groups else set()
+
     def let_go(self) -> None:
         """What nobody waits for any more is like a server from now on, whatever it was started as."""
         for job in self._kept:

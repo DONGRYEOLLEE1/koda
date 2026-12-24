@@ -283,6 +283,15 @@ def test_server_in_the_background(shell):
     assert not _alive("37.31") and not jobs.all()
 
 
+def test_the_ports_of_the_servers_a_session_has_started_are_known(shell):
+    use, jobs, _ = shell
+    server = "python3 -c \"import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print('at', s.getsockname()[1], flush=True); time.sleep(20)\""
+    out = use(("run_command", {"command": server, "background": True}), ("run_command", {"command": f"{server} > left.txt & sleep 1; cat left.txt"}), 0.5, ("job", {"action": "read"}))
+    assert jobs.ports() == {re.search(r"at (\d+)", text)[1] for text in (out[1], out[3])}
+    asyncio.run(jobs.end())
+    assert jobs.ports() == set()
+
+
 def test_stopping_a_job_ends_what_its_shell_has_left_behind(shell):
     use, jobs, _ = shell
     out = use(("run_command", {"command": "sleep 47.51 & echo up", "background": True}), 0.4, ("job", {"action": "stop"}))

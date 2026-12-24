@@ -26,13 +26,19 @@ pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="WebKit comes w
 
 
 @pytest.fixture
-def page(tmp_path, monkeypatch):
+def ports():
+    """Of the servers koda has started. A test adds its own."""
+    return set()
+
+
+@pytest.fixture
+def page(tmp_path, monkeypatch, ports):
     """page(html, **files) -> what render_page says of it, without Playwright's chromium."""
     def none(*args):
         raise R._NoBrowser(R.PLAYWRIGHT_MISSING)
 
     monkeypatch.setattr(R, "_with_chromium", none)
-    tool = next(t for t in make_screen_tools(Workspace(tmp_path), None, "http://x/props") if t.name == "render_page")
+    tool = next(t for t in make_screen_tools(Workspace(tmp_path), None, "http://x/props", None, lambda: ports) if t.name == "render_page")
 
     def go(html="", target="index.html", files=None, **args):
         (tmp_path / "index.html").write_text("<!DOCTYPE html><meta charset=utf-8>" + html, encoding="utf-8")
@@ -324,6 +330,39 @@ def test_a_script_plays_once_at_a_server(page, served):
     assert served.asked.count("POST /order") == 1 and "콘솔 에러 1건" in out
 
 
+@pytest.fixture
+def behind(tmp_path):
+    """The port of a second server, as a back end is one. /open may be read from anywhere, /closed has forgotten to say so."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if self.path == "/open":
+                self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(b'["milk"]')
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield str(server.server_port)
+        server.shutdown()
+
+
+def test_a_page_reaches_the_other_servers_koda_has_started_and_no_others(page, served, behind, ports):
+    html = "<body><p id=p>x</p><script>fetch('http://localhost:PORT/WHERE').then(r => r.json()).then(d => { p.textContent = d[0] }).catch(() => {})</script>".replace("PORT", behind)
+    look = "await new Promise(r => setTimeout(r, 300)); return p.textContent"
+    out = page(html.replace("WHERE", "open"), target=served, script=look)
+    assert "외부 차단 1건" in out and f"차단한 주소: http://localhost:{behind}/open" in out
+    ports.add(behind)
+    assert "스크립트 결과: milk" in page(html.replace("WHERE", "open"), target=served, script=look)
+    out = page(html.replace("WHERE", "closed"), target=served)
+    assert "콘솔 에러 1건 · 외부 차단 0건" in out and f"http://localhost:{behind}/closed (Origin {served[:-1]} is not allowed by Access-Control-Allow-Origin" in out
+    assert "콘솔 에러 0건 · 외부 차단 0건" in page(html.replace("WHERE", "open"))
+    assert "외부 차단 1건" in page(html.replace("WHERE", "open"), script=look)          # nobody was asked about a script in a file
+
+
 def test_a_page_may_talk_to_its_own_server_through_a_socket(page, served):
     html = "<body><p id=p>x</p><script>const s = new WebSocket('WHERE'); s.onmessage = (e) => { p.textContent = e.data }</script>"
     out = page(html.replace("WHERE", "/chat"), target=served, script="await new Promise(r => setTimeout(r, 300)); return p.textContent")
@@ -359,7 +398,7 @@ def test_an_address_with_korean_letters_is_opened(page, served, tmp_path):
 
 def test_a_console_that_is_not_passed_on_leaves_what_the_page_says(tmp_path):
     told = {"said": [["error", W._MASKED], ["script", ""], ["resource", "file:///no/where.png"]], "heard": None, "blocked": ["https://x.invalid/a.js"]}
-    errors, blocked = W._faults(told, "file:///w/index.html", tmp_path)
+    errors, blocked = W._faults(told, "file:///w/index.html", tmp_path, [""])
     assert [e.split("(")[0].strip() for e in errors] == ["스크립트 오류가 났는데 자리를 알 수 없다", "불러오지 못함: file:///no/where.png", "페이지 의 스크립트가 import 하는 것을 불러오지 못했다. 차단한 주소 때문일 수 있다"] and blocked == ["https://x.invalid/a.js"]
 
 

@@ -235,13 +235,12 @@ def _origin(url: str) -> str:
     return "" if u.scheme == "file" else f"{u.scheme}://{u.hostname}" + (f":{u.port}" if u.port and u.port != 80 else "")
 
 
-def _rules(origin: str) -> str:
-    """Nothing but the files of the workspace without koda's own, or the one server that is looked at."""
+def _rules(origins: list[str]) -> str:
+    """Nothing but these servers, and the files of the workspace without koda's own for a page that is one (its origin is "")."""
     pass_, stop = "ignore-previous-rules", "block"
     rows = [(".*", stop), *((a, pass_) for a in (r"^data:", r"^blob:", r"^about:"))]
-    if origin:
-        rows += [(rf"^{scheme}://([^/?#]*@)?{origin.split('://')[1].replace('.', chr(92) + '.')}[/?#]", pass_) for scheme in ("http", "ws")]
-    else:
+    rows += [(rf"^{scheme}://([^/?#]*@)?{origin.split('://')[1].replace('.', chr(92) + '.')}[/?#]", pass_) for origin in filter(None, origins) for scheme in ("http", "ws")]
+    if "" in origins:
         rows += [("^file:", pass_), (r"^file:.*/\.koda/", stop), (r"^file:.*/\.koda/renders/", pass_)]
     return json.dumps([{"trigger": {"url-filter": pattern}, "action": {"type": action}} for pattern, action in rows])
 
@@ -295,8 +294,8 @@ _REJECTED = "Unhandled Promise Rejection: "
 _THROWN = re.compile(rf"(?:{_REJECTED})?\w*(?:Error|Exception)\b|{_REJECTED}|Refused to |Did not parse ")
 
 
-def _faults(told: dict, page: str, root: Path) -> tuple[list[str], list[str]]:
-    """(what is wrong with the page, the addresses koda has kept it from, which is no fault of the page), from what the page, the network and WebKit's console say. A console that is not passed on is None."""
+def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list[str], list[str]]:
+    """(what is wrong with the page, the addresses koda has kept it from, which is no fault of the page), from what the page, the network and WebKit's console say. A console that is not passed on is None. origins: see _rules()."""
     said, heard, answers = told.get("said") or [], told.get("heard"), told.get("answers") or {}
     blocked, missing, thrown = dict.fromkeys(told.get("blocked") or []), {}, []
     refusals = [row.split(" ", 2) for row in told.get("refused") or []]
@@ -313,12 +312,12 @@ def _faults(told: dict, page: str, root: Path) -> tuple[list[str], list[str]]:
                     blocked[address] = None
                     return
                 why = f"파일은 있다. {_AS_FILE}"
-        elif status:
+        elif status and not why:
             why = f"서버는 {kind or 'content-type 없이'} 로 보냈다"
         missing.setdefault(address, why)
 
     for kind, text in said:
-        if kind == "socket" and text.startswith(f"ws{_origin(page)[4:]}/"):         # to its own server it may
+        if kind == "socket" and text.startswith(tuple(f"ws{origin[4:]}/" for origin in origins if origin)):       # there it may go
             absent(text)
         elif kind == "socket":
             blocked[text] = None
@@ -346,13 +345,14 @@ def _faults(told: dict, page: str, root: Path) -> tuple[list[str], list[str]]:
     return [*answered[:first], *errors, *answered[first:], *(f"불러오지 못함: {address}" + (f" ({why})" if why else "") for address, why in missing.items()), *imports], list(blocked)
 
 
-def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float, running: list | None = None) -> Shot:
-    """ConnectionError when the page did not open, Hung when it stands still in a loop, RuntimeError when there was nothing to open it with."""
+def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float, running: list | None = None, servers: tuple[str, ...] = ()) -> Shot:
+    """servers: origins the page may ask beside its own. ConnectionError when the page did not open, Hung when it stands still in a loop, RuntimeError when there was nothing to open it with."""
     folder, running, origin = Path(tempfile.mkdtemp(prefix="koda-page-")), running if running is not None else [], _origin(url)
+    origins = [origin, *servers]
     try:
         job = {
             "url": quote(url, safe="%:/?#[]@!$&'()*+,;=~"), "file": not origin, "lenient": False, "root": str(root), "folder": str(folder), "png": str(folder / "page.png"), "width": viewport[0], "height": viewport[1], "full": full_page, "tallest": tallest,
-            "patience": patience_s, "settle": settle_s, "init": init + _GUARD, "still": _STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origin)}
+            "patience": patience_s, "settle": settle_s, "init": init + _GUARD, "still": _STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origins)}
         told, png = _run(folder, job, running)
         said, played = told.get("said") or [], told.get("played")
         if not origin and any(text.startswith(_MASKED) for _, text in said):        # where it went wrong, from a second look that takes the page less strictly than a browser does. The first one says what the user will see
@@ -364,7 +364,7 @@ def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, scri
                 played = more.get("played") or played
             if named := [row for row in more.get("said") or [] if row[0] == "error" and row not in said and not row[1].startswith(_MASKED)]:
                 told["said"] = [row for row in said if not row[1].startswith(_MASKED)] + named
-        errors, blocked = _faults(told, url, root)
+        errors, blocked = _faults(told, url, root, origins)
         kind = next(iter((told.get("answers") or {}).values()), (0, ""))[1] if origin else ""
         return Shot(png, told.get("boxes") or [], errors, blocked, bool(told.get("capped")), kind, played=played or ({"error": f"{patience_s:.0f}초 안에 끝나지 않았다"} if script else None))
     finally:

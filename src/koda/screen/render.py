@@ -121,6 +121,7 @@ class RenderTarget:
     target: str
     url: str
     path: Path | None = None
+    servers: tuple[str, ...] = ()       # origins it may ask beside its own
 
 
 @dataclass
@@ -246,9 +247,9 @@ def _origin(url: str) -> tuple[str, str, int | None]:
 def _allow_request(ws: Workspace, target: RenderTarget, url: str) -> bool:
     if url.startswith(("data:", "blob:", "about:")):
         return True
-    if target.kind == "file":
-        return url.startswith("file:") and _file_allowed(ws, url)
-    return url.startswith(("http:", "https:")) and _origin(url) == _origin(target.url)
+    if url.startswith("file:"):
+        return target.kind == "file" and _file_allowed(ws, url)
+    return url.startswith(("http:", "https:")) and _origin(url) in {_origin(target.url), *map(_origin, target.servers)}
 
 
 def _first_line(text: str) -> str:
@@ -396,7 +397,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
 def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> Shot:
     try:
         shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", init=_init(script), measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
-                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000, running=running)
+                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000, running=running, servers=target.servers)
         shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
         return shot
     except webkit.Hung as e:
@@ -450,13 +451,15 @@ def _evaluate(page, expression: str):
         raise RenderError(f"페이지 평가 실패({type(e).__name__}): {_first_line(e)}") from e
 
 
-def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None) -> RenderResult:
-    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run().
+def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None, ports=()) -> RenderResult:
+    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run(). ports: of the servers koda has started, which the page may ask as well: a front end that is served here has its data from there.
 
     Raises RenderError with the message to show. The sync Playwright API refuses to run on a thread
     that has a running event loop, so in that case the work moves to a helper thread.
     """
     checked = check_target(ws, target)
+    if checked.kind == "url" or not script:         # nobody was asked about a script in a file, because it can change nothing
+        checked.servers = tuple(f"http://{host}:{port}" for port in sorted(ports) for host in sorted(LOCAL_HOSTS))
     size = parse_viewport(viewport)
     final_name = derive_name(ws, checked, name)
     store.renders_dir(ws)
