@@ -622,7 +622,8 @@ class Checkpoints:
         single, whole = {m.now for m in moves}, tuple(m.now for m in moves if m.now.endswith("/"))
         waits = lambda c: not c.new and (c.path in single or c.path.startswith(whole))        # something that was moved has its place
         going = {c.path for c in files if as_left(c)}
-        going -= {new for new, old in kept["renamed"].items() if old not in going}         # somebody has taken the old name since, so the file would be nowhere
+        before = {c.path: c.old for c in files}
+        going -= {new for new, old in kept["renamed"].items() if old not in going and self._at(old) != before[old]}        # somebody has taken the old name since, so the file would be nowhere
         todo = [c for c in files if c.path in going]
         work = [c for c in files if c.path not in kept["quiet"] and not _APP_DATA.search(c.path)]       # a log or a database the app has written since says nothing: the app needs its .env where its code is
         stays = [c for c in work if c.path not in going and not waits(c) and os.path.lexists(self.root / c.path)]
