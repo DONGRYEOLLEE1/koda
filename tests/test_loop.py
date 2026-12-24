@@ -1207,7 +1207,8 @@ def test_what_the_user_wants_over_and_over_is_written(ws):
         assert once()["answer"] == text and "retry:endless" not in once.phases
 
 
-def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_written(ws):
+@pytest.mark.parametrize("circles", [False, True])
+def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_written(ws, circles):
     """Half of it must not replace them, and what is new has to be written down all the same."""
     window, asked = 32_768, []
 
@@ -1217,6 +1218,8 @@ def test_a_memo_in_place_of_the_others_that_gets_too_long_is_not_all_that_is_wri
             return refused
         if run.model.options[-1].get("tool_choice") == "none":
             asked.append("merge" if "메모 하나로" in messages[-1].text[-900:] else "jot")
+            if circles and asked[-1] == "merge":
+                return reply(says(words(100, len(asked)) + "값은 저기에 있다. " * 2000))
             return reply(says(words(9000 if asked[-1] == "merge" else 1500, len(asked)), finish="length" if asked[-1] == "merge" else "stop"))
         done = sum(e.kind == "tool" for e in run.transcript.entries)
         (ws / "f.txt").write_text(words(500, done) + "끝\n")

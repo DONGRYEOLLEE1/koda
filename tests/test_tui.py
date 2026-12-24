@@ -2747,6 +2747,34 @@ def test_the_view_follows_an_answer_also_after_a_key_that_asked_for_more(tmp_pat
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("key", ["pageup", "home"])
+def test_a_reader_gets_away_from_the_end_while_an_answer_is_written(tmp_path, key):
+    stop = threading.Event()
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        for i in range(2000):
+            on_token(f"{i} 번째 줄입니다.\n\n")
+            if i > 60:
+                await asyncio.sleep(0.01)
+            if stop.is_set():
+                break
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "길게 써줘")
+            assert await _wait(pilot, lambda: app.conv.max_scroll_y > 80)
+            app.conv.focus()
+            await pilot.press(key)          # the way up is animated, and the next pieces come before it is over
+            at = app.conv.scroll_y
+            assert await _wait(pilot, lambda: app.conv.max_scroll_y > at + 60)
+            assert app.conv.scroll_y <= at + 2 and app.conv.scroll_y < app.conv.max_scroll_y - 40
+            stop.set()
+            assert await _wait(pilot, _turn_done(app))
+    asyncio.run(go())
+
+
 def test_what_follows_a_call_that_never_ran_is_a_paragraph_of_its_own(tmp_path):
     from koda.tui.model import ReplyStart
 

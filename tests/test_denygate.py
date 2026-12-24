@@ -427,6 +427,7 @@ def test_which_names_are_secrets_in_a_command(command, asks):
 @pytest.mark.parametrize("line", [
     'while read -r d; do [[ $d =~ ^(#|$) ]] && continue; {}; done < old.txt', '[[ $msg =~ (#[0-9]+)$ ]] && {}', '[[ -z $d || $d =~ ^(#.*)$ ]] && continue; {}', '[[ $x =~ a|#b ]] && {}',
     '( [[ $a =~ (#) ]] && {} )', '( [[ -n $a ]]); {}', '[[ $l =~ ^( #|$) ]] && {}', 'x=$( [[ $l =~ ^(#|$) ]] && {} )', '[[ $({}) =~ (#) ]]', '[[ a ]] # nothing\n{}',
+    'if [[ $msg =~ (^| )#[0-9]+ ]]; then {}; fi', 'while read -r l; do [[ $l =~ (^|[[:space:]])# ]] && continue; {}; done < list.txt', "[[ -n $x ||# don't\n -n $y ]] && {}", "[[ (# it's there\n -n $a ) ]] && {}",
     "if [[ -f a &&   # don't run it twice\n -f b ]]; then\n {}\nfi", "[[ ( -n $a # it's there\n ) ]] && {}", "echo [[ start # it's on\n{}", "grep -c [[ notes.txt  # don't count twice\n{}",
 ])
 def test_a_hash_inside_a_shell_test_hides_nothing(line):

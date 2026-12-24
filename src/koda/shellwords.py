@@ -84,8 +84,8 @@ class _Reader:
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
         self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
-        self.test = False                   # inside [[ ... ]]. A # behind a blank begins a comment there too, but not one behind | or (
-        self.pattern = False                # inside the parentheses of what stands behind =~, where no # does: [[ $line =~ ^( #|$) ]]
+        self.test = False                   # inside [[ ... ]], where a # begins a comment as elsewhere, but not in a pattern: [[ $line =~ a|#b ]]
+        self.pattern = False                # inside the parentheses of what stands behind =~: [[ $line =~ ^( #|$) ]]
 
     # --- pieces ---
 
@@ -277,7 +277,7 @@ class _Reader:
                     self.nest(text[self.i + 1:end])
                     if self.test:
                         self.command.tests.append(text[self.i + 1:end])
-                    if self.word is not None:       # a=(b c): what it stands for is not in the word
+                    if self.word is not None or self.test and self.command.words[-1:] == ["=~"]:        # a=(b c): what it stands for is not in the word. (^| )#[0-9]+ is one word, too
                         self.command.lists.append(text[self.i + 1:end])
                         self.add("$" + text[self.i:end + 1])
                 self.i = end + 1
@@ -307,7 +307,7 @@ class _Reader:
                 self.braces |= not pair
                 self.add("{}" if pair else ch)
                 self.i += 2 if pair else 1
-            elif ch == "#" and self.word is None and not self.pattern and not (self.test and text[self.i - 1:self.i] in ("(", "|")):
+            elif ch == "#" and self.word is None and not self.pattern and not (self.test and text[self.i - 1:self.i] == "|" != text[self.i - 2:self.i - 1]):
                 end = text.find("\n", self.i)
                 self.i = n if end < 0 else end
             else:

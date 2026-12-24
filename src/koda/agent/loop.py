@@ -322,12 +322,12 @@ class Loop:
         while True:
             question = load_prompt(kind).format(chars=room * 3 // 2)
             try:
-                reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside, stands=True)        # one that ends in circles has said something before
+                reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside, stands=kind == "jot")        # one that ends in circles has said something before
             except Exception as e:      # a help, not a condition: the cut has to come either way
                 if self._other_effort(e):
                     continue
                 return
-            if kind == "jot" or not was_cut(reply):
+            if kind == "jot" or not (was_cut(reply) or endless(reply)):
                 break
             self.turn.unmerged = True       # the next one would be longer still
             kind, room = "jot", min(room, _JOT_TOKENS)      # half of it must not replace the others, and what is new has to be written down all the same

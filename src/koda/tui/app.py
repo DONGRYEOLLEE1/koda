@@ -1603,7 +1603,7 @@ class KodaTui(App):
     def _keep_up(run: SessionRun) -> None:
         """Whoever stands at the end goes on following. A key that asks for more than there is lets the view go, and only a change of place takes it back."""
         conv = run.conv
-        if conv.is_vertical_scroll_end and (not conv.is_anchored or getattr(conv, "_anchor_released", True)):        # each anchor() scrolls, and an answer comes in hundreds of pieces
+        if conv.is_vertical_scroll_end and conv.scroll_target_y >= conv.max_scroll_y and (not conv.is_anchored or getattr(conv, "_anchor_released", True)):       # not on its way up. Each anchor() scrolls, and an answer comes in hundreds of pieces
             conv.anchor()
 
     # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
