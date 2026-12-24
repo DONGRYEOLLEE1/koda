@@ -217,7 +217,7 @@ class Agent:
         if len(running) == len(waiting) and not spoken and all([await in_thread(j.runs_on) for j in running]):
             self.jobs.let_go()
             return ""           # a server that is up is a result, and the answer can stand
-        said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라."
+        said = "답이 나왔지만 뒤에서 돌린 명령의 결과가 남아 있다. 결과를 보고 할 일이 남았으면 이어서 하고, 아니면 이 결과까지 담아 다시 답하라. 방금 쓴 답은 사용자에게 보이지 않으니, 마지막 답에는 이 결과만이 아니라 요청 전체에 대한 보고를 다시 적어라."
         if running and not spoken:
             said += (" '실행 중' 인 것은 더 기다리지 않는다. 서버처럼 계속 돌 것이면 그대로 두고 답하라. 끝나야 하는 것이면 job(action=\"wait\") 로 더 기다리거나, "
                      "멈춘 채 아무것도 하지 않으면 job(action=\"stop\") 으로 멈추고 원인을 찾아라.")
