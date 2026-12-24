@@ -117,7 +117,6 @@ class Undo:
         self.turn = turn or self._newest()
         self.aside = ""         # after run(): the folder that holds the files as they were until then
         self.moved: list[str] = []          # and what went back to its place with the content it has now
-        self.stayed: dict[str, str] = {}    # what did not go back to its place although nobody has its content, such as a .env: its name now -> where it had been
 
     def _newest(self) -> dict | None:
         return next((t for t in reversed(standing(self.session.turns)) if t.get("undo") and not t.get("skipped")), None)
@@ -153,7 +152,6 @@ class Undo:
             in_files = any(t is self.turn for t in standing(self.session.turns))
             restored, left, self.aside = checkpoints.undo(self._record())
             self.moved = sorted(readable(path) for path in checkpoints.along)
-            self.stayed = {readable(now): readable(before) for now, before in checkpoints.stayed.items()}
             if log:
                 for now, (was, home) in checkpoints.along.items():          # a second undo of the same turn can move it on
                     log.along[now] = log.along.pop(was, (was, ""))[0], home

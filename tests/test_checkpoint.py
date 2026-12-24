@@ -258,7 +258,7 @@ def test_ignored_file_that_was_edited_is_seen_and_undone(tmp_path):
     turn = Turn(tmp_path).edit("./config.local.json", '{"port": 9090}\n').writes({"app.log": "1\n2\n", "out/x.txt": "2\n"}).end()
     changed, diff = turn.evidence()
     assert changed == ["M config.local.json"] and "9090" in diff       # not the log a test run writes, nor build output
-    assert turn.undo() == (["config.local.json"], ["app.log"])
+    assert turn.undo() == (["config.local.json"], ["app.log", "out/x.txt"])         # but the user hears that they stay
     assert "8080" in (tmp_path / "config.local.json").read_text() and (tmp_path / "app.log").read_text() == "1\n2\n"
 
 
@@ -754,10 +754,9 @@ def test_the_old_place_may_be_in_use_again(tmp_path):
         _write(tmp_path, {"data/users.json": "new"})
     turn = Turn(tmp_path).run(work).end()
     record = turn.record()
-    assert turn.store.plan(record) == ([("A", "public/a.css"), ("D", "static/a.css"), ("R", "static/uploads/")], ["data_old/"])
+    assert turn.store.plan(record) == ([("A", "public/a.css"), ("D", "static/a.css"), ("R", "static/uploads/")], ["data/users.json", "data_old/ (원래 data/)"])
     turn.store.undo(record)
     assert _tree(tmp_path) == {"app.py": b"1\n", ".gitignore": b"/static/uploads/\n/data/\n", "static/a.css": b"css", "static/uploads/a.jpg": b"mine", "data/users.json": b"new", "data_old/users.json": b"old"}
-    assert turn.store.stayed == {"data_old/": "data/"}
 
 
 @pytest.mark.parametrize("since, back", [(lambda at: None, True), (lambda at: at.mkdir(), True), (lambda at: at.write_text("mine"), False), (lambda at: _write(at, {"b.txt": "mine"}), False)])
@@ -766,8 +765,8 @@ def test_a_place_that_is_taken_since_is_nobodys_to_clear(tmp_path, since, back):
     turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / "out", tmp_path / "docs")).end()
     record = turn.record()
     since(tmp_path / "out")
-    assert turn.store.plan(record) == (([("R", "out/")], []) if back else ([], ["docs/"]))
-    assert turn.store.undo(record)[:2] == ((["out/"], []) if back else ([], ["docs/"]))
+    assert turn.store.plan(record) == (([("R", "out/")], []) if back else ([], ["docs/ (원래 out/)"]))
+    assert turn.store.undo(record)[:2] == ((["out/"], []) if back else ([], ["docs/ (원래 out/)"]))
     assert (tmp_path / ("out/a.txt" if back else "docs/a.txt")).read_text() == "old"
 
 
@@ -830,8 +829,8 @@ def test_what_was_moved_by_itself_stays_with_what_stays(tmp_path):
     turn = Turn(tmp_path).run(lambda: (os.mkdir(tmp_path / "conf"), os.rename(tmp_path / ".env", tmp_path / "conf/.env"))).edit("app.py", "read('conf/.env')\n").edit("README.md", "x").end()
     record = turn.record()
     _write(tmp_path, {"app.py": "read('conf/.env')  # mine\n"})
-    assert turn.store.plan(record) == ([("A", "README.md")], ["app.py", "conf/.env"])
-    assert turn.store.undo(record)[:2] == (["README.md"], ["app.py", "conf/.env"]) and turn.store.stayed == {"conf/.env": ".env"} and (tmp_path / "conf/.env").exists()
+    assert turn.store.plan(record) == ([("A", "README.md")], ["app.py", "conf/.env (원래 .env)"])
+    assert turn.store.undo(record)[:2] == (["README.md"], ["app.py", "conf/.env (원래 .env)"]) and (tmp_path / "conf/.env").exists()
 
 
 def test_name_that_only_changes_its_case(tmp_path):

@@ -103,8 +103,8 @@ class UndoTool:
         except (OSError, ValueError) as e:
             return f"실패: 요청 {number} {_name(back.turn)} 은 이 도구로 되돌릴 수 없다({e}). 사용자가 원하면 직접 고쳐서 되돌려라."
         kept = f"그대로 둠: {_few(left, _NAMED)}. 그 뒤에 또 바뀌었거나, 그 요청이 바꾼 것이 아니거나, 내용이 기록되지 않았거나(비밀값, 아주 큰 파일), 쓸 수 없는 파일이다."
-        if back.stayed:
-            kept += f" 이 가운데 {_few([f'{now} 은(는) 원래 {before}' for now, before in back.stayed.items()], 5)} 였다. 그것을 쓰는 코드의 자리에 맞는지 보라."
+        if any("(원래 " in path for path in left):
+            kept += " 괄호에 적은 것은 원래 자리다. 옮긴 것을 쓰는 코드가 지금 자리를 가리키는지 보라."
         if not restored:
             return f"실패: 요청 {number} {_name(back.turn)} 에서 되돌린 파일이 없다. {kept} 사용자가 원하면 직접 고쳐서 되돌려라."
         return "\n".join([f"{PUT_BACK}: 요청 {number} {_name(back.turn)} 이 바꾼 파일을 그 전으로 돌렸다.", *([kept] if left else []),

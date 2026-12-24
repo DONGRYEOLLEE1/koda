@@ -235,7 +235,7 @@ def test_what_nobody_records_waits_for_the_rest_of_its_folder(session):
     play(session, "settings 로", [shell("mv conf settings"), says("했다")])
     play(session, "포트를 2 로", [calls(edit("port = 1", "port = 2", "settings/app.py")), says("했다")])
     said = undoing(session, 1).texts(2)[-1]
-    assert (session.root / "settings/.env").exists() and "settings/.env 은(는) 원래 conf/.env" in said
+    assert (session.root / "settings/.env").exists() and "settings/.env (원래 conf/.env)" in said
     undoing(session, 2, 1)
     assert tree(session.root) == {"a.py": "x = 1\n", "conf/.env": "KEY=1", "conf/app.py": "port = 1\n"}
 

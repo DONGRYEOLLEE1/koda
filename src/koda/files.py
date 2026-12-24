@@ -73,6 +73,25 @@ def trail(root: Path, path: str) -> list[tuple[float, float]]:
     return out
 
 
+def above(path: str) -> list[str]:
+    """The folders on a path, the outermost first: a/ and a/b/ for a/b/c and for a/b/ itself."""
+    parts = path.split("/")
+    return ["/".join(parts[:i]) + "/" for i in range(1, len(parts))]
+
+
+def behind_link(root: Path, path: str) -> bool:
+    """Whether a folder above a path is a link: what lies behind it is something else, perhaps outside the workspace."""
+    return any((root / folder).is_symlink() for folder in Path(path).parents[:-1])
+
+
+def stat_of(root: Path, path: str) -> os.stat_result | None:
+    """None when nothing is there, or only something behind a link."""
+    try:
+        return None if behind_link(root, path) else os.lstat(root / path)
+    except OSError:
+        return None
+
+
 _MOST_FOLDERS = 3000        # that are looked at before and after a command, which then takes some 70 ms each time
 
 
@@ -94,7 +113,7 @@ def folders(root: Path) -> dict[int, str] | None:
 
 
 def inner(folder: Path, most: int) -> dict[str, list[int]] | None:
-    """{path of a file in a folder: [its number on the disk, when it was written]}. None when there are more than most."""
+    """{path of a file in a folder: [its number on the disk, when it was written]}, as far as the folders in it can be read. None when there are more than most."""
     out, todo = {}, [(folder, "")]
     while todo:
         at, prefix = todo.pop()
@@ -109,7 +128,8 @@ def inner(folder: Path, most: int) -> dict[str, list[int]] | None:
                     if len(out) + len(todo) > most:
                         return None
         except OSError:
-            return None
+            if not prefix:
+                return None
     return out
 
 
