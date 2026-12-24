@@ -135,24 +135,52 @@ def _open_sockets() -> dict[str, str]:
     return found
 
 
+def _links(pid: int, name: str) -> Iterator[str]:
+    """Linux: where a link of a process leads, or all links in a folder of it. Nothing of a process that has just ended or belongs to somebody else."""
+    try:
+        place = _PROC / str(pid) / name
+        yield from (os.readlink(f) for f in (place.iterdir() if name == "fd" else (place,)))
+    except OSError:
+        pass
+
+
+def _lsof(*what: str) -> Iterator[tuple[int, str]]:
+    """macOS: (process, name) of the open files that are asked for."""
+    try:
+        said = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-nP", "-Fpn", *what], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    pid = 0
+    for line in said.split("\n"):
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n"):
+            yield pid, line[1:]
+
+
+_LISTENING = "-iTCP", "-sTCP:LISTEN"
+
+
 def _listens(*pids: int) -> set[str]:
     """The ports at which these processes, and those they started, take connections."""
     family = _family(*pids)
     if _PROC.is_dir():
         ports = _open_sockets()
+        return {ports[f] for pid in family for f in _links(pid, "fd") if f in ports}
+    return {name.rpartition(":")[2] for _, name in _lsof(*_LISTENING, "-p", ",".join(map(str, family)))}
 
-        def files(pid: int):
-            try:
-                yield from (os.readlink(f) for f in (_PROC / str(pid) / "fd").iterdir())
-            except OSError:         # it has just ended
-                pass
-        return {ports[f] for pid in family for f in files(pid) if f in ports}
-    try:
-        found = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", ",".join(map(str, family))],
-                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
-        return {line.rpartition(":")[2] for line in found.stdout.split("\n") if line.startswith("n")}
-    except (OSError, subprocess.SubprocessError):
+
+def servers_in(folder: Path) -> set[str]:
+    """The ports at which programs take connections that work in this folder, whoever has started them: a user runs the back end in a terminal of their own. None for the home folder, where every program may be at work."""
+    if Path.home().is_relative_to(folder):
         return set()
+    if _PROC.is_dir():
+        ports = _open_sockets()
+        return {ports[f] for pid, *_ in _processes() if any(Path(at).is_relative_to(folder) for at in _links(pid, "cwd")) for f in _links(pid, "fd") if f in ports}
+    listening: dict[int, set[str]] = {}
+    for pid, name in _lsof(*_LISTENING):
+        listening.setdefault(pid, set()).add(name.rpartition(":")[2])
+    return {port for pid, at in (_lsof("-d", "cwd", "-p", ",".join(map(str, listening))) if listening else ()) if Path(at).is_relative_to(folder) for port in listening.get(pid, ())}
 
 
 def _groups_below(*pids: int) -> set[int]:

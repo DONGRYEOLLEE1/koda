@@ -101,7 +101,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
     """The three screen evidence tools bound to a workspace and a vision model.
 
     structured_methods pins the structured-output methods tried for the vision model (from
-    VISION_STRUCTURED_METHOD); None keeps the global rule. ports: says where the servers koda has started take connections.
+    VISION_STRUCTURED_METHOD); None keeps the global rule. ports: says where the servers of this project take connections.
     """
     methods = tuple(structured_methods) if structured_methods else None
 
@@ -213,7 +213,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
         렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
-        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 뒤에서 띄운 것만 통한다(파일로 연 페이지에 script 를 주면 그것도 막힌다. 그때는 페이지도 서버로 띄운다). 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
+        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 띄웠거나 작업 폴더 안에서 도는 것만 통한다(파일로 연 페이지에 script 를 주면 그것도 막힌다. 그때는 페이지도 서버로 띄운다). 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
         script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
         await 를 쓸 수 있고(10초까지) return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
@@ -248,7 +248,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             here = {urlparse(u).scheme for u in r.blocked_urls if urlparse(u).hostname in LOCAL_HOSTS}
             lines.append("차단한 주소: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES]))
                          + ("" if not here else ". 파일로 연 페이지에 script 를 주면 서버에 요청하지 못한다. 이 페이지도 서버로 띄워 그 주소로 열어라" if script and not target.strip().startswith("http")
-                            else ". 이 컴퓨터의 서버라도 https 로는 렌더에서 통하지 않는다" if here <= {"https", "wss"} else ". 네가 뒤에서 띄운 서버가 아니라서 막았다"))
+                            else ". 이 컴퓨터의 서버라도 https 로는 렌더에서 통하지 않는다" if here <= {"https", "wss"} else ". 네가 띄운 것도 작업 폴더 안에서 도는 것도 아니라서 막았다"))
         lines += [f"콘솔: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")

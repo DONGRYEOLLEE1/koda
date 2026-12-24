@@ -461,7 +461,7 @@ def _evaluate(page, expression: str):
 
 
 def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None, ports=set) -> RenderResult:
-    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run(). ports: says at which ports the servers listen that koda has started. The page may ask them as well: a front end that is served here has its data from there.
+    """Render a workspace HTML file or a localhost URL headlessly into .koda/renders/<name>.{png,dom.json,meta.json}. script: runs in the page before the picture is taken. running: see webkit._run(). ports: says at which ports the servers of this project listen. The page may ask them as well: a front end that is served here has its data from there.
 
     Raises RenderError with the message to show. The sync Playwright API refuses to run on a thread
     that has a running event loop, so in that case the work moves to a helper thread.
@@ -479,7 +479,7 @@ def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: s
     else:
         with ThreadPoolExecutor(max_workers=1) as pool:
             out = pool.submit(_render, ws, checked, final_name, size, full_page, script, running).result()
-    late = ports() - open_ if open_ is not None else set()
+    late = ports() - open_ if out.blocked_urls and open_ is not None else set()
     dead: dict[str, list[str]] = {}
     for url in webkit.unheard(out.blocked_urls, late):        # nothing there was kept from the page
         dead.setdefault(urlparse(url).netloc, []).append(url)

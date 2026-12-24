@@ -40,7 +40,7 @@ from ..project import Project, load_project
 from ..prompts import load_prompt
 from ..seen import Seen
 from ..session import Session
-from ..proc import Jobs
+from ..proc import Jobs, servers_in
 from ..skills import load_skills
 from ..tools import make_all_tools, make_readonly_tools, with_own_names
 from ..tools.artifact import make_artifact_tools
@@ -386,7 +386,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
     agent = Agent(
         thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
         head=Head(session, skills, project, memory),
-        extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings), session.jobs.ports)],
+        extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings), lambda: session.jobs.ports() | servers_in(ws.root))],
         store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,

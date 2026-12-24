@@ -491,7 +491,7 @@ def test_a_page_reaches_the_other_servers_koda_has_started_and_no_others(page, s
     html = "<body><p id=p>x</p><script>fetch('http://localhost:PORT/WHERE').then(r => r.json()).then(d => { p.textContent = d[0] }).catch(() => {})</script>".replace("PORT", behind)
     look = "await new Promise(r => setTimeout(r, 300)); return p.textContent"
     out = page(html.replace("WHERE", "open"), target=served, script=look)
-    assert "외부 차단 1건" in out and f"차단한 주소: http://localhost:{behind}/open. 네가 뒤에서 띄운 서버가 아니라서" in out
+    assert "외부 차단 1건" in out and f"차단한 주소: http://localhost:{behind}/open. 네가 띄운 것도 작업 폴더 안에서 도는 것도 아니라서" in out
     ports.add(behind)
     assert "스크립트 결과: milk" in page(html.replace("WHERE", "open"), target=served, script=look)
     out = page(html.replace("WHERE", "closed"), target=served)
@@ -559,7 +559,9 @@ def test_a_render_that_is_stopped_ends_at_once(page, tmp_path, served, monkeypat
     async def stopped_before_the_server_answers():
         served.slow = 1.5
         task = asyncio.ensure_future(tool.ainvoke({"target": served + "slow", "name": "slow", "script": "await fetch('/pressed')"}))
-        await asyncio.sleep(0.7)
+        async with asyncio.timeout(30):
+            while not served.asked:
+                await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

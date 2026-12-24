@@ -322,6 +322,23 @@ def test_the_ports_of_the_servers_a_session_has_started_are_known(shell):
     assert jobs.ports() == set()
 
 
+def test_the_servers_of_a_folder_are_known_whoever_started_them(tmp_path, monkeypatch):
+    # The user runs the back end in a terminal of their own, and wants the page of the front end looked at.
+    code = "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print(s.getsockname()[1], flush=True); sys.stdin.read()"
+    folder = (tmp_path / "my project").resolve()
+    places = [folder / "server", folder, tmp_path]
+    places[0].mkdir(parents=True)
+    servers = [subprocess.Popen([sys.executable, "-c", code], cwd=p, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for p in places]
+    try:
+        ports = [s.stdout.readline().strip() for s in servers]
+        assert proc.servers_in(folder) == set(ports[:2]) and set(ports) <= proc.servers_in(tmp_path.resolve())
+        monkeypatch.setattr(Path, "home", lambda: folder / "me")
+        assert proc.servers_in(folder) == set()         # every program may be at work there
+    finally:
+        for s in servers:
+            s.communicate()
+
+
 def test_stopping_a_job_ends_what_its_shell_has_left_behind(shell):
     use, jobs, _ = shell
     out = use(("run_command", {"command": "sleep 47.51 & echo up", "background": True}), 0.4, ("job", {"action": "stop"}))
