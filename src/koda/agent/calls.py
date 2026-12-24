@@ -12,7 +12,7 @@ import threading
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
-from ..approvals import command_text, is_read_only
+from ..approvals import acts_on_a_server, command_text, is_read_only
 from ..artifacts import MASK, redact
 from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
 from ..denygate import OWN_BROWSER, SET_ASIDE, check_command
@@ -174,7 +174,7 @@ class Gate:
         name, args = call["name"], call["args"] or {}
         if name == "run_readonly_command":      # without a sandbox it is a shell like the other one
             return not can_seal() and not is_read_only(command_text(args), self.root)
-        if name in SAFE_TOOLS or name in self._mcp_auto:
+        if (name in SAFE_TOOLS or name in self._mcp_auto) and not acts_on_a_server(name, args):
             return False
         return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self.root)
 

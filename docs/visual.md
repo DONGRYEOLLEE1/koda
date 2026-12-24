@@ -22,12 +22,13 @@ How the verifier reads this evidence: [architecture.md](architecture.md#how-a-ch
 
 All three run without approval, like `analyze_image`, and the explorer has them too. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
 
-### `render_page(target, viewport="1280x800", name="", full_page=False)`
+### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 
 - `target` is an HTML file inside the workspace (opened as `file://`) or a URL starting with `http://localhost` or `http://127.0.0.1`. Anything else is refused.
 - Headless chromium (without it the WebKit of macOS), device scale factor 1, animations disabled, caret hidden, `Date` and `Math.random` pinned, so two renders of the same source are byte-identical. `viewport` is `WxH` with each side 200 to 2000 and at most 2.4 megapixels; `full_page=True` captures the document up to 4000px high. A PNG over 5MB is discarded with an error.
 - Network: for a file target only `file:` requests under the workspace (minus `.koda/`, except `.koda/renders/`) and `data:` URLs load; for a localhost target only the same origin, with redirects checked against the same rule. Everything else is aborted and counted as blocked; popups are closed, and service workers and WebSockets never connect.
 - Output: `<name>.png`, `<name>.dom.json` (visible DOM boxes with type, text and pixel bbox) and `<name>.meta.json`. `name` defaults to the target path with `/` replaced by `_` (`site_index`), or `host_port` for a URL. Rendering over the same name replaces the files and drops the old parse.
+- `script` is JavaScript that runs in the page before the picture is taken: the agent presses buttons, types, and gets back what it returns, so an app is tried and not only looked at. `await` works, a script has ten seconds, `confirm` is answered with yes, and what dialogs said is reported. Each render begins with an empty storage. A script on a localhost URL can change what that server keeps, so it needs approval.
 - First line: `렌더 완료 · .koda/renders/<name>.png · 1280x800 · 콘솔 에러 N건 · 외부 차단 M건 · DOM 요소 K개`, then the file URL, the DOM file path and up to ten console errors.
 
 ### `parse_screen(path, focus="")`

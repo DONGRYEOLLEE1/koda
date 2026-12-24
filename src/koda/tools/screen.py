@@ -29,6 +29,7 @@ from .vision import _MM_PROJ_ERROR, _has_server_error, _vision_supported
 
 MAX_LISTED_ELEMENTS = 80
 MAX_CONSOLE_LINES = 10
+MAX_PLAY_CHARS = 3000        # of what a script in the page has returned
 
 OUTSIDE_WORKSPACE = "오류: 워크스페이스 안으로 복사한 뒤 그 경로를 넘겨라"
 NO_STRUCTURED_OUTPUT = "오류: 이 엔드포인트는 구조화 출력을 지원하지 않는다"
@@ -86,6 +87,15 @@ class _Input:
     @property
     def is_render(self) -> bool:
         return self.kind in ("render_png", "dom")
+
+
+def _play_lines(played: dict | None) -> list[str]:
+    """What a script in the page came to, before anything else: the verifier reads the first lines."""
+    if not played:
+        return []
+    said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
+    dialogs = played.get("dialogs") or []
+    return [said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""), *([f"뜬 대화 상자: {' / '.join(dialogs[:5])}"[:400]] if dialogs else [])]
 
 
 def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_methods=None) -> list:
@@ -210,13 +220,16 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         return _parse_text(parse, cached=False)
 
     @tool
-    def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False) -> str:
+    def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
         렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
         쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단된다. 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
-        viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다."""
+        viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
+        script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
+        await 를 쓸 수 있고 return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
+        렌더마다 저장소(localStorage)는 비어 있고, 오늘은 2026-01-01 이며, confirm 은 확인을 누른 것으로 친다."""
         try:
-            r = render(ws, target, viewport, name, full_page)
+            r = render(ws, target, viewport, name, full_page, script)
         except RenderError as e:
             return f"오류: {e}"
         except SandboxError as e:
@@ -229,7 +242,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
                 f" · 외부 차단 {r.blocked}건 · DOM 요소 {len(r.boxes)}개")
         if r.height_capped:
             head += " · 높이 상한 적용"
-        lines = [head, f"파일: {r.png.as_uri()}", f"DOM 요소 {len(r.boxes)}개 · {r.rel_dom}"]
+        lines = [head, *_play_lines(r.played), f"파일: {r.png.as_uri()}", f"DOM 요소 {len(r.boxes)}개 · {r.rel_dom}"]
         if r.content_type_overridden:
             lines.append(f"경고: 서버가 문서를 content-type {r.content_type or '(없음)'} 으로 보내 text/html 로 간주해 "
                          "렌더했다. 서버 설정을 확인하거나 HTML 파일 경로를 직접 넘겨라")

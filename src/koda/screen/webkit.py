@@ -56,6 +56,14 @@ function run(argv) {
     web.setFrame($.NSMakeRect(0, 0, job.width, height));
     wait(job.settle);
   }
+  let played = null;
+  if (job.script) {
+    try { new Function('return ' + job.script); } catch (e) { played = {error: 'SyntaxError: ' + e.message}; }
+    if (!played) ask('(' + job.script + ', 1)');
+    wait(job.patience, () => (played = played || ask('window.__koda_played || null')) !== null);
+    wait(job.settle);
+  }
+  ask(job.still);
   const boxes = ask('(' + job.boxes + ')()'), said = ask('window.__koda_said');
   let shot;
   web.takeSnapshotWithConfigurationCompletionHandler($(), (image, error) => { shot = image && !image.isNil() ? image : null; });
@@ -68,7 +76,7 @@ function run(argv) {
   shot.drawInRect($.NSMakeRect(0, 0, job.width, height));
   $.NSGraphicsContext.restoreGraphicsState;
   rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).writeToFileAtomically(job.png, true);
-  return JSON.stringify({at, boxes, said, capped});
+  return JSON.stringify({at, boxes, said, capped, played});
 }
 """
 
@@ -88,6 +96,19 @@ _HOOK = r"""(() => {
 })();"""
 
 
+# Nobody sees this page, so WebKit stands still for it: a game would never draw its first picture, and a card that fades in would stay away.
+_AWAKE = r"""(() => {
+  const due = new Map();
+  let last = 0;
+  window.requestAnimationFrame = (f) => { const id = ++last; due.set(id, setTimeout(() => { due.delete(id); f(performance.now()); }, 16)); return id; };
+  window.cancelAnimationFrame = (id) => { clearTimeout(due.get(id)); due.delete(id); };
+  Object.defineProperty(document, 'hidden', { get: () => false });
+  Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
+})();"""
+# As Playwright does for a picture: what comes to an end is at its end, what goes on for ever is at its beginning.
+_STILL = """(() => { for (const a of document.getAnimations()) try { a.effect.getComputedTiming().iterations === Infinity ? a.cancel() : a.finish(); } catch (e) {} return 1; })()"""
+
+
 @dataclass
 class Shot:
     """A rendered page, whatever has rendered it."""
@@ -99,6 +120,7 @@ class Shot:
     capped: bool = False
     content_type: str = ""
     overridden: bool = False
+    played: dict | None = None      # what a script came to that was run in the page: {"value": json} or {"error": text}, and what dialogs said
 
 
 def available() -> bool:
@@ -128,23 +150,25 @@ def _run(folder: Path, job: dict) -> tuple[dict, bytes]:
     return told, png.read_bytes()
 
 
-def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, *, origin: str, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float) -> Shot:
+def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, origin: str, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float) -> Shot:
     """origin: of a page that a server sends, "" for a file. ConnectionError when the page did not open, RuntimeError when there was nothing to open it with."""
     folder = Path(tempfile.mkdtemp(prefix="koda-page-"))
     try:
         job = {
             "url": url, "file": not origin, "lenient": False, "root": str(root), "folder": str(folder), "png": str(folder / "page.png"), "width": viewport[0], "height": viewport[1], "full": full_page, "tallest": tallest,
-            "patience": patience_s, "settle": settle_s, "init": init, "hook": _HOOK, "measure": measure, "boxes": boxes, "rules": _rules(origin)}
+            "patience": patience_s, "settle": settle_s, "init": init + _AWAKE, "still": _STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origin)}
         told, png = _run(folder, job)
         if not told.get("at"):
             raise ConnectionError
         said = told.get("said") or []
         if any(text.startswith(_MASKED) for _, text, _ in said):        # what went wrong, from a second look that takes the page less strictly than a browser does. The first one says what the user will see
             more, _ = _run(folder, {**job, "lenient": True, "full": False})
+            told["played"] = told.get("played") and more.get("played") if (told.get("played") or {}).get("error", "").startswith(_MASKED) else told.get("played")
             said = [row for row in said if not row[1].startswith(_MASKED)] + [row for row in more.get("said") or [] if row[0] == "error" and row not in said]
         # What the rules hold back is no fault of the page, and what is missing from its own files is one.
         outside = [text for kind, text, _ in said if kind == "resource" and (not text.startswith("file:") if not origin else not text.startswith(origin))]
         errors = [text if kind == "error" else f"불러오지 못함: {text}" for kind, text, _ in said if not (kind == "resource" and text in outside)]
-        return Shot(png, told.get("boxes") or [], errors, len(outside), bool(told.get("capped")))
+        return Shot(png, told.get("boxes") or [], errors, len(outside), bool(told.get("capped")),
+                    played=told.get("played") or ({"error": f"{patience_s:.0f}초 안에 끝나지 않았거나 페이지가 다른 곳으로 넘어갔다"} if script else None))
     finally:
         shutil.rmtree(folder, ignore_errors=True)

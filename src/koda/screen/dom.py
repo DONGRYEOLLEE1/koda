@@ -179,23 +179,22 @@ def boxes_from_raw(raw: Any, size: tuple[int, int]) -> list[DomBox]:
     return boxes
 
 
-def evaluate_isolated(page, expression: str, timeout_ms: int = EVALUATE_TIMEOUT_MS) -> Any:
+def evaluate_isolated(page, expression: str, timeout_ms: int = EVALUATE_TIMEOUT_MS, own_world: bool = False) -> Any:
     """Evaluate a JS expression in a fresh isolated world of the page's main frame over CDP.
 
     The page's own scripts cannot reach that world's prototypes, so a page that patches
     getBoundingClientRect or innerText in its main world does not forge the result, and the
     timeout terminates the evaluation instead of hanging the caller. Works with page JavaScript
-    disabled as well. Raises RuntimeError on a JS exception; protocol errors propagate as the
+    disabled as well. own_world: in the world of the page's own scripts instead, waiting for a promise. Raises RuntimeError on a JS exception; protocol errors propagate as the
     Playwright error type.
     """
     cdp = page.context.new_cdp_session(page)
     try:
-        frame_id = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
-        world = cdp.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": ISOLATED_WORLD})
-        res = cdp.send("Runtime.evaluate", {
-            "expression": expression, "contextId": world["executionContextId"],
-            "returnByValue": True, "timeout": timeout_ms,
-        })
+        where = {"awaitPromise": True, "userGesture": True}
+        if not own_world:
+            frame_id = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+            where = {"contextId": cdp.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": ISOLATED_WORLD})["executionContextId"]}
+        res = cdp.send("Runtime.evaluate", {"expression": expression, "returnByValue": True, "timeout": timeout_ms, **where})
     finally:
         cdp.detach()
     if "exceptionDetails" in res:

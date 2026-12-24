@@ -85,6 +85,11 @@ def _printable(text: str) -> str:
     return "".join(ch if ch in "\n\t" or ch.isprintable() else repr(ch)[1:-1] for ch in text)
 
 
+def acts_on_a_server(name: str, args) -> bool:
+    """Whether a render also presses buttons at a server, whose data is the user's. A page opened as a file begins with an empty storage each time and changes nothing."""
+    return name == "render_page" and isinstance(args, dict) and bool(args.get("script")) and "://" in str(args.get("target") or "")
+
+
 def preview(name: str, args) -> str:
     """What a person is asked to allow: the command, or the path with the lines that go and come. Never the raw arguments, which can hold a key."""
     limit = 500
@@ -100,6 +105,8 @@ def preview(name: str, args) -> str:
                 lines += [f"- {line}" for line in str(e.get("old") or "").splitlines()]
                 lines += [f"+ {line}" for line in str(e.get("new") or e.get("content") or e.get("replacement") or "").splitlines()]
         text = "\n".join(lines)
+    elif acts_on_a_server(name, args):
+        text, limit = f"{args['target']} 를 열어 실행\n{args['script']}", 1200
     elif name == "undo":
         text = str(args.get("about") or "")
     else:

@@ -63,6 +63,38 @@ def test_a_page_looks_the_same_every_time_and_can_be_taken_whole(page, tmp_path)
     assert "4000" in page("<body style='margin:0'><div style='height:9000px'>x</div>", full_page=True).split("\n")[0] and "높이 상한 적용" in page("<body><div style='height:9000px'>x</div>", full_page=True)
 
 
+def test_what_moves_is_seen_in_its_place(page, tmp_path):
+    out = page("""<style>@keyframes in { from { opacity: 0 } to { opacity: 1 } } .card { animation: in 2s ease 1s both }</style>
+        <body><p class=card>나타나는 카드</p><h1 id=n></h1><script>let i = 0; (function f() { n.textContent = document.hidden + ' ' + (++i > 3); requestAnimationFrame(f) })()</script>""")
+    boxes = (tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8")
+    assert "DOM 요소 2개" in out and "나타나는 카드" in boxes and "false true" in boxes
+
+
+APP = """<body><input id=t><button id=add>추가</button><button id=clear>비우기</button><ul id=list></ul><script>
+const items = JSON.parse(localStorage.getItem('items') || '[]');
+const draw = () => { list.innerHTML = items.map(x => `<li>${x}</li>`).join(''); localStorage.setItem('items', JSON.stringify(items)); };
+add.onclick = () => { if (!t.value) return alert('비어 있어요'); setTimeout(() => { items.push(t.value); t.value = ''; draw(); }, 50); };
+clear.onclick = () => { if (confirm('모두 지울까요?')) { items.length = 0; draw(); } };
+draw();
+</script>"""
+
+
+def test_the_agent_can_use_the_page(page, tmp_path):
+    out = page(APP, script="add.click(); t.value = '우유'; add.click(); await new Promise(r => setTimeout(r, 200)); return [list.innerText, localStorage.length]").split("\n")
+    assert out[0].startswith("렌더 완료") and out[1] == '스크립트 결과: ["우유",1]' and out[2] == "뜬 대화 상자: 비어 있어요"
+    assert "우유" in (tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8")        # the picture is of afterwards
+    again = page(APP, script="const before = list.innerText; t.value = '빵'; add.click(); await new Promise(r => setTimeout(r, 200)); clear.click(); return `${before}|${list.innerText}|`")
+    assert "스크립트 결과: ||" in again and "모두 지울까요?" in again         # it begins with nothing each time, and yes is what a dialog hears
+
+
+def test_a_script_that_fails_or_never_ends_says_so(page, monkeypatch):
+    assert "스크립트 오류: TypeError" in page(APP, script="document.querySelector('#nope').click()").split("\n")[1]
+    assert "스크립트 오류: SyntaxError" in page(APP, script="return (").split("\n")[1]
+    monkeypatch.setattr(R, "PLAY_MS", 1000)
+    assert "안에 끝나지 않았다" in page(APP, script="await new Promise(() => {})").split("\n")[1]
+    assert "돌려준 값 없음" in page(APP, script="add.focus()")
+
+
 def test_a_page_of_a_local_server(page, tmp_path):
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
     handler.func.log_message = lambda *a: None

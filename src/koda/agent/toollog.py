@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from langchain_core.callbacks import BaseCallbackHandler
 
-from ..approvals import check_result, is_read_only
+from ..approvals import acts_on_a_server, check_result, is_read_only
 from ..artifacts import redact
 from ..config import store_of
 from ..files import content_id, fold, trail
@@ -193,7 +193,7 @@ class ToolLog(BaseCallbackHandler):
             path = self._place(name, str(args.get("path") or ""))
             if self._in_project(path):
                 self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
-        elif name not in SAFE_TOOLS:
+        elif name not in SAFE_TOOLS or acts_on_a_server(name, args):
             only_reads = any(is_read_only(self._commands[call], root) for root in (None, self.root)) if name == "run_command" else bool((metadata or {}).get("readOnlyHint"))
             self._spans[call] = now, None, only_reads
 

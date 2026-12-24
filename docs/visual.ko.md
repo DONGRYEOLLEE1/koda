@@ -22,12 +22,13 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 세 도구 모두 `analyze_image` 처럼 승인 없이 돌고, 탐색 에이전트도 쓴다. 오류는 예외 대신 `오류:` 로 시작하는 문자열로 돌아오고, verifier 는 그런 호출을 없었던 것으로 본다.
 
-### `render_page(target, viewport="1280x800", name="", full_page=False)`
+### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 
 - `target` 은 워크스페이스 안 HTML 파일(`file://` 로 연다)이거나 `http://localhost`, `http://127.0.0.1` 로 시작하는 URL 이다. 그 밖은 거부한다.
 - headless chromium(없으면 macOS 의 WebKit), device scale factor 1, 애니메이션 비활성, 커서 숨김, `Date` 와 `Math.random` 고정. 그래서 같은 소스를 두 번 렌더하면 바이트까지 같다. `viewport` 는 `WxH` 로 각 변 200~2000, 면적 2.4MP 이하다. `full_page=True` 면 문서 전체를 4000px 높이까지 찍는다. 5MB 를 넘는 PNG 는 지우고 오류를 낸다.
 - 네트워크: 대상이 파일이면 워크스페이스 아래 `file:` 요청(`.koda/` 는 `.koda/renders/` 만)과 `data:` URL 만 통과하고, localhost URL 이면 같은 origin 만 통과하며 리다이렉트도 같은 규칙으로 본다. 나머지는 모두 끊고 차단 건수로 센다. 팝업은 닫고, service worker 와 WebSocket 은 연결되지 않는다.
 - 산출물: `<name>.png`, `<name>.dom.json`(보이는 DOM 박스의 타입·글자·픽셀 bbox), `<name>.meta.json`. `name` 을 비우면 대상 경로에서 `/` 를 `_` 로 바꾼 값(`site_index`)이고 URL 은 `host_port` 다. 같은 이름으로 다시 렌더하면 파일을 덮어쓰고 이전 파싱을 지운다.
+- `script` 는 찍기 전에 페이지 안에서 실행하는 JavaScript 다. 에이전트가 버튼을 누르고 글자를 넣고 `return` 한 값을 받으므로, 앱을 보기만 하지 않고 써 본다. `await` 를 쓸 수 있고 10초까지 돌며, `confirm` 에는 확인을 누른 것으로 답하고, 뜬 대화 상자의 글도 알려 준다. 렌더마다 저장소는 비어 있다. localhost URL 에서 실행하면 그 서버의 데이터가 바뀔 수 있어 승인을 받는다.
 - 첫 줄은 `렌더 완료 · .koda/renders/<name>.png · 1280x800 · 콘솔 에러 N건 · 외부 차단 M건 · DOM 요소 K개`, 그 뒤 파일 URL, DOM 파일 경로, 콘솔 에러 최대 10줄이다.
 
 ### `parse_screen(path, focus="")`
