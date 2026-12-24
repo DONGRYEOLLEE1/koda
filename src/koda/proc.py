@@ -441,9 +441,7 @@ class Jobs:
 
     async def end(self) -> None:
         """Nobody can ask for them any more, so nothing the session has started goes on."""
-        for job in self.running():
-            await self.stop(job)
-        for command in self._left:
+        for command in [*(j.command for j in self.all()), *self._left]:         # also of a job that is over: its shell has ended, and `server &` in it has not
             await command.stop()
 
     def running(self) -> list[Job]:

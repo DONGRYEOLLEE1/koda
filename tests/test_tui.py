@@ -1685,6 +1685,7 @@ def test_what_a_deleted_session_has_running_ends_with_it(tmp_path):
         jobs = kw["session"].jobs
         await in_thread(jobs.start, "sleep 42.17", ["sleep", "42.17"], ws.root, {})
         await jobs.run("sleep 42.18 & echo up", ["sh", "-c", "sleep 42.18 & echo up"], ws.root, {"PATH": "/usr/bin:/bin"}, 5)
+        await in_thread(jobs.start, "sleep 42.19 &", ["sh", "-c", "sleep 42.19 &"], ws.root, {"PATH": "/usr/bin:/bin"})        # its shell is gone at once
         return _result(final="켜 두었습니다")
 
     async def go():
@@ -1692,7 +1693,7 @@ def test_what_a_deleted_session_has_running_ends_with_it(tmp_path):
         async with app.run_test(size=(120, 30)) as pilot:
             session = app.runner.session
             await _submit(pilot, "서버 켜줘")
-            assert await _wait(pilot, lambda: session.path.exists() and not app._active.busy) and sorted(proc.still_up()) == ["sleep 42.17", "sleep 42.18 & echo up"]
+            assert await _wait(pilot, lambda: session.path.exists() and not app._active.busy) and sorted(proc.still_up()) == ["sleep 42.17", "sleep 42.18 & echo up", "sleep 42.19 &"]
             await app._cmd_clear("")
             app.post_message(SessionPanel.Delete(session.id))
             await _click(pilot, "#confirm_yes")
@@ -2670,6 +2671,79 @@ def test_a_broken_try_in_the_middle_of_an_answer_takes_no_line_with_it(tmp_path,
             await pilot.pause(0.2)
             seen = _drawn(app)
             assert [md.source for md in app.conv.query("Markdown.answer")] == [before + after] and all(seen.count(row) == 1 for row in rows), seen
+    asyncio.run(go())
+
+
+def test_a_sentence_goes_on_after_a_try_that_broke_in_a_call(tmp_path):
+    from koda.tui.model import ReplyStart
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))._post
+        post(ReplyStart())
+        on_token("값은 1")            # cut
+        post(ReplyStart())
+        on_phase("tool:read_file")
+        on_phase("retry:ReadError")
+        post(ReplyStart())
+        on_token("0 입니다.")
+        return _result(final="값은 10 입니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await _submit(pilot, "값이 뭐야")
+            assert await _wait(pilot, _turn_done(app))
+            assert [md.source for md in app.conv.query("Markdown.answer")] == ["값은 10 입니다."]
+    asyncio.run(go())
+
+
+def test_what_was_said_before_a_refused_call_stays_when_the_next_answer_goes(tmp_path):
+    from koda.tui.model import ReplyStart
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))._post
+        post(ReplyStart())
+        on_token("권한을 올려 설치해 보겠습니다.")
+        on_phase("tool:run_command")            # the gate refuses it
+        post(ReplyStart())
+        on_token("설치했습니다.")
+        on_phase("retry:도구 미사용")
+        post(ReplyStart())
+        on_token("설치하지 못했습니다.")
+        return _result(final="설치하지 못했습니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await _submit(pilot, "설치해줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert [md.source for md in app.conv.query("Markdown.answer")] == ["권한을 올려 설치해 보겠습니다.", "설치하지 못했습니다."]
+    asyncio.run(go())
+
+
+def test_the_view_follows_an_answer_also_after_a_key_that_asked_for_more(tmp_path):
+    step = threading.Event()
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        for i in range(120):
+            on_token(f"{i} 번째 줄입니다.\n\n")
+            while i == 60 and not step.is_set():
+                await asyncio.sleep(0.02)
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "길게 써줘")
+            at_end = lambda: app.conv.scroll_y == app.conv.max_scroll_y
+            assert await _wait(pilot, lambda: app.conv.max_scroll_y > 60 and at_end())
+            await pilot.pause(0.3)
+            app.conv.focus()
+            await pilot.press("pagedown", "down")           # more than there is
+            before = app.conv.max_scroll_y
+            step.set()
+            assert await _wait(pilot, lambda: app.conv.max_scroll_y > before + 40) and await _wait(pilot, at_end)
+            assert await _wait(pilot, _turn_done(app))
     asyncio.run(go())
 
 

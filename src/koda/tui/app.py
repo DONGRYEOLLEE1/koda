@@ -1381,6 +1381,7 @@ class KodaTui(App):
         self._goes_on(run)  # 본문 생성 시작 → reasoning 카운터 해제
         if run.prose_stream is None:
             await self._open_prose(run)   # lazy — 턴 시작·툴 직후 첫 토큰에 새 산문 세그먼트
+        self._keep_up(run)
         run.prose_text += msg.text
         await run.prose_stream.write(msg.text)
 
@@ -1389,6 +1390,7 @@ class KodaTui(App):
         run = self._run_of(msg)
         if run.called:          # a call that ran has closed the paragraph. One that was refused or cut has not
             await self._close_prose(run)
+            self._answer_starts(run)
             run.called = False
         run.reply_md, run.reply_at, run.reply_draft_at = run.prose_md, len(run.prose_text) if run.prose_md else 0, len(run.draft)
         if run.label != _AWAY:      # the next try at a server that is away begins like any reply. The first word from it ends the wait
@@ -1475,7 +1477,7 @@ class KodaTui(App):
 
     async def _drop_prose(self, run: SessionRun, whole: bool) -> None:
         """The text that does not count goes away, and nothing else: of an attempt that failed the reply alone, of an answer koda sends back (whole) every reply it took. The steps stay, because the tools did run."""
-        group = run.prose_group
+        group, run.called = run.prose_group, False
         await self._close_prose(run)
         md, run.reply_md = run.reply_md, None
         if whole:
@@ -1600,8 +1602,9 @@ class KodaTui(App):
     @staticmethod
     def _keep_up(run: SessionRun) -> None:
         """Whoever stands at the end goes on following. A key that asks for more than there is lets the view go, and only a change of place takes it back."""
-        if run.conv.is_vertical_scroll_end:
-            run.conv.anchor()
+        conv = run.conv
+        if conv.is_vertical_scroll_end and (not conv.is_anchored or getattr(conv, "_anchor_released", True)):        # each anchor() scrolls, and an answer comes in hundreds of pieces
+            conv.anchor()
 
     # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
 

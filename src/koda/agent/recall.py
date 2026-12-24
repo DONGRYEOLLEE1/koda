@@ -97,7 +97,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
 
 # Chinese and Japanese, which are nearly all of it, Russian, Thai, and words with the letters only Vietnamese has
 _FOREIGN = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[\u0400-\u052f]+|[\u0530-\u10ff\u1200-\u18af]+|(?<![A-Za-z\u00c0-\u00ff])[A-Za-z\u00c0-\u00ff]*[\u0110\u0111\u01a0\u01a1\u01af\u01b0\u1ea0-\u1ef9][A-Za-z\u00c0-\u1ef9]*")       # the lookbehind keeps a run of 100,000 letters, as in base64, from being read anew at each of them
-_ENDING = re.compile(f"(?:{_FOREIGN.pattern})(?:(?:{_FOREIGN.pattern})[a-z]+|(?:ly|ing|ed|er|es|s|tion)(?![A-Za-z0-9_.]))")       # 一目ly, and three scripts in one word: the letters belong to the slip. Those of 重启nginx are a name
+_ENDING = re.compile(f"(?>{_FOREIGN.pattern})(?:(?:{_FOREIGN.pattern})[a-z]+|(?:ly|ing|ed|er|es|s|tion)(?![A-Za-z0-9_.]))")       # 一目ly, and three scripts in one word: the letters belong to the slip. Those of 重启nginx are a name
 _HANGUL = re.compile("[가-힣]")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
@@ -107,7 +107,7 @@ _WIDE = str.maketrans("，、。：；！？（）［］【】", ",,.:;!?()[][]"
 _GLOSS = re.compile("[(\\[「『“‘\"'][^()\\[\\]「」『』“”‘’\"']*[)\\]」』”’\"']")      # 각주구검(刻舟求劍), '你好'
 _NAMED = re.compile(f"[(\\[「『“‘\"'`](?:{_FOREIGN.pattern}|\\s)++[)\\]」』”’\"'`]")       # "中文" in a list of languages, 각주구검(刻舟求劍): it stands for itself
 _SLIPPED = "방금 쓴 한국어에 다른 나라 말이 섞였다"
-_MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|고사성어|천자문|히라가나|가타카나|병음|외국어|부수(?![입적])|언어 ?(?:선택|메뉴|설정|변경)|jlpt|hsk|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
+_MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|고사성어|천자문|히라가나|가타카나|병음|외국어|(?<!개발)(?<!개발 )(?<!밍)(?<!밍 )(?<!어떤 )(?<!무슨 )언어 ?(?:선택|메뉴|설정|변경)|jlpt|hsk|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
 _TOKEN, _TOKEN_END, _TOKEN_START = 300, re.compile(r"[^ \n\t]*\Z"), re.compile(r"[^ \n\t]*")        # what is written together, and how long that can be
 _MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
