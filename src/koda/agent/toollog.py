@@ -13,7 +13,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from ..approvals import acts_on_a_server, check_result, is_read_only
 from ..artifacts import redact
 from ..config import store_of
-from ..files import content_id, fold, trail
+from ..files import content_id, fold, folders, trail
 from ..notes import DECLINED
 from ..textfile import printable
 from ..tools import SAFE_TOOLS
@@ -180,6 +180,9 @@ class ToolLog(BaseCallbackHandler):
         self.along: dict[str, tuple[str, str]] = {}         # what it has moved without a snapshot, as in checkpoint.Work.along
         self.returned: set[str] = set()             # paths the undo tool has been at, letter by letter: two names can differ in their case alone
         self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
+        self._folders, self._looked = None, 0.0     # files.folders at the last look, and when that was
+        self._movers: set[str] = set()              # calls at work that may move or make folders
+        self._placed: dict[str, list[tuple[float, bool]]] = {}        # folders that have come to their place in this turn: when it was seen, and whether the turn was at work then
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
         self._others, self._asked = {}, 0.0         # what other koda processes have left in the files, and when they were asked
@@ -194,10 +197,35 @@ class ToolLog(BaseCallbackHandler):
         if name in EDIT_TOOLS:
             path = self._place(name, str(args.get("path") or ""))
             if self._in_project(path):
+                if self.root and (name == "create_dir" or not (self.root / path).parent.is_dir()):
+                    now = self._watch(call)
                 self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
         elif name != "undo" and (name not in SAFE_TOOLS or acts_on_a_server(name, args)):      # undo says of each file what it did
             only_reads = any(is_read_only(self._commands[call], root) for root in (None, self.root)) if name == "run_command" else bool((metadata or {}).get("readOnlyHint"))
-            self._spans[call] = now, None, only_reads
+            self._spans[call] = now if only_reads else self._watch(call), None, only_reads
+
+    def _watch(self, call: str) -> float:
+        """Looks before a call that may move or make folders, and says when it begins."""
+        self.look()
+        self._movers.add(call)
+        return time.time()
+
+    def look(self, at_work: bool = False) -> None:
+        """Sees where the folders are. One that is new, or somewhere else than at the last look, was put there by whoever was at work in between. Its times stop telling that as soon as anything is written into it."""
+        if not self.root or self._looked < 0:
+            return
+        before, since = self._folders, self._looked
+        self._folders, self._looked = folders(self.root), time.time()
+        if self._folders is None:       # too many: the times have to do from now on
+            self._folders, self._looked = {}, -1.0
+        elif before is not None and (moved := [path for number, path in self._folders.items() if before.get(number) != path]):
+            ours = at_work or any(end >= since for _, end in self.busy())
+            for path in moved:
+                self._placed.setdefault(path, []).append((self._looked, ours))
+
+    def placed(self, folder: str, until: float = float("inf")) -> bool | None:
+        """Whether it was this turn that has put a folder where it is, or was at that time. None when nobody has."""
+        return next((ours for at, ours in reversed(self._placed.get(folder, ())) if at <= until), None)
 
     def _place(self, name: str, path: str) -> str:
         """The file an edit tool will change, relative to the workspace. delete_path takes a link itself, the others what it points to."""
@@ -222,6 +250,9 @@ class ToolLog(BaseCallbackHandler):
         call, now = str(run_id), time.time()
         if span := self._spans.get(call):
             self._spans[call] = span[0], now, span[2]
+        if call in self._movers:
+            self._movers.discard(call)
+            self.look(True)
         if look := self._looks.pop(call, None):
             path, sight = look
             left = self._content(path)

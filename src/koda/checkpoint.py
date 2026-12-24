@@ -85,9 +85,11 @@ class Work(NamedTuple):
     shared: list[Change]                # the turn's and somebody else's
     others: list[Change]
     lost: list[tuple[str, str]]         # (mark, path) of work of the turn whose content no snapshot has
+    beside: set[str]                    # those of them that git ignores and only a command has touched: like quiet
     renamed: dict[str, str]             # new name -> old name
     moved: dict[str, tuple[str, str]]   # new name -> (old, new) folder, for files that were renamed with their folder
     along: dict[str, tuple[str, str]]   # new name -> (old name, new folder) of what no snapshot has but went along with its folder: caches, credentials, large files
+    alone: dict[str, str]               # new name -> old name of those of them that no renamed folder explains
     modes: dict[str, str]               # path -> "644 → 600" where only the mode changed
     made: set[str]                      # folders an undo takes away when it leaves them empty: not one the turn has only worked in
 
@@ -96,6 +98,14 @@ def _folders(path: str) -> list[str]:
     """The folders on a path, the outermost first: a/ and a/b/ for a/b/c and for a/b/ itself."""
     parts = path.split("/")
     return ["/".join(parts[:i]) + "/" for i in range(1, len(parts))]
+
+
+def _home(old: str, new: str) -> str:
+    """The folder something has come to: what is left of its new path without the end that both have."""
+    a, b = old.rstrip("/").split("/"), new.rstrip("/").split("/")
+    while a and b and a[-1] == b[-1]:
+        a.pop(), b.pop()
+    return "/".join(b) or "."
 
 
 def _comes_back(path: str) -> bool:
@@ -125,6 +135,7 @@ class Checkpoints:
         self._lock = _locks[str(self.root)]
         self._borrowed = self._project_objects()
         self.along: dict[str, tuple[str, str]] = {}      # after undo(): what it has moved with a folder, as in Work.along
+        self.stayed: dict[str, str] = {}        # ... and what did not go with it: its name now -> where it had been
         self._about = lru_cache(maxsize=8)(self._read_about)
 
     # --- git plumbing ---
@@ -242,24 +253,28 @@ class Checkpoints:
         except TimeoutError:
             _too_large[self.root] = time.monotonic() + _PAUSE_S
             raise
-        small, secret = {}, {}
+        small, beside, numbers = {}, {}, {}
         for name in listing.left_out:
-            if name.endswith("/") or name.startswith(".koda/"):
+            if name.startswith(".koda/"):
                 continue
             try:
                 st = os.lstat(self.root / name)
             except OSError:
                 continue
+            numbers[name] = [st.st_ino, st.st_mtime_ns]
+            if name.endswith("/"):
+                continue
             if st.st_size <= _MAX_IGNORED_BYTES and self._can_hold(name, st):
                 small[name] = st
-            elif names_secret(name):
-                secret[name] = st
+            elif stat.S_ISREG(st.st_mode) and not name.endswith(".log"):
+                beside[name] = st
         small = small if len(small) <= _MAX_IGNORED else {}
         files = {n: st for n, st in listing.files.items() if self._can_hold(n, st)}
-        unheld = {n: [st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode)] for n, st in (listing.files | secret).items() if n not in files and stat.S_ISREG(st.st_mode) and not n.endswith(_NOISE)}
+        unheld = {n: [st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode)] for n, st in (listing.files | beside).items() if n not in files and stat.S_ISREG(st.st_mode) and not n.endswith(_NOISE)}
         left_out = sorted((listing.left_out | set(listing.files)) - set(files) - set(small))
+        numbers |= {n: [st.st_ino, st.st_mtime_ns] for n, st in listing.files.items() if n not in files}
         files |= small
-        about = {"left_out": left_out, "ignored": sorted(small), "empty": sorted(listing.empty), "unheld": unheld,
+        about = {"numbers": {n: numbers[n] for n in left_out if n in numbers}, "left_out": left_out, "ignored": sorted(small), "empty": sorted(listing.empty), "unheld": unheld, "beside": sorted(beside),
                  "modes": {n: stat.S_IMODE(st.st_mode) for n, st in files.items() if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) not in _PLAIN_MODES}}
         known = {n.decode("utf-8", "surrogateescape") for n in self._git("ls-files", "-z").split(b"\0") if n}
         if gone := known - set(files):
@@ -284,7 +299,7 @@ class Checkpoints:
 
     def _read_about(self, snap: str) -> dict:
         about = json.loads(self._git("cat-file", "blob", f"{snap}:about"))
-        return {**about, **{kind: set(about[kind]) for kind in ("left_out", "ignored", "empty")}}
+        return {**about, **{kind: set(about[kind]) for kind in ("left_out", "ignored", "empty", "beside")}}
 
     # --- what changed, and whose work it is ---
 
@@ -334,6 +349,7 @@ class Checkpoints:
         ahead, grain = stamp - start, 2.0 if stamp == int(stamp) else 0.0
         slack, begun = grain + _CLOCK_SLACK_S + time.time() - start, log.began + ahead - grain
         commands = [(a + ahead - slack, b + ahead + slack) for a, b in log.busy()]
+        exact = [(a + ahead - grain, b + ahead + grain) for a, b in log.busy()]
         edits = sorted(((s.start + ahead - slack, s.end + ahead + slack, Path(path), s.times) for path, sights in log.sights.items() for s in sights), key=lambda edit: edit[0], reverse=True)
 
         def within(stamps, spans) -> bool:
@@ -343,14 +359,17 @@ class Checkpoints:
             """When a folder has last changed otherwise than by an edit tool, 0.0 when one has made it. A tool that writes a file leaves its time on the folder, over that of whoever has moved it there. The folder can have moved on since, with another one above it."""
             at = max(stamps)
             for start, end, path, times in edits:
-                if start <= at <= end and (up := next((i for i, above in enumerate(path.parents, 1) if fold(above.name) == fold(folder.name)), 0)):
+                if start <= at <= end and not within([at], exact) and (up := next((i for i, above in enumerate(path.parents, 1) if fold(above.name) == fold(folder.name)), 0)):
                     at = max(times[up]) if times else -1.0          # the undo tool does not say what was there
             return at
 
-        def ours(path: str, times=None) -> bool:
+        def ours(path: str, sight=None) -> bool:
+            """sight: of an edit tool that came to the path, for the time then instead of now."""
             made = False
-            for i, (place, stamps) in enumerate(zip([Path(path), *Path(path).parents][:-1], trail(self.root, path) if times is None else times)):       # not the workspace itself: that something in it has changed says nothing about this path
+            for i, (place, stamps) in enumerate(zip([Path(path), *Path(path).parents][:-1], sight.times if sight else trail(self.root, path))):       # not the workspace itself: that something in it has changed says nothing about this path
                 if i or path.endswith("/"):
+                    if (who := log.placed(str(place), sight.start if sight else float("inf"))) is not None:
+                        return who
                     at = before_edits(place, stamps)
                     made |= not i and at == 0.0 < max(stamps)
                     if at >= begun:
@@ -358,6 +377,7 @@ class Checkpoints:
                 elif max(stamps) >= begun and (within(stamps, commands) or not within(stamps, edits)):
                     return within(stamps, commands)
             return made         # what is older than the turn, or was written by an edit tool, came to its place with a folder
+        log.look()
         return ours
 
     def _work(self, before: str, after: str, log) -> Work:
@@ -381,7 +401,7 @@ class Checkpoints:
             """Whether nobody else was at a file: each time an edit tool came to it, and at the end, it was as the turn had left it, or had changed while a command ran."""
             known = c.old or ("" if c.path.rstrip("/") in log.returned else before_it.get(fold(c.path), ""))         # a name that only changed its case is a new one here, and the file was there
             for s in edits:
-                if None not in (known, s.found) and s.found != known and not ours(c.path, s.times):
+                if None not in (known, s.found) and s.found != known and not ours(c.path, s):
                     return False
                 known = s.left
             return bool(edits) and known in (None, c.new) or ours(c.path)
@@ -405,12 +425,18 @@ class Checkpoints:
                 mine = by_tool or bool(commands) and other_half.get(path) not in others
             ((quiet if beside else own) if mine else shared if edits else others)[path] = c
         moved = self._moved({new: old for new, old in renamed.items() if {new, old} <= own.keys() | quiet.keys()})
-        along = {p: (old, b) for a, b in set(moved.values()) for p in now["left_out"] if p.startswith(b + "/") and (old := a + p[len(b):]) in was["left_out"]}
+        along = {p: (old, b) for a, b in set(moved.values()) for p in now["left_out"] - was["left_out"] if (b == "." or p.startswith(b + "/")) and (old := f"{a}/{p}" if b == "." else a + p[len(b):]) in was["left_out"]}
+        known, alone = {tuple(number): p for p, number in was["numbers"].items() if p not in now["numbers"]}, {}
+        for p, number in now["numbers"].items() if own or quiet else ():        # out of a folder nothing else tells of, because all in it was written anew, or moved beside others
+            if p not in was["numbers"] and p not in along and fold(old := known.get(tuple(number), p)) != fold(p) and ours(p):
+                alone[p] = old, _home(old, p)
+        along |= alone
         along |= {p: place for p, place in log.along.items() if self._at(p) not in ("", "link")}
         lost = self._lost(log, set(map(fold, [*changes, *along, *(old for old, _ in along.values())])), was, now, ours, {c.path for c in raw if c.old})
         lost += [("M", new) for new, (old, _) in along.items() if was["unheld"].get(old) != now["unheld"].get(new)]       # it goes back with its folder, but not to its old content
-        made = {folder for c in (*own.values(), *quiet.values()) if not c.old for folder in _folders(c.path)} - had
-        return Work(*(list(kind.values()) for kind in (own, quiet, shared, others)), lost, renamed, moved, along, modes, made)
+        made = {folder for path in (*(c.path for c in (*own.values(), *quiet.values()) if not c.old), *along) for folder in _folders(path)} - had
+        beside = {path for _, path in lost if path in was["beside"] | now["beside"] and fold(path) not in sights}
+        return Work(*(list(kind.values()) for kind in (own, quiet, shared, others)), lost, beside, renamed, moved, along, {new: old for new, (old, _) in alone.items()}, modes, made)
 
     def _lost(self, log, known: set[str], was: dict, now: dict, ours, held=frozenset()) -> list[tuple[str, str]]:
         """(mark, path) of what the turn changed although no snapshot shows it: credentials, very large files, whatever lies in an ignored folder. held: files the earlier snapshot still had."""
@@ -443,7 +469,7 @@ class Checkpoints:
         out = {}
         for new, old in renamed.items():
             a, b = Path(old).parent, Path(new).parent
-            if Path(old).name != Path(new).name or Path(".") in (a, b) or self._at(str(a)) == "folder":
+            if Path(old).name != Path(new).name or a == Path(".") or self._at(str(a)) == "folder":       # b can be the workspace itself: everything one step up
                 continue
             while a.name == b.name and Path(".") not in (a.parent, b.parent) and self._at(str(a.parent)) != "folder":
                 a, b = a.parent, b.parent
@@ -466,7 +492,7 @@ class Checkpoints:
                     lines.append(f"R {old} → {path} ({'이름만 바뀜' if same else '이름과 내용이 바뀜'}){note}")
             else:
                 lines.append(f"{c.mark} {path}{note}")
-        return lines
+        return lines + [f"R {old} → {new} (이름만 바뀜)" for new, old in sorted(work.alone.items())]
 
     def evidence(self, before, after, log, room: int = 0) -> tuple[list[str], str]:
         """(changed files, diff) for the verifier. A long diff gives every file a share instead of showing only the first ones. room: characters the diff may have."""
@@ -476,7 +502,7 @@ class Checkpoints:
             lost = self._lost(log, set(), nothing, nothing, None)
         elif isinstance(before, str):
             work, text = self._work(before, after, log), ""
-            lines, lost = self._listed(work), work.lost
+            lines, lost = self._listed(work), [(mark, path) for mark, path in work.lost if path not in work.beside or names_secret(path)]
             if paths := [c.path for c in work.own + work.shared if not c.unshown]:
                 text = decode_lines(self._git("diff-tree", "-r", "-p", "-M", "-l200", "--no-color", "--no-ext-diff", "-U3", f"{before}:files", f"{after}:files", "--", *paths[:200]))
             diff = fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()], room)
@@ -494,7 +520,7 @@ class Checkpoints:
     def record(self, before: str, after: str, log) -> str | None:
         """Keep what taking back a turn needs, and say where. The old contents may lie only in the project's repository until now, which can drop them. None when the turn changed nothing."""
         work = self._work(before, after, log)
-        if not (work.own or work.shared or work.lost):
+        if not (work.own or work.shared or any(path not in work.beside for _, path in work.lost)):
             return None
         lost = {path for _, path in work.lost if path not in work.along}
         places = {folder for path in lost for folder in _folders(path)}
@@ -507,7 +533,8 @@ class Checkpoints:
                 self._git("pack-objects", "-q", "--stdout", "--window=0", stdin=self._lines(old), stdout=pack)
                 pack.seek(0)
                 self._git("unpack-objects", "-q", stdin=pack, borrow=False)
-        paths, modes = {c.path for c in files}, self._about(before)["modes"]
+        paths, modes, was = {c.path for c in files}, self._about(before)["modes"], set(map(fold, self._about(before)["left_out"]))
+        stays |= {path for path in self._about(after)["left_out"] if path not in work.along and fold(path) not in was and path.startswith(tuple(work.made))}        # packages and the history of a new app
         return self._store({"files": files, "modes": {path: mode for path, mode in modes.items() if path in paths}, "along": work.along, "made": sorted(work.made),
                             "quiet": [c.path for c in work.quiet], "left": sorted({c.path for c in work.shared + work.others} | lost | stays | {work.along[path][0] for _, path in work.lost if path in work.along})})
 
@@ -517,7 +544,7 @@ class Checkpoints:
 
     def _kept(self, record: str) -> dict:
         try:
-            return json.loads(self._git("cat-file", "blob", record))
+            return {"quiet": [], **json.loads(self._git("cat-file", "blob", record))}
         except TimeoutError:
             raise
         except OSError:
@@ -559,8 +586,9 @@ class Checkpoints:
         return todo, sorted({c.path for c in files} - going | set(kept["left"]) | {p for p, (_, home) in kept["along"].items() if self._held_up(kept, home, going) and self._at(p) not in ("", "link")}), kept
 
     def _held_up(self, kept: dict, home: str, going: set[str] = frozenset()) -> bool:
-        """Whether something the turn has brought into a folder will still be there, so that what no snapshot holds, as a .env, has to stay with it. A log or a database the app has written since does not decide that: the app needs its .env where its code is."""
-        return any(not c.old and c.path not in going and c.path not in kept["quiet"] and not _APP_DATA.search(c.path) and c.path.startswith(home + "/") and os.path.lexists(self.root / c.path) for c in map(Change._make, kept["files"]))
+        """Whether half of what the turn has brought into a folder will still be there, so that what no snapshot holds, as a .env, stays with it. A log or a database the app has written since does not count: the app needs its .env where its code is."""
+        brought = [c.path for c in map(Change._make, kept["files"]) if not c.old and c.path not in kept["quiet"] and not _APP_DATA.search(c.path) and c.path.startswith("" if home == "." else home + "/")]
+        return 0 < len(brought) <= 2 * sum(path not in going and os.path.lexists(self.root / path) for path in brought)
 
     def plan(self, record: str) -> tuple[list[tuple[str, str]], list[str]]:
         """([(mark, path)] an undo would put back, paths it would leave alone). Left alone is what the turn did not change itself and what changed again since."""
@@ -614,9 +642,10 @@ class Checkpoints:
                 shutil.move(self.root / new, self.root / old)
             except OSError:
                 stays.append(new)
+                self.stayed[new] = old
                 continue
             self._prune(new, made)
-            self.along[old] = new, old[:len(old) - len(new) + len(home)]
+            self.along[old] = new, old[:len(old) - len(new if home == "." else new[len(home) + 1:])].rstrip("/") or "."
         return stays
 
     def _respell(self, folders: set[str]) -> None:

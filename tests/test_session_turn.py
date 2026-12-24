@@ -235,9 +235,17 @@ def test_what_nobody_records_waits_for_the_rest_of_its_folder(session):
     play(session, "settings 로", [shell("mv conf settings"), says("했다")])
     play(session, "포트를 2 로", [calls(edit("port = 1", "port = 2", "settings/app.py")), says("했다")])
     said = undoing(session, 1).texts(2)[-1]
-    assert (session.root / "settings/.env").exists() and "settings/.env" in said
+    assert (session.root / "settings/.env").exists() and "settings/.env 은(는) 원래 conf/.env" in said
     undoing(session, 2, 1)
     assert tree(session.root) == {"a.py": "x = 1\n", "conf/.env": "KEY=1", "conf/app.py": "port = 1\n"}
+
+
+def test_what_nobody_records_goes_where_most_of_its_folder_goes(session):
+    put(session, api__main_dot_py="import os\n", api__db_dot_py="x = 0\n", api__notes_dot_py="port = 1\n", api___env="KEY=1")
+    play(session, "server 로", [shell("mv api server"), says("했다")])
+    play(session, "포트를 2 로", [calls(edit("port = 1", "port = 2", "server/notes.py")), says("했다")])
+    said = undoing(session, 1).texts(2)[-1]
+    assert tree(session.root) == {"a.py": "x = 1\n", "api/.env": "KEY=1", "api/db.py": "x = 0\n", "api/main.py": "import os\n", "api/notes.py": "port = 1\n", "server/notes.py": "port = 2\n"} and "그대로 둠: server/notes.py." in said
 
 
 def test_bringing_back_takes_what_nobody_records_along_again(session):
@@ -307,6 +315,29 @@ def test_the_list_blames_no_request_for_what_the_user_has_changed(session):
     undoing(session, 1)
     listed = next(line for line in undoing(session).texts(1)[-1].split("\n") if line.startswith("1."))
     assert "요청 밖에서 또 바뀌어 그대로 둔 것: a.py." in listed and "먼저 되돌려야" not in listed and "new.py" not in listed
+
+
+@pytest.mark.parametrize("then", ["mv a.py app.py", "rm a.py", "mkdir src && mv a.py src/"])
+def test_a_request_whose_file_a_later_one_has_moved_is_not_done_with(session, then):
+    put(session, b_dot_py="x = 1\n")
+    play(session, "둘 다 2 로", [calls(edit("x = 1", "x = 2"), edit("x = 1", "x = 2", "b.py")), says("했다")])
+    play(session, "a 는 다른 데로", [shell(then), says("했다")])
+    undoing(session, 1)
+    assert "일부만 되돌렸다. 그대로 남은 것: a.py (2번을 먼저 되돌려야 한다)" in undoing(session).texts(1)[-1]
+    undoing(session, 2, 1)
+    assert tree(session.root) == {"a.py": "x = 1\n", "b.py": "x = 1\n"}
+
+
+def test_what_went_one_step_up_comes_again_whole(session):
+    put(session, front__app_dot_js="1\n", front___env="KEY=1")
+    play(session, "front 폴더 없애고 다 위로", [shell("mv front/app.js front/.env . && rmdir front"), says("했다")])
+    there = tree(session.root)
+    undoing(session, 1)
+    assert tree(session.root) == {"a.py": "x = 1\n", "front/app.js": "1\n", "front/.env": "KEY=1"}
+    undoing(session, 2, task="다시 살려줘")
+    assert tree(session.root) == there
+    undoing(session, 3)
+    assert (session.root / "front/.env").exists() and not (session.root / ".env").exists()
 
 
 def test_a_window_with_an_older_view_does_not_bring_back_what_was_left(session):

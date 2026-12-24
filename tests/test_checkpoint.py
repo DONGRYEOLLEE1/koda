@@ -555,8 +555,15 @@ def test_renamed_folder_is_told_as_such_and_goes_back_whole(tmp_path):
     assert turn.undo()[1] == [] and _tree(tmp_path) == old and not (tmp_path / "lib").exists()
 
 
+@pytest.fixture(params=["folders", "times"])
+def seen_by(request, monkeypatch):
+    """How koda tells who has moved a folder: by its number on the disk, and in a project with too many folders by its times."""
+    if request.param == "times":
+        monkeypatch.setattr("koda.agent.toollog.folders", lambda root: None)
+
+
 @pytest.mark.parametrize("later", [False, True])
-def test_a_folder_somebody_renames_while_the_agent_edits_in_it_stays_theirs(tmp_path, later):
+def test_a_folder_somebody_renames_while_the_agent_edits_in_it_stays_theirs(tmp_path, later, seen_by):
     _write(tmp_path, {"web/index.html": "<p>1</p>\n" * 30, "web/style.css": "css", "b.py": "1"})
     turn = Turn(tmp_path).edit("web/index.html", "<p>1</p>\n" * 30 + "new\n").somebody(lambda: os.rename(tmp_path / "web", tmp_path / "site"))
     if later:       # which puts the time of the edit on the folder
@@ -566,7 +573,70 @@ def test_a_folder_somebody_renames_while_the_agent_edits_in_it_stays_theirs(tmp_
     assert later or _tree(tmp_path)["site/index.html"].endswith(b"new\n")
 
 
-def test_a_folder_a_command_renames_is_the_turns_whatever_is_edited_in_it(tmp_path):
+def test_an_edit_and_a_move_in_one_reply_go_back_together(tmp_path, seen_by):
+    _write(tmp_path, before := {"src/app/main.py": "x = 1\n" * 30, "src/app/util.py": "1", "src/app/deep/a.py": "1"})
+    for _ in range(3):          # some milliseconds lie between them
+        turn = Turn(tmp_path).edit("src/app/main.py", "x = 1\n" * 30 + "y\n").run(lambda: os.rename(tmp_path / "src/app", tmp_path / "app")).end()
+        assert turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()}
+
+
+def test_a_folder_a_command_has_renamed_stays_the_turns_when_the_app_writes_into_it(tmp_path):
+    _write(tmp_path, {"api/main.py": "import util", "api/util.py": "x = 1", "api/app.db": "0"})
+    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / "api", tmp_path / "server")).somebody(lambda: _write(tmp_path, {"server/app.db": "1", "server/new.log": "x"})).end()
+    assert "R api/ → server/ (폴더 이름이 바뀜, 파일 2개)" in turn.told
+    turn.undo()
+    assert {"api/main.py", "api/util.py"} <= _tree(tmp_path).keys() and _tree(tmp_path)["server/app.db"] == b"1"
+
+
+def test_a_folder_the_user_drops_into_the_project_stays_when_a_command_writes_into_it(tmp_path):
+    outside = tmp_path / "desk"
+    _write(outside, {"photos/a.jpg": "a", "photos/b.jpg": "b"})
+    root = tmp_path / "project"
+    _write(root, {"index.html": "x"})
+    turn = Turn(root).writes({"gallery.js": "1"}).somebody(lambda: os.rename(outside / "photos", root / "photos")).writes({"photos/list.json": "[]"}).end()
+    restored, left = turn.undo()
+    assert restored == ["gallery.js", "photos/list.json"] and _tree(root) == {"index.html": b"x", "photos/a.jpg": b"a", "photos/b.jpg": b"b"} and "photos/a.jpg" in left
+
+
+def test_what_stays_of_a_new_app_is_named(tmp_path):
+    _repo(tmp_path, {"README.md": "x", ".gitignore": "node_modules/\n"})
+    turn = Turn(tmp_path).run(lambda: _repo(tmp_path / "front", {"package.json": "{}", "node_modules/x/i.js": "1"}, commit=False)).end()
+    assert turn.undo() == (["front/package.json"], ["front/.git/", "front/node_modules/"])
+
+
+def test_a_large_file_that_git_ignores_is_named_beside_other_work_and_is_none_by_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "_MAX_IGNORED_BYTES", 10)
+    _repo(tmp_path, {"a.py": "1\n", ".gitignore": "*.db\n*.log\n.env\n", "app.db": "my notes, all of them", "x.log": "a long line of a log", ".env": "K=1"})
+    turn = Turn(tmp_path).run(lambda: ((tmp_path / "app.db").unlink(), _write(tmp_path, {"a.py": "2\n"}))).end()
+    assert turn.told == ["M a.py"] and turn.undo() == (["a.py"], ["app.db"])
+    only_run = Turn(tmp_path).writes({"app.db": "written anew by the program", "x.log": "another long line of it", ".env": "K=refreshed"}).end()
+    assert only_run.record() is None and only_run.told == [f"M .env{NOT_KEPT}"]
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_a_credential_goes_back_with_its_folder_also_when_all_else_in_it_was_written_anew(tmp_path, git):
+    (_repo if git else _write)(tmp_path, before := {".gitignore": "node_modules/\n.env\n", "conf/app.py": "1\n", "conf/.env": "K=1", "conf/node_modules/x/i.js": "1"})
+    turn = Turn(tmp_path).edit("conf/app.py", "quite another text\n").run(lambda: os.rename(tmp_path / "conf", tmp_path / "settings")).end()
+    assert turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()} and not (tmp_path / "settings").exists()
+    turn = Turn(tmp_path).run(lambda: ((tmp_path / "src").mkdir(), [os.rename(tmp_path / "conf" / n, tmp_path / "src" / n) for n in ("app.py", ".env")])).end()
+    assert turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()}
+
+
+def test_a_credential_the_user_moves_is_left_where_he_has_put_it(tmp_path):
+    _write(tmp_path, {"a.py": "1\n", ".env": "K=1"})
+    turn = Turn(tmp_path).edit("a.py", "2\n").somebody(lambda: ((tmp_path / "conf").mkdir(), os.rename(tmp_path / ".env", tmp_path / "conf/.env"))).run(lambda: None).end()
+    turn.undo()
+    assert _tree(tmp_path) == {"a.py": b"1\n", "conf/.env": b"K=1"}
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_everything_one_step_up_and_back(tmp_path, git):
+    (_repo if git else _write)(tmp_path, before := {"README.md": "x", ".gitignore": "node_modules/\n.env\n", "front/a.js": "1\n" * 9, "front/src/b.js": "2\n" * 9, "front/.env": "K=1", "front/node_modules/x/i.js": "1"})
+    turn = Turn(tmp_path).run(lambda: ([os.rename(p, tmp_path / p.name) for p in (tmp_path / "front").iterdir()], os.rmdir(tmp_path / "front"))).end()
+    assert turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()}
+
+
+def test_a_folder_a_command_renames_is_the_turns_whatever_is_edited_in_it(tmp_path, seen_by):
     _write(tmp_path, before := {"web/index.html": "<p>1</p>\n" * 30, "web/style.css": "css", "web/src/app.js": "let x = 1\n" * 30, "web/src/other.js": "1"})
     turn = Turn(tmp_path).edit("web/index.html", "<p>1</p>\n" * 30 + "new\n").edit("web/src/app.js", "let x = 1\n" * 30 + "new\n").edit("web/src/more/x.js", "1").run(lambda: os.rename(tmp_path / "web", tmp_path / "site"))
     time.sleep(0.2)
@@ -610,12 +680,15 @@ def test_a_credential_in_a_folder_whose_name_changes_its_case_is_no_loss(tmp_pat
     assert not [line for line in turn.told if ".env" in line] and turn.undo()[1] == [] and "web" in os.listdir(tmp_path)
 
 
-@pytest.mark.parametrize("act, named", [(lambda root: (os.mkdir(root / "src"), os.rename(root / ".env", root / "src/.env")), [".env", "src/.env"]), (lambda root: (root / ".env").write_text("KEY=example"), [".env"])])
-def test_a_credential_that_git_ignores_is_named_when_a_command_moves_or_overwrites_it(tmp_path, act, named):
-    _repo(tmp_path, {"a.py": "1\n", ".gitignore": ".env\n", ".env": "KEY=mine"})
-    turn = Turn(tmp_path).run(lambda: (act(tmp_path), _write(tmp_path, {"a.py": "2\n"}))).end()
-    assert {line for line in turn.told if ".env" in line} == {f"{mark} {path}{NOT_KEPT}" for mark, path in zip("DA" if len(named) > 1 else "M", named)}
-    assert turn.undo()[1] == named
+def test_a_credential_that_git_ignores_is_named_when_a_command_moves_or_overwrites_it(tmp_path):
+    _repo(tmp_path, before := {"a.py": "1\n", ".gitignore": ".env\n", ".env": "KEY=mine"})
+    move = lambda: (os.mkdir(tmp_path / "src"), os.rename(tmp_path / ".env", tmp_path / "src/.env"))
+    turn = Turn(tmp_path).run(lambda: (move(), _write(tmp_path, {"a.py": "2\n"}))).end()
+    assert turn.told == ["M a.py", "R .env → src/.env (이름만 바뀜)"] and turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()}
+    turn = Turn(tmp_path).run(lambda: _write(tmp_path, {"a.py": "2\n", ".env": "KEY=example"})).end()
+    assert turn.told == ["M a.py", f"M .env{NOT_KEPT}"] and turn.undo()[1] == [".env"]
+    by_itself = Turn(tmp_path).run(move).end()          # nothing else goes back, so this is only told
+    assert set(by_itself.told) == {f"D .env{NOT_KEPT}", f"A src/.env{NOT_KEPT}"}
 
 
 def test_name_that_only_changes_its_case(tmp_path):

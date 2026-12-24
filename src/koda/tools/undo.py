@@ -76,7 +76,7 @@ class UndoTool:
             is_open, todo, left, why = self._state(t)
             if not is_open:
                 by = sorted({numbers[b] for b in t.get("undone_by", ()) if b in numbers and id(turns[numbers[b] - 1]) in there}, reverse=True)
-                kept = [path for path in t.get("kept", ()) if os.path.lexists(self._session.root / path)]
+                kept = [path for path in t.get("kept", ()) if path in behind or os.path.lexists(self._session.root / path)]         # a later request can have given it another name
                 first = sorted({behind[path] for path in kept if path in behind}, reverse=True)
                 done = f"일부만 되돌렸다. 그대로 남은 것: {_few(kept, 3)} ({', '.join(map(str, first))}번을 먼저 되돌려야 한다)" if first else f"되돌렸다. 그 뒤에 요청 밖에서 또 바뀌어 그대로 둔 것: {_few(kept, 3)}" if kept else "이미 되돌렸다"
                 lines.append(f"{n}. {_name(t)}: {done}" + (f". 다시 살리려면 {', '.join(map(str, by))}번을 되돌린다" if by else ""))
@@ -103,6 +103,8 @@ class UndoTool:
         except (OSError, ValueError) as e:
             return f"실패: 요청 {number} {_name(back.turn)} 은 이 도구로 되돌릴 수 없다({e}). 사용자가 원하면 직접 고쳐서 되돌려라."
         kept = f"그대로 둠: {_few(left, _NAMED)}. 그 뒤에 또 바뀌었거나, 그 요청이 바꾼 것이 아니거나, 내용이 기록되지 않았거나(비밀값, 아주 큰 파일), 쓸 수 없는 파일이다."
+        if back.stayed:
+            kept += f" 이 가운데 {_few([f'{now} 은(는) 원래 {before}' for now, before in back.stayed.items()], 5)} 였다. 그 폴더에 남은 것을 옮기면 이것도 함께 옮겨야 한다."
         if not restored:
             return f"실패: 요청 {number} {_name(back.turn)} 에서 되돌린 파일이 없다. {kept} 사용자가 원하면 직접 고쳐서 되돌려라."
         return "\n".join([f"{PUT_BACK}: 요청 {number} {_name(back.turn)} 이 바꾼 파일을 그 전으로 돌렸다.", *([kept] if left else []),

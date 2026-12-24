@@ -73,6 +73,26 @@ def trail(root: Path, path: str) -> list[tuple[float, float]]:
     return out
 
 
+_MOST_FOLDERS = 3000        # that are looked at before and after a command, which then takes some 70 ms each time
+
+
+def folders(root: Path) -> dict[int, str] | None:
+    """{the number the disk has given a folder: its path}. A folder keeps its number under every name. None when there are too many."""
+    out, todo = {}, [(root, "")]
+    while todo:
+        folder, prefix = todo.pop()
+        try:
+            with os.scandir(folder) as entries:
+                inner = [(e.path, prefix + e.name, e.inode()) for e in entries if e.is_dir(follow_symlinks=False) and not is_ignored_dir(e.name)]
+        except OSError:
+            continue
+        out |= {number: path for _, path, number in inner}
+        todo += [(at, path + "/") for at, path, _ in inner]
+        if len(out) > _MOST_FOLDERS:
+            return None
+    return out
+
+
 # --- the project's files ---
 
 @dataclass
