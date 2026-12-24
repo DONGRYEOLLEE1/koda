@@ -514,6 +514,36 @@ def test_what_was_written_before_a_turn_broke_off_stays(cli, capsys, end, code, 
     assert out.count("이미 읽고 있던 설명") == 1 and out.index("이미 읽고") < out.index(said)
 
 
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
+def test_a_time_limit_during_the_check_does_not_take_the_answer(tmp_path, sig):
+    import subprocess
+    script = f"""if 1:
+        import asyncio, os, signal
+        import koda.cli as C
+        async def run_task(task, ws, approver, on_token, on_phase, **kw):
+            on_token("다 됐습니다")
+            on_phase("verify")
+            os.kill(os.getpid(), signal.{sig})
+            await asyncio.sleep(9)
+        C.run_task, C._preflight_config = run_task, lambda **k: None
+        C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}])"""
+    ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert ended.stdout == "다 됐습니다\n" and ended.returncode < 0
+
+
+def test_a_character_the_encoding_of_the_output_lacks_takes_nothing_else_along(tmp_path):
+    import subprocess
+    script = f"""if 1:
+        import koda.cli as C
+        async def run_task(task, ws, approver, on_token, on_phase, **kw):
+            on_token("다 됐습니다 🎉 확인하세요")
+            return dict(final="다 됐습니다 🎉 확인하세요", verdict="pass", empty_final=False, tool_calls=1)
+        C.run_task, C._preflight_config = run_task, lambda **k: None
+        raise SystemExit(C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}]))"""
+    ended = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=30, env={**os.environ, "PYTHONIOENCODING": "euc-kr"})
+    assert ended.returncode == 0 and ended.stdout.decode("euc-kr").startswith("다 됐습니다 ? 확인하세요\n")
+
+
 @pytest.mark.parametrize("argv, stdin", [(["run", "서버 띄워줘", "--yolo"], ""), (["chat", "--yolo"], "서버 띄워줘\n")])
 def test_the_user_hears_that_a_server_ends_with_koda(cli, tmp_path, capsys, argv, stdin):
     from koda import proc

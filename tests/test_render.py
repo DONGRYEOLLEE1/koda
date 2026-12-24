@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from koda.cli import MarkdownStreamRenderer
+from koda.cli import MarkdownStreamRenderer, PlainRenderer
 
 
 class _FakeLive:
@@ -36,7 +36,7 @@ class _FakeConsole:
 
 
 def _rich_renderer():
-    r = MarkdownStreamRenderer(use_rich=True)
+    r = MarkdownStreamRenderer()
     r._console, r.regions = _FakeConsole(), []
 
     def region(**kw):
@@ -53,7 +53,7 @@ class _Window:
     def __init__(self, width=100, height=30):
         from rich.console import Console
         self.rows, self.above, self._at, self._read = [""] * height, [], 0, 0
-        self.renderer = MarkdownStreamRenderer(use_rich=True)
+        self.renderer = MarkdownStreamRenderer()
         self.renderer._console = Console(file=io.StringIO(), force_terminal=True, width=width, height=height, color_system=None)
 
     def look(self) -> str:
@@ -82,7 +82,7 @@ def _md_prints(r):
 # --- 본문 단일 출력 불변식 ---
 
 def test_plain_output_has_each_reply_once_and_whole(capsys):
-    with MarkdownStreamRenderer(use_rich=False) as r:
+    with PlainRenderer() as r:
         r.on_token("hello ")
         r.on_phase("heartbeat:30s")
         r.on_token("world")
@@ -185,7 +185,7 @@ def test_retry_phase_resets_buffer():
 
 
 def test_replies_stay_apart_in_plain_output(capsys):
-    with MarkdownStreamRenderer(use_rich=False) as r:
+    with PlainRenderer() as r:
         for text in ("먼저 a.py 를 읽겠습니다.", "이제 고칩니다.\n"):
             r.on_reply()
             r.on_token(text)
@@ -201,7 +201,7 @@ def test_replies_stay_apart_in_plain_output(capsys):
 
 
 def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
-    with MarkdownStreamRenderer(use_rich=False) as r:
+    with PlainRenderer() as r:
         r.on_reply()
         r.on_token("테스트를 돌리고 있습니다.")
         r.on_phase("retry:job")                     # and then the server is gone, so there is no other answer
@@ -210,7 +210,7 @@ def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
 
 
 def test_plain_output_has_the_corrected_words(capsys):
-    with MarkdownStreamRenderer(use_rich=False) as r:
+    with PlainRenderer() as r:
         r.on_token("먼저 읽습니다.")
         r.on_phase("tool:read_file")
         assert capsys.readouterr().out == "먼저 읽습니다.\n\n"
@@ -219,8 +219,44 @@ def test_plain_output_has_the_corrected_words(capsys):
     assert capsys.readouterr().out == "원인을 찾았다\n"
 
 
+def _played(capsys, *events, answer=None, written=None) -> str:
+    """What a pipe gets. An event is a phase, or a reply as the list of its pieces and phases."""
+    with PlainRenderer() as r:
+        for event in events:
+            if isinstance(event, str):
+                r.on_phase(event)
+                continue
+            r.on_reply()
+            for text in event:
+                r.on_phase(text) if text.startswith("tool:") else r.on_token(text)
+        r.finalize(answer, written)
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("events, answer, out", [
+    # the connection broke while the call was written, after its sentence stood in the pipe
+    ([["이제 파일을 씁니다.", "tool:write_file"], "retry:ReadError", ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
+    # an answer in two pieces, and an objection to all of it
+    ([["테스트가 모두 통"], ["과했습니다."], "retry:도구 미사용", ["돌려 보겠습니다.", "tool:run_command"], ["하나가 실패합니다."]], "하나가 실패합니다.", "돌려 보겠습니다.\n\n하나가 실패합니다.\n"),
+    # ... of which only the second attempt broke
+    ([["값은 1"], ["0 입"], "retry:ReadError", ["0 입니다."]], "값은 10 입니다.", "값은 10 입니다.\n"),
+    # sent back by the verifier, and then the server was gone in the middle of the next answer
+    ([["한도는 10 입니다."], "edit", ["지적하신 부분을 고쳤습니다. 이제 한도는"]], "한도는 10 입니다.", "한도는 10 입니다.\n"),
+    # words behind a call
+    ([["먼저 읽습니다.", "tool:read_file", "그동안 생각해 보면"], ["답입니다."]], "답입니다.", "먼저 읽습니다.\n\n그동안 생각해 보면\n\n답입니다.\n"),
+    # the same sentence before a call and as the answer
+    ([["다 됐습니다.", "tool:run_command"], ["다 됐습니다."]], "다 됐습니다.", "다 됐습니다.\n\n다 됐습니다.\n"),
+])
+def test_nothing_is_lost_or_stands_twice_in_plain_output(capsys, events, answer, out):
+    assert _played(capsys, *events, answer=answer) == out
+
+
+def test_a_word_corrected_in_a_repeated_answer(capsys):
+    assert _played(capsys, ["값을返回합니다.", "tool:job"], ["값을返回합니다."], answer="값을 돌려줍니다.", written="값을返回합니다.") == "값을返回합니다.\n\n값을 돌려줍니다.\n"
+
+
 def test_plain_output_of_a_turn_that_breaks_off_has_what_was_written(capsys):
-    with pytest.raises(KeyboardInterrupt), MarkdownStreamRenderer(use_rich=False) as r:
+    with pytest.raises(KeyboardInterrupt), PlainRenderer() as r:
         r.on_token("절반만 온")
         raise KeyboardInterrupt
     assert capsys.readouterr().out == "절반만 온\n"
@@ -237,7 +273,7 @@ def test_finalize_answer_overrides_buffer():
 # --- phase 표시 (plain 모드 stderr 하위 호환 + heartbeat 통합) ---
 
 def test_plain_phase_goes_to_stderr_not_stdout(capsys):
-    with MarkdownStreamRenderer(use_rich=False) as r:
+    with PlainRenderer() as r:
         r.on_phase("verify")
         r.on_phase("tool:read_file")
         r.on_phase("heartbeat:30s")
@@ -251,7 +287,7 @@ def test_plain_phase_goes_to_stderr_not_stdout(capsys):
 # --- reasoning 진행 표시 (사용자 실측 피드백: thinking 무출력 구간이 죽은 화면으로 보임) ---
 
 def test_plain_mode_silences_think(capsys):
-    with MarkdownStreamRenderer(use_rich=False) as r:
+    with PlainRenderer() as r:
         r.on_phase("think:50")
     cap = capsys.readouterr()
     assert cap.out == "" and cap.err == ""  # 파이프 로그 오염 금지 — 하트비트가 생존 신호 담당

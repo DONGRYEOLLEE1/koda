@@ -16,6 +16,7 @@ warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from . import proc
 from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
 from .config import load_model_settings
@@ -30,7 +31,7 @@ from .workspace import Workspace
 
 _PHASE = {"verify": "🔍 검증 중", "edit": "검증에서 걸린 것을 고치는 중"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
-_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함", "endless": "생각을 끝없이 늘어놓아 끊고 다시 요청함"}
+_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함", "endless": "끝날 기미가 없는 답을 끊고 다시 요청함"}
 
 
 def server_lost(reason: str) -> bool:
@@ -103,44 +104,83 @@ def _say(text: str) -> None:
         sys.stdout.flush()
 
 
-class MarkdownStreamRenderer:
-    """The answer while it is written: on a terminal a Markdown region that is drawn over again. Elsewhere, as in a pipe, what is written cannot be taken back, so each reply waits there until it is complete and koda has put its words right. Either way the text comes out exactly once."""
+class PlainRenderer:
+    """The answer in a pipe or a file. What is written there cannot be taken back, so a reply waits until it is complete and koda has put its words right."""
 
-    def __init__(self, use_rich: bool):
-        self._rich = use_rich
+    def __init__(self):
+        self._pieces = [""]        # what the replies have said and is not written yet
+        self._written = ""         # what was written last
+        self._called = False       # the running reply has asked for a tool
+
+    def __enter__(self):
+        proc.before_end.append(self.finalize)       # an answer that waits for its check is lost otherwise when a time limit or a closed terminal ends koda
+        return self
+
+    def __exit__(self, *args):
+        proc.before_end.remove(self.finalize)
+        self.finalize()         # a turn that breaks off keeps what it has written so far
+        return False
+
+    def _write(self, end: str) -> None:
+        text, self._pieces = "".join(self._pieces), [""]
+        if text.strip():
+            self._written = text.strip()
+            _say(text.rstrip("\n") + end)
+
+    def on_reply(self):
+        """The model is asked for the next reply. One that was cut by the output limit goes on in it without a break."""
+        if self._called:        # what the last one said behind its call
+            self._write("\n\n")
+        self._called = False
+        self._pieces.append("")
+
+    def on_token(self, text: str):
+        self._pieces[-1] += text
+
+    def on_phase(self, phase: str):
+        if phase == "edit" or phase.startswith("retry:"):       # an attempt that failed takes only itself back, an objection the whole answer
+            failed = server_lost(phase[6:]) or phase[6:] == "endless"
+            self._pieces = [*self._pieces[:-1], ""] if failed else [""]
+        elif phase.startswith("tool:"):
+            self._called = True
+            self._write("\n\n")
+        if not phase.startswith("think:"):      # the heartbeat is the sign of life here
+            _err(("\n\n" if phase in _PHASE else "  ") + _format_phase(phase))
+
+    def finalize(self, answer: str | None = None, written: str | None = None):
+        """Writes what waits, or the answer in its place. Not when it stands there already: koda can fall back on one that was sent back. written: the answer as it was streamed, when koda has corrected words in it since."""
+        if answer and answer.strip():
+            said = (written or answer).strip()
+            again = "".join(self._pieces).strip() == said
+            self._pieces = [""] if self._written.endswith(said) and not again else [answer]
+        self._write("\n")
+
+
+class MarkdownStreamRenderer:
+    """The answer on a terminal, a Markdown region that is drawn over again while it is written. finalize() leaves the text there, exactly once."""
+
+    def __init__(self):
+        from rich.console import Console
+        from rich.live import Live
+        from rich.markdown import Markdown
+        from rich.text import Text
+        self._Live, self._Markdown, self._Text = Live, Markdown, Text
+        self._console = Console()
         self._buffer = ""
         self._replies = [0]        # where in the buffer the replies of the turn begin
-        self._out = 0              # how much of the buffer is written, where there is no region
         self._over = False         # the text so far belongs to a reply that is complete
         self._status = ""
         self._phase_status = ""    # 마지막 phase 라벨 (think 표시 해제 시 복귀 지점)
         self._last_flush = 0.0     # 시간 기반 쓰로틀
         self._char_since_flush = 0  # 문자 수 기반 쓰로틀
         self._live = None           # the region, from the first thing to show until finalize()
-        if use_rich:
-            from rich.console import Console
-            from rich.live import Live
-            from rich.markdown import Markdown
-            from rich.text import Text
-            self._Live, self._Markdown, self._Text = Live, Markdown, Text
-            self._console = Console()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
         self.finalize()         # a turn that breaks off keeps what it has written so far
-        if not self._rich and self._buffer and not self._buffer.endswith("\n"):
-            _say("\n")
         return False
-
-    def _write(self, end: str = "") -> None:
-        """What waits. end: the line ends that stand behind it."""
-        if self._buffer[self._out:].strip():
-            if end:
-                self._buffer = self._buffer.rstrip("\n") + end
-            _say(self._buffer[self._out:])
-            self._out = len(self._buffer)
 
     def on_reply(self):
         """The model is asked for the next reply. What it writes from here on is what a retry takes back."""
@@ -152,8 +192,6 @@ class MarkdownStreamRenderer:
             text = "\n\n"[len(end) - len(end.rstrip("\n")):] + text
         self._over = False
         self._buffer += text
-        if not self._rich:
-            return
         if self._status != self._phase_status:
             self._status = self._phase_status  # 내용 생성 시작 → "생각 중" 표시 해제
         self._char_since_flush += len(text)
@@ -166,38 +204,19 @@ class MarkdownStreamRenderer:
             self._render()
 
     def on_phase(self, phase: str):
-        dropped = phase.startswith("retry:") and len(self._buffer) > self._replies[-1]
-        if dropped:     # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
+        if phase.startswith("retry:") and len(self._buffer) > self._replies[-1]:       # 빈 응답 재시도: 1차 시도의 부분 스트림을 폐기해 "앞부분이 두 번 나오는" 버퍼 오염을 막는다.
             self._buffer = self._buffer[:self._replies[-1]]
         elif phase.startswith("tool:") or phase == "edit":
             self._over = True
-            if not self._rich:
-                self._write("\n\n")
-        if phase.startswith("think:"):
-            # Only the status line: a label for each would fill the scrollback. Plain output stays silent, the heartbeat is its sign of life.
-            if self._rich:
-                self._status = _format_phase(phase)
-                self._render()
-            return
-        label = _format_phase(phase)
-        self._status = label
-        self._phase_status = label
-        if self._rich:
+        label = self._status = _format_phase(phase)
+        if not phase.startswith("think:"):      # that is for the status line alone: a label for each would fill the scrollback
+            self._phase_status = label
             # Through the console that owns the region. A second one would lose track of the cursor.
             self._console.print(label, style="dim italic")
-            self._render()
-        else:
-            prefix = "\n\n" if phase in _PHASE else "  "
-            sys.stderr.write(f"{prefix}{label}\n")
-            sys.stderr.flush()
+        self._render()
 
     def finalize(self, answer: str | None = None, written: str | None = None):
-        """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one. written: the answer as it was streamed, when koda has corrected words in it since."""
-        if not self._rich:
-            if answer and answer.strip() and not self._buffer[:self._out].rstrip().endswith((written or answer).strip()):
-                self._buffer = self._buffer[:self._out] + answer
-            self._write()
-            return
+        """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one. written: see PlainRenderer."""
         text, self._buffer, self._replies = answer if answer and answer.strip() else self._buffer, "", [0]
         if self._live:
             self._live.update("")       # stop() draws the last frame once more in full length, and what scrolls off the window with it cannot be taken back
@@ -221,7 +240,7 @@ class MarkdownStreamRenderer:
 class _Replies(BaseCallbackHandler):
     """Tells the renderer where a reply of the agent begins. A call beside the conversation, such as a judge's, writes nothing on the screen."""
 
-    def __init__(self, renderer: MarkdownStreamRenderer):
+    def __init__(self, renderer: "PlainRenderer | MarkdownStreamRenderer"):
         self._renderer = renderer
 
     def on_chat_model_start(self, serialized, messages, *, tags=None, **kwargs) -> None:
@@ -233,7 +252,7 @@ class TerminalAsk:
     """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
 
     asking = False
-    renderer: MarkdownStreamRenderer | None = None      # writes on the same terminal
+    renderer: PlainRenderer | MarkdownStreamRenderer | None = None      # writes on the same terminal
 
     def __init__(self):
         self.typed: list[str] = []      # requests that were typed before a question came up. They wait for their turn
@@ -353,7 +372,7 @@ def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, fail
 def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool, bool | None]:
     saved = None
     try:
-        with MarkdownStreamRenderer(use_rich=_use_rich_renderer()) as renderer:
+        with MarkdownStreamRenderer() if _use_rich_renderer() else PlainRenderer() as renderer:
             ask.renderer = renderer
             result = asyncio.run(_run_with_heartbeat(
                 run_task(turn.task, ws, approver, renderer.on_token, renderer.on_phase, extra_callbacks=[_Replies(renderer)], **mcp, **turn.inputs()),
@@ -712,14 +731,18 @@ def main(argv=None) -> int:
     # 위치인자로 삼지 않도록 파싱 전에 잘라 둔다(claude·codex 와 같은 문법).
     raw = list(sys.argv[1:] if argv is None else argv)
     after: list[str] = []
-    if raw[:1] == ["mcp"] and "--" in raw:          # elsewhere it means what it means everywhere: a request may begin with a dash
+    if "--" in raw and next((a for a in raw if a in sub.choices), "") == "mcp":        # elsewhere it means what it means everywhere: a request may begin with a dash
         i = raw.index("--")
         raw, after = raw[:i], raw[i + 1:]
     args = p.parse_args(raw)
     if after:
         args.command = after
-    if hasattr(sys.stdin, "reconfigure"):       # half a character, as Backspace leaves it on some terminals, is no reason to end
-        sys.stdin.reconfigure(errors="replace")
+    for stream in (sys.stdin, sys.stdout):      # half a character, as Backspace leaves it on some terminals, is no reason to end, nor is one the terminal's encoding lacks
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    for stream in (sys.stdout, sys.stderr):     # a program that starts koda can have set them not to wait for a reader who is slow
+        with suppress(OSError, ValueError, AttributeError):
+            os.set_blocking(stream.fileno(), True)
     try:
         return args.func(args)
     except KeyboardInterrupt:

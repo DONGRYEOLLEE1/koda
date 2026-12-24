@@ -14,7 +14,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -176,9 +177,15 @@ def _reap() -> None:
         _signal(group, signal.SIGKILL)
 
 
+before_end: list[Callable[[], None]] = []       # what else has to happen then
+
+
 def _end(sig: int, frame) -> None:
     """A closed terminal and a plain kill end a program without its atexit handlers."""
     try:
+        for last in list(before_end):
+            with suppress(Exception):
+                last()
         _reap()
     finally:
         signal.signal(sig, signal.SIG_DFL)

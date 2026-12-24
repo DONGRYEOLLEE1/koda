@@ -76,6 +76,12 @@ def test_add_stdio_after_double_dash(tmp_path, monkeypatch):
     assert saved["mcpServers"]["github"]["command"] == "npx -y @modelcontextprotocol/server-github"
 
 
+def test_options_may_stand_in_front_of_mcp(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    assert _run(monkeypatch, home, ["--yolo", "--workspace", str(tmp_path), "mcp", "add", "fs", "--no-probe", "--", "npx", "-y", "pkg"]) == 0
+    assert json.loads((home / ".koda" / "mcps" / "fs.json").read_text(encoding="utf-8"))["mcpServers"]["fs"]["command"] == "npx -y pkg"
+
+
 def test_disable_scope_global_vs_here(tmp_path, monkeypatch):
     from koda.mcp import mcp_dirs, mcp_servers
 
