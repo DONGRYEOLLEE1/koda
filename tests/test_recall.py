@@ -342,6 +342,11 @@ def test_english_that_belongs_there_stays(corrected, answer):
     assert corrected(answer) == answer and corrected.asked == []
 
 
+def test_a_word_the_model_has_put_into_korean_itself_needs_nobody(corrected):
+    assert corrected("체크박스는 세 타이머가公用(공용)으로 하나이고, 功能(기능)은 같다") == "체크박스는 세 타이머가 공용으로 하나이고, 기능은 같다" and corrected.calls == 0
+    assert corrected("화면의 功能(기능)은 그대로다", known="<b>功能</b>") == "화면의 功能(기능)은 그대로다" and corrected.calls == 0
+
+
 def test_a_name_the_project_uses_only_lacks_its_space(corrected):
     assert corrected("가상환경에numpy를 설치했다", known="import numpy") == "가상환경에numpy를 설치했다" and corrected.asked == []
 

@@ -102,6 +102,7 @@ _HANGUL = re.compile("[가-힣]")
 # English and what is near it, which slips into every tenth answer: 클릭given, an adverb or a conjunction between Korean words, a word with an accent. Not a term with a space in front, which can be meant.
 _LOOSE = "correctly|incorrectly|completely|properly|entirely|totally|exactly|directly|immediately|automatically|naturally|currently|finally|initially|originally|previously|recently|usually|normally|generally|typically|clearly|successfully|safely|easily|quickly|gracefully|smoothly|separately|together|instead|however|therefore|thus|moreover|furthermore|additionally|meanwhile|otherwise|although|though|because|since|while|until|whether|given|therein|then|so|and|but|with|which|that|this|these|those|had|has|have|was|were|been|being|would|could|should|also|just|even|still|already|again|several|such|actually|basically|simply|really|quite"
 _MIXED = re.compile(f"(?<=[가-힣])[a-z]{{3,}}(?![A-Za-z0-9_./(-])|(?<![A-Za-z0-9_./@#$-])(?:{_LOOSE})(?![A-Za-z0-9_./(-])|(?<![A-Za-z\u00c0-\u024f])(?!caf\u00e9|r\u00e9sum\u00e9|na\u00efve)[a-z\u00df-\u00ff]*[\u00e0-\u00f6\u00f8-\u00ff][a-z\u00df-\u00ff]*(?![A-Za-z])")
+_TRANSLATED = re.compile(f"(?P<front>[가-힣]?)(?P<word>{_FOREIGN.pattern})\\((?P<meaning>[가-힣][가-힣 ]*)\\)")       # 公用(공용): the model has corrected itself
 _BESIDE = re.compile(r"[가-힣]\W{0,3}$|^\W*$"), re.compile(r"\W{0,3}[가-힣]|\s*`")        # what has to stand on both sides of a loose one: in an English sentence it is no slip
 _CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 # What says "not", but not where the same character only builds a word: 不同 (different), 非常 (very), 别名 (alias), 区别 (difference)
@@ -229,6 +230,8 @@ async def in_korean(answer: str, known: str, model, config=None, own: str = "") 
         got = await astructured(brief, _Spots, [SystemMessage(load_prompt("wording")), HumanMessage(json.dumps(items, ensure_ascii=False, indent=0))], config)
         return {s.n: s.fixed.strip() for s in reversed(got.spots)} if got else {}
 
+    if is_korean(answer):
+        answer = _TRANSLATED.sub(lambda m: m[0] if m["word"] in known or m["word"] in own else f"{m['front']}{' ' * bool(m['front'])}{m['meaning']}", answer)
     for again in (False, True):         # once more for what was not taken, one by one: in a list the model goes on copying
         spots = _spots(answer, known, own)[:_MOST_ALONE if again else None] if is_korean(answer) else []
         if not spots:
