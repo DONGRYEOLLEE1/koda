@@ -37,9 +37,11 @@ _FETCH = {"curl", "wget"}
 _INTERPRETER = re.compile(r"(python|ruby|perl|node|php)[\d.]*")
 _CODE_OPTION = re.compile(r"-[A-Za-z]*[cemr]")          # python -c, python -m, node -e, php -r
 _SHELL_CODE_OPTION = re.compile(r"-[a-z]*c[a-z]*$")
-_BROWSER = re.compile(r"(google[ .-]chrome|chromium|microsoft[ .-]edge|brave[ .-]browser|firefox|vivaldi|opera|safari)([ -](stable|beta|dev|unstable|canary|nightly|browser|esr))?", re.I)     # those that tools bring along have other names: Google Chrome for Testing, chrome-headless-shell
-_ONLY_SAYS = {"--version", "--help"}
-_STEERS = re.compile(r"\btell\s+app|\bApplication\(", re.I)
+_BROWSER = re.compile(r"(google[ .-]chrome|chromium|microsoft[ .-]edge|brave[ .-]browser|firefox|vivaldi|opera|safari)([ -](stable|beta|dev|unstable|canary|nightly|browser|esr))?", re.I)
+_OF_TOOLS = re.compile(r"/(ms-playwright|puppeteer|\.cache/selenium)/|for testing", re.I)       # browsers that tools bring along, without anybody's sign-ins
+_LINUX_CHROME = re.compile(r"/opt/google/chrome[^/]*/chrome")
+_ONLY_SAYS = {"--version", "--help", "-v", "-V", "-h"}
+_STEERS = re.compile(r"\btell\s+app|\b(activate|quit|launch|reopen|run|(?<!\bid )(?<!\bversion )of)\s+app(lication)?\s+(id\s+)?\\?[\"$]|\bopen\s+location\b|\bApplication\s*\(", re.I)
 _SETTERS = {"export", "local", "declare", "readonly", "typeset"}
 _WRITERS = {"cp", "mv", "tee", "dd", "install", "ln", "rsync"}
 _LAST_IS_TARGET = {"cp", "install", "ln", "rsync"}       # the other names are only read
@@ -232,9 +234,8 @@ class _Gate:
             self.runs_code("sh", ["-c", " ".join(args)], command, before, read_on)
         elif name.startswith(("mkfs", "newfs")) or (name == "diskutil" and args and args[0].lower().startswith(("erase", "partition", "zero", "random"))):
             self.deny("디스크 파괴 명령")
-        elif _BROWSER.fullmatch(name):
-            if not _ONLY_SAYS & set(args):
-                self.confirm(OWN_BROWSER)
+        elif not _ONLY_SAYS & set(args) and any(map(self.is_browser, self.values(words[0]))):
+            self.confirm(OWN_BROWSER)
         elif name == "osascript":
             if any(map(_STEERS.search, [*args, *self.input(command, before)])):
                 self.confirm("다른 앱을 조종(osascript)")
@@ -255,6 +256,13 @@ class _Gate:
         if any(_name([w]) in SHELLS for w in words):        # also ssh host bash, docker exec -i app sh
             for text in self.input(command, before):
                 self.inner(text, read_on=read_on)
+
+    @staticmethod
+    def is_browser(program: str) -> bool:
+        """Of the user. program: a word that starts one, also one that only the shell will fill in: $(which chromium), ${CHROME:-google-chrome}."""
+        if _OF_TOOLS.search(program):
+            return False
+        return bool(_BROWSER.search(program) if program.startswith(_UNSEEN) else _BROWSER.fullmatch(_name([program])) or _LINUX_CHROME.fullmatch(program))
 
     @staticmethod
     def input(command: Command, before: list[Command]) -> list[str]:
@@ -365,7 +373,8 @@ class _Gate:
 
     def _open(self, args: list[str]) -> None:
         """open page.html shows the user something. With options of the browser it is another way to run it."""
-        if "--args" in args and any(map(_BROWSER.search, args[:args.index("--args")])):
+        apps = [a.removesuffix("/").removesuffix(".app") for a in args[:args.index("--args")]] if "--args" in args else []
+        if any(_BROWSER.fullmatch(_name([a])) or a.startswith(("com.", "org.")) and _BROWSER.search(a) for a in apps):
             self.confirm(OWN_BROWSER)
 
     def _trap(self, args: list[str]) -> None:

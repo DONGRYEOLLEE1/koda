@@ -55,6 +55,10 @@ class Line:
     plain: bool                 # the words above are all there is to it
 
 
+_ESAC = re.compile(r"[\s;]*esac\b")
+_BEFORE_PATTERN = re.compile(r"(?:\s|#[^\n]*\n)*\(?")
+
+
 def _closing(text: str, i: int, closes: str = ")") -> int:
     """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote, a heredoc or a comment closes nothing."""
     reader = _Reader(text, i)
@@ -80,6 +84,7 @@ class _Reader:
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.list = 0, i                    # where the commands joined by && || | begin: in line.commands and in the text
         self.blocks: list[tuple[str, tuple]] = []   # the open if, for and case, with the value of list where they began
+        self.subject, self.pattern = 0, False       # words of a command up to its "case", and whether a pattern of it comes next
 
     # --- pieces ---
 
@@ -101,8 +106,11 @@ class _Reader:
         if keywords(c.words) == c.words:
             if self.word in _BLOCKS:
                 self.blocks.append((self.word, self.list))
+                self.subject = len(c.words)
             elif self.word in _BLOCK_ENDS and self.blocks:
                 self.list = self.blocks.pop()[1]
+        elif self.word == "in" and self.blocks and self.blocks[-1][0] == "case" and len(c.words) == self.subject + 2:
+            self.pattern = True         # of a case: what stands in front of its ) is no command
         self.word, self.into = None, ""
         self.glob = self.wild = self.quoted = self.braces = False
 
@@ -130,6 +138,11 @@ class _Reader:
 
     def nest(self, text: str) -> None:
         self.command.nested.append(text)
+        self.line.plain = False
+
+    def words_in(self, text: str) -> None:
+        """Text of words. Only the $(...) in it runs."""
+        self.command.nested += [n for c in _Reader(text).read().commands for n in c.nested]
         self.line.plain = False
 
     def expansion(self) -> None:
@@ -205,6 +218,14 @@ class _Reader:
         """closes: what ends the text, when it is part of a longer one."""
         text, n, line = self.text, len(self.text), self.line
         while self.i < n:
+            if self.pattern and not _ESAC.match(text, self.i):
+                start = _BEFORE_PATTERN.match(text, self.i).end()
+                end = _closing(text, start)
+                self.words_in(text[start:end])
+                self.i, self.pattern = end + 1, False
+                self.end_command()
+                continue
+            self.pattern = False
             ch = text[self.i]
             if ch == "'" or text.startswith("$'", self.i):
                 start = self.i + (2 if ch == "$" else 1)
@@ -250,6 +271,7 @@ class _Reader:
                     self.to_background()
                 self.i += 2 if two in ("||", "&&", "|&", ";;") else 1
                 self.end_command("|" if ch == "|" and two != "||" else two if two in ("||", "&&") else ";")
+                self.pattern |= two == ";;" and bool(self.blocks) and self.blocks[-1][0] == "case"
                 if ch == "\n" and self.heredocs:
                     self.bodies()
             elif ch in " \t":
@@ -261,10 +283,11 @@ class _Reader:
                     self.end_word()
                     self.command.words.insert(len(keywords(self.command.words)), Word("function"))      # f() is function f
                     line.plain = False
+                elif self.word is not None:         # a=(b c), ^(b|c)$: words and no commands. What they stand for is not in this one
+                    self.words_in(text[self.i + 1:end])
+                    self.add("$" + text[self.i:end + 1])
                 else:
                     self.nest(text[self.i + 1:end])
-                    if self.word is not None:       # a=(b c): what it stands for is not in the word
-                        self.add("$" + text[self.i:end + 1])
                 self.i = end + 1
             elif ch == ")":
                 self.end_word()
@@ -308,7 +331,7 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 WRAPPERS = {"env": {"-u", "-C", "-P", "-S", "--unset", "--chdir"}, "nohup": set(), "nice": {"-n", "--adjustment"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": {"-f", "-o", "--format", "--output"},
             "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}, "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k", "--signal", "--kill-after"},
             "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-S", "-a", "-J", "-R", "--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-procs", "--process-slot-var"},
-            "ionice": {"-c", "-n", "--class", "--classdata"}, "coproc": set(), "unbuffer": set(), "busybox": set(), "watch": {"-n", "-q", "--interval", "--equexit"}, "script": {"-t", "-T"}}
+            "ionice": {"-c", "-n", "--class", "--classdata"}, "coproc": set(), "unbuffer": set(), "xvfb-run": {"-e", "-f", "-n", "-p", "-s", "-w", "--error-file", "--auth-file", "--server-num", "--xauth-protocol", "--server-args", "--wait"}, "busybox": set(), "watch": {"-n", "-q", "--interval", "--equexit"}, "script": {"-t", "-T"}}
 _RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!"}
 _BLOCKS = {"if", "for", "while", "until", "select", "case"}
 _BLOCK_ENDS = {"fi", "done", "esac"}
