@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -249,10 +250,82 @@ def test_bringing_back_takes_what_nobody_records_along_again(session):
     assert tree(session.root) == {"a.py": "x = 1\n", "settings/.env": "KEY=1", "settings/app.py": "port = 1\n", "settings/new.py": "mine"}
 
 
+def test_two_renames_taken_back_in_one_request_come_back_as_one(session):
+    put(session, conf__app_dot_py="port = 1\n", conf___env="KEY=1")
+    play(session, "settings 로", [shell("mv conf settings"), says("했다")])
+    play(session, "config 로", [shell("mv settings config"), says("했다")])
+    undoing(session, 2, 1)
+    assert (session.root / "conf/.env").exists()
+    undoing(session, 3, task="다시 살려줘")
+    assert tree(session.root) == {"a.py": "x = 1\n", "config/.env": "KEY=1", "config/app.py": "port = 1\n"}
+
+
+def test_an_undo_that_puts_nothing_back_moves_nothing(session):
+    put(session, conf__app_dot_py="port = 1\n", conf___env="KEY=1")
+    play(session, "settings 로", [shell("mv conf settings"), says("했다")])
+    (session.root / "conf").mkdir()
+    (session.root / "settings/app.py").rename(session.root / "conf/app.py")
+    put(session, settings__main_dot_py="mine")
+    assert Undo(session).run()[0] == [] and (session.root / "settings/.env").exists()
+
+
+@pytest.mark.parametrize("name, ignored", [("app.db", True), ("app.db", False), ("cache.bin", True)])
+def test_what_an_app_has_written_since_does_not_hold_its_env_back(session, name, ignored):
+    put(session, api__main_dot_py="import os\n", api___env="KEY=1")
+    (session.root / "api" / name).write_text("0")
+    if ignored:
+        (session.root / ".gitignore").write_text(f"{name}\n")
+        subprocess.run(["git", "init", "-q"], cwd=session.root, check=True)
+    play(session, "server 로", [shell("mv api server"), says("했다")])
+    (session.root / "server" / name).write_text("1")
+    undoing(session, 1)
+    assert (session.root / "api/.env").exists() and (session.root / "api/main.py").exists() and (session.root / "server" / name).read_text() == "1"
+
+
+def test_a_name_the_user_has_changed_since_stays_when_an_older_edit_goes_back(session):
+    put(session, components__Button_dot_tsx="x = 1\n")
+    play(session, "2 로", [calls(edit("x = 1", "x = 2", "components/Button.tsx")), says("했다")])
+    for old, new in (("components", "tmp"), ("tmp", "Components")):
+        (session.root / old).rename(session.root / new)
+    undoing(session, 1)
+    assert "Components" in os.listdir(session.root) and (session.root / "Components/Button.tsx").read_text() == "x = 1\n"
+
+
+def test_a_credential_that_was_changed_and_moved_is_said_to_keep_its_new_content(session):
+    put(session, conf__app_dot_py="port = 1\n", conf___env="PORT=1")
+    play(session, "2 로 바꾸고 settings 로", [calls(edit("PORT=1", "PORT=2", "conf/.env")), shell("mv conf settings"), says("했다")])
+    said = undoing(session, 1).texts(2)[-1]
+    assert (session.root / "conf/.env").read_text() == "PORT=2" and "그대로 둠: conf/.env" in said and "폴더와 함께 돌아간 것: conf/.env" in said
+
+
+def test_the_list_blames_no_request_for_what_the_user_has_changed(session):
+    put(session, b_dot_py="x = 1\n", c_dot_py="x = 1\n")
+    play(session, "둘 다 2 로", [calls(edit("x = 1", "x = 2"), edit("x = 1", "x = 2", "b.py")), calls(("write_file", {"path": "new.py", "content": "1"})), says("했다")])
+    put(session, a_dot_py="mine")
+    (session.root / "new.py").unlink()
+    play(session, "c 도", [calls(edit("x = 1", "x = 2", "c.py")), says("했다")])
+    undoing(session, 1)
+    listed = next(line for line in undoing(session).texts(1)[-1].split("\n") if line.startswith("1."))
+    assert "요청 밖에서 또 바뀌어 그대로 둔 것: a.py." in listed and "먼저 되돌려야" not in listed and "new.py" not in listed
+
+
+def test_a_window_with_an_older_view_does_not_bring_back_what_was_left(session):
+    put(session, b_dot_py="x = 1\n")
+    play(session, "둘 다 2 로", [calls(edit("x = 1", "x = 2"), edit("x = 1", "x = 2", "b.py")), says("했다")])
+    session.turns[0]["kept"] = ["a.py", "b.py"]
+    session.save()
+    other = Session.load(session.root, session.id)
+    other.turns[0].update(kept=[], undone_by=[99])
+    other.save()
+    os.utime(session.path, ns=(1, 1))
+    session.save()
+    assert Session.load(session.root, session.id).turns[0]["kept"] == []
+
+
 def test_the_list_says_of_which_request_a_part_is_left(three):
     undoing(three, 2)           # a.py has changed since, so only b.py goes back
     listed = undoing(three, 3).texts(1)[-1]
-    assert '2. "3 으로": 일부만 되돌렸다. 그대로 남은 것: a.py (그 뒤의 요청을 먼저 되돌려야 한다). 다시 살리려면 4번' in listed
+    assert '2. "3 으로": 일부만 되돌렸다. 그대로 남은 것: a.py (3번을 먼저 되돌려야 한다). 다시 살리려면 4번' in listed
     undoing(three, 2)
     assert (three.root / "a.py").read_text() == "x = 2\n" and '2. "3 으로": 이미 되돌렸다. 다시 살리려면 6, 4번' in undoing(three).texts(1)[-1]
 
@@ -634,10 +707,13 @@ def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):
     assert cut_off.turns[-1]["task"].startswith("셋째") and cut_off.turns[-1]["task"].endswith("덧붙임")
 
 
-def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
+@pytest.mark.parametrize("whole", [True, False])
+def test_first_answer_is_kept_when_what_was_added_breaks_off(session, whole):
     t, turn = session.transcript, SessionTurn(session, "a.py 가 뭐야?")
     t.user("a.py 가 뭐야?")
     t.ai(AIMessage("설정이다"))
+    if not whole:       # its first half, and the user has not waited for the second
+        t.note("cut", "이어서 써라")
     t.user("README 도 고쳐줘")
     assert turn.interrupted("오류로 끝남")
     stored = Session.load(session.root, session.id).turns[-1]

@@ -195,6 +195,8 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
                 _collect(folder / real, f"{prefix}{real}/", out, True)
             else:
                 out.add(prefix + real, entry)
+    if prefix and os.path.lexists(folder / ".git"):       # its history, which goes where the folder goes
+        out.left_out.add(f"{prefix}.git" + "/" * (folder / ".git").is_dir())
     closed = _CLOSED.findall(seen.stderr.decode("utf-8", "surrogateescape"))
     out.left_out |= {prefix + name.removeprefix(above) for name in closed} | {prefix + name for name in disk.closed}
     for real, entry in disk.rest(repositories).items():     # git does not speak of folders without files

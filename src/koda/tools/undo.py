@@ -1,6 +1,8 @@
 """Taking back what was done for an earlier request, for a user who asks for it in words. /undo does the same for one who types it."""
 from __future__ import annotations
 
+import os
+
 from langchain_core.tools import tool
 
 _LISTED, _NAMED = 12, 30       # requests in the list, files in a report
@@ -69,14 +71,17 @@ class UndoTool:
         self._listed = self._reply()
         turns = self._session.turns
         numbers, there = {t.get("request"): n for n, t in enumerate(turns, 1)}, {id(t) for t in standing(turns) if t.get("undo")}
-        changed, lines = [(n, t) for n, t in reversed([*enumerate(turns, 1)]) if t.get("undo")], []
+        changed, lines, behind = [(n, t) for n, t in reversed([*enumerate(turns, 1)]) if t.get("undo")], [], {}
         for n, t in changed[:_LISTED]:
             is_open, todo, left, why = self._state(t)
             if not is_open:
                 by = sorted({numbers[b] for b in t.get("undone_by", ()) if b in numbers and id(turns[numbers[b] - 1]) in there}, reverse=True)
-                done = f"일부만 되돌렸다. 그대로 남은 것: {_few(t['kept'], 3)} (그 뒤의 요청을 먼저 되돌려야 한다)" if t.get("kept") else "이미 되돌렸다"
+                kept = [path for path in t.get("kept", ()) if os.path.lexists(self._session.root / path)]
+                first = sorted({behind[path] for path in kept if path in behind}, reverse=True)
+                done = f"일부만 되돌렸다. 그대로 남은 것: {_few(kept, 3)} ({', '.join(map(str, first))}번을 먼저 되돌려야 한다)" if first else f"되돌렸다. 그 뒤에 요청 밖에서 또 바뀌어 그대로 둔 것: {_few(kept, 3)}" if kept else "이미 되돌렸다"
                 lines.append(f"{n}. {_name(t)}: {done}" + (f". 다시 살리려면 {', '.join(map(str, by))}번을 되돌린다" if by else ""))
                 continue
+            behind |= {path: n for _, path in todo}
             what = f"되돌릴 수 없다({why})" if why else _few([path for _, path in todo], 4) or "이 도구로는 되돌릴 수 없다(그 뒤에 또 바뀌었거나 내용이 기록되지 않았다)"
             took = [m for m, u in enumerate(turns, 1) if t.get("request") in u.get("undone_by", ()) and m < n]
             lines.append(f"{n}. {_name(t)}: {what}" + (f". 그대로 남는 것: {_few(left, 3)}" if todo and left else "")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -554,6 +555,37 @@ def test_renamed_folder_is_told_as_such_and_goes_back_whole(tmp_path):
     assert turn.undo()[1] == [] and _tree(tmp_path) == old and not (tmp_path / "lib").exists()
 
 
+@pytest.mark.parametrize("later", [False, True])
+def test_a_folder_somebody_renames_while_the_agent_edits_in_it_stays_theirs(tmp_path, later):
+    _write(tmp_path, {"web/index.html": "<p>1</p>\n" * 30, "web/style.css": "css", "b.py": "1"})
+    turn = Turn(tmp_path).edit("web/index.html", "<p>1</p>\n" * 30 + "new\n").somebody(lambda: os.rename(tmp_path / "web", tmp_path / "site"))
+    if later:       # which puts the time of the edit on the folder
+        turn.edit("site/index.html", "<p>1</p>\n" * 30 + "newer\n")
+    restored, left = turn.edit("b.py", "2").end().undo()
+    assert "b.py" in restored and "site/style.css" in left and _tree(tmp_path)["site/style.css"] == b"css"
+    assert later or _tree(tmp_path)["site/index.html"].endswith(b"new\n")
+
+
+def test_a_folder_a_command_renames_is_the_turns_whatever_is_edited_in_it(tmp_path):
+    _write(tmp_path, before := {"web/index.html": "<p>1</p>\n" * 30, "web/style.css": "css", "web/src/app.js": "let x = 1\n" * 30, "web/src/other.js": "1"})
+    turn = Turn(tmp_path).edit("web/index.html", "<p>1</p>\n" * 30 + "new\n").edit("web/src/app.js", "let x = 1\n" * 30 + "new\n").edit("web/src/more/x.js", "1").run(lambda: os.rename(tmp_path / "web", tmp_path / "site"))
+    time.sleep(0.2)
+    turn.edit("site/index.html", "<p>1</p>\n" * 30 + "newer\n").end().undo()
+    assert _tree(tmp_path) == {name: data.encode() for name, data in before.items()} and _folders(tmp_path) == {"web", "web/src"}
+
+
+@pytest.mark.parametrize("outer", [False, True])
+def test_a_repository_inside_the_project_moves_with_its_history(tmp_path, outer):
+    if outer:
+        _repo(tmp_path, {"README.md": "x"})
+    _repo(tmp_path / "frontend", {"package.json": "{}", "src/app.js": "1"})
+    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / "frontend", tmp_path / "web")).end()
+    turn.undo()
+    assert not (tmp_path / "web").exists() and (tmp_path / "frontend/.git/HEAD").exists() and _tree(tmp_path / "frontend") == {"package.json": b"{}", "src/app.js": b"1"}
+    gone = Turn(tmp_path).run(lambda: shutil.rmtree(tmp_path / "frontend/.git")).end()
+    assert gone.told == ["D frontend/.git/" + NOT_KEPT]
+
+
 def test_folder_moved_in_from_elsewhere_is_new(tmp_path):
     root = _repo(tmp_path / "ws", {"a.py": "1\n"})
     _write(tmp_path, {"icons/logo.svg": "<svg/>\n", "icons/more/x.svg": "<svg></svg>\n"})
@@ -570,6 +602,20 @@ def test_undo_never_deletes_the_only_copy_of_a_file(tmp_path, source, target):
     restored, left = turn.undo()
     assert target in restored and not left and not (root / target).exists() and (root / turn.aside / target).read_text() == "three weeks of notes\n"
     assert (root / source).exists() == (source == "notes.local.md")          # small ignored files are in the snapshot
+
+
+def test_a_credential_in_a_folder_whose_name_changes_its_case_is_no_loss(tmp_path):
+    _write(tmp_path, {"web/a.py": "1\n", "web/.env": "K=1"})
+    turn = Turn(tmp_path).run(lambda: (os.rename(tmp_path / "web", tmp_path / "x"), os.rename(tmp_path / "x", tmp_path / "Web"))).end()
+    assert not [line for line in turn.told if ".env" in line] and turn.undo()[1] == [] and "web" in os.listdir(tmp_path)
+
+
+@pytest.mark.parametrize("act, named", [(lambda root: (os.mkdir(root / "src"), os.rename(root / ".env", root / "src/.env")), [".env", "src/.env"]), (lambda root: (root / ".env").write_text("KEY=example"), [".env"])])
+def test_a_credential_that_git_ignores_is_named_when_a_command_moves_or_overwrites_it(tmp_path, act, named):
+    _repo(tmp_path, {"a.py": "1\n", ".gitignore": ".env\n", ".env": "KEY=mine"})
+    turn = Turn(tmp_path).run(lambda: (act(tmp_path), _write(tmp_path, {"a.py": "2\n"}))).end()
+    assert {line for line in turn.told if ".env" in line} == {f"{mark} {path}{NOT_KEPT}" for mark, path in zip("DA" if len(named) > 1 else "M", named)}
+    assert turn.undo()[1] == named
 
 
 def test_name_that_only_changes_its_case(tmp_path):

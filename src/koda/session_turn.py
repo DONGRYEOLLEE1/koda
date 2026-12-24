@@ -147,7 +147,8 @@ class Undo:
             restored, left, self.aside = checkpoints.undo(self._record())
             self.along = [readable(path) for path in checkpoints.along]
             if log:
-                log.along.update(checkpoints.along)
+                for now, (was, home) in checkpoints.along.items():          # a second undo of the same turn can move it on
+                    log.along[now] = log.along.pop(was, (was, ""))[0], home
             for path in restored if log else ():
                 log.was_put_back(path, found[path], start)
             if restored:

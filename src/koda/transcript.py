@@ -257,7 +257,7 @@ class Transcript:
         if (start := self.unfinished) < 0:
             return ""
         refuted = [e.n for e in self.entries[start:entry] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify") and not e.data.get("stands")]
-        since = self.entries[max([start, *refuted]):entry + 1]
+        since = [e for e in self.entries[max([start, *refuted]):entry + 1] if not (e.kind == "note" and e.data["note"] == "cut")]         # the first half of an answer is one, too, when the user speaks before the second
         parts = [self.answer_in(start, e.n + 1).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
         return "\n\n".join(filter(None, parts))
 

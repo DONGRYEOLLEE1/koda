@@ -138,8 +138,9 @@ class Session:
         turns = theirs.get("turns", [])
         for t in turns:
             own = have.get(t.get("at")) or {}
+            newer = own.get("undone") and not t.get("undone") or {*own.get("undone_by", ())} - {*t.get("undone_by", ())}
             t.update({mark: True for mark in ("undone", "skipped") if own.get(mark)})
-            if "kept" in own:
+            if "kept" in own and (newer or "kept" not in t):
                 t["kept"] = own["kept"]
             if own.get("undone_by"):
                 t["undone_by"] = sorted({*t.get("undone_by", ()), *own["undone_by"]})
