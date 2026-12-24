@@ -25,7 +25,6 @@ _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts h
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
-_LITTLE = "(koda: REASONING_EFFORT=low)"
 _MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
@@ -239,7 +238,7 @@ class Loop:
             try:
                 after_a_cut = self._thought_long() and not answer_only
                 most = _MOST_TEXT if after_a_cut and not self._bad else 0       # once: a second long text is what the model means to say, such as a whole script the user wants to see
-                return await self._ask(self._view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most)
+                return await self._ask(self.transcript.view(), answer_only, self.context.reply_limit(overflowed=refused > 0), self._short if after_a_cut else None, most=most)
             except Exception as e:
                 if is_overflow(e) and refused < _REFUSED:
                     refused += 1
@@ -257,12 +256,6 @@ class Loop:
                     self.context.cap_reply(limit)
                 elif not self._other_effort(e):
                     raise
-
-    def _view(self, *more) -> list:
-        """What the model reads. Asked for little effort, Qwen4 still thinks at every step, whatever the system prompt says. With a word on it behind each tool result it goes on at once where the next step is plain, and solves as many of our tasks in two thirds of the time."""
-        little = self.local and (self._effort or getattr(self.model, "reasoning_effort", None)) == "low"
-        self.transcript.hint = _LITTLE if little else ""
-        return self.transcript.view(*more)
 
     def _other_effort(self, e: Exception) -> bool:
         """Whether the model refused only the name of the effort of thinking. Every call from now on asks for the one it has instead."""
@@ -311,7 +304,7 @@ class Loop:
         while True:
             question = load_prompt(kind).format(chars=room * 3 // 2)
             try:
-                reply = await self._ask(self._view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside)
+                reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside)
             except Exception as e:      # a help, not a condition: the cut has to come either way
                 if self._other_effort(e):
                     continue

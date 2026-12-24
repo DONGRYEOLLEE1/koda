@@ -102,7 +102,6 @@ class Transcript:
         self.entries: list[Entry] = []
         self._size = 0              # of the file, as far as this process has read or written it
         self._torn = False          # the file ends in the middle of a line, which koda was writing when it was killed
-        self.hint = ""              # stands behind every tool result the model reads in full. It is not part of the log
 
     # --- writing ---
 
@@ -316,15 +315,12 @@ class Transcript:
         limits, out = self.limits, []
         if record := self.last("record"):
             out.append(note("record", record.data["text"]))
-        for m in [*(shortened(e.message, limits[e.n], e.n) if e.n in limits else self._hinted(e.message) for e in self.steps()), *more]:
+        for m in [*(shortened(e.message, limits[e.n], e.n) if e.n in limits else e.message for e in self.steps()), *more]:
             if isinstance(m, HumanMessage) and out and isinstance(out[-1], HumanMessage):       # some chat templates insist on turns
                 m = _joined(out.pop(), m)
             out.append(m)
         return out
 
-
-    def _hinted(self, m: BaseMessage) -> BaseMessage:
-        return m.model_copy(update={"content": f"{m.content}\n{self.hint}"}) if self.hint and isinstance(m, ToolMessage) else m
 
 
 def _joined(a: HumanMessage, b: HumanMessage) -> HumanMessage:

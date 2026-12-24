@@ -134,26 +134,7 @@ def test_thinking_goes_back_with_the_call_it_led_to(play):
 
 def test_effort_the_model_has_no_name_for_is_asked_for_by_another(play):
     server, out, _ = play((400, "Unexpected reasoning effort medium. Supported types are xhigh (default), high, and low."), [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
-    assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "low", "low"]
-
-
-@pytest.mark.parametrize("effort, hinted", [("medium", True), ("low", True), ("high", False)])
-def test_little_effort_is_named_behind_every_result(tmp_path, effort, hinted):
-    # The server has low and high. Said once in the system prompt it changes nothing, and in the log recall would find it.
-    (tmp_path / "a.py").write_text("LIMIT = 1000\n")
-    server, session = Server([[*call("list_files", '{"path": "."}'), chunk(finish="tool_calls")], [*call("read_file", '{"path": "a.py"}'), chunk(finish="tool_calls")], text("1000 이다")]), Session(tmp_path)
-    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort", reasoning_effort=effort)
-    try:
-        out = asyncio.run(asyncio.wait_for(run_task("한도가 몇이야?", Workspace(tmp_path), lambda n, a: True, lambda t: None, session=session, settings=settings), 20))
-    finally:
-        server.http.shutdown()
-        server.http.server_close()
-    asked = [b for b in server.bodies if b.get("tools")]
-    results = [m["content"] for m in asked[2]["messages"] if m["role"] == "tool"]
-    assert out["final"] == "1000 이다" and [b["reasoning_effort"] for b in asked] == ["low" if hinted else "high"] * 3
-    assert len(results) == 2 and all(r.endswith("\n(koda: REASONING_EFFORT=low)") is hinted for r in results)
-    assert asked[1]["messages"] == asked[2]["messages"][:len(asked[1]["messages"])]        # nothing before the end changes, or the server would read it again
-    assert "REASONING_EFFORT" not in session.transcript.path.read_text()
+    assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "high", "high"]
 
 
 def test_a_memo_the_server_refuses_for_its_effort_is_asked_for_again(tmp_path):
