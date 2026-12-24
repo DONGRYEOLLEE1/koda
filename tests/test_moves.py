@@ -85,6 +85,12 @@ def test_what_the_turn_has_done_in_an_ignored_folder_is_named(project):
     assert turn.told == ["R data/ → storage/ (이름만 바뀜)", f"D data/c.csv{NOT_KEPT}"] and turn.undo()[:2] == (["data/"], ["data/c.csv"])
 
 
+def test_the_folder_of_koda_is_no_news(project):
+    root = project("/out/\n", {"b.py": "1\n"})
+    turn = Turn(root).writes({".koda/renders/index.png": "png", "node_modules/x/i.js": "1", "out/a.js": "1", "b.py": "2\n"}).end()
+    assert turn.undo()[:2] == (["b.py"], ["out/"])
+
+
 def test_a_file_the_user_has_worked_on_since_stays_where_it_is(project):
     root = project("/notes/\n", {"notes/plan.md": "plan"})
     turn = Turn(root).run(moving(root, ("notes/plan.md", "docs/plan.md"))).end()

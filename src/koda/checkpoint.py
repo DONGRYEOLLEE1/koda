@@ -109,7 +109,7 @@ def _comes_back(path: str) -> bool:
 def _may_hold_work(path: str) -> bool:
     """Whether somebody's own files may lie in a folder that a snapshot leaves out: uploads, data, settings, or a build. People call folders of their own dist and build, too."""
     name = path.rstrip("/").rpartition("/")[2]
-    return path.endswith("/") and (not is_ignored_dir(name) or name in ("dist", "build", ".vscode", ".idea"))
+    return path.endswith("/") and not path.startswith(".koda/") and (not is_ignored_dir(name) or name in ("dist", "build", ".vscode", ".idea"))
 
 
 def _of_old(path: str, old: str) -> str:
