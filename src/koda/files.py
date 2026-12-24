@@ -8,6 +8,7 @@ import stat
 import subprocess
 import time
 import unicodedata
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -123,8 +124,9 @@ def inner(folder: Path, most: int) -> dict[str, list[int]] | None:
                     if e.is_dir(follow_symlinks=False):
                         todo.append((e.path, f"{prefix}{e.name}/"))
                     else:
-                        st = e.stat(follow_symlinks=False)
-                        out[prefix + e.name] = [st.st_ino, st.st_mtime_ns]
+                        with suppress(OSError):         # an app at work has taken it away meanwhile
+                            st = e.stat(follow_symlinks=False)
+                            out[prefix + e.name] = [st.st_ino, st.st_mtime_ns]
                     if len(out) + len(todo) > most:
                         return None
         except OSError:

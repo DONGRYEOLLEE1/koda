@@ -39,7 +39,8 @@ _TIMEOUT_S = 30
 _BATCH = 10_000                         # files read by one git process
 _PAUSE_S = 600                          # before a folder that is too large is tried again
 _MAX_IGNORED_BYTES, _MAX_IGNORED = 1024 * 1024, 2000    # files git ignores one by one: only small ones, and not when there are masses of them
-_MOST_INSIDE, _MOST_LOOKED_AT = 5000, 15_000            # files of an ignored folder whose numbers a snapshot keeps, and of all of them together
+_MOST_INSIDE, _MOST_NUMBERS, _LOOK_S = 5000, 15_000, 0.5        # files of an ignored folder whose numbers a snapshot keeps, those of all of them together, and how long it looks for them
+_ONLY_TOOLS = {".next", ".nuxt", ".output", ".svelte-kit", ".astro", ".turbo", ".parcel-cache", ".cache", ".angular", ".expo", ".dart_tool", ".gradle", ".terraform", "target", "obj", "coverage", "htmlcov", ".nyc_output"}       # write here
 _FEW = 5                                # changed files of an ignored folder that are named one by one
 _MAX_STORE_KB = 1024 * 1024
 _MAX_LISTED = 60                        # changed files named to the verifier
@@ -109,7 +110,11 @@ def _comes_back(path: str) -> bool:
 def _may_hold_work(path: str) -> bool:
     """Whether somebody's own files may lie in a folder that a snapshot leaves out: uploads, data, settings, or a build. People call folders of their own dist and build, too."""
     name = path.rstrip("/").rpartition("/")[2]
-    return path.endswith("/") and not path.startswith(".koda/") and (not is_ignored_dir(name) or name in ("dist", "build", ".vscode", ".idea"))
+    return path.endswith("/") and not path.startswith(".koda/") and name not in _ONLY_TOOLS and (not is_ignored_dir(name) or name in ("dist", "build", ".vscode", ".idea"))
+
+
+def _is_build(path: str) -> bool:
+    return path.endswith(("dist/", "build/"))
 
 
 def _of_old(path: str, old: str) -> str:
@@ -276,11 +281,10 @@ class Checkpoints:
         left_out = sorted((listing.left_out | set(listing.files)) - set(files) - set(small))
         numbers |= {n: [st.st_ino, st.st_mtime_ns] for n, st in listing.files.items() if n not in files}
         files |= small
-        inside, looked_at = {}, 0
+        inside, until = {}, time.monotonic() + _LOOK_S
         for name in filter(_may_hold_work, left_out):
-            if looked_at < _MOST_LOOKED_AT and (found := inner(self.root / name, _MOST_INSIDE)) is not None:
+            if time.monotonic() < until and sum(map(len, inside.values())) < _MOST_NUMBERS and (found := inner(self.root / name, _MOST_INSIDE)) is not None:
                 inside[name] = found
-            looked_at += len(inside.get(name, range(_MOST_INSIDE)))
         about = {"numbers": {n: numbers[n] for n in left_out if n in numbers}, "inside": inside, "left_out": left_out, "ignored": sorted(small), "empty": sorted(listing.empty), "unheld": unheld, "beside": sorted(beside),
                  "modes": {n: stat.S_IMODE(st.st_mode) for n, st in files.items() if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) not in _PLAIN_MODES}}
         known = {n.decode("utf-8", "surrogateescape") for n in self._git("ls-files", "-z").split(b"\0") if n}
@@ -393,7 +397,8 @@ class Checkpoints:
         was, now, (ours, begun), commands = self._about(before), self._about(after), self._clock(log), log.busy()
         sights = {fold(path): s for path, s in log.sights.items()}
         put_back = {old for old, _ in log.along.values()}          # from where the undo tool has moved something in this turn
-        found = find(self.root, was, now, [c.path for c in raw if c.new], ours, begun, lambda path: any(s.found == "" for s in sights.get(fold(path), [])[:1]), put_back)
+        found = find(self.root, was, now, [c.path for c in raw if c.new], ours, begun, lambda path: any(s.found == "" for s in sights.get(fold(path), [])[:1]), log.names, put_back)
+        full = any(_may_hold_work(path) and path not in was["inside"] for path in was["left_out"])
         emptied = tuple(path + "/" for path, s in sights.items() if s[0].found in ("folder", None))
         fresh, before_it = {fold(c.path) for c in raw if not c.old}, {fold(c.path): c.old for c in raw if c.old}
         had = {folder for path in (*was["left_out"], *was["empty"], *(c.path for c in raw if c.old)) for folder in above(path)}       # a folder that is missing here holds files that did not change, so it is neither empty nor gone
@@ -437,6 +442,8 @@ class Checkpoints:
                 mine = False
             elif c.new:
                 mine = untouched(c, edits) and (not beside or path in renamed)
+                if mine and full and not c.old and not edits and path not in renamed and (st := stat_of(self.root, path)) and st.st_mtime < begun:
+                    mine = False        # older than the turn, and it may have come from a folder that nobody could list
             else:       # nothing can be lost by taking back what a command may have deleted, unless somebody else gave the file another name
                 mine = by_tool or bool(commands) and other_half.get(path) not in others
             ((quiet if beside else own) if mine else shared if edits else others)[path] = c
@@ -448,10 +455,11 @@ class Checkpoints:
         along = []
         for place, old in sorted((by_name | found.moved | by_undo).items()):
             home = explained(place, old) or log.along.get(place, ("", ""))[1] or next((m.home for m in reversed(along) if m.now.endswith("/") and place.startswith(m.now)), "")
-            along.append(Move(place, old, home, stat_of(self.root, place).st_mtime_ns if place in found.came else 0))
+            if st := stat_of(self.root, place):
+                along.append(Move(place, old, home, st.st_mtime_ns if place in found.came else 0, st.st_ino))
         olds = {m.old for m in along}
         emptied_out = [folder for folder, files in was["inside"].items() if files and all(folder + name in olds for name in files)]
-        known = [*changes, *found.came, *found.came.values(), *found.along, *(m.now for m in along if m.now not in found.over), *olds, *emptied_out]
+        known = [*changes, *found.came, *found.came.values(), *found.along, *(m.now for m in along if m.now not in found.over), *(old for old in olds if not stat_of(self.root, old)), *emptied_out]
         lost = self._lost(log, set(map(fold, known)), was, now, ours, {c.path for c in raw if c.old} | found.altered)
         lost += [("M", path) for m in along if (path := m.now) in found.over | found.altered - found.came.keys() or was["unheld"].get(m.old) != now["unheld"].get(path, was["unheld"].get(m.old))]         # it can go back, but not to its old content
         lost = list(dict.fromkeys(lost))
@@ -549,7 +557,8 @@ class Checkpoints:
     def record(self, before: str, after: str, log) -> str | None:
         """Keep what taking back a turn needs, and say where. The old contents may lie only in the project's repository until now, which can drop them. None when the turn changed nothing."""
         work = self._work(before, after, log)
-        if not (work.own or work.shared or work.along or any(path not in work.beside or mark == "D" and names_secret(path) for mark, path in work.lost)):
+        nows = {m.now for m in work.along}
+        if not (work.own or work.shared or any(m.old in nows or names_secret(m.old) or not stat_of(self.root, m.old) for m in work.along) or any(path not in work.beside or mark == "D" and names_secret(path) for mark, path in work.lost)):
             return None
         moved = {m.now for m in work.along}
         lost = {path for _, path in work.lost if path not in moved}
@@ -568,7 +577,7 @@ class Checkpoints:
         stays |= {path for path in self._about(after)["left_out"] - moved if not path.startswith(carried) and fold(path) not in was and path.startswith(tuple(work.made))}        # packages and the history of a new app
         files = [c._replace(new="", new_mode=_NO_FILE) if c.old and c.path in work.found.came else c for c in files]          # a file that was moved has its place, so it is free when that has gone back
         told = {path for folder, paths in [*work.found.touched.items(), *work.found.missing.items()] for path in (paths if len(paths) <= _FEW else [folder])}         # a build changes them all
-        told |= {path for path in self._about(after)["left_out"] - self._about(before)["left_out"] - moved - work.had if _may_hold_work(path)}
+        told |= {path for path in self._about(after)["left_out"] - self._about(before)["left_out"] - moved - work.had if _may_hold_work(path) and not path.startswith(carried)}
         told -= {c.path for c in files} | moved
         came = {path: st.st_mtime_ns for path in work.found.came if path not in moved and path.startswith(carried) and (st := stat_of(self.root, path))} if len(work.found.came) <= _MOST_INSIDE else {}
         return self._store({"files": files, "renamed": {new: old for new, old in work.renamed.items() if {new, old} <= paths}, "modes": {path: mode for path, mode in modes.items() if path in paths}, "made": sorted(work.made), "quiet": [c.path for c in work.quiet], "shared": [c.path for c in work.shared],
@@ -638,13 +647,21 @@ class Checkpoints:
 
         moving = possible(self.root, moves, held_up, {c.path for c in todo if not c.old}) if todo or all(map(waits, files)) else {}
         back = {now: m.old for now, m in moving.items()}
+        builds = tuple(now for now, old in back.items() if _is_build(old))
         folders = tuple(sorted((now for now in back if now.endswith("/")), key=len, reverse=True))
         todo += [c for c in files if c.path not in going and waits(c) and (c.path in back or c.path.startswith(folders))]
         named = lambda path: back.get(path) or next((back[f] + path[len(f):] for f in folders if path.startswith(f)), path)
+        theirs = self._written_since(kept, folders)
         since = [path for path, written in kept["came"].items() if (st := stat_of(self.root, path)) and st.st_mtime_ns != written]
         away = {named(now): old for now, old in ({m.now: m.old for m in moves if m.now not in moving} | kept["over"]).items() if stat_of(self.root, now)}
-        left = {c.path for c in files} - {c.path for c in todo} | set(map(named, [*kept["left"], *since])) | away.keys()
+        left = {c.path for c in files} - {c.path for c in todo} | set(map(named, [*kept["left"], *since])) | away.keys() | {path if path.startswith(builds) else named(path) for path in theirs}
         return todo, list(moving.values()), sorted(_of_old(path, away.get(path, "")) for path in left), kept
+
+    def _written_since(self, kept: dict, folders: tuple[str, ...]) -> list[str]:
+        """Files that somebody has put since into a folder that will go back, as far as they are in sight."""
+        known = kept["came"].keys() | {row[0] for row in kept["files"] + kept["moves"]}
+        listed = tuple(folder for folder in folders if any(path.startswith(folder) for path in kept["came"]))
+        return [path for path in list_project(self.root, _TIMEOUT_S).files if path.startswith(listed) and path not in known] if listed else []
 
     def plan(self, record: str) -> tuple[list[tuple[str, str]], list[str]]:
         """([(mark, path)] an undo would put back, paths it would leave alone). R: what no snapshot has goes back to this place. Left alone is what the turn did not change itself, what changed again since and what nobody can bring back."""
@@ -656,6 +673,7 @@ class Checkpoints:
         todo, moving, left, kept = self._open(record)
         todo.sort(key=lambda c: c.old != "")
         made, added, whole = set(kept["made"]), sum(not c.old for c in todo), tuple(m.now for m in moving if m.now.endswith("/"))
+        theirs = self._written_since(kept, tuple(m.now for m in moving if _is_build(m.old)))
         restored, aside = [], self.dir.parent / "undone" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:4]}"
         with tempfile.TemporaryFile() as contents:
             if any(c.blob for c in todo):
@@ -668,7 +686,7 @@ class Checkpoints:
                             with suppress(OSError):
                                 self._set_aside(late, aside)
                                 todo[i] = late._replace(new="")
-                    left += self._take_back(moving, made)
+                    left += self._take_back(moving, made, theirs)
                 if at == len(todo):
                     break
                 c, data = todo[at], None
@@ -678,7 +696,7 @@ class Checkpoints:
                 try:
                     self._put_back(c, data, aside, _mode_before(c, kept))
                     if not c.old:
-                        self._prune(c.path, made)
+                        self._prune(c.path, made - {m.now for m in moving})
                     restored.append(c.path)
                 except (OSError, ValueError):       # the others can still go back
                     left.append(c.path)
@@ -690,14 +708,20 @@ class Checkpoints:
                 shutil.rmtree(folder, ignore_errors=True)
         return sorted([*restored, *self.along]), sorted({*left}), str(aside) if aside.exists() else ""
 
-    def _take_back(self, moves: list[Move], made: set[str]) -> list[str]:
-        """What no snapshot holds goes back to its place. Returns what had to stay."""
+    def _take_back(self, moves: list[Move], made: set[str], theirs: list[str]) -> list[str]:
+        """What no snapshot holds goes back to its place. Returns what had to stay. theirs: files in moved folders that stay where they are."""
         done, stays = take_back(self.root, moves)
+        for path in theirs:         # a page somebody has written beside a build that was moved: the next one would clear it away
+            m = next((m for m in done if path.startswith(m.now) and m.now.endswith("/")), None)
+            if m and not os.path.lexists(self.root / path):
+                with suppress(OSError):
+                    (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(self.root / m.old / path[len(m.now):], self.root / path)
         for m in done:
             self._prune(m.now, made)
             rest = m.now if m.home == "." else m.now[len(m.home) + 1:]
             self.along[m.old] = m.now, (m.old[:-len(rest)].rstrip("/") or ".") if m.home and m.old.endswith(rest) else ""
-        return [_of_old(at, m.old) for m, at in stays.items()]
+        return [_of_old(at, m.old) for m, at in stays.items() if stat_of(self.root, at)]
 
     def _respell(self, folders: set[str]) -> None:
         """Where only the case of a folder's name has changed and something nobody recorded has kept it from going away, it still has the new one."""

@@ -46,7 +46,7 @@ def project(tmp_path):
 ])
 def test_every_file_finds_its_place_again(project, moves):
     root = project("/uploads/\n/dist/\n.env*\n", files := {"uploads/1.jpg": "one", "uploads/2.jpg": "two", "dist/index.html": "page", "dist/logo.png": "logo", ".env": "KEY=dev", ".env.prod": "KEY=prod", "static/logo.png": "mine"})
-    turn = Turn(root).run(moving(root, *moves)).end()
+    turn = Turn(root).run(moving(root, *moves), " && ".join(f"mv {old} {new}" for old, new in moves)).end()
     record = turn.record()
     promised, left = turn.store.plan(record)
     restored = turn.store.undo(record)[0]
@@ -83,6 +83,67 @@ def test_what_the_turn_has_done_in_an_ignored_folder_is_named(project):
     assert turn.told == ["M app.py"] and turn.undo()[:2] == (["app.py"], ["data/a.csv", "data/b.csv", "dist/"])         # a build is no news for the verifier
     turn = Turn(root).run(lambda: subprocess.run("mv data storage && rm storage/c.csv", shell=True, cwd=root, check=True)).end()
     assert turn.told == ["R data/ → storage/ (이름만 바뀜)", f"D data/c.csv{NOT_KEPT}"] and turn.undo()[:2] == (["data/"], ["data/c.csv"])
+
+
+@pytest.mark.parametrize("command, by_the_turn", [("npm run build", False), ("mv cache/index.pack cache/old/", True), ("ls cache_x data.cache", False)])
+def test_what_a_program_moves_in_an_ignored_folder_is_not_the_turns_work_unless_a_command_says_so(project, command, by_the_turn):
+    root = project("/cache/\n/data/\n", {"cache/index.pack": "1", "data/inbox/1.json": "job"})
+    first = Turn(root).edit("app.py", "2\n").end()
+    turn = Turn(root).run(moving(root, ("cache/index.pack", "cache/old/index.pack"), ("data/inbox/1.json", "data/done/1.json")), command).end()
+    assert first.record() and bool(turn.record()) == by_the_turn and (turn.told == ["R cache/index.pack → cache/old/index.pack (이름만 바뀜)"]) == by_the_turn
+
+
+def test_a_log_that_was_put_aside_for_a_new_one_makes_no_turn_to_take_back(project):
+    root = project("/logs/\n", {"logs/app.log": "old"})
+    turn = Turn(root).run(lambda: (os.replace(root / "logs/app.log", root / "logs/app.log.1"), (root / "logs/app.log").write_text("new")), "tail logs/app.log").end()
+    assert turn.record() is None
+
+
+def test_an_env_with_a_new_content_beside_its_copy_is_told(project):
+    root = project(".env*\n", {".env": "KEY=1"})
+    turn = Turn(root).run(lambda: (os.replace(root / ".env", root / ".env.bak"), (root / ".env").write_text("KEY=2")), "sed -i.bak s/1/2/ .env").end()
+    assert turn.told == ["R .env → .env.bak (이름만 바뀜)", f"M .env{NOT_KEPT}"]
+
+
+def test_a_file_that_vanishes_while_koda_looks_costs_nothing(project, monkeypatch):
+    root = project("/data/\n", {"data/app.db": "db", "data/app.db-wal": "wal"})
+    turn = Turn(root).run(moving(root, ("data", "storage"))).end()
+    (root / "storage/app.db-wal").unlink()          # the app is at work
+    assert "R data/ → storage/ (이름만 바뀜)" in turn.told and turn.undo()[0] == ["data/"] and _tree(root)["data/app.db"] == b"db"
+
+
+def test_a_small_folder_is_looked_at_beside_full_ones(project, monkeypatch):
+    monkeypatch.setattr("koda.checkpoint._MOST_INSIDE", 3)
+    root = project("/a/\n/b/\n/uploads/\n", {**{f"{name}/{i}": "x" for name in "ab" for i in range(9)}, "uploads/1.jpg": "photo"})
+    turn = Turn(root).run(moving(root, ("uploads/1.jpg", "public/1.jpg"), ("a/1", "public/1"))).end()
+    restored, left = turn.undo()
+    assert restored == ["uploads/1.jpg"] and left == ["public/1"] and (root / "public/1").exists()         # nobody knows where that one has come from
+
+
+def test_an_exchange_that_went_back_is_done_with(project):
+    root = project(".env*\n", files := {".env": "KEY=dev", ".env.prod": "KEY=prod"})
+    turn = Turn(root).run(moving(root, (".env", "x"), (".env.prod", ".env"), ("x", ".env.prod"))).end()
+    record = turn.record()
+    assert turn.store.undo(record)[0] == [".env", ".env.prod"] and turn.store.plan(record)[0] == [] and _tree(root) == as_bytes({"app.py": "1\n", ".gitignore": ".env*\n", **files})
+
+
+@pytest.mark.parametrize("old, stays", [("dist", True), ("uploads", False)])
+def test_what_somebody_has_put_into_a_moved_folder_since_is_named(project, old, stays):
+    # A page written beside a build must not go where the next build clears it away. A photo that came in goes where the app looks for it.
+    root = project(f"/{old}/\n", {f"{old}/a.txt": "1"})
+    turn = Turn(root).run(moving(root, (old, "public"))).end()
+    record = turn.record()
+    (root / "public/more").mkdir()
+    (root / "public/more/new.txt").write_text("mine")
+    where = "public/more/new.txt" if stays else f"{old}/more/new.txt"
+    assert turn.store.plan(record) == ([("R", f"{old}/")], [where]) and turn.store.undo(record)[:2] == ([f"{old}/"], [where])
+    assert _tree(root) == as_bytes({"app.py": "1\n", ".gitignore": f"/{old}/\n", f"{old}/a.txt": "1", where: "mine"})
+
+
+def test_a_turn_that_has_put_a_credential_aside_is_not_passed_over(project):
+    root = project(".env*\n", {".env": "KEY=1"})
+    turn = Turn(root).run(lambda: (os.replace(root / ".env", root / ".env.local"), (root / ".env").write_text("KEY=example"))).end()
+    assert turn.store.plan(turn.record()) == ([], [".env", ".env.local (원래 .env)"])
 
 
 def test_the_folder_of_koda_is_no_news(project):

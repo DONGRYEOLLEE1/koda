@@ -351,6 +351,11 @@ class ToolLog(BaseCallbackHandler):
     def declined(self) -> bool:
         return any(why == DECLINED for _, _, why in self.refused)
 
+    def names(self, folder: str) -> bool:
+        """Whether a call of the turn speaks of a folder."""
+        name = re.escape(folder.rstrip("/").rpartition("/")[2])
+        return any(re.search(rf"(?<![\w.-]){name}(?![\w.-])", text) for text in [*self._commands.values(), *self._full.values(), *(arg for _, arg, *_ in self.calls)])
+
     def commands_that_write(self) -> list[str]:
         """Shell commands of the turn that may have changed files. A job of an earlier turn is not its work, although its end is on record here."""
         return [arg for i, (name, arg, *_) in enumerate(self.calls) if name == "run_command" and self._since.get(i) != -1 and not is_read_only(self._full.get(i, arg))]

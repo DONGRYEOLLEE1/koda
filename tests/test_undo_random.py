@@ -37,6 +37,7 @@ def step(pick, root, name):
     def move():
         (root / new).parent.mkdir(parents=True, exist_ok=True)
         os.replace(root / old, root / new)
+    move.command = pick.choice(["./tidy.sh", f"mv {old} {new}", f"mv {old} {new}"])         # which says what it does, or not
     return move
 
 
@@ -51,7 +52,7 @@ def test_nothing_of_the_user_gets_lost_in_an_undo(tmp_path, since):
         before, turn = _tree(root), Turn(root)
         for n in range(pick.randint(1, 4)):
             if act := step(pick, root, f"turn {seed}-{n}"):
-                turn.run(act)
+                turn.run(act, getattr(act, "command", "make"))
         after, record = _tree(turn.end().root), turn.record()
         if since:
             time.sleep(0.1)

@@ -309,8 +309,8 @@ class Agent:
         self.on_phase("verify")
         try:
             changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log, min(MAX_TOTAL_CHARS, self.window)))
-        except OSError as e:
-            turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e}"
+        except Exception as e:          # nor must a fault of koda's own cost the answer
+            turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e if isinstance(e, OSError) else type(e).__name__}"
             return ""
         turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
                                                              context=self._earlier(), rules=self.project.rules if self.project else "")

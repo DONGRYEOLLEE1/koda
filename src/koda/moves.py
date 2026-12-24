@@ -23,6 +23,7 @@ class Move(NamedTuple):
     old: str
     home: str = ""          # the folder it has come to together with its code, "." for the workspace: it goes where most of that goes. "" when it was moved by itself
     written: int = 0        # of a file that is in sight now, when it was written: what somebody has worked on since stays where it is
+    number: int = 0         # that the disk has given it
 
 
 @dataclass
@@ -37,10 +38,10 @@ class Found:
     touched: dict[str, list[str]] = field(default_factory=dict)         # folder that is left out -> files in it that are new, gone or hold something else, and have not been moved
 
 
-def find(root: Path, was: dict, now: dict, new: list[str], ours: Callable, begun: float, made: Callable, taken_back: set[str]) -> Found:
+def find(root: Path, was: dict, now: dict, new: list[str], ours: Callable, begun: float, made: Callable, named: Callable, taken_back: set[str]) -> Found:
     """was, now: what the snapshots before and after a turn say of what they left out. "numbers": {path: [number, when it was written]}, "inside": the same for the files of each folder among them, unless there are too many. new: files in sight that are new or hold something else.
 
-    ours: whether the turn has put something to a place. made: whether an edit tool has made a file. taken_back: from where the undo tool has moved something in this turn, which is as certain as a command."""
+    ours: whether the turn has put something to a place. made: whether an edit tool has made a file. named: whether a command of the turn speaks of a folder. taken_back: from where the undo tool has moved something in this turn, which is as certain as a command."""
     inner = lambda about: {folder + name: number for folder, files in about["inside"].items() for name, number in files.items()}
     units = {path: tuple(number) for path, number in (inner(was) | was["numbers"]).items()}
     known = {number: path for path, (number, _) in units.items()}
@@ -75,6 +76,17 @@ def find(root: Path, was: dict, now: dict, new: list[str], ours: Callable, begun
         return old in taken_back or ours(place)
 
     folders = {place: known[number] for place, (number, _) in there.items() if place.endswith("/") and number in known and is_it(place)}
+    names = {}
+
+    def by_itself(place: str) -> bool:
+        """Whether something has another name in the same ignored folder although no command of the turn speaks of that. A build does so with its cache, an app with its log, and a server moves on what it has done."""
+        if not place.startswith(tuple(now["inside"])):
+            return False
+        home = next((folder for folder in was["inside"] if known[there[place][0]].startswith(folder) and before(place).startswith(folder)), "")
+        if home and home not in names:
+            names[home] = named(home) or any(named(folder) for folder, old in folders.items() if old == home)
+        return bool(home) and not names[home]
+
     around = lambda place: next((folder for folder in reversed(above(place)) if folder in folders and folder != place), "")
 
     def before(place: str) -> str:
@@ -87,7 +99,7 @@ def find(root: Path, was: dict, now: dict, new: list[str], ours: Callable, begun
         old = before(place)
         if place.endswith("/"):
             continue
-        if number[0] in known and known[number[0]] != old and is_it(place):
+        if number[0] in known and known[number[0]] != old and is_it(place) and not by_itself(place):
             out.moved[place] = known[number[0]]
             if number[1] != units[known[number[0]]][1]:
                 out.altered.add(place)
@@ -113,11 +125,13 @@ def find(root: Path, was: dict, now: dict, new: list[str], ours: Callable, begun
         if path not in out.moved:
             if not folder or not listed and made(path):
                 continue
-            if listed and (old not in units or there[path][0] != units[old][0] and units[old][0] in seen):         # a new file, also when it has the name of one that lies elsewhere now
+            if listed and (old not in units or path in there and there[path][0] != units[old][0] and units[old][0] in seen):         # a new file, also when it has the name of one that lies elsewhere now
                 continue
         out.came[path] = old
+        if path not in there:
+            continue            # an app has taken it away since the snapshot
         if old in units:
-            changed = there.get(path) != units[old]
+            changed = there[path] != units[old]
         else:
             changed = not (st := stat_of(root, path)) or max(st.st_ctime, st.st_mtime) >= begun
         if changed:
@@ -125,20 +139,24 @@ def find(root: Path, was: dict, now: dict, new: list[str], ours: Callable, begun
     for folder, old in folders.items():
         if missing := [old + name for name, (number, _) in sorted(was["inside"].get(old, {}).items()) if number not in seen and not stat_of(root, folder + name)]:
             out.missing[old] = missing
+    numbers = {there[place][0] for place in out.moved}
     for folder, later in now["inside"].items():
-        files = was["inside"].get(folders.get(folder, folder))
+        anew = folder not in folders and folder in folders.values()         # the old one has gone elsewhere with its files
+        files = {} if anew else was["inside"].get(folders.get(folder, folder))
         if files is None:
             continue        # new, or it was too full to be listed
         for name in sorted(files.keys() | later.keys()):
             first, last = files.get(name), later.get(name)
-            if first != last and folder + name not in out.moved and (last or first[0] not in seen):
+            if first != last and folder + name not in out.moved and (last or first[0] not in numbers):
                 out.touched.setdefault(folder, []).append(folder + name)
     return out
 
 
 def possible(root: Path, moves: Iterable[Move], held_up: Callable, going: set[str]) -> dict[str, Move]:
     """{now: move} of those that can be taken back. held_up: whether something of the turn stays that needs it where it is, by its home. going: files and links of the turn that an undo takes away before."""
-    here = {m.now: m for m in moves if (st := stat_of(root, m.now)) and m.written in (0, st.st_mtime_ns)}
+    moves = list(moves)
+    belongs = {m.old: m.number for m in moves}         # two that have changed places and are back would change them again
+    here = {m.now: m for m in moves if (st := stat_of(root, m.now)) and m.written in (0, st.st_mtime_ns) and st.st_ino != belongs.get(m.now)}
     moving = {now: m for now, m in here.items() if not held_up(m.home)}
 
     def free(place: str) -> bool:

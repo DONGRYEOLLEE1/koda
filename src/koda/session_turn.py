@@ -88,6 +88,8 @@ class SessionTurn:
                 record = checkpoints.record(before, checkpoints.take(like=before), log)
         except (OSError, ValueError) as e:
             return {"why": str(e)}
+        except Exception as e:          # a fault of koda's own must not cost the user the turn
+            return {"why": f"koda 가 이 턴의 변경을 정리하지 못했다({type(e).__name__})"}
         return {"record": record} if record else None
 
 
