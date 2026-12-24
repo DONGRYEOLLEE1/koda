@@ -41,7 +41,7 @@ def _vision_supported(props_url: str) -> bool | None:
 
 
 # How servers say that a model has no eyes. "image_url" alone also stands in the refusal of a damaged picture.
-_NO_EYES = re.compile(r"image input|mmproj|multimodal|(?:image|vision)[^.]*(?:not|n't|only)[^.]*support|support[^.]*(?:image|vision)|(?:unknown variant|unexpected)[^.]*image_url|at most 0 image|content must be a string", re.I)
+_NO_EYES = re.compile(r"image input|mmproj|multimodal|(?:image|vision)[^.]*(?:not|n't|only)[^.]*support|(?:not|n't)\s+support[^.]*(?:image|vision)|(?:unknown variant|unexpected)[^.]*image_url|at most 0 image|content must be a string", re.I)
 
 
 def why_not(exc: Exception, doing: str = "이미지 분석") -> str:

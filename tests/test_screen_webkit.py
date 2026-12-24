@@ -143,6 +143,9 @@ def served(tmp_path):
                 self.send_header("Content-Type", self.path[6:])
                 self.end_headers()
                 self.wfile.write(b"<h1>x</h1>")
+            elif self.path == "/204":
+                self.send_response(204)
+                self.end_headers()
             elif self.path == "/500":
                 self.send_response(500)
                 self.end_headers()
@@ -306,12 +309,67 @@ def test_a_component_with_a_tree_of_its_own_is_seen(page, tmp_path):
     assert "DOM 요소 2개" in out and "할 일" in (tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8")
 
 
+def test_an_address_of_another_app_opens_none(page, served, ports):
+    lead = "location.href = 'koda-nobody:hello'"          # as mailto: does, but no app has this one
+    for out in (page("<body><a id=a href='koda-nobody:hello'>문의</a>", script="a.click(); await new Promise(r => setTimeout(r, 300))"), page(f"<body><p>x</p><script>{lead}</script>"), page(f"<body><p>x</p><script>{lead}</script>", target=served)):
+        assert "콘솔 에러 0건 · 외부 차단 0건" in out and "다른 앱이 여는 주소라 열지 않았다: koda-nobody:hello" in out
+    out = page("<body><a id=a href='https://example.invalid/j/123'>회의</a>", script="a.click(); await new Promise(r => setTimeout(r, 300)); return 'stays'")
+    assert "차단한 주소: https://example.invalid/j/123" in out and "스크립트 결과: stays" in out
+    port = served.split(":")[2].strip("/")
+    ports.add(port)
+    assert f"주소가 바뀌었다: http://localhost:{port}/500." in page(f"<body><a id=a href='http://localhost:{port}/500'>x</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 500))")
+
+
+@pytest.mark.parametrize("html, script, came_to", [
+    ("<p>x</p>", "const u = new SpeechSynthesisUtterance('a'); speechSynthesis.speak(u); return u.volume", "0"),
+    ("<button id=b>전체 화면</button><script>b.onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); document.addEventListener('fullscreenchange', () => { b.textContent = document.fullscreenElement ? '끝내기' : '전체 화면' })</script>",
+     "b.click(); await 0; const one = b.textContent; b.click(); await 0; return [one, b.textContent]", '["끝내기","전체 화면"]'),
+    ("<p>x</p>", "try { await navigator.mediaDevices.getUserMedia({ video: true }) } catch (e) { return e.name }", "NotAllowedError"),
+])
+def test_the_ears_the_screen_and_the_camera_of_the_user_are_left_alone(page, html, script, came_to):
+    out = page("<body>" + html, script=script)
+    assert f"스크립트 결과: {came_to}\n" in out and "콘솔 에러 0건" in out
+
+
+def test_a_password_field_does_not_take_the_keyboard_of_the_mac(page):
+    look = "ObjC.import('Carbon'); let on = 0; const end = Date.now() + SECONDS * 1000; while (Date.now() < end) { on += $.IsSecureEventInputEnabled() ? 1 : 0; delay(0.02) } on"
+    ask = lambda seconds: subprocess.Popen([W._OSASCRIPT, "-l", "JavaScript", "-e", look.replace("SECONDS", str(seconds))], stdout=subprocess.PIPE, text=True)
+    if ask(0.1).communicate()[0].strip() != "0":
+        pytest.skip("another program has it")
+    watch = ask(4)
+    out = page("<body><input type=password id=pw>", script="pw.focus(); await new Promise(r => setTimeout(r, 1500)); return pw.matches(':focus')")
+    assert "스크립트 결과: true" in out and int(watch.communicate()[0]) <= 3
+
+
+def test_what_a_page_has_caught_and_logged_is_no_error(page):
+    out = page("<body><p>x</p><script>try { JSON.parse('{') } catch (e) { console.warn(e) } console.info('Error count: 0'); new Audio('a.wav').play().catch(e => console.log(e)); Promise.reject(new TypeError('약속'))</script>", files={"a.wav": "x"})
+    assert "콘솔 에러 1건" in out and "TypeError: 약속" in out
+
+
+def test_a_picture_that_cannot_be_read_is_not_a_matter_of_the_server(page, served):
+    html = "<body><p>x</p><img src=logo.svg>"
+    files = {"logo.svg": "<svg width='80' height='80'><rect width='80' height='80'/></svg>"}
+    out = page(html, files=files)
+    assert "콘솔 에러 1건" in out and "logo.svg (파일은 있지만 그림이나 소리로 읽히지 않는다" in out and "서버로 띄우거나" not in out
+    assert "logo.svg (서버는 image/svg+xml 로 보냈다. 그림이나 소리로 읽히지 않는다)" in page(html, target=served)
+
+
+def test_a_worker_that_a_file_may_not_start_is_named(page, served):
+    html, files = "<body><p id=p>계산 중</p><script>const w = new Worker('w.js'); w.onmessage = (e) => { p.textContent = e.data }; w.postMessage(2)</script>", {"w.js": "onmessage = (e) => postMessage(e.data * 21)"}
+    assert "w.js (파일은 있다. 파일로 연 페이지에서는" in page(html, files=files)
+    out = page(html, target=served, script="await new Promise(r => setTimeout(r, 300)); return p.textContent")
+    assert "콘솔 에러 0건" in out and "스크립트 결과: 42" in out
+
+
 def test_a_page_that_leads_elsewhere_says_where(page, served):
     html = "<title>처음</title><body><a id=a href='500'>x</a><form id=f action=index.html><input name=q value=1></form>"
     for script, where in (("a.click(); await new Promise(() => {})", "500"), ("f.submit(); return 1", "index.html?q=1"), ("location.hash = 'more'; return document.title", "#more")):
         began = time.monotonic()
         out = page(html, target=served, script=script)
         assert f"주소가 바뀌었다: {served}{where}. 화면과 DOM 은" in out and "스크립트 오류" not in out and time.monotonic() - began < 6
+    out = page(html, target=served, script="localStorage.a = 1; location.reload(); await new Promise(r => setTimeout(r, 800)); return 1")
+    assert "페이지가 새로 열려 script 의 나머지와" in out and "주소가 바뀌었다" not in out
+    assert f"주소가 바뀌었다: {served}500." in page(target=served + "to500")         # as a page that needs a login leads to the login
 
 
 def test_what_a_page_logs_or_shows_does_not_change_it(page, tmp_path, served):
@@ -322,6 +380,7 @@ def test_what_a_page_logs_or_shows_does_not_change_it(page, tmp_path, served):
 
 def test_nothing_of_the_user_is_touched(page, served):
     out = page("<body><p>x</p>", target=served, script="await navigator.clipboard.writeText('비밀번호'); const w = window.open('/receipt'); w.document.write('<p>영수증</p>'); w.print(); return [await navigator.clipboard.readText(), document.execCommand('copy'), prompt('이름?', '아무개')]")
+    assert "뜬 대화 상자: 새 창: https://example.invalid/more" in page("<body><a id=a target=_blank href='https://example.invalid/more'>더 보기</a>", script="a.click()")
     assert '스크립트 결과: ["비밀번호",true,"아무개"]' in out and "뜬 대화 상자: 새 창: /receipt / 이름?" in out and "콘솔 에러 0건" in out
 
 
@@ -382,7 +441,7 @@ def test_a_server_in_trouble_is_named_as_such(page, served, monkeypatch):
     out = page(target=served + "to500")
     assert "콘솔 에러 1건" in out and f"서버가 500 로 답했다: {served}500" in out
     monkeypatch.setattr(R, "GOTO_TIMEOUT_MS", 1000)
-    for path, why in (("slow", "답하지 않았다"), ("dies", "연결을 끊었다"), ("away", "다른 곳으로 넘긴다: https://example.invalid/login"), ("kind/application/x-tar", "content-type application/x-tar 로 보내")):
+    for path, why in (("slow", "답하지 않았다"), ("204", "내용 없이 204 로"), ("dies", "연결을 끊었다"), ("away", "다른 곳으로 넘긴다: https://example.invalid/login"), ("kind/application/x-tar", "content-type application/x-tar 로 보내")):
         assert why in page(target=served + path)
 
 
@@ -399,6 +458,7 @@ def test_an_address_with_korean_letters_is_opened(page, served, tmp_path):
 def test_a_console_that_is_not_passed_on_leaves_what_the_page_says(tmp_path):
     told = {"said": [["error", W._MASKED], ["script", ""], ["resource", "file:///no/where.png"]], "heard": None, "blocked": ["https://x.invalid/a.js"]}
     errors, blocked = W._faults(told, "file:///w/index.html", tmp_path, [""])
+    assert W._faults({"refused": ["404 GET http://a/favicon.ico", "404 GET http://a/x.png"]}, "http://a/", tmp_path, ["http://a"]) == (["서버가 404 로 답했다: http://a/x.png"], [])
     assert [e.split("(")[0].strip() for e in errors] == ["스크립트 오류가 났는데 자리를 알 수 없다", "불러오지 못함: file:///no/where.png", "페이지 의 스크립트가 import 하는 것을 불러오지 못했다. 차단한 주소 때문일 수 있다"] and blocked == ["https://x.invalid/a.js"]
 
 

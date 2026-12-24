@@ -98,6 +98,8 @@ class _Refused(Exception):
     ("At most 0 image(s) may be provided in one request.", 400, "이 모델은"),
     ("Invalid base64 image_url.", 400, "서버가 이 이미지를 거절했다"),
     ("Failed to load image or audio file", 400, "서버가 이 이미지를 거절했다"),
+    ("You uploaded an unsupported image. Please make sure your image has of one the following formats: [png, jpeg, gif, webp].", 400, "서버가 이 이미지를 거절했다"),
+    ("Invalid image: unsupported image format", 400, "서버가 이 이미지를 거절했다"),
     ('model "llama3.2-vision" not found, try pulling it first', 404, "이미지 분석 실패"),
     ("Rate limit reached for gpt-4-vision-preview in organization x", 429, "이미지 분석 실패"),
     ("Request timed out after 400ms", None, "이미지 분석 실패"),

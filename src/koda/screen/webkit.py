@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
@@ -22,15 +24,20 @@ _MASKED = "Script error"        # what a page opened as a file is told of the fa
 _PROMISE = "처리하지 않은 Promise 오류: "
 _AS_FILE = "파일로 연 페이지에서는 import 와 fetch 가 막힌다. 서버로 띄우거나 한 파일에 담아라"
 
-_JXA = r"""ObjC.import('WebKit'); ObjC.import('Cocoa');
+_JXA = r"""ObjC.import('WebKit'); ObjC.import('Cocoa'); ObjC.import('Carbon');
 function run(argv) {
   const job = JSON.parse($.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, $()).js);
   $.NSApplication.sharedApplication.setActivationPolicy($.NSApplicationActivationPolicyProhibited);
   $.NSUserDefaults.standardUserDefaults.registerDefaults($({AppleShowScrollBars: 'WhenScrolling'}));     // for this process alone: a bar would take its width from the page
   const loop = $.NSRunLoop.currentRunLoop;
+  let aside = '';         // where the page goes next, see leaves()
   const wait = (seconds, done) => {
     const end = Date.now() + seconds * 1000;
-    while (Date.now() < end && !(done && done())) loop.runModeBeforeDate($.NSDefaultRunLoopMode, $.NSDate.dateWithTimeIntervalSinceNow(0.02));
+    while (Date.now() < end && !(done && done())) {
+      loop.runModeBeforeDate($.NSDefaultRunLoopMode, $.NSDate.dateWithTimeIntervalSinceNow(0.02));
+      if ($.IsSecureEventInputEnabled()) $.DisableSecureEventInput();        // on for a password field, and then for the whole Mac
+      if (aside) { const to = $.NSURL.URLWithString(aside); aside = ''; web.loadRequest($.NSURLRequest.requestWithURL(to)); }
+    }
   };
   const conf = $.WKWebViewConfiguration.alloc.init;
   let hears = true;
@@ -67,7 +74,7 @@ function run(argv) {
   window.contentView.addSubview(web);
   window.makeFirstResponder(web);
 
-  const told = { blocked: [], answers: {}, refused: [], broken: {}, heard: hears ? [] : null };
+  const told = { blocked: [], apps: [], answers: {}, refused: [], broken: {}, heard: hears ? [] : null };
   const keep = (list, what) => { if (list.length < 300 && !list.includes(what)) list.push(what); };
   const address = (url) => ObjC.unwrap(url.absoluteString);
   const listener = (name, methods) => {
@@ -75,6 +82,16 @@ function run(argv) {
     ObjC.registerSubclass({ name, methods });
     return $[name].alloc.init;
   };
+  // WebKit hands an address of another app to it: mailto: to Mail, a link of Zoom to Zoom. It asks for every other host, so one of a local server is opened from here.
+  ObjC.bindFunction('class_getInstanceMethod', ['void *', ['id', 'SEL']]); ObjC.bindFunction('class_getClassMethod', ['void *', ['id', 'SEL']]);
+  ObjC.bindFunction('method_getImplementation', ['void *', ['void *']]); ObjC.bindFunction('method_setImplementation', ['void *', ['void *', 'void *']]);
+  const leaves = (url) => { const to = address(url); if (/^http:\/\/(localhost|127\.0\.0\.1)([:\/]|$)/.test(to)) aside = to; else keep(/^https?:/.test(to) ? told.blocked : told.apps, to); return false; };
+  for (const [owner, find, name, type] of [[$.NSWorkspace, $.class_getInstanceMethod, 'openURL:', 'bool'], [$.NSWorkspace, $.class_getInstanceMethod, 'openURL:configuration:completionHandler:', 'void'], [$.LSAppLink, $.class_getClassMethod, 'openWithURL:configuration:completionHandler:', 'void'], [$.LSAppLink, $.class_getClassMethod, 'openWithURL:completionHandler:', 'void']]) {
+    const own = 'KodaKeeps' + owner.description.js + name.replace(/:/g, '');
+    ObjC.registerSubclass({ name: own, methods: { [name]: { types: [type, name.match(/\w+:/g).map((part) => part === 'completionHandler:' ? 'void *' : 'id')], implementation: leaves } } });       // a block taken for an object would be released once too often
+    const place = find(owner, name);
+    if (place) $.method_setImplementation(place, $.method_getImplementation($.class_getInstanceMethod($[own], name)));
+  }
   const moves = listener('KodaMoves', {
     '_webView:contentRuleListWithIdentifier:performedAction:forURL:': (w, name, action, url) => { if (action.blockedLoad) keep(told.blocked, address(url)); },
     'webView:didFailProvisionalNavigation:withError:': (w, which, error) => { told.stopped = Number(error.code); },
@@ -121,7 +138,7 @@ function run(argv) {
       if (ask('(window.__koda_here = 1, ' + job.script + ', 1)') === undefined) return JSON.stringify({hung: 'script'});
       wait(job.patience, () => (played = ask('window.__koda_played || null')) !== null || (gone = !web.isLoading && ask('window.__koda_here || null') === null));
       if (played === undefined) return JSON.stringify({hung: 'script'});
-      if (gone) played = {value: null};
+      if (gone) played = {gone: true};
     }
     wait(job.settle);
     wait(job.patience, () => !web.isLoading);
@@ -129,7 +146,7 @@ function run(argv) {
     if (played && now && now !== told.at) { played.at = now; wait(job.settle); }
   }
   ask(job.still);
-  Object.assign(told, { played, boxes: ask('(' + job.boxes + ')()'), said: ask('window.__koda_said') });
+  Object.assign(told, { played, boxes: ask('(' + job.boxes + ')()'), said: ask('window.__koda_said'), logged: ask('window.__koda_logged') });
   const shoot = (how, seconds) => {
     let shot;
     web.takeSnapshotWithConfigurationCompletionHandler(how, (image, error) => { shot = image && !image.isNil() ? image : null; });
@@ -153,18 +170,18 @@ function run(argv) {
 
 # What a page says of its own faults, and what it has asked for in vain. koda finds out why.
 _HOOK = r"""(() => {
-  let said = [];
-  try { if (top !== window && top.__koda_said) said = top.__koda_said; } catch (e) {}
-  window.__koda_said = said;
+  let said = [], logged = [];
+  try { if (top !== window && top.__koda_said) [said, logged] = [top.__koda_said, top.__koda_logged]; } catch (e) {}
+  [window.__koda_said, window.__koda_logged] = [said, logged];
   const say = (kind, text) => { if (said.length < 200) said.push([kind, String(text)]); };
-  const missed = (what) => { try { say('resource', new URL(what && what.url || what, document.baseURI).href); } catch (e) {} };
+  const missed = (what, kind = 'resource') => { try { say(kind, new URL(what && what.url || what, document.baseURI).href); } catch (e) {} };
   addEventListener('error', (e) => {
     const t = e.target;
     if (!t || t === window) return say('error', (e.error && e.error.name && !String(e.message).includes(e.error.name) ? e.error.name + ': ' : '') + e.message + (e.lineno ? ' (' + String(e.filename || '').split('/').pop() + ':' + e.lineno + ')' : ''));
     if (t.getAttribute && (t.getAttribute('src') === '' || t.getAttribute('href') === '')) return;
     const from = t.currentSrc || t.src || (t.href && t.href.baseVal !== undefined ? t.href.baseVal : t.href) || (t.srcset || '').trim().split(/\s/)[0];
     if (/^(script|style|link)$/i.test(t.tagName)) say(/^script$/i.test(t.tagName) ? 'script' : 'style', from || '');       // itself, or what it imports
-    else if (from) missed(from);
+    else if (from && !(t.tagName === 'SOURCE' && t.nextElementSibling && t.nextElementSibling.tagName === 'SOURCE')) missed(from, 'media');
   }, true);
   addEventListener('unhandledrejection', ({ reason: r }) => say('error', 'PROMISE' + (r && r.message ? (r.name && r.name !== 'Error' ? r.name + ': ' : '') + r.message : r)));
   const get = window.fetch, open = XMLHttpRequest.prototype.open, asked = new WeakMap();
@@ -176,17 +193,40 @@ _HOOK = r"""(() => {
   };
   const Socket = window.WebSocket;
   window.WebSocket = class WebSocket extends Socket { constructor(...a) { super(...a); this.addEventListener('error', () => say('socket', this.url)); } };
+  for (const name of ['Worker', 'SharedWorker']) if (window[name]) {
+    const Own = window[name];
+    window[name] = { [name]: class extends Own { constructor(...a) { super(...a); this.addEventListener('error', (e) => { if (!e.message) missed(a[0], 'script'); }); } } }[name];
+  }
+  for (const name of ['log', 'info', 'warn', 'debug']) {        // WebKit passes them on with the faults
+    const own = console[name];
+    console[name] = function (...a) { try { if (logged.length < 300) logged.push(String(a[0]).slice(0, 500)); } catch (e) {} return own.apply(this, a); };
+  }
   const old = console.error;
   const plain = (x) => { try { return x instanceof Error ? x.name + ': ' + x.message : typeof x === 'object' ? JSON.stringify(x) : String(x); } catch (e) { return Object.prototype.toString.call(x); } };
   console.error = function (...a) { say('error', a.map(plain).join(' ')); return old.apply(this, a); };
 })();""".replace("PROMISE", _PROMISE)
 
-# What the page must not have of the person at this Mac: the clipboard, and the pickers and menus WebKit would open.
+# What the page must not have of the person at this Mac: the clipboard, the ears, the screen, and the pickers and menus WebKit would open. A camera is refused, as by a person who says no.
 _GUARD = r"""(() => {
   let copied = '';
   if (navigator.clipboard)
     for (const [name, value] of Object.entries({ writeText: async (t) => { copied = String(t); }, readText: async () => copied, write: async () => {}, read: async () => [] }))
       Object.defineProperty(navigator.clipboard, name, { value, writable: true, configurable: true });
+  if (window.speechSynthesis) {
+    const speak = SpeechSynthesis.prototype.speak;
+    Object.defineProperty(SpeechSynthesis.prototype, 'speak', { value: function (words) { words.volume = 0; return speak.call(this, words); }, writable: true, configurable: true });
+  }
+  if (!Element.prototype.requestFullscreen) {
+    let full = null;
+    const change = (to) => { full = to; (to || document).dispatchEvent(new Event('fullscreenchange', { bubbles: true })); };
+    Element.prototype.requestFullscreen = async function () { change(this); };
+    document.exitFullscreen = async () => change(null);
+    Object.defineProperties(document, { fullscreenElement: { get: () => full, configurable: true }, fullscreenEnabled: { value: true, configurable: true } });
+  }
+  if (!navigator.mediaDevices) {
+    const refuse = async () => { throw new DOMException('Permission denied', 'NotAllowedError'); };
+    Object.defineProperty(navigator, 'mediaDevices', { value: Object.assign(new EventTarget(), { getUserMedia: refuse, getDisplayMedia: refuse, enumerateDevices: async () => [], getSupportedConstraints: () => ({}) }), configurable: true });
+  }
   const command = Document.prototype.execCommand;
   Document.prototype.execCommand = function (what, ...more) { return /^(copy|cut|paste)$/i.test(what) || command.call(this, what, ...more); };
   for (const [kind, names] of [[HTMLInputElement, ['showPicker']], [HTMLSelectElement, ['showPicker']], [HTMLVideoElement, ['webkitEnterFullscreen', 'webkitEnterFullScreen', 'webkitSetPresentationMode', 'requestPictureInPicture']]])
@@ -218,7 +258,9 @@ class Shot:
     capped: bool = False
     content_type: str = ""
     overridden: bool = False
-    played: dict | None = None      # what a script came to that was run in the page: {"value": json} or {"error": text}, what "dialogs" said, and where it is "at" when it has left the page
+    played: dict | None = None      # what a script came to that was run in the page: {"value": json}, {"error": text} or {"gone": True} when the page was loaded anew under it, and what "dialogs" said
+    at: str = ""            # the address of what is shown, when it is not the one that was asked for
+    apps: list[str] = field(default_factory=list)       # addresses that another app would have opened
 
 
 class Hung(Exception):
@@ -233,6 +275,11 @@ def _origin(url: str) -> str:
     """Where a page comes from, as WebKit writes it. "" for a file."""
     u = urlparse(url)
     return "" if u.scheme == "file" else f"{u.scheme}://{u.hostname}" + (f":{u.port}" if u.port and u.port != 80 else "")
+
+
+def _same(one: str, other: str) -> bool:
+    """Whether two addresses show the same page. What stands behind a # is a place in it, and some apps have their pages there."""
+    return urlparse(one)._replace(path=urlparse(one).path or "/") == urlparse(other)._replace(path=urlparse(other).path or "/")
 
 
 def _rules(origins: list[str]) -> str:
@@ -280,11 +327,12 @@ def _run(folder: Path, job: dict, running: list) -> tuple[dict, bytes]:
 
 def _unopened(told: dict, seconds: float) -> str:
     """Why there is no page."""
-    if told.get("blocked"):
-        return f"다른 곳으로 넘긴다: {told['blocked'][0]}. koda 는 받은 주소의 서버만 연다"
-    if told.get("answers"):
-        return f"서버가 content-type {next(iter(told['answers'].values()))[1] or '없이'} 로 보내 브라우저가 내려받는다"
+    if elsewhere := [*(told.get("blocked") or []), *(told.get("apps") or [])]:
+        return f"다른 곳으로 넘긴다: {elsewhere[0]}. koda 는 받은 주소의 서버만 연다"
     late = f"서버가 {seconds:.0f}초 안에 답하지 않았다"
+    if told.get("answers"):
+        status, kind = next(iter(told["answers"].values()))
+        return f"서버가 내용 없이 {status} 로 답했다" if status in (204, 205) else late if told.get("stopped") is None else f"서버가 content-type {kind or '없이'} 로 보내 브라우저가 내려받는다"
     known = {None: late, -1001: late, -1004: "서버에 연결되지 않는다. 떠 있는지 보라", -1005: "서버가 답하지 않고 연결을 끊었다. 서버의 출력에서 오류를 보라", -1007: "리다이렉트가 끝나지 않는다", 103: "브라우저가 막는 포트다. 다른 포트로 띄워라"}
     return known.get(told.get("stopped")) or next(iter((told.get("broken") or {}).values()), "")
 
@@ -296,12 +344,12 @@ _THROWN = re.compile(rf"(?:{_REJECTED})?\w*(?:Error|Exception)\b|{_REJECTED}|Ref
 
 def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list[str], list[str]]:
     """(what is wrong with the page, the addresses koda has kept it from, which is no fault of the page), from what the page, the network and WebKit's console say. A console that is not passed on is None. origins: see _rules()."""
-    said, heard, answers = told.get("said") or [], told.get("heard"), told.get("answers") or {}
+    said, heard, answers, logged = told.get("said") or [], told.get("heard"), told.get("answers") or {}, {*(told.get("logged") or [])}
     blocked, missing, thrown = dict.fromkeys(told.get("blocked") or []), {}, []
-    refusals = [row.split(" ", 2) for row in told.get("refused") or []]
+    refusals = [row.split(" ", 2) for row in told.get("refused") or [] if not row.endswith("/favicon.ico")]         # WebKit asks for it, for a page that plays a sound
     refused, answered = {address for *_, address in refusals}, [f"서버가 {status} 로 답했다: {'' if how == 'GET' else how + ' '}{address}" for status, how, address in refusals]
 
-    def absent(address: str, why: str = "") -> None:
+    def absent(address: str, why: str = "", media: bool = False) -> None:
         status, kind = answers.get(address) or (0, "")
         if address in blocked or address in refused:       # is named as such
             return
@@ -311,9 +359,10 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
                 if not path.resolve().is_relative_to(root):
                     blocked[address] = None
                     return
-                why = f"파일은 있다. {_AS_FILE}"
-        elif status and not why:
-            why = f"서버는 {kind or 'content-type 없이'} 로 보냈다"
+                why = "파일은 있지만 그림이나 소리로 읽히지 않는다. 내용을 보라" if media else f"파일은 있다. {_AS_FILE}"         # a page that is a file may load the one kind and not the other
+        elif status:
+            came = f"서버는 {kind or 'content-type 없이'} 로 보냈다"
+            why = f"{came}. 그림이나 소리로 읽히지 않는다" if media else why or came
         missing.setdefault(address, why)
 
     for kind, text in said:
@@ -324,14 +373,16 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
     for address, why in (told.get("broken") or {}).items():
         absent(address, why)
     for line in heard or []:
+        if line in logged:
+            continue
         if line.startswith(_ABSENT):
             absent(line[len(_ABSENT):])
         elif _THROWN.match(line) and not any(line.removeprefix(_REJECTED).removeprefix("Error: ") in text for kind, text in said if kind == "error"):
             thrown.append(_PROMISE + line[len(_REJECTED):] if line.startswith(_REJECTED) else line)
     imports = []
     for kind, text in said:
-        if kind == "resource":
-            absent(text)
+        if kind in ("resource", "media"):
+            absent(text, media=kind == "media")
         elif kind in ("script", "style"):
             own = Path(unquote(urlparse(text).path)) if text.startswith("file:") else None
             if own and (kind == "script" or not own.is_file()) or text in blocked or text in refused:
@@ -366,6 +417,12 @@ def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, scri
                 told["said"] = [row for row in said if not row[1].startswith(_MASKED)] + named
         errors, blocked = _faults(told, url, root, origins)
         kind = next(iter((told.get("answers") or {}).values()), (0, ""))[1] if origin else ""
-        return Shot(png, told.get("boxes") or [], errors, blocked, bool(told.get("capped")), kind, played=played or ({"error": f"{patience_s:.0f}초 안에 끝나지 않았다"} if script else None))
+        at = (played or {}).pop("at", "") or told["at"]
+        return Shot(png, told.get("boxes") or [], errors, blocked, bool(told.get("capped")), kind, played=played or ({"error": f"{patience_s:.0f}초 안에 끝나지 않았다"} if script else None),
+                    at="" if _same(at, job["url"]) else at, apps=told.get("apps") or [])
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+        for old in folder.parent.glob("koda-page-*"):       # a process of WebKit can write on for a moment after a render that was stopped
+            with suppress(OSError):
+                if old.stat().st_mtime < time.time() - 600:
+                    shutil.rmtree(old, ignore_errors=True)

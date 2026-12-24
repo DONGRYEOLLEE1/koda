@@ -80,11 +80,12 @@ PLAY_MS = 10_000
 def _played(script: str) -> str:
     """An expression that runs a script in the page and leaves in __koda_played what it came to. Dialogs would wait for somebody: they are answered with yes, and what they said is kept. A second window is only said to be open."""
     return f"""(async () => {{
-  const __koda = {{ dialogs: [], own: [window.alert, window.confirm, window.prompt, window.open], hint: (e) => __koda.dialogs.push("입력란이 비었거나 맞지 않다(" + (e.target.id || e.target.name || e.target.type) + "): " + e.target.validationMessage) }};
+  const __koda = {{ dialogs: [], own: [window.alert, window.confirm, window.prompt, window.open], tab: (e) => {{ const a = e.target.closest && e.target.closest("a[target=_blank]"); if (a) __koda.dialogs.push("새 창: " + a.href); }}, hint: (e) => __koda.dialogs.push("입력란이 비었거나 맞지 않다(" + (e.target.id || e.target.name || e.target.type) + "): " + e.target.validationMessage) }};
   window.alert = (m) => {{ __koda.dialogs.push(String(m)); }};
   window.confirm = (m) => {{ __koda.dialogs.push(String(m)); return true; }};
   window.prompt = (m, given) => {{ __koda.dialogs.push(String(m)); return given === undefined ? "" : String(given); }};
   addEventListener("invalid", __koda.hint, true);
+  addEventListener("click", __koda.tab, true);
   window.open = (where) => {{
     __koda.dialogs.push("새 창: " + (where || "빈 창"));
     const nothing = () => {{}};
@@ -103,6 +104,7 @@ def _played(script: str) -> str:
   }}
   [window.alert, window.confirm, window.prompt, window.open] = __koda.own;
   removeEventListener("invalid", __koda.hint, true);
+  removeEventListener("click", __koda.tab, true);
   return window.__koda_played = {{ ...__koda.done, dialogs: __koda.dialogs }};
 }})()"""
 
@@ -140,7 +142,9 @@ class RenderResult:
     boxes: list[DomBox] = field(default_factory=list)
     content_type: str = ""  # Content-Type the server sent for the document, before any override
     content_type_overridden: bool = False  # the document was fulfilled as text/html because of that value
-    played: dict | None = None  # see webkit.Shot
+    played: dict | None = None  # see webkit.Shot, as for the next two
+    at: str = ""
+    apps: list[str] = field(default_factory=list)
 
     @property
     def blocked(self) -> int:
@@ -346,17 +350,15 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
             else:
                 content_type = (response.headers.get("content-type", "") if response else "").strip()
             page.wait_for_timeout(SETTLE_MS)
-            played, at = None, page.url
+            played = None
             if script:
                 try:
                     played = evaluate_isolated(page, _played(script), PLAY_MS + 5000, own_world=True)
                 except Exception as e:
-                    played = {"value": None} if re.search("navigated|context was destroyed", str(e)) else {"error": _first_line(e)}
+                    played = {"gone": True} if re.search("navigated|context was destroyed", str(e)) else {"error": _first_line(e)}
                     with contextlib.suppress(Exception):
                         page.wait_for_load_state(timeout=GOTO_TIMEOUT_MS)
                 page.wait_for_timeout(SETTLE_MS)
-                if page.url != at:
-                    played["at"] = page.url
             else:
                 with contextlib.suppress(Exception):        # a picture of what moves is better than none
                     for _ in range(25):
@@ -380,6 +382,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
                 boxes = extract_dom_boxes(page, store.png_size(png) or (vw, vh), EVALUATE_TIMEOUT_MS)
             except Exception as e:
                 raise RenderError(f"DOM 추출 실패({type(e).__name__}): {_first_line(e)}") from e
+            at = "" if webkit._same(page.url, target.url) else page.url
         finally:
             browser.close()
 
@@ -391,7 +394,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
         if text.startswith("Failed to load resource") and url in blocked_set:
             continue
         errors.append(_first_line(text) + (f" ({url})" if url and text.startswith("Failed to load resource") else ""))
-    return Shot(png, boxes, errors + page_errors, blocked, height_capped, content_type, "original" in document_type, played)
+    return Shot(png, boxes, errors + page_errors, blocked, height_capped, content_type, "original" in document_type, played, at)
 
 
 def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> Shot:
@@ -439,7 +442,7 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     return RenderResult(
         name=name, png=png_file, dom=dom_file, meta=meta_file, width=size[0], height=size[1], viewport=viewport,
         full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked_urls=shot.blocked, boxes=boxes,
-        content_type=shot.content_type, content_type_overridden=shot.overridden, played=shot.played,
+        content_type=shot.content_type, content_type_overridden=shot.overridden, played=shot.played, at=shot.at, apps=shot.apps,
     )
 
 

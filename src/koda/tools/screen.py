@@ -76,14 +76,21 @@ class _Input:
         return self.kind in ("render_png", "dom")
 
 
-def _play_lines(played: dict | None) -> list[str]:
-    """What a script in the page came to, before anything else: the verifier reads the first lines."""
-    if not played:
-        return []
-    said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
-    dialogs = played.get("dialogs") or []
-    return [said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""), *([f"뜬 대화 상자: {' / '.join(dialogs[:5])}"[:400]] if dialogs else []),
-            *([f"주소가 바뀌었다: {played['at']}. 화면과 DOM 은 이 주소의 것이다"[:400]] if played.get("at") else [])]
+def _play_lines(r) -> list[str]:
+    """What a script in the page came to and where the page is now, before anything else: the verifier reads the first lines."""
+    lines, played = [], r.played or {}
+    if played.get("gone"):
+        lines.append("스크립트 결과: (페이지가 새로 열려 script 의 나머지와 돌려줄 값은 사라졌다. 화면과 DOM 은 새로 열린 페이지의 것이다. 값이 필요하면 다음 render_page 에서 읽어라)")
+    elif played:
+        said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
+        lines.append(said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""))
+    if dialogs := played.get("dialogs"):
+        lines.append(f"뜬 대화 상자: {' / '.join(dialogs[:5])}"[:400])
+    if r.at:
+        lines.append(f"주소가 바뀌었다: {r.at}. 화면과 DOM 은 이 주소의 것이다"[:400])
+    if r.apps:
+        lines.append(f"다른 앱이 여는 주소라 열지 않았다: {', '.join(r.apps[:5])}"[:400])
+    return lines
 
 
 def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_methods=None, ports=set) -> list:
@@ -227,7 +234,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
                 f" · 외부 차단 {r.blocked}건 · DOM 요소 {len(r.boxes)}개")
         if r.height_capped:
             head += " · 높이 상한 적용"
-        lines = [head, *_play_lines(r.played), f"파일: {r.png.as_uri()}", f"DOM 요소 {len(r.boxes)}개 · {r.rel_dom}"]
+        lines = [head, *_play_lines(r), f"파일: {r.png.as_uri()}", f"DOM 요소 {len(r.boxes)}개 · {r.rel_dom}"]
         if r.content_type_overridden:
             lines.append(f"경고: 서버가 문서를 content-type {r.content_type or '(없음)'} 으로 보내 text/html 로 간주해 "
                          "렌더했다. 서버 설정을 확인하거나 HTML 파일 경로를 직접 넘겨라")
