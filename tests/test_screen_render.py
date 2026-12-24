@@ -142,7 +142,7 @@ def test_workspace_file_iframe_allowed_and_outside_one_blocked(site):
 
     # .koda/ is koda's own state: a page may not pull sessions or memory into a frame the parser would read.
     r = render(site, "site/koda.html", viewport="400x300")
-    assert r.blocked == 1 and [b.text for b in r.boxes] == ["본문"]
+    assert r.blocked == 1 and [(b.tag, b.text) for b in r.boxes] == [("iframe", ""), ("p", "본문")]
     renders_png = (site.root / ".koda" / "renders" / "before.png").as_uri()
     assert render_module._file_allowed(site, renders_png)
     assert not render_module._file_allowed(site, (site.root / ".koda" / "sessions" / "s.txt").as_uri())
@@ -277,8 +277,9 @@ def test_render_page_tool_output_format(site):
     assert lines[0].startswith("렌더 완료 · .koda/renders/tool.png · 1280x800 · 콘솔 에러 2건 · 외부 차단 3건 · DOM 요소 ")
     assert lines[1] == f"파일: {(site.root / '.koda' / 'renders' / 'tool.png').as_uri()}"
     assert lines[2].startswith("DOM 요소 ") and lines[2].endswith(" · .koda/renders/tool.dom.json")
-    assert lines[3] == "콘솔: boom" and lines[4].endswith("late")
-    assert len(lines) == 5
+    assert lines[3].startswith("차단한 주소: https://example.com/x.css, https://example.com/x.png, file://")
+    assert lines[4] == "콘솔: boom" and lines[5].endswith("late")
+    assert len(lines) == 6
 
     capped = tool.invoke({"target": "site/tall.html", "full_page": True, "viewport": "600x400"})
     assert capped.splitlines()[0].startswith(f"렌더 완료 · .koda/renders/site_tall.png · 600x{MAX_FULL_PAGE_HEIGHT} · 콘솔 에러 0건 · 외부 차단 0건 · DOM 요소 ")
@@ -348,7 +349,8 @@ def test_localhost_url_allows_same_origin_only(site, served):
     r = render(site, f"http://127.0.0.1:{served}/served.html")
 
     assert r.name == f"127.0.0.1_{served}_served.html"
-    assert r.blocked == 1 and r.console_errors == []
+    # Nobody listens at port 1, so nothing was kept from the page: that is a server which is down, and a fault to be told.
+    assert r.blocked == 0 and [e.partition(" (")[0] for e in r.console_errors] == ["불러오지 못함: http://127.0.0.1:1/x.js"]
     assert any(b.text == "served" for b in r.boxes)
     assert store.load_meta(r.meta).source_digest == source_digest(site)      # a URL target has the tree digest too
 
@@ -383,7 +385,7 @@ def test_popup_service_worker_websocket_and_redirect_cannot_reach_another_origin
         render(site, f"http://127.0.0.1:{served}/redirect-out", name="redir")
     assert hits == []
     r = render(site, f"http://127.0.0.1:{served}/redirect-in", name="redir")       # same-origin redirects still work
-    assert any(b.text == "served" for b in r.boxes) and r.blocked == 1                # served.html's off-origin script only
+    assert any(b.text == "served" for b in r.boxes) and r.blocked == 0
 
 
 def test_unreachable_localhost_is_an_error(site):

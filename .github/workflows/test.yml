@@ -24,3 +24,33 @@ jobs:
       # `uv run pytest` 는 콘솔 스크립트를 찾지 못하는 경우가 있어 python -m 으로 부른다.
       - name: 테스트
         run: uv run python -m pytest --ignore=tests/test_live_llm.py -q
+
+  # The job above has no Chromium, so the tests that draw pages with one skip there.
+  chromium:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - run: uv sync --extra tui --extra visual
+
+      - run: uv run playwright install --with-deps chromium
+
+      - run: uv run python -m pytest tests/test_screen_render.py tests/test_screen_dom.py tests/test_screen_tools.py -q
+
+  # sandbox-exec, the WebKit renderer and the BSD tools exist only here.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - run: uv sync --extra tui
+
+      - run: uv run python -m pytest --ignore=tests/test_live_llm.py -q
