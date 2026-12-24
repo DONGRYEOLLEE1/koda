@@ -195,7 +195,7 @@ class Checkpoints:
     # --- snapshots ---
 
     def take(self, like=None, may_empty: bool = True):
-        """An id for the current state, an in-memory snapshot when git cannot do it, or TOO_SLOW. like: the snapshot this one will be compared with. may_empty: False in front of an undo, whose record lies in the store."""
+        """An id for the current state, an in-memory snapshot when git cannot do it, or TOO_SLOW. like: the snapshot this one will be compared with. may_empty: whether a store that grew too large can start over, and with it every way back."""
         if isinstance(like, dict):
             return snapshot(self.root)
         if like == TOO_SLOW or like is None and _too_large.get(self.root, 0) > time.monotonic():
@@ -359,7 +359,7 @@ class Checkpoints:
         own, quiet, shared, others = {}, {}, {}, {}
         for path, c in sorted(changes.items(), key=lambda item: (not item[1].new, item[0])):
             edits = sights.get(fold(path.rstrip("/")), [])
-            by_tool = not c.new and (fold(path).startswith(emptied) or bool(edits) and edits[-1].left in (None, ""))        # deleted
+            by_tool = not c.new and (path.rstrip("/") in log.returned or fold(path).startswith(emptied) or bool(edits) and edits[-1].left in (None, ""))        # deleted
             beside = path in ignored and not edits and not by_tool and other_half.get(path, path) in ignored        # a test run rewrites logs and databases on the way
             if not edits and log.left_by_another(path.rstrip("/"), c.new):
                 mine = False
@@ -467,14 +467,17 @@ class Checkpoints:
 
     def files(self, record: str) -> list[Change]:
         """What a turn has changed itself."""
-        return [Change(*c) for c in json.loads(self._git("cat-file", "blob", record))["files"]]
+        return [Change(*c) for c in self._kept(record)["files"]]
+
+    def _kept(self, record: str) -> dict:
+        try:
+            return json.loads(self._git("cat-file", "blob", record))
+        except OSError:
+            raise OSError("이 턴의 기록이 더는 남아 있지 않다") from None
 
     def _open(self, record: str) -> tuple[list[Change], list[str], dict]:
         """(the changes that can be taken back now, paths to leave alone, the record)."""
-        try:
-            kept = json.loads(self._git("cat-file", "blob", record))
-        except OSError:
-            raise OSError("이 턴의 기록이 더는 남아 있지 않다") from None
+        kept = self._kept(record)
         files = [Change(*c) for c in kept["files"]]
         leaving = [c.path for c in files if not c.old and self._at(c.path) == c.new]
 
@@ -513,7 +516,7 @@ class Checkpoints:
                     restored.append(c.path)
                 except (OSError, ValueError):       # the others can still go back
                     left.append(c.path)
-        for new, old in kept["along"].items():
+        for new, old in kept["along"].items() if len(restored) == len(kept["files"]) else ():       # what no snapshot holds goes with its folder, not without it
             if self._at(old) == "" and self._at(new) not in ("", "link") and (self.root / old).parent.is_dir():
                 shutil.move(self.root / new, self.root / old)
                 self._prune(new, made)

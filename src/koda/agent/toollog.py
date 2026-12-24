@@ -177,6 +177,7 @@ class ToolLog(BaseCallbackHandler):
         self._full: dict[int, str] = {}             # ... by position in calls
         self._spans: dict[str, tuple[float, float | None, bool]] = {}       # start, end and whether it only reads, of the commands and the tools of servers
         self._sights: dict[str, list[Sight]] = {}
+        self.returned: set[str] = set()             # paths the undo tool has been at, letter by letter: two names can differ in their case alone
         self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
@@ -193,7 +194,7 @@ class ToolLog(BaseCallbackHandler):
             path = self._place(name, str(args.get("path") or ""))
             if self._in_project(path):
                 self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
-        elif name not in SAFE_TOOLS or acts_on_a_server(name, args):
+        elif name != "undo" and (name not in SAFE_TOOLS or acts_on_a_server(name, args)):      # undo says of each file what it did
             only_reads = any(is_read_only(self._commands[call], root) for root in (None, self.root)) if name == "run_command" else bool((metadata or {}).get("readOnlyHint"))
             self._spans[call] = now, None, only_reads
 
@@ -220,8 +221,6 @@ class ToolLog(BaseCallbackHandler):
         call, now = str(run_id), time.time()
         if span := self._spans.get(call):
             self._spans[call] = span[0], now, span[2]
-            if ok and self._pending.get(call, ("",))[0] == "undo":      # it has said of each file what it did
-                del self._spans[call]
         if look := self._looks.pop(call, None):
             path, sight = look
             left = self._content(path)
@@ -236,6 +235,7 @@ class ToolLog(BaseCallbackHandler):
         path, now = path.rstrip("/"), time.time()
         left = self._content(path)
         self._sights.setdefault(path, []).append(Sight(found, [], left, start, now))
+        self.returned.add(path)
         _last[self.root, fold(path)] = self, left, now
         _tell_others(self.root, path, left, now)
 

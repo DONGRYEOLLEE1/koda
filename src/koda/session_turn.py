@@ -98,8 +98,9 @@ def standing(turns: list[dict]) -> list[dict]:
         gone = t.get("undone") or any(by in there or by not in later for by in t.get("undone_by", ()))      # what is not among the later ones is the turn that is running
         later.add(t.get("request"))
         if not gone:
-            there.add(t.get("request"))
             out.append(t)
+            if t.get("undo"):       # one that has changed nothing in the end, because the agent put the work back by hand, holds nothing down
+                there.add(t.get("request"))
     return out[::-1]
 
 
@@ -153,7 +154,7 @@ class Undo:
 
     def run(self) -> tuple[list[str], list[str]]:
         with self._held():
-            restored, left = self.take_back()
+            restored, left = self.take_back(log=ToolLog(self.session.root))        # which tells the koda in another window that it was not its own turn
             if restored:        # the next turn would otherwise count on edits that are gone
                 names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
                 with suppress(OSError):         # the files are back, whatever a full disk says. What could not be written goes with the next save

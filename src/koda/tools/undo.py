@@ -20,24 +20,39 @@ class UndoTool:
     def __init__(self, session, log=None):
         """log: of the running turn, which has to know what was put back."""
         self._session, self._log = session, log
-        self._listed = -1       # the request in which the agent was last given the list
+        self._listed = -1       # the reply of the agent that has asked for the list
+
+    def _reply(self) -> int:
+        reply = self._session.transcript.last("ai")
+        return reply.n if reply else 0
 
     def _chosen(self, number: int):
-        """The way back of that request, None while there is nothing to do: the list comes first, so that a number is never a guess."""
-        from ..session_turn import Undo, standing       # it needs the log of a turn, which needs the tools
+        """The way back of that request, None while there is nothing to do. The agent has to have read the list in this turn, so that a number is never a guess."""
+        from ..session_turn import Undo         # it needs the log of a turn, which needs the tools
         turns = self._session.turns
-        turn = turns[number - 1] if 0 < number <= len(turns) and self._listed == self._session.transcript.unfinished else {}
-        return Undo(self._session, turn) if turn.get("undo") and any(t is turn for t in standing(turns)) else None
+        turn = turns[number - 1] if 0 < number <= len(turns) and self._session.transcript.unfinished < self._listed < self._reply() else {}
+        return Undo(self._session, turn) if turn.get("undo") and self._state(turn)[0] else None
+
+    def _state(self, turn: dict) -> tuple[bool, list, list, str]:
+        """(whether there is anything to take back, what, what would stay, why not). A request of which only a part went back is not done with."""
+        from ..session_turn import Undo, standing
+        there = any(t is turn for t in standing(self._session.turns))
+        try:
+            todo, left = Undo(self._session, turn).plan()
+        except (OSError, ValueError) as e:
+            return there, [], [], str(e)
+        return there or bool(todo), todo, left, ""
 
     def about(self, args: dict) -> dict | None:
         """What the user is asked, None when the call will change nothing."""
         number = int(args.get("request") or 0)
-        try:
-            todo, left = back.plan() if (back := self._chosen(number)) else ([], [])
-        except (OSError, ValueError):
-            todo = []           # the tool says why
-        if not todo:
+        if not (back := self._chosen(number)):
             return None
+        _, todo, left, why = self._state(back.turn)
+        if why:
+            return {"about": f"요청 {number} {_name(back.turn)} 에서 바꾼 파일을 되돌립니다. 무엇이 바뀔지는 확인하지 못했습니다: {why}"}
+        if not todo:
+            return None         # the tool says why
         lines = [f"요청 {number} {_name(back.turn)} 에서 바꾼 파일 {len(todo)}개를 되돌립니다.", *self._files(todo, 10)]
         return {"about": "\n".join([*lines, *([f"그대로 두는 파일: {_few(left, 5)}"] if left else [])])}
 
@@ -47,26 +62,25 @@ class UndoTool:
         return [*(f"{path} ({UNDO_MARKS[mark]})" for mark, path in todo[:most]), *([f"외 {len(todo) - most}개"] if len(todo) > most else [])]
 
     def _list(self, number: int) -> str:
-        from ..session_turn import Undo, standing
-        self._listed = self._session.transcript.unfinished
-        turns, there, lines = self._session.turns, {id(t) for t in standing(self._session.turns)}, []
-        number_of = {t.get("request"): n for n, t in enumerate(turns, 1)}
-        for n, t in reversed([*enumerate(turns, 1)]):
-            if not t.get("undo") or len(lines) == _LISTED:
-                continue
-            if id(t) not in there:
-                by = next((number_of[b] for b in t.get("undone_by", ()) if b in number_of and id(turns[number_of[b] - 1]) in there), 0)
+        from ..session_turn import standing
+        self._listed = self._reply()
+        turns = self._session.turns
+        numbers, there = {t.get("request"): n for n, t in enumerate(turns, 1)}, {id(t) for t in standing(turns)}
+        changed, lines = [(n, t) for n, t in reversed([*enumerate(turns, 1)]) if t.get("undo")], []
+        for n, t in changed[:_LISTED]:
+            is_open, todo, left, why = self._state(t)
+            if not is_open:
+                by = next((numbers[b] for b in t.get("undone_by", ()) if b in numbers and id(turns[numbers[b] - 1]) in there), 0)
                 lines.append(f"{n}. {_name(t)}: 이미 되돌렸다" + (f". 다시 살리려면 {by}번을 되돌린다" if by else ""))
                 continue
-            try:
-                todo, _ = Undo(self._session, t).plan()
-                what = _few([path for _, path in todo], 4) or "그 뒤에 또 바뀌어 이 도구로는 되돌릴 수 없다"
-            except (OSError, ValueError) as e:
-                what = f"되돌릴 수 없다({e})"
+            what = f"되돌릴 수 없다({why})" if why else _few([path for _, path in todo], 4) or "이 도구로는 되돌릴 수 없다(그 뒤에 또 바뀌었거나 내용이 기록되지 않았다)"
             took = [m for m, u in enumerate(turns, 1) if t.get("request") in u.get("undone_by", ()) and m < n]
-            lines.append(f"{n}. {_name(t)}: {what}" + (f" ({', '.join(map(str, took))}번을 되돌린 요청이라, 이것을 되돌리면 그것이 다시 살아난다)" if took else ""))
+            lines.append(f"{n}. {_name(t)}: {what}" + (f". 그대로 남는 것: {_few(left, 3)}" if todo and left else "")
+                         + (f" ({', '.join(map(str, took))}번을 되돌린 요청이라, 이것을 되돌리면 그것이 다시 살아난다)" if took else ""))
         if not lines:
             return "실패: 되돌릴 것이 없다. 이 세션의 앞 요청 중에 파일을 바꾼 것이 없다."
+        if older := len(changed) - len(lines):
+            lines.append(f"(더 오래된 요청 {older}개는 뺐다: {_few([str(n) for n, _ in changed[_LISTED:]], 20)}번. 그 번호도 쓸 수 있다)")
         head = f"{number}번은 바로 되돌릴 수 없다. " if number else ""
         return f"{head}파일을 바꾼 앞 요청을 새것부터 적었다. 사용자의 말에 맞는 것을 골라 undo(request=번호) 로 불러라. 여러 개를 되돌릴 때는 큰 번호부터 하나씩 한다.\n" + "\n".join(lines)
 

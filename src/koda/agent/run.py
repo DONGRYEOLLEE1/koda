@@ -144,12 +144,12 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, ways_back=lambda: False, jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
-        self.callbacks, self._about = [*callbacks, *([] if self.log in callbacks else [self.log])], about
+        self.callbacks, self._about, self._ways_back = [*callbacks, *([] if self.log in callbacks else [self.log])], about, ways_back       # whether a turn of the session can still be taken back
         self.aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
@@ -234,8 +234,7 @@ class Agent:
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
         if self.log.checkpoint is None:
-            undoes = any(c["name"] == "undo" for c in self.loop.transcript.open_calls())
-            self.log.checkpoint = await in_thread(self.checkpoints.take, None, not undoes)
+            self.log.checkpoint = await in_thread(self.checkpoints.take, None, not self._ways_back())
             if self.log.checkpoint == TOO_SLOW:
                 self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
 
@@ -391,7 +390,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
         own_tools=[*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *undo.tools()],
-        about={"undo": undo.about}, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
+        about={"undo": undo.about}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 
