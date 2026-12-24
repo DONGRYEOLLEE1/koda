@@ -552,7 +552,8 @@ def test_words_of_the_user_reach_the_agent_at_the_next_step(ws):
     inbox = lambda: [sent.pop()] if sent and run.log.calls else []
     run = Run(ws, [calls(EDIT), calls(("write_file", {"path": "b.py", "content": "y"})), says("둘 다 했다")], inbox=inbox)
     run()
-    assert run.texts(1)[-1] == "b.py 도 만들어줘" and "덧붙인 요청) b.py 도 만들어줘" in run.model.judged[0]
+    assert run.texts(1)[-1].startswith("b.py 도 만들어줘\n") and "앞의 요청에서 한 일까지" in run.texts(1)[-1]       # its answer is for both
+    assert "덧붙인 요청) b.py 도 만들어줘" in run.model.judged[0]
 
 
 def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):

@@ -25,6 +25,7 @@ _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts h
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
+_ALL_OF_IT = "(koda: 작업하는 도중에 사용자가 덧붙인 말이다. 하던 일도 마저 끝내고, 답에는 앞의 요청에서 한 일까지 함께 적어라.)"
 _MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use
 _IGNORED = 2                    # replies that still call tools after the last call for an answer
 _REFUSED = 6                    # prompts that did not fit, each a fifth smaller than the one before. A server can count far more than koda does
@@ -168,7 +169,8 @@ class Loop:
         limits = self.calls.limits
         told = False
         while True:
-            self.heard()
+            if self.heard() and not self.turn.said:     # its one answer is for all of it. Left alone, the model speaks of the last wish and not of what it has made
+                self.transcript.note("added", _ALL_OF_IT)
             if limits.over and not told:
                 told = True
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
