@@ -326,6 +326,8 @@ def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
     ("첫 방문 então OS 설정을 따른다", "então", "이면", "첫 방문 이면 OS 설정을 따른다"),
     ("설정은 폴더config에 있다", "config", "폴더 config에", "설정은 폴더 config에 있다"),
     ("충돌 so 생길 수 있다", "so", "충돌이 생길 수 있어", "충돌 so 생길 수 있다"),         # it has written on
+    ("오류가 생길 수 있어config의 값은", "config", "생길 수 있어 설정의", "오류가 생길 수 있어 설정의 값은"),          # it took two words along
+    ("시간이 어긋나지 않고, 남는时间是 제목에 있다", "时间是", "남는 시간은", "시간이 어긋나지 않고, 남는 시간은 제목에 있다"),
     ("값numpy를 바꿨다", "numpy", "값을", "값을 바꿨다"),
 ])
 def test_english_slips_in_too(corrected, answer, asked, fixed, result):

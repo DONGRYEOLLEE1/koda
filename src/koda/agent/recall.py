@@ -204,16 +204,19 @@ def _trusted(old: str, new: str, before: str, after: str, words: list[str]) -> s
     bare = old
     for word in words:
         bare = bare.replace(word, "", 1)
-    if (word := re.search("[가-힣]*$", before)[0]) and word not in old and new.split()[:1] == [word]:        # it took a word along, which would stand there twice
-        new = new.partition(word)[2].strip()
-    if (word := re.match("[가-힣]*", after)[0]) and word not in old and new.split()[-1:] == [word]:
-        new = new.rpartition(word)[0].strip()
+    said, front, behind = new.split(), re.findall(r"\w+", before), re.findall(r"\w+", after)
+    bare_words = [re.sub(r"\W", "", word) for word in said]
+    # What it took along of the words beside it would stand there twice.
+    a = next((n for n in range(min(len(said), len(front)), 0, -1) if front[-n:] == bare_words[:n] and front[-1] not in old), 0)
+    b = next((n for n in range(min(len(said) - a, len(behind)), 0, -1) if behind[:n] == bare_words[len(said) - n:] and behind[0] not in old), 0)
+    if a or b:
+        said = said[a:len(said) - b]
+        new = " ".join(said)
     if not new or "\n" in new or _FOREIGN.search(new) or _rest(new) not in (_rest(old), _rest(bare), _rest(_ENDING.sub("", old))) or len(new) > 3 * len(old) + 10:
         return ""
     if _NOT[0].search("".join(_FOREIGN.findall(old))) and not _NOT[1].search(new):
         return ""
-    said = re.findall("[가-힣]{2,}", new)
-    if len(said) > 1 and any(word[:2] not in old and word[:2] in before[-20:] + after[:20] for word in said):       # it has written on into what stands there already
+    if "".join(words).isascii() and len(said) > len(old.split()) + len(words):          # an English word does not take a sentence: it has written on
         return ""
     front = re.search("[가-힣]{2,}", old[:old.find(words[0])])
     return new if not front or front[0][:2] in new else ""
