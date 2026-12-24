@@ -5,6 +5,7 @@ import functools
 import http.server
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -57,10 +58,16 @@ def test_a_page_looks_the_same_every_time_and_can_be_taken_whole(page, tmp_path)
     assert page(html, name="a").startswith("렌더 완료 · .koda/renders/a.png · 1280x800 · 콘솔 에러 0건")
     page(html, name="b")
     renders = tmp_path / ".koda" / "renders"
-    assert (renders / "a.png").read_bytes() == (renders / "b.png").read_bytes() and "2026-01-01T00:00" in (renders / "a.dom.json").read_text(encoding="utf-8")
+    assert (renders / "a.png").read_bytes() == (renders / "b.png").read_bytes() and f"{datetime.fromtimestamp(R.noon_ms() / 1000, timezone.utc):%Y-%m-%dT%H:%M}:00.000Z" in (renders / "a.dom.json").read_text(encoding="utf-8")
     size = page(html, name="whole", viewport="600x400", full_page=True).split(" · ")[2]
     assert size.startswith("600x1") and int(size.split("x")[1]) > 1500
     assert "4000" in page("<body style='margin:0'><div style='height:9000px'>x</div>", full_page=True).split("\n")[0] and "높이 상한 적용" in page("<body><div style='height:9000px'>x</div>", full_page=True)
+
+
+def test_the_clock_runs_where_a_script_plays_with_the_page(page):
+    html = "<body><p id=left>3</p><script>const end = Date.now() + 300; const t = setInterval(() => { if (Date.now() >= end) { left.textContent = '끝'; clearInterval(t) } }, 20)</script>"
+    out = page(html, script="const at = Date.now(); await new Promise(r => setTimeout(r, 500)); return [left.textContent, Date.now() - at >= 490, new Date().toISOString().slice(0, 13)]")
+    assert '["끝",true,"' in out and any(f"{datetime.now(timezone.utc) - timedelta(minutes=m):%Y-%m-%dT%H}" in out for m in (0, 2))
 
 
 def test_what_moves_is_seen_in_its_place(page, tmp_path):

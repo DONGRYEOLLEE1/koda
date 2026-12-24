@@ -38,26 +38,38 @@ PLAYWRIGHT_MISSING = (
 )
 NOT_LOCAL = "로컬 파일과 localhost 만 렌더한다"
 
-# 2026-01-01T00:00:00Z. Pages that print the date or roll dice render the same bytes every time.
-FIXED_TIME_MS = 1_767_225_600_000
-INIT_SCRIPT = f"""(() => {{
-  const fixed = {FIXED_TIME_MS};
+# Pages that roll dice render the same bytes every time ...
+_DICE = """(() => {
+  let seed = 42;
+  Math.random = () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+})();"""
+# ... and so do those that print the time.
+_STOPPED_CLOCK = """(() => {
+  const fixed = %d;
   const NativeDate = Date;
-  const FixedDate = function (...args) {{
+  const FixedDate = function (...args) {
     if (!(this instanceof FixedDate)) return new NativeDate(fixed).toString();
     return args.length ? new NativeDate(...args) : new NativeDate(fixed);
-  }};
+  };
   FixedDate.prototype = NativeDate.prototype;
   FixedDate.now = () => fixed;
   FixedDate.UTC = NativeDate.UTC;
   FixedDate.parse = NativeDate.parse;
   window.Date = FixedDate;
-  let seed = 42;
-  Math.random = () => {{
-    seed = (seed * 1664525 + 1013904223) % 4294967296;
-    return seed / 4294967296;
-  }};
-}})();"""
+})();"""
+
+
+def noon_ms() -> int:
+    """When it is in a page nobody plays with: today, so that a calendar opens where the user expects it."""
+    return int(datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+
+def _init(script: str) -> str:
+    """What runs before anything of the page. The clock stands still for a picture that may be compared with another one, but where a script plays with the page a stopped timer looks like a fault of the page."""
+    return _DICE if script else _DICE + _STOPPED_CLOCK % noon_ms()
 
 
 PLAY_MS = 10_000
@@ -303,7 +315,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
             context.route_web_socket("**/*", on_web_socket)
             page = context.new_page()
             context.on("page", lambda popup: popup is not page and popup.close())
-            page.add_init_script(INIT_SCRIPT)
+            page.add_init_script(_init(script))
             page.on("console", on_console)
             page.on("pageerror", lambda err: page_errors.append(_first_line(err)))
             try:
@@ -358,7 +370,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
 
 def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "") -> Shot:
     try:
-        shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", origin="" if target.kind == "file" else f"http://{urlparse(target.url).netloc}", init=INIT_SCRIPT, measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
+        shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", origin="" if target.kind == "file" else f"http://{urlparse(target.url).netloc}", init=_init(script), measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
                             tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000)
         shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
         return shot

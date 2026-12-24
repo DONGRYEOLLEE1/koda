@@ -205,7 +205,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
         script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
         await 를 쓸 수 있고 return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
-        렌더마다 저장소(localStorage)는 비어 있고, 오늘은 2026-01-01 이며, confirm 은 확인을 누른 것으로 친다."""
+        렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 시계가 실제로 흐르고, 주지 않으면 오늘 정오에 멈춰 있어 두 렌더를 비교할 수 있다."""
         try:
             r = render(ws, target, viewport, name, full_page, script)
         except RenderError as e:

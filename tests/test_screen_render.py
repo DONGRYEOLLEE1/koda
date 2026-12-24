@@ -6,6 +6,7 @@ import importlib
 import json
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from koda.screen.render import (
     RenderError,
     check_target,
     derive_name,
+    noon_ms,
     parse_viewport,
     render,
     sanitize_name,
@@ -123,7 +125,8 @@ def test_console_errors_collected_and_blocked_resources_excluded(rendered):
 
 def test_dates_and_random_are_pinned(rendered):
     texts = {b.text for b in rendered.boxes}
-    assert any(t.startswith("1767225600000 2026-01-01T00:00:00.000Z") for t in texts)
+    noon = noon_ms()
+    assert any(t.startswith(f"{noon} {datetime.fromtimestamp(noon / 1000, timezone.utc):%Y-%m-%dT%H:%M:%S}.000Z") for t in texts)
     assert any(t.startswith("0.2523451747838408") for t in texts)
 
 
