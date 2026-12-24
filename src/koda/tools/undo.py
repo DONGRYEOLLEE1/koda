@@ -104,11 +104,11 @@ class UndoTool:
             return f"실패: 요청 {number} {_name(back.turn)} 은 이 도구로 되돌릴 수 없다({e}). 사용자가 원하면 직접 고쳐서 되돌려라."
         kept = f"그대로 둠: {_few(left, _NAMED)}. 그 뒤에 또 바뀌었거나, 그 요청이 바꾼 것이 아니거나, 내용이 기록되지 않았거나(비밀값, 아주 큰 파일), 쓸 수 없는 파일이다."
         if back.stayed:
-            kept += f" 이 가운데 {_few([f'{now} 은(는) 원래 {before}' for now, before in back.stayed.items()], 5)} 였다. 그 폴더에 남은 것을 옮기면 이것도 함께 옮겨야 한다."
+            kept += f" 이 가운데 {_few([f'{now} 은(는) 원래 {before}' for now, before in back.stayed.items()], 5)} 였다. 그것을 쓰는 코드의 자리에 맞는지 보라."
         if not restored:
             return f"실패: 요청 {number} {_name(back.turn)} 에서 되돌린 파일이 없다. {kept} 사용자가 원하면 직접 고쳐서 되돌려라."
         return "\n".join([f"{PUT_BACK}: 요청 {number} {_name(back.turn)} 이 바꾼 파일을 그 전으로 돌렸다.", *([kept] if left else []),
-                          *self._files([(mark, path) for mark, path in todo if path in restored], _NAMED), *([f"폴더와 함께 돌아간 것: {_few(back.along, _NAMED)}"] if back.along else []),
+                          *self._files([(mark, path) for mark, path in todo if path in restored], _NAMED),
                           *([f"되돌리기 직전의 파일은 {back.aside} 에 있다."] if back.aside else [])])
 
     def tools(self) -> list:

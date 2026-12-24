@@ -92,7 +92,7 @@ class SessionTurn:
 
 
 PUT_BACK = "되돌림"         # how the agent's undo tool begins its report when files went back
-UNDO_MARKS = {"A": "없앰", "M": "이전 내용으로", "D": "복구"}
+UNDO_MARKS = {"A": "없앰", "M": "이전 내용으로", "D": "복구", "R": "제자리로"}
 _NAMED = 30        # files listed by name in a record: it becomes part of the next request
 
 
@@ -116,8 +116,7 @@ class Undo:
         self.session = session
         self.turn = turn or self._newest()
         self.aside = ""         # after run(): the folder that holds the files as they were until then
-        self.along: list[str] = []          # and what went back with a folder although nobody has its content, such as a .env
-        self.stayed: dict[str, str] = {}    # what of that kind did not: its name now -> where it had been
+        self.stayed: dict[str, str] = {}    # what did not go back to its place although nobody has its content, such as a .env: its name now -> where it had been
 
     def _newest(self) -> dict | None:
         return next((t for t in reversed(standing(self.session.turns)) if t.get("undo") and not t.get("skipped")), None)
@@ -152,13 +151,13 @@ class Undo:
             found = {c.path: c.new for c in checkpoints.files(self._record())}
             in_files = any(t is self.turn for t in standing(self.session.turns))
             restored, left, self.aside = checkpoints.undo(self._record())
-            self.along = [readable(path) for path in checkpoints.along]
             self.stayed = {readable(now): readable(before) for now, before in checkpoints.stayed.items()}
             if log:
                 for now, (was, home) in checkpoints.along.items():          # a second undo of the same turn can move it on
                     log.along[now] = log.along.pop(was, (was, ""))[0], home
             for path in restored if log else ():
-                log.was_put_back(path, found[path], start)
+                if path in found:
+                    log.was_put_back(path, found[path], start)
             if restored:
                 self.turn["kept"] = sorted({*(map(readable, found) if in_files else self.turn.get("kept", ()))} - {*map(readable, restored)})
             if restored and by is None:

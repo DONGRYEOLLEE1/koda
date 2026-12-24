@@ -182,7 +182,8 @@ class ToolLog(BaseCallbackHandler):
         self._looks: dict[str, tuple[str, Sight]] = {}      # edit tools at work
         self._folders, self._looked = None, 0.0     # files.folders at the last look, and when that was
         self._movers: set[str] = set()              # calls at work that may move or make folders
-        self._placed: dict[str, list[tuple[float, bool]]] = {}        # folders that have come to their place in this turn: when it was seen, and whether the turn was at work then
+        self._placed: dict[str, list[tuple[float, float, bool | None]]] = {}         # folders that have come to their place in this turn: between which two looks, and whether it was the turn, None when that has to be asked
+        self._foreign: set[int] = set()             # folders somebody else has brought into the project meanwhile
         self.jobs = None            # proc.Jobs of the session: commands that went on after their call
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
         self._others, self._asked = {}, 0.0         # what other koda processes have left in the files, and when they were asked
@@ -197,7 +198,7 @@ class ToolLog(BaseCallbackHandler):
         if name in EDIT_TOOLS:
             path = self._place(name, str(args.get("path") or ""))
             if self._in_project(path):
-                if self.root and (name == "create_dir" or not (self.root / path).parent.is_dir()):
+                if self.root and (self._folders is None or name == "create_dir" or not (self.root / path).parent.is_dir()):
                     now = self._watch(call)
                 self._looks[call] = path, Sight(self._content(path), trail(self.root, path) if self.root else [], None, now, now)
         elif name != "undo" and (name not in SAFE_TOOLS or acts_on_a_server(name, args)):      # undo says of each file what it did
@@ -218,14 +219,20 @@ class ToolLog(BaseCallbackHandler):
         self._folders, self._looked = folders(self.root), time.time()
         if self._folders is None:       # too many: the times have to do from now on
             self._folders, self._looked = {}, -1.0
-        elif before is not None and (moved := [path for number, path in self._folders.items() if before.get(number) != path]):
-            ours = at_work or any(end >= since for _, end in self.busy())
-            for path in moved:
-                self._placed.setdefault(path, []).append((self._looked, ours))
+        elif before is not None:
+            if not at_work and not any(end >= since for _, end in self.busy()):
+                self._foreign |= self._folders.keys() - before.keys()
+            for number, path in self._folders.items():
+                if before.get(number) != path:
+                    self._placed.setdefault(path, []).append((since, self._looked, False if number in self._foreign else at_work or None))
 
     def placed(self, folder: str, until: float = float("inf")) -> bool | None:
-        """Whether it was this turn that has put a folder where it is, or was at that time. None when nobody has."""
-        return next((ours for at, ours in reversed(self._placed.get(folder, ())) if at <= until), None)
+        """Whether it was this turn that has put a folder where it is, or was at that time. None when nobody has, or when only the times can tell: a command was at work for a part of the time between two looks."""
+        for since, at, ours in reversed(self._placed.get(folder, ())):
+            if at <= until:
+                spans = [(start, end) for start, end in self.busy() if start < at and end >= since] if ours is None else []         # asked now: a command that runs on counts once it is known how it has ended
+                return ours if ours is not None else False if not spans else True if any(start <= since and end >= at for start, end in spans) else None
+        return None
 
     def _place(self, name: str, path: str) -> str:
         """The file an edit tool will change, relative to the workspace. delete_path takes a link itself, the others what it points to."""

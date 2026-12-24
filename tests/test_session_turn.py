@@ -227,7 +227,7 @@ def test_what_nobody_records_goes_back_although_another_file_stays(session):
     play(session, "이름을 바꿔줘", [calls(edit("a", "b", "README.md")), shell("mv conf settings"), says("했다")])
     (session.root / "README.md").write_text("mine\n")
     said = undoing(session, 1).texts(2)[-1]
-    assert (session.root / "conf/.env").exists() and not (session.root / "settings").exists() and "README.md" in said and "폴더와 함께 돌아간 것: conf/.env" in said
+    assert (session.root / "conf/.env").exists() and not (session.root / "settings").exists() and "README.md" in said and "conf/.env (제자리로)" in said
 
 
 def test_what_nobody_records_waits_for_the_rest_of_its_folder(session):
@@ -303,7 +303,7 @@ def test_a_credential_that_was_changed_and_moved_is_said_to_keep_its_new_content
     put(session, conf__app_dot_py="port = 1\n", conf___env="PORT=1")
     play(session, "2 로 바꾸고 settings 로", [calls(edit("PORT=1", "PORT=2", "conf/.env")), shell("mv conf settings"), says("했다")])
     said = undoing(session, 1).texts(2)[-1]
-    assert (session.root / "conf/.env").read_text() == "PORT=2" and "그대로 둠: conf/.env" in said and "폴더와 함께 돌아간 것: conf/.env" in said
+    assert (session.root / "conf/.env").read_text() == "PORT=2" and "그대로 둠: conf/.env" in said and "conf/.env (제자리로)" in said
 
 
 def test_the_list_blames_no_request_for_what_the_user_has_changed(session):
@@ -536,6 +536,42 @@ def test_what_a_command_in_the_background_has_written_is_the_turns_work_too(sess
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
     run = play(session, "만들어줘", [calls(("run_command", {"command": "sleep 0.5; echo made > gen.txt", "background": True})), calls(("job", {"action": "wait", "id": 1})), says("했다")])
     assert "A gen.txt" in run.model.judged[0] and Undo(session).run() == (["gen.txt"], [])       # and not the turn before
+
+
+def test_what_the_user_does_after_a_slow_command_has_ended_is_not_the_turns_work(session, tmp_path_factory):
+    desk = tmp_path_factory.mktemp("desk")
+    (desk / "photos").mkdir()
+    (desk / "photos/a.jpg").write_text("mine")
+
+    def later(messages):
+        time.sleep(0.3)
+        (desk / "photos").rename(session.root / "photos")
+        time.sleep(0.3)
+        return calls(edit("x = 1", "x = 2"))
+    run = play(session, "갤러리", [calls(("run_command", {"command": "sleep 1.3; mkdir out; echo 1 > out/a.txt", "timeout": 1})), calls(("job", {"action": "wait", "id": 1})), later, says("했다")])
+    assert "photos" not in run.model.judged[0] and "A out/a.txt" in run.model.judged[0]
+    assert Undo(session).run() == (["a.py", "out/a.txt"], ["photos/a.jpg"]) and (session.root / "photos/a.jpg").exists()
+
+
+def test_a_folder_that_a_job_has_moved_while_another_command_ran_goes_back(session):
+    put(session, web__index_dot_html="page\n", web___env="KEY=1")
+    play(session, "site 로", [calls(("run_command", {"command": "sleep 0.3; mv web site; sleep 0.7", "background": True})), shell("sleep 0.6; echo 1 > b.txt"), calls(("job", {"action": "wait", "id": 1})), says("했다")])
+    assert Undo(session).run()[1] == [] and tree(session.root) == {"a.py": "x = 1\n", "web/index.html": "page\n", "web/.env": "KEY=1"}
+
+
+def test_a_credential_behind_a_link_goes_back_to_its_folder(session):
+    put(session, conf___env="KEY=1")
+    play(session, "공유 폴더로", [shell("mv conf shared && ln -s shared conf"), says("했다")])
+    assert Undo(session).run()[1] == [] and tree(session.root) == {"a.py": "x = 1\n", "conf/.env": "KEY=1"} and not (session.root / "conf").is_symlink()
+
+
+def test_a_request_that_only_moved_a_credential_is_the_one_undo_takes_back(session):
+    put(session, _env="KEY=1")
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    play(session, "backend 로", [shell("mkdir backend && mv .env backend/"), says("했다")])
+    undo = Undo(session)
+    assert undo.turn["task"] == "backend 로" and undo.plan() == ([("R", ".env")], []) and undo.run() == ([".env"], [])
+    assert tree(session.root) == {"a.py": "x = 2\n", ".env": "KEY=1"} and Undo(session).turn["task"] == "2 로"
 
 
 def test_a_job_of_an_earlier_turn_does_not_stand_in_the_way_of_undo(session):

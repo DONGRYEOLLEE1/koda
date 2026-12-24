@@ -588,14 +588,31 @@ def test_a_folder_a_command_has_renamed_stays_the_turns_when_the_app_writes_into
     assert {"api/main.py", "api/util.py"} <= _tree(tmp_path).keys() and _tree(tmp_path)["server/app.db"] == b"1"
 
 
-def test_a_folder_the_user_drops_into_the_project_stays_when_a_command_writes_into_it(tmp_path):
-    outside = tmp_path / "desk"
-    _write(outside, {"photos/a.jpg": "a", "photos/b.jpg": "b"})
+@pytest.fixture
+def dropped(tmp_path):
+    """(a project, a function that puts the user's photos to a place in it)."""
+    _write(tmp_path / "desk", {"photos/a.jpg": "a", "photos/b.jpg": "b"})
     root = tmp_path / "project"
-    _write(root, {"index.html": "x"})
-    turn = Turn(root).writes({"gallery.js": "1"}).somebody(lambda: os.rename(outside / "photos", root / "photos")).writes({"photos/list.json": "[]"}).end()
+    _write(root, {"index.html": "x", "public/logo.svg": "logo"})
+    return root, lambda place: lambda: os.rename(tmp_path / "desk/photos", root / place)
+
+
+@pytest.mark.parametrize("first", ["a command", "an edit"])
+def test_a_folder_the_user_drops_into_the_project_stays_when_a_command_writes_into_it(dropped, first):
+    root, drop = dropped
+    turn = Turn(root)
+    turn = turn.writes({"gallery.js": "1"}) if first == "a command" else turn.edit("gallery.js", "1")
+    restored, left = turn.somebody(drop("photos")).writes({"photos/list.json": "[]"}).end().undo()
+    assert restored == ["gallery.js", "photos/list.json"] and _tree(root) == {"index.html": b"x", "public/logo.svg": b"logo", "photos/a.jpg": b"a", "photos/b.jpg": b"b"} and "photos/a.jpg" in left
+
+
+@pytest.mark.parametrize("place, moved, now", [("public/photos", ("public", "static"), "static/photos"), ("photos", ("photos", "public/photos"), "public/photos")])
+def test_a_folder_the_user_has_dropped_in_stays_theirs_wherever_the_agent_moves_it(dropped, place, moved, now):
+    root, drop = dropped
+    turn = Turn(root).writes({"gallery.js": "1"}).somebody(drop(place)).run(lambda: os.rename(root / moved[0], root / moved[1])).end()
+    assert not any("photos" in line for line in turn.told)
     restored, left = turn.undo()
-    assert restored == ["gallery.js", "photos/list.json"] and _tree(root) == {"index.html": b"x", "photos/a.jpg": b"a", "photos/b.jpg": b"b"} and "photos/a.jpg" in left
+    assert left == [f"{now}/a.jpg", f"{now}/b.jpg"] and _tree(root) == {"index.html": b"x", "public/logo.svg": b"logo", f"{now}/a.jpg": b"a", f"{now}/b.jpg": b"b"}
 
 
 def test_what_stays_of_a_new_app_is_named(tmp_path):
@@ -687,8 +704,62 @@ def test_a_credential_that_git_ignores_is_named_when_a_command_moves_or_overwrit
     assert turn.told == ["M a.py", "R .env → src/.env (이름만 바뀜)"] and turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()}
     turn = Turn(tmp_path).run(lambda: _write(tmp_path, {"a.py": "2\n", ".env": "KEY=example"})).end()
     assert turn.told == ["M a.py", f"M .env{NOT_KEPT}"] and turn.undo()[1] == [".env"]
-    by_itself = Turn(tmp_path).run(move).end()          # nothing else goes back, so this is only told
-    assert set(by_itself.told) == {f"D .env{NOT_KEPT}", f"A src/.env{NOT_KEPT}"}
+    by_itself = Turn(tmp_path).run(move).end()
+    assert by_itself.told == ["R .env → src/.env (이름만 바뀜)"] and by_itself.undo() == ([".env"], []) and (tmp_path / ".env").exists()
+
+
+@pytest.mark.parametrize("old, new, rule", [("dist", "docs", "dist/\n"), ("static/uploads", "public", "static/uploads/\n"), ("build", "tools", "")])
+def test_an_ignored_folder_goes_back_from_a_name_that_is_not_ignored(tmp_path, old, new, rule):
+    # Its files come into sight with the new name, so they look like the turn's own, and nobody has them but the disk.
+    _write(tmp_path, before := {"a.py": "1\n", f"{old}/index.html": "mine", f"{old}/img/a.jpg": "mine"} | ({".gitignore": rule} if rule else {}))
+    if rule:
+        _git(tmp_path, "init", "-q")
+    time.sleep(0.1)
+    turn = Turn(tmp_path).run(lambda: os.rename(tmp_path / old, tmp_path / new)).writes({f"{new}/CNAME": "x"}).edit(f"{new}/about.html", "new").end()
+    assert turn.told == [f"A {new}/about.html", f"R {old}/ → {new}/ (이름만 바뀜)", f"M {new}/CNAME{NOT_KEPT}"]
+    assert turn.store.plan(turn.record()) == ([("A", f"{new}/about.html"), ("R", f"{old}/")], [f"{old}/CNAME"])
+    turn.undo()
+    assert _tree(tmp_path) == {name: data.encode() for name, data in before.items()} | {f"{old}/CNAME": b"x"}
+
+
+@pytest.mark.parametrize("old, new", [("static/uploads", "public/uploads"), ("data", "backend/data"), ("app.db", "backend/app.db")])
+def test_what_a_rule_for_the_old_place_has_hidden_goes_back_with_the_code(tmp_path, old, new):
+    _repo(tmp_path, before := {"static/a.css": "css", "main.py": "1\n", ".gitignore": f"/{old}\n", old + "/a.jpg" * (not old.endswith(".db")): "mine"})
+    time.sleep(0.1)
+
+    def move():
+        for a, b in (("static", "public"),) if old.startswith("static") else ((old, new), ("main.py", "backend/main.py")):
+            (tmp_path / b).parent.mkdir(exist_ok=True)
+            os.rename(tmp_path / a, tmp_path / b)
+    turn = Turn(tmp_path).run(move).end()
+    assert not any(line.startswith(("A", "M", "D")) for line in turn.told) and turn.undo()[1] == [] and _tree(tmp_path) == {name: data.encode() for name, data in before.items()}
+
+
+def test_what_was_moved_and_added_to_goes_back_to_its_place(tmp_path):
+    if not hasattr(tmp_path.stat(), "st_birthtime"):
+        pytest.skip("the system does not say when a file was made")
+    _repo(tmp_path, {"app.py": "1\n", ".gitignore": ".env\nnode_modules/\n", ".env": "KEY=1\n", "node_modules/x/i.js": "1"})
+    time.sleep(0.1)
+
+    def move():
+        (tmp_path / "web").mkdir()
+        for name in (".env", "app.py", "node_modules"):
+            os.rename(tmp_path / name, tmp_path / "web" / name)
+        with open(tmp_path / "web/.env", "a") as f:
+            f.write("PORT=1\n")
+        _write(tmp_path, {"web/node_modules/z/i.js": "1"})
+    turn = Turn(tmp_path).run(move).end()
+    assert f"M web/.env{NOT_KEPT}" in turn.told and turn.undo()[1] == [".env"]          # its place, not its content
+    assert _tree(tmp_path) == {"app.py": b"1\n", ".gitignore": b".env\nnode_modules/\n", ".env": b"KEY=1\nPORT=1\n", "node_modules/x/i.js": b"1", "node_modules/z/i.js": b"1"}
+
+
+def test_what_was_moved_by_itself_stays_with_what_stays(tmp_path):
+    _repo(tmp_path, {"app.py": "read('.env')\n", ".gitignore": ".env\n", ".env": "KEY=1"})
+    turn = Turn(tmp_path).run(lambda: (os.mkdir(tmp_path / "conf"), os.rename(tmp_path / ".env", tmp_path / "conf/.env"))).edit("app.py", "read('conf/.env')\n").edit("README.md", "x").end()
+    record = turn.record()
+    _write(tmp_path, {"app.py": "read('conf/.env')  # mine\n"})
+    assert turn.store.plan(record) == ([("A", "README.md")], ["app.py", "conf/.env"])
+    assert turn.store.undo(record)[:2] == (["README.md"], ["app.py", "conf/.env"]) and turn.store.stayed == {"conf/.env": ".env"} and (tmp_path / "conf/.env").exists()
 
 
 def test_name_that_only_changes_its_case(tmp_path):
@@ -722,7 +793,7 @@ def test_name_that_is_not_utf8_can_be_stored_and_shown(tmp_path):
     files = git("mktree", "-z", stdin=git("ls-tree", "-z", f"{turn.before}:files") + b"100644 blob " + blob + b"\t" + name + b"\0").strip()
     turn.after = git("mktree", stdin=b"100644 blob " + git("rev-parse", f"{turn.before}:about").strip() + b"\tabout\n040000 tree " + files + b"\tfiles\n").decode().strip()
     turn.log.on_tool_end("", run_id="x")
-    turn.store._clock = lambda log: lambda times: True
+    turn.store._clock = lambda log: (lambda path: True, 0.0)
     assert turn.told[0].encode()
     assert turn.store.plan(turn.record()) == ([], [name.decode("utf-8", "surrogateescape")])
 
