@@ -346,7 +346,16 @@ def test_english_that_belongs_there_stays(corrected, answer):
 
 def test_a_word_the_model_has_put_into_korean_itself_needs_nobody(corrected):
     assert corrected("체크박스는 세 타이머가公用(공용)으로 하나이고, 功能(기능)은 같다") == "체크박스는 세 타이머가 공용으로 하나이고, 기능은 같다" and corrected.calls == 0
-    assert corrected("화면의 功能(기능)은 그대로다", known="<b>功能</b>") == "화면의 功能(기능)은 그대로다" and corrected.calls == 0
+    for text, known in (("화면의 功能(기능)은 그대로다", "<b>功能</b>"), ("글자는 `t = '保存(저장)'` 이다", "")):
+        assert corrected(text, known=known) == text and corrected.calls == 0
+
+
+def test_a_remark_behind_a_slip_is_not_its_meaning(corrected):
+    assert corrected("합계는 完成(전체 제외)만 더한다", "완료(전체") == "합계는 완료(전체 제외)만 더한다" and "完成" in corrected.asked[0]
+
+
+def test_an_english_text_that_was_read_does_not_make_a_slip_right(corrected):
+    assert corrected("합계가 이제 correctly 계산된다", "올바르게", known="# rounds correctly, and also on Sundays") == "합계가 이제 올바르게 계산된다"
 
 
 @pytest.mark.parametrize("answer, known", [("단어 목록에 très bien 과 déjà vu 를 넣었다", "très bien 이랑 déjà vu 도 넣어줘"), ("버튼 글자를 already 로 바꿨다", "글자를 already 로 바꿔줘")])

@@ -7,17 +7,20 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
 from .dom import whole
 
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _OSASCRIPT = "/usr/bin/osascript"
 _TIMEOUT_S = 45
 _MASKED = "Script error"        # what a page opened as a file is told of the faults of its scripts
@@ -278,6 +281,20 @@ def available() -> bool:
     return sys.platform == "darwin" and Path(_OSASCRIPT).is_file()
 
 
+def unheard(urls: list[str], late: set[str] = frozenset()) -> list[str]:
+    """The addresses among them that are on this machine and at which no server took connections. late: the ports of servers that have come up since."""
+    @lru_cache(None)
+    def nobody(host: str, port: int) -> bool:
+        try:
+            socket.create_connection((host, port), 0.5).close()
+        except OSError as e:
+            return isinstance(e, ConnectionRefusedError)
+        return str(port) in late
+
+    asked = [(url, urlparse(url)) for url in dict.fromkeys(urls)]
+    return [url for url, u in asked if u.hostname in LOCAL_HOSTS and nobody(u.hostname, u.port or (443 if u.scheme in ("https", "wss") else 80))]
+
+
 def _origin(url: str) -> str:
     """Where a page comes from, as WebKit writes it. "" for a file."""
     u = urlparse(url)
@@ -336,7 +353,7 @@ def _run(folder: Path, job: dict, running: list) -> tuple[dict, bytes]:
 def _unopened(told: dict, seconds: float) -> str:
     """Why there is no page."""
     if elsewhere := [*(told.get("blocked") or []), *(told.get("apps") or [])]:
-        return f"다른 곳으로 넘긴다: {elsewhere[0]}. koda 는 받은 주소의 서버만 연다"
+        return f"{elsewhere[0]} 로 넘기는데 그 포트에서 듣는 서버가 없다. 떠 있는지, 포트가 맞는지 보라" if unheard(elsewhere[:1]) else f"다른 곳으로 넘긴다: {elsewhere[0]}. koda 는 받은 주소와 네가 띄운 서버만 연다"
     late = f"서버가 {seconds:.0f}초 안에 답하지 않았다"
     if told.get("saved"):
         return "서버가 첨부 파일로 보내 브라우저가 내려받는다"

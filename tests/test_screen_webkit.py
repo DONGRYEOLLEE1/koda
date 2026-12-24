@@ -118,7 +118,7 @@ def test_a_script_that_fails_or_never_ends_says_so(page, monkeypatch):
 
 @pytest.fixture
 def served(tmp_path):
-    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type, /export a file to keep, /chat says hello through a socket."""
+    """The address of a server that hands out the workspace. served.asked: what it was asked for. /500 breaks down, /slow takes its time, /to500 and /away lead on, /dies hangs up, /kind/<type> sends a page as that type, /export.<csv or zip> a file to keep, /chat says hello through a socket."""
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a): pass
 
@@ -130,7 +130,7 @@ def served(tmp_path):
                 self.end_headers()
             elif self.path in ("/to500", "/away"):
                 self.send_response(302)
-                self.send_header("Location", "/500" if self.path == "/to500" else "https://example.invalid/login")
+                self.send_header("Location", "/500" if self.path == "/to500" else served.led)
                 self.end_headers()
             elif self.path == "/dies":
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -143,10 +143,10 @@ def served(tmp_path):
                 self.send_header("Content-Type", self.path[6:])
                 self.end_headers()
                 self.wfile.write(b"<h1>x</h1>")
-            elif self.path == "/export":
+            elif self.path.startswith("/export."):
                 self.send_response(200)
-                self.send_header("Content-Type", "text/csv")
-                self.send_header("Content-Disposition", "attachment; filename=todos.csv")
+                self.send_header("Content-Type", "text/csv" if self.path.endswith("csv") else "application/zip")
+                self.send_header("Content-Disposition", f"attachment; filename=todos{self.path[7:]}")
                 self.end_headers()
                 self.wfile.write(b"milk,1\n")
             elif self.path == "/204":
@@ -168,6 +168,7 @@ def served(tmp_path):
     class served(str):
         asked: list = []
         posted: list = []
+        led = "https://example.invalid/login"
         slow = 8
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(tmp_path))) as server:
@@ -354,21 +355,32 @@ def test_a_page_that_is_made_in_the_page_is_shown(page, served, tmp_path):
 
 
 def test_a_file_the_server_has_for_keeping_is_named_as_such(page, served):
-    out = page("<body><a id=a href='/export'>CSV 받기</a>", target=served, script="a.click(); await new Promise(r => setTimeout(r, 500)); return 1")
-    assert f"내려받는 파일이다: {served}export. 브라우저에서는 저장되고 페이지는 그대로 남는다" in out and "새로 열려" not in out
-    assert "첨부 파일로 보내 브라우저가 내려받는다" in page(target=served + "export")
+    html, press = "<body><a id=a href='/export.KIND'>받기</a>", "a.click(); await new Promise(r => setTimeout(r, 500)); return 'stays'"
+    out = page(html.replace("KIND", "csv"), target=served, script=press)
+    assert f"내려받는 파일이다: {served}export.csv. 브라우저에서는 저장되고 페이지는 그대로 남는다. 여기서는" in out and "새로 열려" not in out
+    out = page(html.replace("KIND", "zip"), target=served, script=press)
+    assert f"내려받는 파일이다: {served}export.zip. 브라우저에서는 저장되고 페이지는 그대로 남는다\n" in out and "스크립트 결과: stays" in out
+    assert "첨부 파일로 보내 브라우저가 내려받는다" in page(target=served + "export.csv")
 
 
-def test_a_back_end_that_is_not_there_is_a_fault(page, served, monkeypatch):
+def test_a_back_end_that_is_not_there_is_a_fault(page, served):
     with socket.create_server(("127.0.0.1", 0)) as s:
         port = s.getsockname()[1]
-    out = page(f"<body><p>x</p><script>fetch('http://localhost:{port}/items').catch(() => {{}})</script>", target=served)
-    assert "콘솔 에러 1건 · 외부 차단 0건" in out and f"불러오지 못함: http://localhost:{port}/items (그 포트에서 듣는 서버가 없었다" in out
+    type(served).led = f"http://localhost:{port}/login"
+    out = page(f"<body><p>x</p><script>for (let i = 0; i < 12; i++) fetch('http://localhost:{port}/items/' + i).catch(() => {{}}); null.items</script>", target=served)
+    assert "콘솔 에러 2건 · 외부 차단 0건" in out and f"불러오지 못함: http://localhost:{port}/items/0 외 11개 (그 포트에서 듣는 서버가 없었다" in out and "null.items" in out
+    assert f"{served.led} 로 넘기는데 그 포트에서 듣는 서버가 없다" in page(target=served + "away")
+
+
+def test_a_local_server_behind_https_is_not_called_somebody_elses(page, behind):
+    out = page(f"<body><p>x</p><script>fetch('https://localhost:{behind}/items').catch(() => {{}})</script>")
+    assert "외부 차단 1건" in out and "https 로는 렌더에서 통하지 않는다" in out and "네가 뒤에서" not in out
 
 
 @pytest.mark.parametrize("url, late, unheard", [("http://localhost:PORT/a", set(), False), ("ws://127.0.0.1:PORT/a", {"PORT"}, True), ("https://example.invalid/a", {"443"}, False)])
 def test_a_server_that_has_come_up_since_was_not_there(behind, url, late, unheard):
-    assert R._unheard(url.replace("PORT", behind), {port.replace("PORT", behind) for port in late}) is unheard
+    url = url.replace("PORT", behind)
+    assert W.unheard([url, url], {port.replace("PORT", behind) for port in late}) == [url] * unheard
 
 
 def test_a_file_in_a_folder_of_any_name_is_the_page_that_was_asked_for(page, tmp_path):

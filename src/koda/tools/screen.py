@@ -80,11 +80,12 @@ class _Input:
 def _play_lines(r) -> list[str]:
     """What a script in the page came to and where the page is now, before anything else: the verifier reads the first lines."""
     lines, played = [], r.played or {}
+    pushed_out = r.saved and played.get("gone") and not r.at
     if r.saved:
-        lines.append(f"내려받는 파일이다: {r.saved}. 브라우저에서는 저장되고 페이지는 그대로 남는다" + (". 여기서는 이 파일이 페이지를 밀어냈으니 화면과 DOM 은 보지 마라" if played.get("gone") else ""))
-    elif played.get("gone"):
+        lines.append(f"내려받는 파일이다: {r.saved}. 브라우저에서는 저장되고 페이지는 그대로 남는다" + (". 여기서는 이 파일이 페이지를 밀어냈으니 화면과 DOM 은 보지 마라" if pushed_out else ""))
+    if played.get("gone") and not pushed_out:
         lines.append("스크립트 결과: (페이지가 새로 열려 script 의 나머지와 돌려줄 값은 사라졌다. 화면과 DOM 은 새로 열린 페이지의 것이다. 값이 필요하면 다음 render_page 에서 읽어라)")
-    elif played:
+    elif played and not pushed_out:
         said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
         lines.append(said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""))
     if dialogs := played.get("dialogs"):
@@ -244,10 +245,10 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         elif target.strip().startswith("http") and r.content_type and "html" not in r.content_type.lower():
             lines.append(f"경고: 서버가 문서를 content-type {r.content_type} 으로 보낸다. 사용자의 브라우저에서도 페이지로 보이지 않는다")
         if r.blocked:
+            here = {urlparse(u).scheme for u in r.blocked_urls if urlparse(u).hostname in LOCAL_HOSTS}
             lines.append("차단한 주소: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES]))
-                         + ("" if not any(urlparse(u).hostname in LOCAL_HOSTS for u in r.blocked_urls)
-                            else ". 네가 뒤에서 띄운 서버가 아니라서 막았다" if not script or target.strip().startswith("http")
-                            else ". 파일로 연 페이지에 script 를 주면 서버에 요청하지 못한다. 이 페이지도 서버로 띄워 그 주소로 열어라"))
+                         + ("" if not here else ". 파일로 연 페이지에 script 를 주면 서버에 요청하지 못한다. 이 페이지도 서버로 띄워 그 주소로 열어라" if script and not target.strip().startswith("http")
+                            else ". 이 컴퓨터의 서버라도 https 로는 렌더에서 통하지 않는다" if here <= {"https", "wss"} else ". 네가 뒤에서 띄운 서버가 아니라서 막았다"))
         lines += [f"콘솔: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")

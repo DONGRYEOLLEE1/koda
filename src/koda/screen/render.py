@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import hashlib
 import re
-import socket
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -17,7 +16,7 @@ from ..diffscan import snapshot
 from ..workspace import SandboxError, Workspace
 from . import store, webkit
 from .dom import DOM_BOXES_JS, EVALUATE_TIMEOUT_MS, DomBox, boxes_from_raw, evaluate_isolated, extract_dom_boxes
-from .webkit import Shot
+from .webkit import LOCAL_HOSTS, Shot
 
 DEFAULT_VIEWPORT = "1280x800"
 MIN_SIDE = 200
@@ -32,7 +31,6 @@ SETTLE_MS = 300
 DOC_HEIGHT_JS = "Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"
 MAX_CONSOLE_ERRORS = 50
 MAX_CONSOLE_CHARS = 300
-LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 HTML_EXTENSIONS = frozenset({".html", ".htm"})
 
 PLAYWRIGHT_MISSING = (
@@ -448,20 +446,6 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     )
 
 
-def _unheard(url: str, late: set[str]) -> bool:
-    """Whether a page has asked for an address on this machine at which no server took connections. late: the ports of servers that have come up since."""
-    u = urlparse(url)
-    if u.scheme not in ("http", "ws") or u.hostname not in LOCAL_HOSTS:
-        return False
-    try:
-        socket.create_connection((u.hostname, u.port or 80), 0.5).close()
-    except ConnectionRefusedError:
-        return True
-    except OSError:
-        return False
-    return str(u.port or 80) in late
-
-
 def _evaluate(page, expression: str):
     """Isolated-world evaluation with the timeout, turned into a RenderError on failure."""
     try:
@@ -490,7 +474,9 @@ def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: s
         with ThreadPoolExecutor(max_workers=1) as pool:
             out = pool.submit(_render, ws, checked, final_name, size, full_page, script, running).result()
     late = ports() - open_ if open_ is not None else set()
-    if unheard := [url for url in dict.fromkeys(out.blocked_urls) if _unheard(url, late)]:       # nothing there was kept from the page
-        out.blocked_urls = [url for url in out.blocked_urls if url not in unheard]
-        out.console_errors = [*(f"불러오지 못함: {url} (그 포트에서 듣는 서버가 없었다. 떠 있는지, 포트가 맞는지 보라)" for url in unheard), *out.console_errors][:MAX_CONSOLE_ERRORS]
+    dead: dict[str, list[str]] = {}
+    for url in webkit.unheard(out.blocked_urls, late):        # nothing there was kept from the page
+        dead.setdefault(urlparse(url).netloc, []).append(url)
+    out.blocked_urls = [url for url in out.blocked_urls if url not in sum(dead.values(), [])]
+    out.console_errors = [*(f"불러오지 못함: {urls[0]}" + f" 외 {len(urls) - 1}개" * (len(urls) > 1) + " (그 포트에서 듣는 서버가 없었다. 떠 있는지, 포트가 맞는지 보라)" for urls in dead.values()), *out.console_errors][:MAX_CONSOLE_ERRORS]
     return out

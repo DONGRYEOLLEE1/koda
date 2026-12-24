@@ -1558,7 +1558,7 @@ class KodaTui(App):
         for w in run.turn_widgets:
             if isinstance(w, ProcessGroup):
                 w.summarize()
-        kept = f"그때까지 한 일: {msg.did} (/undo 로 파일 수정을 되돌릴 수 있음)" if msg.did else "실행된 것이 없어 히스토리에 남기지 않음"
+        kept = f"그때까지 한 일: {msg.did} (/undo 로 파일 수정을 되돌릴 수 있음)" if msg.did else "실행된 것은 없음"
         await run.conv.mount(Static(Text(f"⏹ 중단됨 · {kept}", style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
         run.conv.anchor()
         self._end_turn(run)
