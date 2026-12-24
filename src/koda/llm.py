@@ -112,8 +112,9 @@ def _kinds(exc: BaseException) -> set[str]:
 
 
 def _in_stream(exc: BaseException) -> bool:
-    """Whether the server reported a failure inside a stream that had begun well. It has no status then."""
-    return "APIError" in (kinds := _kinds(exc)) and not kinds & {"APIStatusError", "APIConnectionError"}
+    """Whether the server reported a failure inside a stream that had begun well. It has no status then. One of the Responses API is a ValueError with its code in newer versions of langchain-openai."""
+    return ("APIError" in (kinds := _kinds(exc)) and not kinds & {"APIStatusError", "APIConnectionError"}
+            or isinstance(exc, ValueError) and bool(re.search(r"\b(rate_limit|context_length)_exceeded\b", str(exc))))
 
 
 def is_overflow(exc: BaseException) -> bool:

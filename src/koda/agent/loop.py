@@ -9,12 +9,12 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, SystemMessage
 
 from ..llm import effort_instead, is_overflow, is_transient, named_window, output_limit, remember_effort, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
-from ..transcript import ADDED, INTERRUPTED, Transcript, text_of
+from ..transcript import ADDED, Transcript, text_of
 from .calls import Calls
 from .context import Context, count_tokens
 from .record import compose
@@ -107,8 +107,7 @@ class Loop:
         try:
             return await self.settle(checks)
         except BaseException:       # stopped by the user, or the server is gone: the conversation has to stay one that can go on
-            for call in self.transcript.open_calls():
-                self.transcript.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))
+            self.transcript.close_calls()
             raise
 
     async def settle(self, checks: list[Check]) -> Stop:

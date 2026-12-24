@@ -483,6 +483,19 @@ def test_errors_are_known_by_the_classes_they_are_built_on():
     assert L.is_overflow(OpenAIStreamServerError("This model's maximum context length is 32768 tokens", request=request, body=None)) and not L.is_overflow(lost)
 
 
+def test_failures_the_responses_api_tells_of_inside_a_stream():
+    # Newer versions of langchain-openai make a ValueError of the event, for response.failed and for error.
+    def told(code, text):
+        return ValueError(f"ResponseError(code='{code}', message='{text}', param=None)"), ValueError(f"{code}: {text}")
+
+    for e in told("rate_limit_exceeded", "Rate limit reached for gpt-5 on tokens per min (TPM): Limit 30000, Used 29000. Please try again in 8s."):
+        assert L.is_transient(e) and not L.is_overflow(e)
+    for e in told("context_length_exceeded", "Your input exceeds the context window of this model."):
+        assert L.is_overflow(e) and not L.is_transient(e)
+    for e in (*told("insufficient_quota", "You exceeded your current quota."), *told("invalid_prompt", "Your prompt was flagged.")):
+        assert not L.is_transient(e) and not L.is_overflow(e)
+
+
 def test_what_was_learnt_about_one_effort_leaves_the_others_alone():
     def asked(effort):
         return L.agent_model(L._chat("m", "http://x/v1", "k"), _cfg(reasoning_style="effort", reasoning_effort=effort), "local", True)

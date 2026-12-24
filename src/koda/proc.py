@@ -290,8 +290,9 @@ class Command:
         """SIGTERM, a short grace period, then SIGKILL for the command and everything it started."""
         if not self.running and not self.left_behind():
             return
-        groups = _groups_below(self.pid)
+        groups = {self.pid}
         try:
+            groups |= _groups_below(self.pid)       # a second Ctrl+C can come while it looks for them
             alive = [g for g in groups if _signal(g, signal.SIGTERM)]
             end = time.monotonic() + _GRACE_S
             while any(_signal(g, 0) for g in alive) and time.monotonic() < end:
@@ -336,7 +337,7 @@ class Job:
     text: str                   # the command as the agent wrote it
     command: Command
     background: bool            # meant to run on when it was started. Any other has only outlived its call
-    given_up: bool = False      # nobody waits for its end any more
+    given_up: float = 0.0       # since when nobody waits for its end any more
     let_go: float = 0.0         # since when what it does is not the work of the agent any more
 
     @property
@@ -464,11 +465,11 @@ class Jobs:
         await job.command.stop()
         job.let_go = job.let_go or time.time()
 
-    async def stop_slow(self, answered: bool = False) -> None:
-        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and so does what koda has given up waiting for once an answer has told the user that it does, that of an earlier turn or (answered) of this one. The next answer does not wait for them."""
+    async def stop_slow(self, answered: float = 0.0) -> None:
+        """The user stopped the turn: what only runs on because it was slow has no purpose any more. The rest goes on, and so does what koda has given up waiting for once an answer has told the user that it does, that of an earlier turn or one of this turn. answered: when the newest answer of this turn came. The next answer does not wait for them."""
         for job in self.running():
-            if job.background or job.let_go or answered and job.given_up or await asyncio.to_thread(job.runs_on):
-                job.given_up = True
+            if job.background or job.let_go or 0 < job.given_up <= answered or await asyncio.to_thread(job.runs_on):
+                job.given_up = job.given_up or time.time()
             else:
                 await job.command.stop()
                 self.forget(job)

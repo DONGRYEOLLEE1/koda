@@ -357,6 +357,9 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():
             _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, load_model_settings())}")
+            log = turn.session.transcript
+            if stopped and log.unfinished >= 0:         # a second press can have broken off what the first had the agent stop. Before the agent had the request nothing of this turn runs
+                asyncio.run(turn.session.jobs.stop_slow(log.answered_at))
             try:
                 did = turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}")
                 saved = True if did else None

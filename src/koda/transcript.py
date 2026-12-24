@@ -175,6 +175,7 @@ class Transcript:
 
     def end(self) -> None:
         """The turn is over and stored. Whatever follows a request without this mark was cut off."""
+        self.close_calls()          # koda fell back on an earlier answer when the log could not take a result
         self.add("end")
 
     @property
@@ -251,13 +252,24 @@ class Transcript:
         stood = [(e, after) for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and (after.kind == "user" or after.kind == "note" and after.data["note"] == "verify")]
         return stood[-1][0] if stood and stood[-1][1].kind == "note" else None
 
+    @property
+    def answered_at(self) -> float:
+        """When the newest answer to that request came that is still on the screen, also one after which the user has added something or to which the verifier has objected. 0 when there is none."""
+        since = self.entries[self.unfinished:] if self.unfinished >= 0 else []
+        return max((e.at for e, after in zip(since, [*since[1:], None]) if e.kind == "ai" and not e.data["calls"]
+                    and (after is None or after.kind == "user" or after.kind == "note" and after.data["note"] == "verify")), default=0.0)
+
     def mend(self) -> None:
-        """Makes a conversation that was cut off one that can go on. Calls without a result get one, because no server takes a call without it. Only for the koda that holds the session."""
+        """Makes a conversation that was cut off one that can go on. Only for the koda that holds the session."""
         if self.unfinished < 0:
             return
+        self.close_calls()
+        self.note("stopped", KILLED)
+
+    def close_calls(self) -> None:
+        """Calls without a result get one, because no server takes a call without it."""
         for call in self.open_calls():
             self.tool(ToolMessage(INTERRUPTED, tool_call_id=call["id"], name=call["name"], status="error"))
-        self.note("stopped", KILLED)
 
     def open_calls(self) -> list[dict]:
         """Calls of the last reply without a result."""

@@ -52,6 +52,19 @@ def test_cancelling_the_turn_stops_the_command(tmp_path):
     assert not _alive("32.72")
 
 
+def test_a_command_ends_also_when_stopping_it_is_broken_off(tmp_path, monkeypatch):
+    # A second Ctrl+C can come while koda looks for what the command has started.
+    def pressed_again(*pids):
+        raise KeyboardInterrupt
+
+    command = proc.Command(shell_argv("sleep 32.73 | cat"), tmp_path, dict(os.environ))
+    monkeypatch.setattr(proc, "_groups_below", pressed_again)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(command.stop())
+    assert not command.running and not _alive("32.73")
+    command.close()
+
+
 def test_background_child_does_not_block_the_call(tmp_path):
     t0 = time.monotonic()
     r = _run("sleep 33.73 & echo started", tmp_path, timeout=20)

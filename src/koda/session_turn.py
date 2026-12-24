@@ -47,24 +47,24 @@ class SessionTurn:
             return ""
         self.asked, first = log.asked, log.answered
         if answer := "\n\n".join(filter(None, [first, log.answer])) if log.answer else "":        # it stands on the screen already, only the check of it was stopped
+            self._store(answer, "unverified" if self.log.checkpoint is not None else None)      # before the note: a turn the log calls over and nobody has stored would be gone
             self._tell("stopped", f"(koda: 바로 앞 답은 나왔지만 확인하는 도중에 멈췄다({why}). 검증되지 않은 것으로 다뤄라.)")
-            self._store(answer, "unverified" if self.log.checkpoint is not None else None)
             return did or "답변"
         if rejected := log.rejected:            # it stands on the screen too. koda was at work on what the verifier had found
             first = log.answered_before(rejected.n)
         begin = f"앞 요청의 답은 나왔지만 검증에서 걸렸고, 그것을 고치던 도중에 멈췄다({why}). 그 답은 확인되지 않은 것으로 다뤄라." if rejected else f"앞 요청은 답이 나오기 전에 멈췄다({why})."
         added = rejected and any(e.kind == "user" for e in log.entries[rejected.n:])
-        self._tell("stopped", f"(koda: {begin} " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
         if rejected:
             self._store("\n\n".join(filter(None, [first, text_of(rejected.data["content"]).strip(), added and f"({why}. 덧붙인 요청의 답은 없다.)"])), "fail")
-            return did or "답변"
-        if did or first:
+        elif did or first:
             self._store(f"{first}\n\n({why}. 덧붙인 요청의 답은 없다.)" if first else f"({why}. 답은 없다.)", None)
-        return did or first and "답변"
+        self._tell("stopped", f"(koda: {begin} " + (f"그때까지 한 일: {did}. 끝나지 않은 일이 있을 수 있다.)" if did else "실행된 것은 없다.)"))
+        return did or (rejected or first) and "답변"
 
     def _tell(self, kind: str, text: str) -> None:
         """A note for the next request. The turn is kept without it as well: a full disk may be what has broken it off, and Session.working() ends it in the log once there is room."""
         with suppress(OSError):
+            self.session.transcript.close_calls()       # behind a note a result would come too late for its call
             self.session.transcript.note(kind, text)
 
     def _store(self, answer: str, verdict: str | None) -> None:
@@ -129,12 +129,14 @@ class Undo:
             if restored:        # the next turn would otherwise count on edits that are gone
                 self.turn["undone"] = True
                 names = ", ".join(restored[:_NAMED]) + (f" 외 {len(restored) - _NAMED}개" if len(restored) > _NAMED else "")
-                self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
-                self.session.save()
+                with suppress(OSError):         # the files are back, whatever a full disk says. What could not be written goes with the next save
+                    self.session.transcript.note("undone", f"(koda: 사용자가 /undo 로 되돌린 파일: {names}. 이 파일들은 그 요청 이전의 내용이다." + (f" 되돌리기 직전의 파일은 {self.aside} 에 있다.)" if self.aside else ")"))
+                    self.session.save()
             return restored, left
 
     def skip(self) -> None:
         """Leave this turn as it is, so that the next /undo looks at the one before it."""
         with self._held():
             self.turn["undone"] = True
-            self.session.save()
+            with suppress(OSError):             # as in run()
+                self.session.save()

@@ -260,6 +260,8 @@ def test_chinese_that_is_meant_stays(corrected):
     assert R.about_foreign("'안녕' 을 중국어로 뭐라고 해?") and R.about_foreign("错误 가 무슨 뜻이야?") and not R.about_foreign("로그인을 고쳐줘")
     assert all(map(R.about_foreign, ("화면을 다국어로 만들어줘", "일어도 넣어줘", "영문/중문 메뉴", "우크라이나어로 감사합니다가 뭐야?")))
     assert not any(map(R.about_foreign, ("오류가 일어났어", "왜 일어납니까?", "일어서지 않아", "동일문자열을 지워줘", "이중문을 합쳐줘", "일문일답으로")))
+    assert all(map(R.about_foreign, ("한자로 써줘", "한자표기도 넣어줘", "상용한자 목록을 만들어줘", "국한문혼용으로", "한문을 읽어줘", "간체와 번체를 지원해줘", "번체자", "단어 어원 사전", "일본문화 소개")))
+    assert not any(map(R.about_foreign, ("접근 제한자를 private 로 바꿔줘", "소수점 한자리까지", "한자씩 읽어줘", "최대한자세히 설명해줘", "한문장으로 요약해줘", "한문제만 더", "동일한문자열을 지워줘", "시간체크 로직을 고쳐줘", "한번체크해줘", "1번체크박스가 안 눌려", "제어원리를 설명해줘", "영어원문을 지워줘", "메일본문을 고쳐줘")))
 
 
 def test_other_languages_slip_in_as_well(corrected):

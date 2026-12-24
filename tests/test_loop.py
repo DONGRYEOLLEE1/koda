@@ -902,6 +902,28 @@ def test_stopping_the_turn_ends_what_hangs_unless_an_answer_says_that_it_goes_on
     assert len(quick.running()) == answered
 
 
+@pytest.mark.parametrize("then, goes_on", [("more words", True), ("an objection", True), ("an older answer", False)])
+def test_an_answer_says_that_a_command_goes_on_also_when_the_agent_had_to_work_on(ws, quick, then, goes_on):
+    # It stands on the screen, whatever came after it. One from before koda gave up waiting says nothing of the command.
+    sent, hangs, work = [], ("run_command", {"command": "sleep 35.55", "timeout": 1}), calls(("run_command", {"command": "sleep 5", "timeout": 9}))
+    told = lambda text: lambda messages: sent.append("README 도 고쳐줘") or says(text)
+    steps = {"more words": [calls(EDIT, hangs), says("돌려 두었다"), told("작업 1 은 계속 돌고 있다"), work], "an objection": [calls(EDIT, hangs), says("돌려 두었다"), says("작업 1 은 계속 돌고 있다"), work],
+             "an older answer": [calls(EDIT), told("고쳤다"), calls(hangs), says("돌려 두었다"), work]}[then]
+    run = Run(ws, steps, jobs=quick, verdicts=["fail" if then == "an objection" else "pass"], inbox=lambda: [sent.pop()] if sent else [])
+
+    async def stopped():
+        turn = asyncio.ensure_future(run.go())
+        while len(run.model.requests) < len(steps):
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+
+    asyncio.run(stopped())
+    assert ["35.55" in j.text for j in quick.running()] == [True] * goes_on
+
+
 def test_result_koda_has_waited_for_is_on_record(ws):
     slow = ("run_command", {"command": "sleep 1.3\npython3 -m py_compile a.py nothing.py", "timeout": 1})
     run = Run(ws, [calls(EDIT, slow), says("테스트가 통과했다"), says("실패했다")])

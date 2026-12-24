@@ -209,6 +209,25 @@ def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
     assert [t["task"] for t in saved.turns] == ["하나", "둘"]
 
 
+@pytest.mark.parametrize("begun", [True, False])
+def test_a_second_ctrl_c_does_not_keep_what_hangs(cli, tmp_path, begun):
+    # It breaks off the agent, which was about to stop the command. What runs before the agent has the request is of an earlier turn, and an answer may have said that it goes on.
+    from koda import proc
+
+    def pressed_twice(kw):
+        session = kw["session"]
+        session.jobs._keep("sleep 38.61", proc.Command(["sleep", "38.61"], tmp_path, dict(os.environ), proc._new_log()), False)
+        if begun:
+            session.transcript.user("하나")
+        raise KeyboardInterrupt
+
+    assert cli(["chat"], [pressed_twice, _result("답")], stdin="하나\n둘\n/exit\n", terminal=True) == 0
+    left = cli.given[0][1]["session"].jobs.running()
+    for job in left:
+        os.killpg(job.command.pid, 9)
+    assert len(left) == (not begun)
+
+
 @pytest.mark.parametrize("typed, answer", [("y\n", True), ("a\n", "first"), ("s\n", "second"), ("\n", False), ("n\n", False), ("", False), ("ㅛ\n", False)])
 def test_questions_on_the_terminal(monkeypatch, capsys, typed, answer):
     offers = [Scope("commands", "`pytest …` 명령", (("pytest",),)), Scope("shell", "모든 셸 명령")]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -211,7 +212,7 @@ class Agent:
         running = [j for j in waiting if j.command.running]
         if not spoken:
             for j in running:
-                j.given_up = True
+                j.given_up = time.time()
         if len(running) == len(waiting) and not spoken and all([await in_thread(j.runs_on) for j in running]):
             self.jobs.let_go()
             return ""           # a server that is up is a result, and the answer can stand
@@ -315,7 +316,7 @@ class Agent:
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:
-            await self.jobs.stop_slow(answered=bool(self.loop.transcript.answer))
+            await self.jobs.stop_slow(self.loop.transcript.answered_at)
             raise
 
 
