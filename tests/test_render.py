@@ -315,3 +315,13 @@ def test_plain_mode_silences_think(capsys):
         r.on_phase("think:50")
     cap = capsys.readouterr()
     assert cap.out == "" and cap.err == ""  # 파이프 로그 오염 금지 — 하트비트가 생존 신호 담당
+
+
+def test_no_control_sequence_and_no_markup_reaches_the_terminal():
+    # An answer could set the clipboard or paint over a line, and [/x] in a label ended the turn.
+    w = _Window()
+    w.renderer.on_phase("mcp:docs [Errno 2] [/x] \x1b]52;c;QQ==\x07")
+    w.renderer.on_token("앞 \x1b[2J뒤\n\n")
+    w.renderer.finalize("앞 \x1b[2J뒤 \x9b31m")
+    written = w.renderer._console.file.getvalue()
+    assert "[Errno 2] [/x]" in written and "뒤" in written and not any(bad in written for bad in ("\x1b]52", "\x1b[2J", "\x9b", "\x07"))

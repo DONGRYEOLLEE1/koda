@@ -592,7 +592,8 @@ class InfoScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="info_dialog"):
             yield Static(self._title, id="info_title", markup=False)
-            yield Static(self._body, id="info_body", markup=False)
+            with VerticalScroll(id="info_scroll"):       # /status alone is longer than a window of 24 lines
+                yield Static(self._body, id="info_body", markup=False)
 
     def action_close(self) -> None:
         self.dismiss(None)

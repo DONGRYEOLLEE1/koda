@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
 
@@ -437,8 +438,8 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
 
 def test_args_preview():
     assert _args_preview("run_command", {"command": "make build"}) == "$ make build"
-    long = _args_preview("write_file", {"content": "x" * 2000})
-    assert len(long) < 540 and "자 생략" in long
+    long = _args_preview("write_file", {"content": "x" * 30_000})
+    assert len(long) < 20_100 and "자 생략" in long and "생략" not in _args_preview("write_file", {"content": "x" * 2000})
     # secret 성 키는 값이 노출되지 않는다(redaction)
     masked = _args_preview("some_mcp_tool", {"api_key": "sk-live-123", "path": "a.py"})
     assert "sk-live-123" not in masked and "[REDACTED]" in masked and "a.py" in masked
@@ -486,6 +487,7 @@ def test_slash_commands_do_not_trigger_turn(tmp_path):
         async with app.run_test() as pilot:
             await _submit(pilot, "/help")
             await pilot.pause()
+            await pilot.press("escape")
             await _submit(pilot, "/nope")          # 알 수 없는 명령
             await pilot.pause()
             assert calls["n"] == 0                  # 슬래시 커맨드는 턴을 실행하지 않는다
@@ -1587,15 +1589,21 @@ def test_notifications_with_brackets_do_not_crash(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
-            await _submit(pilot, "/help")                                # /model 단축 문법의 [provider=…] 가 목록에 실린다
-            await pilot.pause()
+            async def shown(command):
+                await _submit(pilot, command)
+                await pilot.pause()
+                body = str(app.screen.query_one("#info_body").content)
+                await pilot.press("escape")
+                return body
+            assert "[provider=" in await shown("/help")                                # /model 단축 문법의 [provider=…] 가 목록에 실린다
             app.runner.memory.remember("[대괄호] 가 든 메모리 [b]굵게[/b]")
-            await _submit(pilot, "/memory")
+            assert "[대괄호] 가 든 메모리 [b]굵게[/b]" in await shown("/memory")
+            await _submit(pilot, "/rename")
+            await _submit(pilot, "/rename [b]이름[/b]")
             await pilot.pause()
             from textual.content import Content
             notes = list(app._notifications)
-            texts = [n.message for n in notes]
-            assert any("[provider=" in t for t in texts) and any("[대괄호]" in t for t in texts)
+            assert any("[b]이름[/b]" in n.message for n in notes)
             # 헤드리스에선 토스트가 mount 되지 않으므로 토스트와 같은 방식으로 직접 파싱해 본다(markup=True 면 MarkupError).
             assert all(n.markup is False for n in notes)
             for n in notes:
@@ -2266,6 +2274,7 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
     monkeypatch.setattr(A, "select_provider", no_address)
     monkeypatch.setattr(A, "connect_mcp", slow_connect)
     monkeypatch.setattr(A, "write_config", read_only)
+    monkeypatch.setattr(A, "set_enabled", read_only)
     monkeypatch.setattr(Memory, "remember", read_only)
 
     async def go():
@@ -3352,3 +3361,78 @@ def test_words_sent_meanwhile_are_shown_where_the_agent_takes_them(tmp_path):
             assert len(app.conv.query("Markdown.answer")) == 2          # what came before and after it
     asyncio.run(go())
 
+
+
+def test_a_long_conversation_leaves_the_screen_from_its_beginning(tmp_path, monkeypatch):
+    # Every widget is arranged anew for every piece of an answer: a session of 1,000 requests took 43 seconds to open, and each turn was slower than the last.
+    import koda.tui.app as A
+    monkeypatch.setattr(A, "_ON_SCREEN", 4)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("답")
+        return _result("답")
+
+    async def go():
+        saved = Session(tmp_path, "long")
+        for i in range(10):
+            saved.add_turn(f"질문 {i}", f"답 {i}")
+        saved.save()
+        app = _make_app(tmp_path, fake)
+        async with app.run_test() as pilot:
+            await app._switch_to("long")
+            asked = lambda: [str(w.content) for w in app._active.conv.query(".user-turn")]
+            assert asked() == [f"» 질문 {i}" for i in range(6, 10)] and "앞의 요청 6개" in str(app._active.conv.query_one(".left-out").content)
+            for i in range(4):
+                await _submit(pilot, f"새 질문 {i}")
+                assert await _wait(pilot, _turn_done(app))
+            assert len(asked()) <= 7 and asked()[-1] == "» 새 질문 3" and len(app._active.conv.query(".left-out")) == 1
+            assert len(app._active.session.turns) == 14
+
+    asyncio.run(go())
+
+
+def test_a_model_without_a_key_is_not_switched_to(tmp_path):
+    from koda.config import ModelSettings
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        app._settings = ModelSettings(_env_file=None, deepseek_api_key="dk")
+        async with app.run_test() as pilot:
+            await _submit(pilot, "/model gpt-5.6")
+            await pilot.pause()
+            assert app._settings.cloud == "deepseek" and any("키가 없어" in n.message for n in app._notifications)
+
+    asyncio.run(go())
+
+
+def test_no_control_sequence_of_a_file_or_an_answer_reaches_the_terminal(tmp_path):
+    # One that sets the clipboard would put a command of the repository there, ready to be pasted into a shell.
+    bad = "\x1b]52;c;Y3VybCBldmls\x07"
+
+    async def fake(task, ws, approver, on_token, on_phase, extra_callbacks=(), **kw):
+        for callback in extra_callbacks:
+            if hasattr(callback, "on_tool_start"):
+                callback.on_tool_start({"name": "read_file"}, "", run_id="1", inputs={"path": f"a{bad}.md"})
+                callback.on_tool_end(f"1| hello {bad}", run_id="1")
+        on_token(f"파일에는 hello {bad} 가 있다")
+        return {**_result(f"파일에는 hello {bad} 가 있다"), "verdict": "pass", "verify_detail": f"확인했다 {bad}"}
+
+    async def go():
+        saved = Session(tmp_path, "old")
+        saved.title = f"제목 {bad}"
+        saved.add_turn(f"질문 {bad}", f"답 {bad}")
+        saved.save()
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "읽어줘")
+            assert await _wait(pilot, _turn_done(app))
+            for w in app.query("ProcessGroup, StepLine"):
+                w.collapsed = False
+            def drawn():
+                return "".join(part.text for strip in app.screen._compositor.render_strips() for part in strip)
+
+            assert await _wait(pilot, lambda: "hello" in drawn()) and not re.search("[\x1b\x07]", drawn())
+            await app._switch_to("old")
+            assert await _wait(pilot, lambda: "질문" in drawn() and "제목" in drawn()) and not re.search("[\x1b\x07]", drawn())
+
+    asyncio.run(go())

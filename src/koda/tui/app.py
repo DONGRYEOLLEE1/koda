@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
 from collections import Counter
@@ -25,10 +24,11 @@ from ..gitinfo import git_ref
 from ..proc import still_up
 from ..llm import EFFORTS, asks_local_server, coder_thinks, effort_of, match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
-                   mcp_dirs, remove_config, write_config)
+                   mcp_dirs, remove_config, set_enabled, write_config)
 from ..memory import SCOPES, Memory, parse_remember
 from ..session import Session, SessionBusy
 from ..session_turn import UNDO_MARKS, Undo
+from ..textfile import tame
 from ..tools.sandbox import guard
 from ..workspace import Workspace
 from .paths import index_paths, match_paths
@@ -50,6 +50,7 @@ from .model import (
     TurnDone,
     TurnFailed,
     UndoDone,
+    tamed,
 )
 from .runner import TuiTurnRunner
 from .widgets import (
@@ -79,6 +80,7 @@ _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  # rich 'dots' 프레임 — toad/Cl
 _GAUGE_CELLS = 10  # 상태줄 컨텍스트 게이지 칸 수
 _GRID_COLS, _GRID_ROWS = 10, 5   # /context 격자. Claude Code 의 20x10 은 koda 예산 규모에 과하다
 _GRID_CELLS = _GRID_COLS * _GRID_ROWS
+_ON_SCREEN = 50     # requests a conversation shows. Textual arranges every widget anew for every piece of an answer
 
 
 def _pad(s: str, width: int) -> str:
@@ -159,6 +161,7 @@ class SessionRun:
         self.detail = ""                 # 현재 실행 중인 도구명
         self.tools: Counter = Counter()  # 턴 전체 툴 tally(활동바 롤업)
         self.tokens = [0, 0]             # 세션 누적 입력/출력 토큰 (/status)
+        self.left_out = 0                # requests that are not on the screen any more
 
     @property
     def session(self):
@@ -241,7 +244,8 @@ class KodaTui(App):
     #info_dialog { width: 80%; max-width: 100; height: auto; max-height: 80%; border: thick $primary;
                    background: $surface; padding: 1 2; }
     #info_title { margin-bottom: 1; text-style: bold; }
-    #info_body { color: $text-muted; }
+    #info_scroll { height: auto; max-height: 100%; }
+    #info_body { color: $text-muted; height: auto; }
     ProcessGroup, StepLine { border: none; background: transparent; padding: 0; margin: 0; }
     ProcessGroup CollapsibleTitle, StepLine CollapsibleTitle { color: $text-muted; padding: 0; }
     ProcessGroup > Contents { padding: 0 0 0 2; }
@@ -661,6 +665,9 @@ class KodaTui(App):
         except Exception as e:
             self.notify(f"전환 실패: {e}", severity="error", timeout=6)
             return
+        if new.primary == "openai" and new.cloud != "custom" and not new.cloud_key:
+            self.notify(f"{new.openai_base_url} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다.", severity="warning", timeout=10)
+            return
         self._settings = new
         self._model_name, self._window = new.local_model if new.primary == "local" else new.openai_model, 0
         self._refresh_statusline()
@@ -834,7 +841,7 @@ class KodaTui(App):
     async def _delete_mcp(self, server) -> None:
         try:
             path = remove_config(server.name, self._ws.root)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.notify(f"삭제 실패: {e}", severity="error", timeout=6)
             return
         if path is None:
@@ -850,9 +857,8 @@ class KodaTui(App):
             return
         on = not server.enabled
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            write_config(path, server.name, {**data["mcpServers"][server.name], "enabled": on})
-        except OSError as e:
+            set_enabled(path, server.name, on)
+        except (OSError, ValueError) as e:
             self.notify(f"저장 실패: {e}", severity="error", timeout=6)
             return
         server.enabled = on
@@ -879,9 +885,9 @@ class KodaTui(App):
 
     def _panel_rows(self) -> list[dict]:
         """저장된 세션 목록에 열려 있는(아직 저장 전일 수 있는) 세션을 얹는다. 정렬은 마지막 답변 시각순이라 세션을 오가도 순서가 흔들리지 않는다."""
-        rows = {r["id"]: r for r in Session.summaries(self._ws.root)}
+        rows = {r["id"]: tamed(r) for r in Session.summaries(self._ws.root)}
         for row in self._open_rows():
-            rows[row["id"]] = row
+            rows[row["id"]] = tamed(row)
         return sorted(rows.values(), key=lambda r: r["updated"], reverse=True)
 
     def refresh_panel(self) -> None:
@@ -951,6 +957,8 @@ class KodaTui(App):
         await self._activate(run)
         s = run.session
         self.notify(f"세션 전환 · {s.id} ({len(s.turns)}턴)" + (" · 답변 중" if run.busy else ""), timeout=3)
+        if s.elsewhere:
+            self.notify(f"예전 버전의 koda 로도 이 세션을 이어 썼습니다. 거기서 나눈 대화는 여기에 없고 {s.elsewhere} 에 있습니다.", severity="warning", timeout=15)
 
     async def _mount_run(self, session) -> SessionRun:
         run = self._new_run(session)
@@ -1166,7 +1174,7 @@ class KodaTui(App):
                 continue
             seen.add(fn)
             lines.append(f"{name} — {summary}")
-        self.notify("\n".join(lines), title="사용 가능한 명령", timeout=12)
+        self.push_screen(InfoScreen("사용 가능한 명령  (ESC 닫기)", "\n".join(lines)))
 
     async def _cmd_clear(self, arg: str) -> None:
         # The session before stays open, and the panel leads back to it.
@@ -1190,14 +1198,27 @@ class KodaTui(App):
 
         self.push_screen(SessionPicker(sessions), picked)
 
+    async def _leave_out(self, run: SessionRun, more: int = 0) -> None:
+        """The oldest requests go from the screen once there are many. The session keeps them. more: requests that were not even drawn."""
+        asked = [w for w in run.conv.children if w.has_class("user-turn")]
+        if len(asked) > _ON_SCREEN * 3 // 2:
+            more += len(asked) - _ON_SCREEN
+            await run.conv.remove_children(list(run.conv.children)[:list(run.conv.children).index(asked[-_ON_SCREEN])])
+        if more:
+            run.left_out += more
+            await run.conv.remove_children(".left-out")
+            await run.conv.mount(Static(f"(앞의 요청 {run.left_out}개는 화면에서 뺐습니다. 세션에는 그대로 있습니다: {run.session.path})", classes="turn-footer left-out", markup=False), before=0)
+
     async def _replay_history(self, run: SessionRun, history: list) -> None:
         """저장된 user/assistant 이력을 그 세션의 대화 영역에 다시 그린다 — 이어서 대화할 맥락을 화면에도 보여준다."""
-        for m in history:
-            content = m.get("content") or ""
+        more = max(0, len(history) // 2 - _ON_SCREEN)
+        for m in history[2 * more:]:
+            content = tame(m.get("content") or "")
             if m.get("role") == "user":
                 await run.conv.mount(Static(f"» {content}", classes="user-turn", markup=False))
             else:
                 await run.conv.mount(Markdown(content, classes="answer"))
+        await self._leave_out(run, more)
         run.conv.anchor()
 
     async def _cmd_rename(self, arg: str) -> None:
@@ -1213,14 +1234,14 @@ class KodaTui(App):
         self.notify(f"세션 이름: {s.title}", timeout=3)
 
     async def _cmd_memory(self, arg: str) -> None:
-        self.notify(self._memory.read() or "(비어 있음)", title="메모리", timeout=10)
+        self.push_screen(InfoScreen("메모리  (ESC 닫기)", self._memory.read() or "(비어 있음)"))
 
     async def _cmd_remember(self, arg: str) -> None:
         scope, note = parse_remember(arg)
         try:
             saved = self._memory.remember(note, scope)
         except ValueError as e:
-            self.notify(f"기억하지 못했습니다: {e}", severity="warning", timeout=8)
+            self.notify(self._memory.refused(e), severity="warning", timeout=12)
             return
         self.notify(f"기억함({'사용자' if scope == 'user' else '이 프로젝트'})." if saved else "이미 기억하고 있습니다.", timeout=3)
 
@@ -1334,7 +1355,8 @@ class KodaTui(App):
         run.turn_widgets = []
         # 질의 Static 은 turn_widgets 에 안 넣는다 — retry 시 산문/툴만 폐기하고 질의는 보존.
         # 산문 세그먼트는 lazy mount(툴 직전 빈 세그먼트 방지).
-        await run.conv.mount(Static(f"» {task}", classes="user-turn", markup=False))
+        await self._leave_out(run)
+        await run.conv.mount(Static(f"» {tame(task)}", classes="user-turn", markup=False))
         run.conv.anchor()
         self._refresh_statusline()
         self._activity_on(run, _WORKING)
@@ -1816,7 +1838,7 @@ def run_tui(args) -> int:
         pass
 
     if left:
-        notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록에서 열면 이어서 할 수 있습니다.".strip()
+        notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록(Ctrl+B)에서 열면 이어서 할 수 있습니다.".strip()
     app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice, window=window, effort=effort)
     # Textual 은 stderr 에 화면을 그린다. fd 2 는 건드리지 않고, stdio MCP 서버의 로그만 파일로 간다(mcp._patch_stdio_errlog).
     log = child_log_path(ws.root)

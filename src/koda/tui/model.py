@@ -4,14 +4,25 @@ from collections.abc import Callable, Sequence
 
 from textual.message import Message
 
+from ..textfile import tame
+
 # 출력이 unified diff 훅인 편집 도구 — tool_handler(별도 trim 상한)·widgets(diff 색상 렌더)의 단일 출처.
 DIFF_TOOLS = frozenset({"edit_file", "multi_edit", "patch_file"})
 
 
+def tamed(value):
+    if isinstance(value, dict):
+        return {tamed(k): tamed(v) for k, v in value.items()}
+    return tame(value) if isinstance(value, str) else type(value)(map(tamed, value)) if type(value) in (list, tuple) else value
+
+
 class SessionMessage(Message):
-    """세션 하나에 속한 worker → UI 메시지. runner.post 가 session_id 를 채워 두면 앱이 그 세션의 대화 영역으로 보낸다(동시 실행 라우팅)."""
+    """세션 하나에 속한 worker → UI 메시지. runner.post 가 session_id 를 채워 두면 앱이 그 세션의 대화 영역으로 보낸다(동시 실행 라우팅). Nothing that a file, a tool or a model has said gets to the terminal as a control sequence."""
 
     session_id = ""
+
+    def __setattr__(self, name: str, value) -> None:
+        super().__setattr__(name, value if name in ("args", "offers") else tamed(value))        # the question about a call shows such characters as their codes
 
 
 class TokenChunk(SessionMessage):
