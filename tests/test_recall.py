@@ -345,6 +345,8 @@ def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
     ("실제 클릭에서는 correctly 동작합니다.", "correctly", "올바르게", "실제 클릭에서는 올바르게 동작합니다."),
     ("- 참고: previously `index.html` 을 열었다", "previously", "이전에", "- 참고: 이전에 `index.html` 을 열었다"),
     ("정답을 보여given 채 머문다", "given", "보여 준", "정답을 보여 준 채 머문다"),
+    ("서버는 세션이 끝나면Together 정리됩니다.", "Together", "끝나면 함께", "서버는 세션이 끝나면 함께 정리됩니다."),
+    ("제가 Previously 띄워 둔 서버", "Previously", "이전에", "제가 이전에 띄워 둔 서버"),
     ("첫 방문 então OS 설정을 따른다", "então", "이면", "첫 방문 이면 OS 설정을 따른다"),
     ("설정은 폴더config에 있다", "config", "폴더 config에", "설정은 폴더 config에 있다"),
     ("충돌 instead 생길 수 있다", "instead", "충돌이 생길 수 있어", "충돌 instead 생길 수 있다"),         # it has written on
@@ -358,7 +360,8 @@ def test_english_slips_in_too(corrected, answer, asked, fixed, result):
 
 
 @pytest.mark.parametrize("answer", [
-    "`correctly` 라는 함수를 고쳤다", "TypeError: undefined is not an object 라고 나온다. so what 도 마찬가지다", "숫자-only 형식으로 바꿨다", "commit 메시지와 placeholder 를 고쳤다", "버튼(clearly 라는 이름)을 옮겼다",
+    "`correctly` 라는 함수를 고쳤다", "단순Bearer 토큰과 Nightly 빌드, monthly 요금제, readonly 속성, Either 타입", "값은 reply 로 돌아온다. a.only 는 그대로다", "서버와 화면은 concurrently 로 함께 띄우고, 이미지는 Fastly 설정을 거친다",
+    "모델은 Together 에서 받고, 담당자는 Emily 님이다", "PromQL 의 without 절과 Testing Library 의 within 으로 좁혔다", "카드를 넘기는 Again 버튼과 Similar 탭을 더했다", "TypeError: undefined is not an object 라고 나온다. so what 도 마찬가지다", "숫자-only 형식으로 바꿨다", "commit 메시지와 placeholder 를 고쳤다", "버튼(clearly 라는 이름)을 옮겼다",
     "- while 문: 조건이 참이면 돈다", "| 여는 말 | with 문 |", "이때 this 바인딩이 사라진다", "공유 라이브러리 so 파일을 만든다", "finally 블록은 늘 돈다",
     "서버는 http://a.b/그리고/then 에 있다", "Then 그 다음에는", "useState를 썼고 값useState를 읽는다",
 ])
