@@ -12,10 +12,11 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from ..config import load_model_settings
-from ..llm import _no_think, astructured, build_model, close_connections
+from ..llm import _no_think, astructured, build_model, close_connections, no_default
 from ..memory import Memory
 from ..prompts import load_prompt
 from ..session import Session
+from ..textfile import tame
 from ..transcript import text_of
 
 _TITLE_LIMIT = 15
@@ -24,7 +25,7 @@ _MAX_KEPT = 3
 
 
 def _clean_title(text: str) -> str:
-    return " ".join(text.split()).strip("\"'“”「」 ")[:_TITLE_LIMIT].strip()
+    return " ".join(tame(text).split()).strip("\"'“”「」 ")[:_TITLE_LIMIT].strip()
 
 
 def _fast_model(settings):
@@ -46,7 +47,7 @@ class _Found(BaseModel):
     text: str = Field(description="기억할 한 문장. 200자 이내")
     scope: Literal["user", "project"] = Field(description="user: 어느 프로젝트에서나 통하는 사용자의 선호, project: 이 프로젝트의 사실이나 규칙")
     evidence: str = Field(description="근거. [사용자] 줄에서 그대로 옮긴 말, 또는 [성공한 명령] 줄에서 그대로 옮긴 명령")
-    replaces: str = Field(default="", description="이미 기억한 것 중 이것으로 바뀌어야 하는 항목에 들어 있는 글자. 없으면 빈 문자열")
+    replaces: str = Field(default="", json_schema_extra=no_default, description="이미 기억한 것 중 이것으로 바뀌어야 하는 항목에 들어 있는 글자. 없으면 빈 문자열")
 
 
 class _Review(BaseModel):

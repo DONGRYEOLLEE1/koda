@@ -5,8 +5,10 @@ A scripted model cannot show these: LangChain repairs unfinished JSON while it m
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -37,10 +39,10 @@ def text(t, finish="stop"):
 
 
 class Server:
-    """replies: lists of chunks. "drop" in a list breaks the connection there, an int as the reply is an HTTP error, with a text also what it says."""
+    """replies: lists of chunks, or "silence" for a request that is taken and never answered. "drop" in a list breaks the connection there, an int as the reply is an HTTP error, with a text also what it says. refuses: a function of any request, the judges' too, with why it is answered 400."""
 
-    def __init__(self, replies):
-        self.replies, self.bodies = list(replies), []
+    def __init__(self, replies, refuses=lambda body: ""):
+        self.replies, self.bodies, self.refused = list(replies), [], []
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -62,11 +64,16 @@ class Server:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if why := refuses(body):
+                    server.refused.append(why)
+                    return self.send(400, {"error": {"message": why}})
                 if not body.get("stream"):         # the judges
                     answer = {"work": True, "unseen": False} if '"unseen"' in json.dumps(body.get("response_format") or {}) else {"reasoning": "ok", "missing": "", "verdict": "pass"}
                     return self.send(200, {"id": "c", "object": "chat.completion", "created": 1, "model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(answer)}, "finish_reason": "stop"}]})
                 server.bodies.append(body)
                 reply = server.replies.pop(0)
+                if reply == "silence":
+                    return time.sleep(3)
                 if isinstance(reply, (int, tuple)):
                     code, message = reply if isinstance(reply, tuple) else (reply, "busy")
                     return self.send(code, {"error": {"message": message}})
@@ -93,14 +100,15 @@ def play(tmp_path, monkeypatch):
     servers = []
     monkeypatch.setattr(loop, "_WAITS_S", (0, 0, 0))
 
-    def go(*replies):
-        servers.append(server := Server(replies))
-        settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+    def go(*replies, refuses=lambda body: "", **given):
+        servers.append(server := Server(replies, refuses))
+        given = {name: server.url if value == "here" else value for name, value in given.items()}
+        settings = ModelSettings(_env_file=None, **{**dict(primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort"), **given})
         model, provider, _ = build_model(settings)
         fast, log = _no_think(model, settings), ToolLog()
         agent = Agent(agent_model(model, settings, provider, True, 2048, "splash"), fast, Workspace(tmp_path), lambda n, a: True, lambda t: None, lambda p: None, log=log)
-        _, stop = asyncio.run(asyncio.wait_for(agent.run("고쳐줘"), 20))
-        return server, {"answer": stop.answer}, log
+        turn, stop = asyncio.run(asyncio.wait_for(agent.run("고쳐줘"), 20))
+        return server, {"answer": stop.answer, "verdict": turn.verdict}, log
 
     yield go
     for s in servers:
@@ -194,3 +202,45 @@ def test_usage_decides_how_much_room_a_reply_gets(play):
     server, _, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls"), {**chunk(), **used}], text("썼다"))
     first, second = (b.get("max_tokens") or b.get("max_completion_tokens") for b in server.bodies[:2])
     assert first == 32768 and 17000 < second < 19000         # 122,000 minus what the server counted, not minus an estimate of a short conversation
+
+
+CLOUD = dict(primary="openai", openai_base_url="here", openai_api_key="k", openai_model="big")
+
+
+def test_what_a_service_does_not_take_is_left_out_of_every_request(play):
+    # The newest models of OpenAI refuse a temperature, and Mistral every field it does not know. No setting helped, and the judges never learnt.
+    def strict(body):
+        for field, why in (("temperature", "Unsupported parameter: 'temperature' is not supported with this model."), ("stream_options", "[{'type': 'extra_forbidden', 'loc': ['body', 'stream_options'], 'msg': 'Extra inputs are not permitted'}]"),
+                           ("max_completion_tokens", "Unrecognized request argument supplied: max_completion_tokens")):
+            if field in body:
+                return why
+        return "Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', and 'high'." if body.get("reasoning_effort") == "none" else ""
+
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"), refuses=strict, **CLOUD)
+    assert out == {"answer": "썼다", "verdict": "pass"} and len(server.refused) == 4        # each once
+    assert all(b["max_tokens"] > 8000 and b["reasoning_effort"] == "medium" for b in server.bodies)          # nor was the refusal taken for a limit
+
+
+def test_a_reply_the_filter_of_a_service_has_ended_says_so_and_is_not_paid_for_again(play):
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], text("그 방법은 먼저", "content_filter"))
+    assert out["answer"].startswith("그 방법은 먼저\n\n(koda: 모델 서비스의 내용 필터가") and len(server.bodies) == 2
+
+
+def test_a_service_that_takes_a_request_and_says_nothing_is_asked_again(play, monkeypatch):
+    # koda run waited for it without end, in a script that nobody watches.
+    import koda.llm as L
+    monkeypatch.setattr(L, "_CLOUD", dataclasses.replace(L._CLOUD, silence_s=1.0))
+    server, out, _ = play("silence", [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"), **CLOUD)
+    assert out["answer"] == "썼다" and len(server.bodies) == 3
+
+
+def test_a_filtered_answer_to_a_request_for_work_is_not_sent_back(play):
+    server, out, _ = play(text("그건 도울 수", "content_filter"))
+    assert "내용 필터" in out["answer"] and len(server.bodies) == 1
+
+
+def test_a_limit_per_minute_is_a_window_that_the_conversation_is_made_to_fit(play):
+    big = [*call("run_command", json.dumps({"command": "seq 1 9000"})), chunk(finish="tool_calls")]
+    said = "Request too large for big on tokens per min (TPM): Limit 24000, Requested 45000. The input or output tokens must be reduced."
+    server, out, _ = play(big, big, (429, said), text("끝"), **CLOUD)
+    assert out["answer"] == "끝" and server.bodies[-1]["max_completion_tokens"] <= 24_000 and len(server.bodies) == 4

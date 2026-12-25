@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 
 import httpx
@@ -299,7 +300,7 @@ def test_command_nobody_was_asked_about_cannot_write(ws, monkeypatch):
         pytest.skip("no sandbox on this system")
     monkeypatch.setattr(shell, "is_read_only", lambda c, r: True)       # as if the rules had a gap
     out = asyncio.run(shell.make_shell_tools(Workspace(ws))[0].ainvoke({"command": "touch gap.txt; ls; ps -p $$ -o pid="}))
-    assert not (ws / "gap.txt").exists() and "a.py" in out and "not permitted" in out
+    assert not (ws / "gap.txt").exists() and "a.py" in out and re.search("not permitted|Read-only", out)
 
 
 # --- limits that end a run ---

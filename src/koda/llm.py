@@ -10,13 +10,15 @@ from functools import lru_cache
 from urllib.request import getproxies
 
 import httpx
+import langchain_openai.chat_models.base as langchain_base
+import openai
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.utils._merge import merge_lists
 from langchain_openai import ChatOpenAI
 
-from .config import ModelSettings
+from .config import ModelSettings, host_of
 
 
 def _is_json(text: str) -> bool:
@@ -30,6 +32,23 @@ def _is_json(text: str) -> bool:
 def _thinking_of(piece) -> str:
     """The thinking in a reply or a piece of one. vLLM renamed the field to `reasoning`."""
     return piece.get("reasoning_content") or piece.get("reasoning") or ""
+
+
+_CONVERT = "_convert_responses_chunk_to_generation_chunk"
+_convert_event = getattr(langchain_base, _CONVERT, None)
+
+
+def _event_or_failure(event, *args, **kwargs):
+    """The Responses API says inside the stream why it gives up: no money left, a full window, a limit. LangChain passes over both events that do."""
+    error = event if event.type == "error" else getattr(event.response, "error", None) if event.type == "response.failed" else None
+    if error is not None:
+        said = f"{error.code}: {error.message}"
+        raise openai.APIError(said, request=httpx.Request("POST", "https://responses"), body={"code": error.code, "message": said})
+    return _convert_event(event, *args, **kwargs)
+
+
+if _convert_event:          # newer versions of LangChain may do this themselves, in another place
+    setattr(langchain_base, _CONVERT, _event_or_failure)
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
@@ -67,8 +86,22 @@ class ReasoningChatOpenAI(ChatOpenAI):
         if cut := [c["id"] for c in raw if not _is_json(c.get("args") or "")]:
             yield ChatGenerationChunk(message=AIMessageChunk(content="", additional_kwargs={"cut_calls": cut}))
 
+    async def _agenerate(self, *args, **kwargs):
+        """The calls beside the conversation, such as a judge's. Those of the agent go through its loop, which learns in the same way."""
+        while True:
+            try:
+                return await super()._agenerate(*args, **kwargs)
+            except Exception as e:
+                if not learns(self, e):
+                    raise
+
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = effort_of(self.model_name, self.reasoning_effort)
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if not kwargs.get("reasoning_effort", True):        # a model that cannot be asked for this one
+            payload.pop("reasoning_effort", None)
+            payload.pop("reasoning", None)
         if self.replay_reasoning and payload.get("messages"):
             sent = [m for m in payload["messages"] if m.get("role") == "assistant"]
             stored = [m for m in self._convert_input(input_).to_messages() if m.type == "ai"]
@@ -76,7 +109,82 @@ class ReasoningChatOpenAI(ChatOpenAI):
                 thinking = message.additional_kwargs.get("reasoning_content") or ""
                 if thinking or self.replay_empty_reasoning:
                     out["reasoning_content"] = thinking
+        _leave_out(payload, _refused.get(self.model_name, ()))         # last: it can put a message between the others
         return payload
+
+
+# --- what a server does not take ---
+
+# What koda can do without, and how a server may call it.
+_FIELDS = {"temperature": r"temperature", "stream_options": r"stream_options", "parallel_tool_calls": r"parallel_tool_calls", "max_completion_tokens": r"max_completion_tokens"}
+_EFFORT = re.compile(r"reasoning.?effort|reasoning is mandatory|parameter:? '?reasoning\b|support thinking|thinking mode|think value", re.I)
+_TURNS, _ITEMS = "turns", "items"       # no fields: a template that wants a word of the assistant between a tool result and the user, and thoughts the service has not kept
+_NOT_TAKEN = re.compile(r"unsupported|not support|only support|unknown|unrecognized|unexpected|not permitted|not allowed|not accept|mandatory|deprecated|cannot find field|only works in", re.I)
+_TOO_MUCH = re.compile(r"too large|too high|at most|less than|maximum|exceed", re.I)        # that is a limit, see output_limit()
+_ROLES = re.compile(r"roles must alternate|after role ['\"]?tool", re.I)
+_LOST_ITEM = re.compile(r"item with id '?(rs|msg|fc)_\w+'? not found|without its required '?reasoning", re.I)
+_refused: dict[str, set[str]] = {}      # model name -> what its server has refused. It is left out of every request from then on
+_efforts_refused: dict[str, set[str]] = {}
+
+
+def _sent(exc: BaseException) -> dict | None:
+    """The request that was refused, where the exception has it."""
+    try:
+        body = json.loads(exc.request.content)      # type: ignore[attr-defined]
+        return body if isinstance(body, dict) else None
+    except Exception:
+        return None
+
+
+def learns(model, exc: BaseException) -> bool:
+    """Whether the server has refused something koda can do without, so that the same request, sent again, is another one now. It is as well when a request at its side has taught koda the same meanwhile."""
+    name, said, sent = getattr(model, "model_name", ""), f"{exc} {getattr(exc, 'body', '') or ''}", _sent(exc)
+    if _ROLES.search(said):
+        found = {_TURNS}        # llama.cpp says it with status 500
+    elif _status(exc) not in (400, 404, 422) or is_overflow(exc) or re.search(r"schema for function", said, re.I):       # of a tool, whose field can have the same name
+        return False
+    elif _LOST_ITEM.search(said):
+        found = {_ITEMS}
+    elif _EFFORT.search(said) and (effort := _other_effort(model, exc, said, sent)) is not None:
+        return effort
+    else:
+        found = {field for field, called in _FIELDS.items() if re.search(called, said, re.I)} if _NOT_TAKEN.search(said) else set()
+        if _TOO_MUCH.search(said):
+            found.discard("max_completion_tokens")
+    new = found - _refused.get(name, set())
+    _refused.setdefault(name, set()).update(new)
+    return bool(new) or sent is not None and bool(found & sent.keys())
+
+
+def _other_effort(model, exc: BaseException, said: str, sent: dict | None) -> bool | None:
+    """The same for the effort of thinking alone: another one that the model has, or none is sent where it was this one. The other efforts stay as they are. None when the refusal is about something else."""
+    name, wanted = getattr(model, "model_name", ""), getattr(model, "reasoning_effort", None) or ""
+    asked = effort_of(name, wanted) if sent is None else sent.get("reasoning_effort") or (sent.get("reasoning") or {}).get("effort") or ""
+    if not asked:
+        return None
+    if effort_of(name, wanted) != asked:
+        return True
+    effort = effort_instead(exc, asked, _efforts_refused.get(name, ()))
+    if not effort and not _NOT_TAKEN.search(said):
+        return None
+    _efforts_refused.setdefault(name, set()).add(asked)
+    remember_effort(model, effort)
+    return True
+
+
+def _leave_out(payload: dict, refused) -> None:
+    if _TURNS in refused and payload.get("messages"):
+        messages, payload["messages"] = payload["messages"], []
+        for before, m in zip([{}, *messages], messages):
+            if before.get("role") == "tool" and m.get("role") == "user":
+                payload["messages"].append({"role": "assistant", "content": "(여기까지 했다.)"})
+            payload["messages"].append(m)
+    if _ITEMS in refused and isinstance(payload.get("input"), list):
+        payload["input"] = [{k: v for k, v in item.items() if k != "id"} for item in payload["input"] if item.get("type") != "reasoning"]
+    if "max_completion_tokens" in refused and "max_completion_tokens" in payload:
+        payload["max_tokens"] = payload["max_completion_tokens"]
+    for field in refused:
+        payload.pop(field, None)
 
 
 @dataclass(frozen=True)
@@ -91,8 +199,10 @@ class Endpoint:
 
 
 _LOCAL = Endpoint(None, True, True, False, 900.0)
-_DEEPSEEK = Endpoint(0, True, False, True, 300.0)
-_CLOUD = Endpoint(0, False, False, False, 300.0)
+_DEEPSEEK = Endpoint(0, True, False, True, 600.0)
+_CLOUD = Endpoint(0, False, False, False, 600.0)
+_HUNG_S = 3600.0        # a local server that has not said a byte in this time never will
+_QUEUE_S = 900.0        # nor will a cloud service that only sends comments. DeepSeek keeps a request that long in its queue, and ten minutes are the most it promises
 
 
 def endpoint_for(settings: ModelSettings, provider: str) -> Endpoint:
@@ -119,7 +229,11 @@ def _in_stream(exc: BaseException) -> bool:
 
 def is_overflow(exc: BaseException) -> bool:
     """The prompt did not fit. The same request can succeed after it is shortened."""
-    return isinstance(exc, ContextOverflowError) or (_status(exc) in (400, 413) or _in_stream(exc)) and bool(_OVERFLOW.search(str(exc)))
+    return isinstance(exc, ContextOverflowError) or (_status(exc) in (400, 413) or _in_stream(exc)) and bool(_OVERFLOW.search(str(exc))) or bool(_PER_MINUTE.search(str(exc)))
+
+
+# More in one request, the reply it asks for included, than the account may use in a minute. It is a window like any other, and waiting does not make it wider.
+_PER_MINUTE = re.compile(r"request too large.*?limit:? ([\d,]+),? requested:? ([\d,]+)", re.I | re.S)
 
 
 def _status(exc: BaseException) -> int | None:
@@ -146,6 +260,8 @@ def _numbers(found) -> list[int]:
 
 def named_window(exc: BaseException) -> int:
     """The context window as the server names it when it refuses a prompt, or 0."""
+    if too_many := _PER_MINUTE.search(_message(exc)):
+        return _numbers(too_many.groups())[0]
     return min((n for n in _numbers(_WINDOW.findall(_message(exc))) if n >= 2000), default=0)
 
 
@@ -191,8 +307,8 @@ def nearest_effort(wanted: str, offered) -> str:
 
 def effort_instead(exc: BaseException, asked: str, refused=()) -> str:
     """The effort to ask for when the model has none of that name, which its server says with those it has. "" for any other error."""
-    said = re.search(r"\b(?:supported|should be)\b(.*)", _message(exc), re.I | re.S)
-    if _status(exc) != 400 or not said or not re.search(r"reasoning.?effort", str(exc), re.I):
+    said = re.search(r"\b(?:supported|should be|must be one of|valid values are)\b(.*)", _message(exc), re.I | re.S)
+    if _status(exc) not in (400, 422) or not said or not re.search(r"reasoning.?effort", str(exc), re.I):
         return ""
     return nearest_effort(asked, {*re.findall(r"[a-z]+", said[1].lower())} - {asked, *refused})      # some refusals repeat what they were given
 
@@ -210,21 +326,55 @@ def effort_of(model_name: str, effort: str) -> str:
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = _status(exc)
-    if is_overflow(exc) or status == 402 or re.search(r"insufficient_quota|insufficient balance", str(exc), re.I):
+    if is_overflow(exc) or status == 402 or re.search(r"insufficient_quota|insufficient balance|spend_limit_exceeded|credit_balance_exhausted", str(exc), re.I):
         return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page or speak of a quota too
+    if _ROLES.search(str(exc)) or re.search(r"invalid_prompt|content_policy", str(exc)):
+        return False        # it would be refused for ever
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
     return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))
             or bool(_kinds(exc) & {"APIConnectionError", "ModelAPIError"}) or _in_stream(exc))
 
 
+_LONGEST_WAIT_S = 90
+
+
+def asked_to_wait(exc: BaseException) -> float:
+    """Seconds after which the server wants to be asked again, from its header or its words ("Please try again in 8.64s"). 0 when it does not say."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    for name, unit in (("retry-after-ms", 1000), ("retry-after", 1)):
+        try:
+            return min(max(0.0, float(headers[name]) / unit), _LONGEST_WAIT_S)
+        except (KeyError, ValueError):      # not there, or a date
+            pass
+    said = re.search(r"try again in (?:(\d+)m(?!s))?(?:([\d.]+)(ms|s))?", _message(exc))
+    return min(int(said[1] or 0) * 60 + float(said[2] or 0) / (1000 if said[3] == "ms" else 1), _LONGEST_WAIT_S) if said else 0.0
+
+
+_WHAT_TO_DO = {
+    401: "키가 틀렸거나 이 주소({where})의 키가 아닙니다. API 키를 확인하세요.",
+    402: "계정의 잔액이 모자랍니다. 충전한 뒤 이어서 하세요.",
+    403: "이 키로는, 또는 이 지역에서는 쓸 수 없는 모델입니다.",
+    404: "모델 이름과 주소({where})를 확인하세요. chat completions 만 있는 서버라면 OPENAI_USE_RESPONSES_API=false 가 필요합니다.",
+    413: "요청이 서버가 받는 크기보다 큽니다. /compact 로 대화를 줄이세요.",
+    429: "요청 한도에 걸렸습니다. 잠시 뒤 이어서 하세요.",
+}
+
+
 def explain(exc: BaseException, settings: ModelSettings | None = None) -> str:
     """The line the user reads when a turn fails."""
+    local = settings is not None and settings.primary == "local"
+    where = "" if settings is None else settings.local_base_url if local else settings.openai_base_url
     if "APIConnectionError" in (kinds := _kinds(exc)) and "APITimeoutError" not in kinds or isinstance(exc, httpx.ConnectError):
-        local = settings is not None and settings.primary == "local"
-        where = f" ({settings.local_base_url if local else settings.openai_base_url})" if settings else ""
-        return f"모델 서버에 연결하지 못했습니다{where}. " + ("서버가 떠 있는지 확인하세요." if local else "네트워크와 주소를 확인하세요.")
-    return f"{type(exc).__name__}: {exc}"
+        return f"모델 서버에 연결하지 못했습니다{f' ({where})' if where else ''}. " + ("서버가 떠 있는지 확인하세요." if local else "네트워크와 주소를 확인하세요.")
+    status, said = _status(exc), " ".join(_message(exc).split())
+    if page := re.search(r"<!doctype|<html", said, re.I):       # of a proxy in front of the server. Its title says as much as the whole of it
+        title = re.search(r"<title>(.*?)</title>", said, re.I)
+        said = title[1].strip() if title else said[:page.start()].strip() or "HTML 페이지"
+    if status is None:
+        return f"{type(exc).__name__}: {said}"
+    advice = _WHAT_TO_DO.get(status, "").format(where=where or "MODEL 의 서버")
+    return f"모델 서버의 답 {status}: {said[:600]}" + (f"\n{advice}" if advice else "")
 
 
 # --- connections ---
@@ -336,14 +486,14 @@ def _health(base_url: str, api_key: str = "", timeout: float = 3.0) -> bool:
 def select_provider(settings: ModelSettings, health=_health) -> tuple[str, str]:
     """규칙 코드는 판단하지 않고 키 유무·헬스체크로 provider 만 고른다. primary 가 못 쓰이면 폴백이 허용된 경우에만 반대쪽으로 간다."""
     if settings.primary == "openai":
-        if settings.openai_api_key:
+        if settings.cloud_key:
             return "openai", "openai key present"
         if settings.may_fall_back and health(settings.local_base_url, settings.local_api_key):
             return "local", "no openai key -> local fallback"
         return "openai", "no openai key, no local fallback"
     if health(settings.local_base_url, settings.local_api_key):
         return "local", "local healthy"
-    if settings.may_fall_back and settings.openai_api_key:
+    if settings.may_fall_back and settings.cloud_key:
         return "openai", "local unavailable -> openai fallback"
     return "local", "local unhealthy, no fallback"
 
@@ -378,7 +528,7 @@ def match_local_server(settings: ModelSettings, found: Probe | None = None) -> t
 
 def asks_local_server(settings: ModelSettings) -> bool:
     """Whether the choice of a model depends on the local server."""
-    return settings.primary == "local" or not settings.openai_api_key and settings.may_fall_back
+    return settings.primary == "local" or not settings.cloud_key and settings.may_fall_back
 
 
 def build_model(settings: ModelSettings, found: Probe | None = None):
@@ -387,7 +537,7 @@ def build_model(settings: ModelSettings, found: Probe | None = None):
     if provider == "local":
         settings, _, _ = match_local_server(settings, found)
     if provider == "openai":
-        base, key, model = settings.openai_base_url, settings.openai_api_key, settings.openai_model
+        base, key, model = settings.openai_base_url, settings.cloud_key, settings.openai_model
     else:
         base, key, model = settings.local_base_url, settings.local_api_key, settings.local_model
     needs = endpoint_for(settings, provider)
@@ -398,7 +548,8 @@ def build_model(settings: ModelSettings, found: Probe | None = None):
         use_responses_api=settings.use_responses_api if provider == "openai" else False,
         replay_reasoning=needs.replay_reasoning,
         replay_empty_reasoning=needs.replay_empty,
-        stream_chunk_timeout=needs.silence_s,
+        stream_chunk_timeout=needs.silence_s if provider == "local" else _QUEUE_S,
+        request_timeout=(30.0, silence := _HUNG_S if provider == "local" else needs.silence_s, silence, None),       # to connect, to read, to write, for a free connection. The Timeout of httpx is another class in newer versions of openai
     )
     return chat, provider, reason
 
@@ -417,17 +568,20 @@ def _room_for(settings: ModelSettings, tokens: int) -> int:
 def build_vision_model(settings: ModelSettings, fallback, provider: str = ""):
     """The model for image calls. Without VISION_MODEL the fallback (the fast model) is returned as is.
     VISION_BASE_URL and VISION_API_KEY default to the endpoint and key of `provider`, the one
-    select_provider actually chose (fallback included); without it, of PRIMARY."""
+    select_provider actually chose (fallback included); without it, of PRIMARY. The key goes to no other host."""
     if not settings.vision_model:
         room = _room_for(settings, VISION_MAX_OUTPUT_TOKENS)
         return fallback if getattr(fallback, "max_tokens", None) in (None, room) else fallback.model_copy(update={"max_tokens": room})
     if (provider or settings.primary) == "local":
         base, key = settings.local_base_url, settings.local_api_key
     else:
-        base, key = settings.openai_base_url, settings.openai_api_key
+        base, key = settings.openai_base_url, settings.cloud_key
+    if host_of(settings.vision_base_url or base) != host_of(base):
+        key = ""
     return _chat(
         settings.vision_model, settings.vision_base_url or base, settings.vision_api_key or key,
         temperature=0, max_tokens=_room_for(settings, VISION_MAX_OUTPUT_TOKENS), use_responses_api=False,
+        request_timeout=(30.0, silence := _HUNG_S if (provider or settings.primary) == "local" else _QUEUE_S, silence, None),
     )
 
 
@@ -458,8 +612,6 @@ _SAME = object()
 def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "", temperature=_SAME, **changes):
     """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
     params = reasoning_params(settings, enabled, budget, engine)
-    if enabled and "reasoning_effort" in params:
-        params["reasoning_effort"] = effort_of(model.model_name, params["reasoning_effort"])
     if not params and temperature is _SAME:
         changes = {k: v for k, v in changes.items() if getattr(model, k, v) != v}
         return model.model_copy(update=changes) if changes else model  # 미지원 엔드포인트. 바꿀 파라미터가 없으면 새 인스턴스를 만들지 않는다
@@ -473,7 +625,8 @@ def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engi
            "use_responses_api": bool(getattr(model, "use_responses_api", False)),
            "replay_reasoning": getattr(model, "replay_reasoning", False),
            "replay_empty_reasoning": getattr(model, "replay_empty_reasoning", False),
-           "stream_chunk_timeout": getattr(model, "stream_chunk_timeout", 300.0),
+           "stream_chunk_timeout": getattr(model, "stream_chunk_timeout", None),
+           "request_timeout": getattr(model, "request_timeout", None),
            **params, **changes},
     )
 
@@ -500,6 +653,11 @@ def _remember_if_unsupported(model_name: str, method: str, exc: Exception) -> No
     """400(능력 부재)만 기억한다. 네트워크·타임아웃 같은 일시 오류나 컨텍스트 초과를 캐시하면 그 방식이 영구히 죽는다."""
     if getattr(exc, "status_code", None) == 400 and not is_overflow(exc):
         _UNSUPPORTED_METHODS.add((model_name, method))
+
+
+def no_default(schema: dict) -> None:
+    """For a field a model may leave out. The strict mode of OpenAI refuses a schema that names a default."""
+    schema.pop("default", None)
 
 
 async def astructured(model, schema, messages, config=None, methods=None, remember=True, errors=None):

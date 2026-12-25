@@ -123,8 +123,7 @@ def test_title_is_tried_twice_at_most(run, monkeypatch):
 def test_prompt_stays_the_same_through_a_session(run):
     session = Session(run.root)
     run(says("답"), session=session)
-    (run.root / ".koda" / "memory").mkdir(parents=True)
-    (run.root / ".koda" / "memory" / "semantic.md").write_text("- 테스트는 pytest\n")
+    Memory(run.root).remember("테스트는 pytest")
     before = run.model.requests[0][0].content
     run(says("답"), session=session)
     assert run.model.requests[0][0].content == before          # what was remembered meanwhile is in the conversation; a new prompt would be read again as a whole

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, SystemMessage
 
-from ..llm import effort_instead, is_overflow, is_transient, named_window, output_limit, remember_effort, remember_output_limit, remember_window
+from ..llm import asked_to_wait, is_overflow, is_transient, learns, named_window, output_limit, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
 from ..transcript import ADDED, MESSAGES, Transcript, text_of
@@ -95,8 +95,6 @@ class Loop:
         self._no_calls = model.bind_tools(tools, tool_choice="none") if tools else model       # the tools stay in the prompt, or the server would read everything again
         self._brief = (brief or model).bind_tools(tools, tool_choice="none") if tools else brief or model
         self._short, self._thinks = (short.bind_tools(tools) if tools else short) if short else None, thinks
-        self._effort = ""           # of thinking, once the model has refused the one it was set to
-        self._refused: set[str] = set()         # all it has refused
         self._circled = self._half = False
 
     # --- a request ---
@@ -136,7 +134,7 @@ class Loop:
                 continue
             if not stop.empty:
                 best = stop
-            for check in checks:
+            for check in checks if stop.finish != "content_filter" else ():       # the service would only end the next one as well
                 text = await check.run(stop)
                 if text and turn.objections.count(check.name) < check.times and (check.name == "empty" or not self.calls.limits.spent):
                     if check.name == "no_work":     # a claim without any work is nothing to fall back on
@@ -259,10 +257,12 @@ class Loop:
                     elif refused > 1 or self.context.reply_limit(overflowed=True) == self.context.reply_limit():
                         self.context.smaller()
                         self.make_room()
+                elif learns(self.model, e):         # before the next: a server that does not know max_completion_tokens names no limit
+                    continue
                 elif 0 < (limit := output_limit(e, self.context.max_output)) < self.context.max_output:
                     remember_output_limit(self.model, limit)
                     self.context.cap_reply(limit)
-                elif not self._other_effort(e):
+                else:
                     raise
 
     def _nobody_spoke(self) -> bool:
@@ -271,15 +271,6 @@ class Loop:
         last = next((e for e in reversed(self.transcript.entries) if e.kind in MESSAGES), None)
         at_work = last is not None and (last.kind == "tool" or last.kind == "note" and last.data["note"] == "jotted")
         return at_work and bool(said) and said.count(said[-1]) == 1
-
-    def _other_effort(self, e: Exception) -> bool:
-        """Whether the model refused only the name of the effort of thinking. Every call from now on asks for the one it has instead."""
-        asked = self._effort or getattr(self.model, "reasoning_effort", None) or ""
-        if effort := effort_instead(e, asked, self._refused):
-            self._refused.add(asked)
-            self._effort = effort
-            remember_effort(self.model, effort)
-        return bool(effort)
 
     def _thought_long(self) -> bool:
         """Whether the last thought ran into its limit. Its end is missing then, and the model thinks the same again from the beginning, up to eight times in a row in recorded runs. With less room it goes on from what is there."""
@@ -290,7 +281,7 @@ class Loop:
     async def _ask(self, messages: list, answer_only: bool, tokens: int | None, model=None, on_token=None, config=None, **bounds):
         """One reply to these messages. A dropped or overloaded connection repeats only this call. bounds: see receive()."""
         model, no_end = model or (self._no_calls if answer_only else self._with_tools), False
-        options = {**({"max_completion_tokens": tokens} if tokens else {}), **({"reasoning_effort": self._effort} if self._effort else {})}
+        options = {"max_completion_tokens": tokens} if tokens else {}
 
         def shown(text: str) -> None:
             self.transcript.writing += text
@@ -312,7 +303,7 @@ class Loop:
                     raise
                 # The text streamed so far belongs to the failed attempt. A call beside the conversation has streamed none, and what stands on the screen then counts.
                 self.on_phase(f"retry:{type(e).__name__}" if config is None else "context:모델 서버를 기다리는 중")
-                await asyncio.sleep(wait)
+                await asyncio.sleep(max(wait, asked_to_wait(e)))
 
     # --- room in the window ---
 
@@ -331,7 +322,7 @@ class Loop:
             try:
                 reply = await self._ask(self.transcript.view(note(kind, question)), True, room, self._brief, lambda text: None, self._aside, stands=kind == "jot")        # one that ends in circles has said something before
             except Exception as e:      # a help, not a condition: the cut has to come either way
-                if self._other_effort(e):
+                if learns(self.model, e):
                     continue
                 return
             if kind == "jot" or not (was_cut(reply) or endless(reply)):

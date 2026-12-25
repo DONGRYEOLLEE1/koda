@@ -5,7 +5,7 @@ from typing import Literal
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from ..llm import astructured
+from ..llm import astructured, no_default
 from ..prompts import load_prompt
 from ..transcript import text_of
 
@@ -16,7 +16,7 @@ class Verdict(BaseModel):
     """검증 판정 (구조화 출력). 근거를 먼저 쓰게 해 판정이 근거를 따르게 한다."""
 
     reasoning: str = Field(description="판정 근거 (한국어, 2문장 이내)")
-    missing: str = Field(default="", description="fail 일 때만: 충족되지 않은 요구와, 그것을 보여 주는 diff 줄이나 도구 출력 인용. 댈 수 없으면 fail 이 아니라 unverified 다")
+    missing: str = Field(default="", json_schema_extra=no_default, description="fail 일 때만: 충족되지 않은 요구와, 그것을 보여 주는 diff 줄이나 도구 출력 인용. 댈 수 없으면 fail 이 아니라 unverified 다")
     verdict: Literal["pass", "fail", "unverified"] = Field(description="요청을 만족하면 pass, 증거가 미충족을 보여 주면 fail, 증거로 확인할 수 없으면 unverified")
 
 

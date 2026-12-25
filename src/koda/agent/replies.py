@@ -25,6 +25,7 @@ _TOO_MUCH_TEXT = "(koda: 방금 응답은 버렸다. 생각을 답에 길게 늘
 _IN_CIRCLES = "circles"     # ... because it said the same thing over and over
 _SAME_AGAIN = "(koda: 방금 응답은 같은 말이 끝없이 되풀이되어 끊고 버렸다. 지금 할 일로 돌아가 다음 도구를 호출하거나, 처음부터 다시 짧게 답하라. 사용자가 그런 되풀이를 청한 것이면 다시 써라.)"
 _ENOUGH = "enough"          # ... and it was to stand all the same
+_FILTERED = "(koda: 모델 서비스의 내용 필터가 여기서 답을 끊었다. 요청을 다르게 적거나 다른 모델을 써야 한다.)"
 _ROUND, _ROUNDS, _ROUND_CHARS = 600, 4, 600         # characters one round of it may have, how many there are at least, characters in all
 MAYBE_CHARS, WANTED_CHARS = 4_000, 12_000           # what the user has asked for ends by itself, so a second try has this much room to do so. As much as somebody may have asked for
 _BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
@@ -84,7 +85,12 @@ async def receive(stream, on_token, on_phase, most: int = 0, circles: int = 0, s
         return AIMessage("")
     if not isinstance(chunks[0], AIMessageChunk):       # a model that does not stream
         return chunks[-1]
-    return message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
+    message = message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
+    if filtered(message) and not message.tool_calls:
+        why = f"\n\n{_FILTERED}" if written else _FILTERED
+        on_token(why)
+        return AIMessage(written + why, response_metadata={**message.response_metadata, "finish_reason": "content_filter"}, usage_metadata=message.usage_metadata)
+    return message
 
 
 def broken_off(message, ends_well: bool = False) -> bool:
@@ -93,7 +99,7 @@ def broken_off(message, ends_well: bool = False) -> bool:
     if str(meta.get("id") or "").startswith("resp_"):       # the Responses API: its event for a failure gets lost on the way
         return not meta.get("status") or meta["status"] == "failed"
     finish = meta.get("finish_reason")
-    return finish in ("insufficient_system_resource", "error") or ends_well and not finish
+    return finish in ("insufficient_system_resource", "aborted", "error") or ends_well and not finish
 
 
 def _reason(message) -> str:
@@ -120,9 +126,15 @@ def endless(message) -> bool:
     return _reason(message) in (_ENDLESS, _IN_CIRCLES)
 
 
+def filtered(message) -> bool:
+    """Whether the service has broken off the reply because of what it says. To go on would only bring that again, and cost as much."""
+    meta = getattr(message, "response_metadata", None) or {}
+    return meta.get("finish_reason") == "content_filter" or "content_filter" in str(meta.get("incomplete_details") or "")
+
+
 def was_cut(message) -> bool:
     meta = getattr(message, "response_metadata", None) or {}
-    return meta.get("finish_reason") == "length" or meta.get("status") == "incomplete"
+    return not filtered(message) and (meta.get("finish_reason") == "length" or meta.get("status") == "incomplete")
 
 
 def _shorten(args):

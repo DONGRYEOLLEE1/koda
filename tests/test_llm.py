@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from langchain.chat_models import init_chat_model
+from langchain_core.messages import HumanMessage
 from pydantic import BaseModel
 
 import koda.llm as L
@@ -503,7 +504,7 @@ def test_what_was_learnt_about_one_effort_leaves_the_others_alone():
         return L.agent_model(L._chat("m", "http://x/v1", "k"), _cfg(reasoning_style="effort", reasoning_effort=effort), "local", True)
 
     L.remember_effort(asked("medium"), "high")
-    assert [asked(effort).reasoning_effort for effort in ("medium", "low", "xhigh")] == ["high", "low", "xhigh"]        # /model effort=low has to change something
+    assert [asked(effort)._get_request_payload([HumanMessage("x")])["reasoning_effort"] for effort in ("medium", "low", "xhigh")] == ["high", "low", "xhigh"]        # /model effort=low has to change something
 
 
 def test_thinking_that_is_switched_off_stays_off(monkeypatch):
@@ -540,3 +541,78 @@ def test_window_that_is_too_small_is_named(monkeypatch):
         monkeypatch.setattr(L, "probe", lambda *a: L.Probe(up=True, healthy=True, models=(L.Served("m", window, "", ""),)))
         settings, _, said = L.match_local_server(ModelSettings(_env_file=None, primary="local", local_model="m"))
         assert ("컨텍스트 창이" in said) is warned and settings.context_budget_tokens == (window or 122_000)
+
+
+@pytest.mark.parametrize("status, headers, said, seconds", [
+    (429, {"retry-after": "45"}, "slow down", 45), (429, {"retry-after-ms": "1500"}, "slow down", 1.5), (429, {"retry-after": "3600"}, "slow down", 90),
+    (429, {}, "Rate limit reached. Please try again in 8.64s.", 8.64), (429, {}, "Please try again in 1m2s.", 62), (429, {}, "Please try again in 120ms.", 0.12), (503, {}, "overloaded", 0),
+])
+def test_a_server_that_names_a_time_is_asked_again_then(status, headers, said, seconds):
+    import openai
+    e = openai.RateLimitError(said, response=httpx.Response(status, headers=headers, request=httpx.Request("POST", "http://x")), body={"message": said})
+    assert L.asked_to_wait(e) == pytest.approx(seconds)
+
+
+def test_a_request_larger_than_a_minute_allows_is_a_full_window():
+    import openai
+    said = "Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 45000. The input or output tokens must be reduced."
+    e = openai.RateLimitError(said, response=httpx.Response(429, request=httpx.Request("POST", "http://x")), body={"message": said})
+    assert not L.is_transient(e) and L.is_overflow(e) and L.named_window(e) == 30_000 and not L.output_limit(e, 32_768)
+
+
+def test_errors_are_told_in_a_line_and_with_what_to_do():
+    import openai
+    def failed(status, said):
+        return openai.APIStatusError(said, response=httpx.Response(status, request=httpx.Request("POST", "http://x")), body=None)
+
+    page = L.explain(failed(502, "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>" + "<p>x</p>" * 200 + "</body></html>"))
+    assert page == "모델 서버의 답 502: 502 Bad Gateway"
+    assert "API 키를 확인하세요" in L.explain(failed(401, "invalid key"), _cfg(primary="openai")) and "잔액" in L.explain(failed(402, "no credit"))
+
+
+def test_a_template_that_wants_the_roles_to_alternate_gets_them_so():
+    # Mistral's. After a turn that was stopped a user message stands behind a tool result, and every further request of the session failed.
+    import openai
+    from langchain_core.messages import AIMessage, ToolMessage
+    model = L._chat("devstral", "http://x/v1", "k")
+    messages = [HumanMessage("고쳐줘"), AIMessage("", tool_calls=[{"name": "f", "args": {}, "id": "a"}]), ToolMessage("ok", tool_call_id="a"), HumanMessage("계속")]
+    roles = lambda: [m["role"] for m in model._get_request_payload(messages)["messages"]]
+    said = "After the optional system message, conversation roles must alternate user/assistant/user/assistant/..."
+    e = openai.InternalServerError(said, response=httpx.Response(500, request=httpx.Request("POST", "http://x")), body={"message": said})
+    assert roles() == ["user", "assistant", "tool", "user"] and not L.is_transient(e) and L.learns(model, e) and not L.learns(model, e)
+    assert roles() == ["user", "assistant", "tool", "assistant", "user"]
+
+
+def _refusal(status, said, **sent):
+    import openai
+    request = httpx.Request("POST", "http://x", json=sent) if sent else httpx.Request("POST", "http://x")
+    return openai.APIStatusError(said, response=httpx.Response(status, request=request), body={"message": said})
+
+
+@pytest.mark.parametrize("effort, said, then", [
+    ("medium", "Unsupported parameter: 'temperature' is not supported with this model.", {"temperature": None, "reasoning_effort": "medium"}),
+    ("medium", "`temperature` is deprecated for this model.", {"temperature": None, "reasoning_effort": "medium"}),
+    ("xhigh", "Invalid reasoning_effort: xhigh. Valid values are: high, low, medium, none", {"temperature": 0, "reasoning_effort": "high"}),
+    ("medium", '"qwen3-coder:30b" does not support thinking', {"temperature": 0, "reasoning_effort": None}),
+    ("none", "Reasoning is mandatory for this endpoint and cannot be disabled.", {"temperature": 0, "reasoning_effort": None}),
+])
+def test_a_refusal_teaches_what_was_refused_and_no_more(effort, said, then):
+    model = L._chat("big", "http://x/v1", "k", temperature=0, reasoning_effort=effort)
+    asks = lambda m: m._get_request_payload([HumanMessage("x")])
+    sent = {k: v for k, v in asks(model).items() if k != "messages"}
+    assert L.learns(model, _refusal(400, said, **sent)) and {k: asks(model).get(k) for k in then} == then
+    assert L.learns(model, _refusal(400, said, **sent))          # a request that was on its way at its side
+    assert {k: asks(model).get(k) for k in then} == then
+    if "Valid values" not in said:         # the same words for a request without it are about something else, and nothing is repeated without end
+        assert not L.learns(model, _refusal(400, said, **{k: v for k, v in asks(model).items() if k != "messages"}))
+    other = L._chat("big", "http://x/v1", "k", temperature=0, reasoning_effort="low")
+    assert asks(other)["reasoning_effort"] == "low"          # what the user has set for the agent stays when only the judges' was refused
+
+
+@pytest.mark.parametrize("status, said", [
+    (401, "Incorrect API key provided"), (404, "The model `x` does not exist or you do not have access to it."), (400, "Invalid 'temperature': must be at most 2"),
+    (400, "Invalid schema for function 'heat': In context=('properties', 'temperature'), 'default' is not permitted"),
+    (400, "max_completion_tokens is too large: 32768. This model supports at most 16384 completion tokens"), (400, "Your request was rejected as a result of our safety system."), (429, "Rate limit reached"),
+])
+def test_other_refusals_teach_nothing(status, said):
+    assert not L.learns(L._chat("big", "http://x/v1", "k", temperature=0, reasoning_effort="medium"), _refusal(status, said, temperature=0, reasoning_effort="medium", max_completion_tokens=32768)) and not L._refused.get("big")

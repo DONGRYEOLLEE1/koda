@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, Field, field_validator
 
+from ..llm import no_default
 from .geometry import Issue, find_issues
 
 ElementType = Literal[
@@ -83,9 +84,9 @@ class ElementOut(BaseModel):
     """One element as the vision model reports it."""
 
     type: ElementType = Field(description="요소 종류. 16종 중 하나")
-    text: str = Field(default="", description="보이는 글자 그대로. 글자가 없으면 빈 문자열")
+    text: str = Field(default="", json_schema_extra=no_default, description="보이는 글자 그대로. 글자가 없으면 빈 문자열")
     bbox: list[int] = Field(description="[x0, y0, x1, y1]. 좌표는 이미지 전체를 0~1000 으로 본 정규화 값")
-    state: str = Field(default="", description="enabled·disabled·checked·focused 처럼 보이는 상태. 없으면 빈 문자열")
+    state: str = Field(default="", json_schema_extra=no_default, description="enabled·disabled·checked·focused 처럼 보이는 상태. 없으면 빈 문자열")
 
     @field_validator("type", mode="before")
     @classmethod
