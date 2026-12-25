@@ -5,6 +5,7 @@ import codecs
 import os
 import re
 import shutil
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -50,6 +51,19 @@ def _mostly_utf8(raw: bytes) -> str | None:
 def printable(text: str) -> str:
     """Stray bytes and halves of a character shown as the replacement character. As they are they cannot be sent anywhere."""
     return _STRAY.sub(STRAY_MARK, text)
+
+
+def visible(text: str) -> str:
+    """Every character that is not simply seen as its code. A carriage return or an escape sequence could paint another command over the one a person is asked about."""
+    return "".join(ch if ch in "\n\t" or ch.isprintable() else repr(ch)[1:-1] for ch in text)
+
+
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def tame(text: str) -> str:
+    """For a terminal: an answer, a title or the name of a file could hold a sequence that sets the clipboard or paints over a line."""
+    return _CONTROL.sub(STRAY_MARK, text.replace("\r", ""))
 
 
 def _guess(raw: bytes) -> tuple[str, str, bool]:
@@ -106,7 +120,12 @@ def write_atomic(target: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         if target.exists():
-            shutil.copymode(target, tmp)
+            was, new = target.stat(), tmp.stat()
+            if (was.st_uid, was.st_gid) != (new.st_uid, new.st_gid):       # koda as root in a container must not take the user's files over
+                with suppress(OSError):         # who is not root cannot give a file away
+                    os.chown(tmp, was.st_uid, was.st_gid)
+            with suppress(OSError):         # a disk without modes
+                shutil.copymode(target, tmp)
         os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)

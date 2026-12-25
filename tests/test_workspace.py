@@ -4,11 +4,12 @@ import codecs
 import os
 import subprocess
 import time
+import unicodedata
 
 import pytest
 
 from koda.files import list_project, project_files
-from koda.workspace import SandboxError
+from koda.workspace import SandboxError, Workspace
 
 
 def test_resolve_inside_root_ok(make_workspace):
@@ -189,3 +190,11 @@ def test_list_files_ignores_heavy_dirs(make_workspace):
     files = ws.list_files()
     assert "src/main.py" in files
     assert not any(f.startswith((".venv", "__pycache__", ".git")) for f in files)
+
+
+def test_a_name_that_a_mac_has_taken_apart_is_found(tmp_path):
+    # As in an archive made on a Mac. Its own disks take both ways of writing 보고서 for one name, others do not.
+    apart = unicodedata.normalize("NFD", "보고서.md")
+    (tmp_path / apart).write_text("x")
+    found = Workspace(tmp_path).resolve("보고서.md")
+    assert found.read_text() == "x" and len(list(tmp_path.iterdir())) == 1

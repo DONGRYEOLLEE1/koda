@@ -435,7 +435,7 @@ class Checkpoints:
         own, quiet, shared, others = {}, {}, {}, {}
         for path, c in sorted(changes.items(), key=lambda item: (not item[1].new, item[0])):
             name = path.rstrip("/")
-            edits = log.sights.get(name, []) if name in log.returned else sights.get(fold(name), [])        # undo can have been at two names that differ in their case alone
+            edits = log.sights.get(name, []) if name in log.returned else log.sights.get(name) or sights.get(fold(name), [])        # undo can have been at two names that differ in their case alone
             by_tool = not c.new and (name in log.returned or fold(path).startswith(emptied) or bool(edits) and edits[-1].left in (None, ""))        # deleted
             beside = path in ignored and not edits and not by_tool and other_half.get(path, path) in ignored        # a test run rewrites logs and databases on the way
             if not edits and log.left_by_another(name, c.new):
@@ -743,7 +743,7 @@ class Checkpoints:
         if c.new == "folder":
             return target.rmdir()       # fails when somebody has put something into it
         if c.new:
-            self._set_aside(c, aside)
+            self._set_aside(c, aside, keep=bool(c.old) and c.old_mode != _LINK and not target.is_symlink())       # the old content then takes its place in one step, and a koda that is killed here leaves no hole
         try:
             if c.old_mode == _LINK:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -756,12 +756,12 @@ class Checkpoints:
                 shutil.move(place, target)
             raise
 
-    def _set_aside(self, c: Change, aside: Path) -> None:
+    def _set_aside(self, c: Change, aside: Path, keep: bool = False) -> None:
         """Moved, never deleted: the turn may only have brought the file here, and then it is the user's only copy."""
         if self._at(c.path) != c.new:
             raise OSError(c.path)
         (aside / c.path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(self.root / c.path, aside / c.path)
+        (shutil.copy2 if keep else shutil.move)(self.root / c.path, aside / c.path)
 
     def _prune(self, path: str, made: set[str]) -> None:
         """Take away the folders above a path that are empty now, as far as the turn has made them."""

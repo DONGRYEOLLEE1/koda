@@ -93,6 +93,8 @@ def _processes() -> Iterator[tuple[int, int, int, float, str]]:
             try:
                 about, _, rest = (folder / "stat").read_text(errors="replace").rpartition(")")      # the name can hold blanks and brackets
                 values = rest.split()
+                if values[0] == "Z":        # it has ended, and nobody has asked how
+                    continue
                 yield int(folder.name), int(values[1]), int(values[2]), (int(values[11]) + int(values[12])) / os.sysconf("SC_CLK_TCK"), about.partition("(")[2]
             except (OSError, ValueError, IndexError):       # it has just ended
                 pass
@@ -223,8 +225,10 @@ def _end(sig: int, frame) -> None:
         saying.join(_LAST_WORDS_S)      # a slow reader gets them, and a full pipe nobody reads does not hold koda
         _reap()
     finally:
+        _clear()
         signal.signal(sig, signal.SIG_DFL)
         os.kill(os.getpid(), sig)
+        os._exit(128 + sig)         # still here: koda is process 1 of a container, which dies of no signal
 
 
 def still_up() -> list[str]:
@@ -232,6 +236,15 @@ def still_up() -> list[str]:
     return list(dict.fromkeys(" ".join(c.text.split())[:200] for c in list(_left_running) if c.text and (c.running or c.left_behind())))
 
 
+temp_folders: list[str] = []        # they go when koda ends, also when a signal ends it
+
+
+def _clear() -> None:
+    for folder in temp_folders:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+atexit.register(_clear)
 atexit.register(_reap)
 if threading.current_thread() is threading.main_thread():       # only there can handlers be set
     for _sig in (signal.SIGTERM, signal.SIGHUP):
@@ -354,7 +367,7 @@ class Command:
 
     def left_behind(self) -> int:
         """The process group, when a finished command left something running in it (`server &`)."""
-        if _signal(self.pid, 0):
+        if _signal(self.pid, 0) and (not _PROC.is_dir() or any(group == self.pid for _, _, group, *_ in _processes())):       # Linux finds a group of zombies too
             return self.pid
         _left_running.discard(self)
         return 0
@@ -413,7 +426,7 @@ def _new_log() -> Path:
     global _logs
     if _logs is None or not _logs.is_dir():
         _logs = Path(tempfile.mkdtemp(prefix="koda-"))
-        atexit.register(shutil.rmtree, _logs, ignore_errors=True)
+        temp_folders.append(str(_logs))
     fd, path = tempfile.mkstemp(prefix="cmd-", suffix=".log", dir=str(_logs))
     os.close(fd)
     return Path(path)
@@ -441,10 +454,10 @@ class Jobs:
     def _watch(self) -> None:
         """Looks after the logs for as long as something runs."""
         def look() -> None:
-            while running := self.running():
-                for job in running:
+            while commands := [*(j.command for j in self.running()), *self._behind()]:
+                for command in commands:
                     try:
-                        job.command.trim()
+                        command.trim()
                     except (OSError, ValueError):       # it has just ended and been read
                         pass
                 time.sleep(_LOG_LOOK_S)
@@ -452,6 +465,13 @@ class Jobs:
         if self._watcher is None or not self._watcher.is_alive():
             self._watcher = threading.Thread(target=look, daemon=True, name="koda-logs")
             self._watcher.start()
+
+    def _behind(self) -> list[Command]:
+        """The commands that have ended and left something running. What it prints still goes to their log, so that stays as long."""
+        for command in [c for c in list(self._left) if not c.left_behind()]:
+            self._left.remove(command)
+            self._drop(command)
+        return list(self._left)
 
     def busy(self) -> list[tuple[float, float | None]]:
         """(start, end) of the commands whose work went on behind their call. Servers do not count: they run all the time, and what changes meanwhile is mostly not theirs. Of what was meant to run on only that counts which has ended well, as the agent has heard in the same turn, for then it was none. One that failed can be a server that crashed."""
@@ -507,10 +527,16 @@ class Jobs:
         if reason:
             await command.stop()
         result = Result(None if reason else command.code, command.output(), reason, 0 if reason else command.left_behind(), beginning=command.beginning() if reason == "output" else "")
-        self._drop(command)
-        if result.left_running:
-            self._left.append(command)
+        self._leave(command)
         return result
+
+    def _leave(self, command: Command) -> None:
+        """It is over. Its log goes, unless something it has left behind still writes there."""
+        if command.left_behind():
+            self._left.append(command)
+            self._watch()
+        else:
+            self._drop(command)
 
     @staticmethod
     def _drop(command: Command) -> None:
@@ -521,9 +547,7 @@ class Jobs:
     def forget(self, job: Job) -> None:
         """A job that ended and whose result has been read."""
         if self._jobs.pop(job.id, None):
-            if job.command.left_behind():
-                self._left.append(job.command)
-            self._drop(job.command)
+            self._leave(job.command)
 
     async def stop(self, job: Job) -> None:
         await job.command.stop()

@@ -81,6 +81,8 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
         """
         try:
             file = find_file(ws, path)
+            if file.exists() and not file.is_file() and not file.is_dir():      # nothing may ever come out of it
+                return f"오류: '{path}' 은(는) 파일이 아니라 파이프나 장치라 읽지 않는다."
             content = content_id(file) if seen else ""
             data = file.read_bytes()
         except SandboxError as e:

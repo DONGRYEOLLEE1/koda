@@ -126,8 +126,19 @@ class Workspace:
                 pass
         return self.root / p
 
+    def _as_on_disk(self, p: Path) -> Path:
+        """A Mac writes Korean names in decomposed form into archives, and elsewhere that is another name than the one people type."""
+        if str(p).isascii() or os.path.lexists(p) or not p.is_relative_to(self.root):
+            return p
+        at = self.root
+        for name in p.relative_to(self.root).parts:
+            if not os.path.lexists(at / name) and at.is_dir():
+                name = next((n for n in os.listdir(at) if unicodedata.normalize("NFC", n) == unicodedata.normalize("NFC", name)), name)
+            at /= name
+        return at
+
     def resolve(self, rel: str) -> Path:
-        p = self.place(rel).resolve()
+        p = self._as_on_disk(self.place(rel)).resolve()
         if p != self.root and self.root not in p.parents:
             raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
         parts = p.relative_to(self.root).parts if p != self.root else ()
