@@ -426,7 +426,7 @@ def test_window_that_the_server_names_is_learnt_at_once(ws, monkeypatch):
     (ws / "big.txt").write_text("alpha beta gamma\n" * 4000)
 
     def server(messages):
-        if count_tokens(messages) > 9000:
+        if count_tokens(messages) > count_tokens(run.model.requests[0]) + 6500:         # however long the system prompt is
             refused.append(1)
             return Refused(f"Error code: 400 - prompt exceeds the context window: {count_tokens(messages)} tokens > 16000 maximum input tokens")
         n = len(run.log.calls)
