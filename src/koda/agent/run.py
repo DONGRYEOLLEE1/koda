@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 from datetime import datetime
@@ -11,7 +12,7 @@ from zoneinfo import ZoneInfo
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
-from ..approvals import EDIT_TOOLS, is_read_only
+from ..approvals import EDIT_TOOLS, WHY, is_read_only
 from ..artifacts import ArtifactStore
 from ..checkpoint import TOO_SLOW, Checkpoints
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_OUTPUT_TOKENS, load_model_settings
@@ -346,6 +347,17 @@ def _vision_methods(settings) -> tuple[str, ...] | None:
     return STRUCTURED_METHODS if method == "auto" else (method,)
 
 
+def _what_goes(ws: Workspace):
+    """For the question about delete_path: a path alone does not say that it is a folder, and how much is in it."""
+    def about(args: dict) -> dict:
+        path = ws.place(str(args.get("path") or ""))
+        if not path.is_dir() or path.is_symlink():
+            return args
+        files = sum(1 for _, _, names in os.walk(path) for _ in names)
+        return {**args, WHY: f"폴더와 그 안의 파일 {files:,}개를 지운다"}
+    return about
+
+
 _TITLE_TRIES = 2
 _BRIEF = 512        # tokens of thinking for writing something down
 
@@ -392,7 +404,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
         own_tools=[*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *undo.tools()],
-        about={"undo": undo.about}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
+        about={"undo": undo.about, "delete_path": _what_goes(ws)}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 

@@ -8,7 +8,19 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from .artifacts import redact
 from .config import load_langfuse_settings
+
+
+def _masked(data, **_):
+    """The tracer sees what a tool returns before koda has masked it for the model."""
+    if isinstance(data, str):
+        return redact(data)[0]
+    if isinstance(data, dict):
+        return {k: _masked(v) for k, v in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [_masked(v) for v in data]
+    return _masked(data.content) if isinstance(getattr(data, "content", None), (str, list)) else data
 
 
 class Turn:
@@ -81,7 +93,7 @@ class Tracer:
 
     def _upsert_trace(self, trace_id: str, started: datetime, name: str, task: str, answer: str, session_id: str = "") -> None:
         """trace 의 이름·입력·출력을 ingestion API 로 확정한다. 처리 순서와 무관하도록 값을 전부 싣는다."""
-        body = {"id": trace_id, "timestamp": started.isoformat(), "name": name, "input": task, "output": answer}
+        body = {"id": trace_id, "timestamp": started.isoformat(), "name": name, "input": _masked(task), "output": _masked(answer)}
         if session_id:
             body["sessionId"] = session_id
         event = {"id": uuid4().hex, "type": "trace-create", "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -115,10 +127,10 @@ def get_tracer(env_file: str | None = None) -> Tracer:
     os.environ["LANGFUSE_PUBLIC_KEY"] = settings.public_key
     os.environ["LANGFUSE_SECRET_KEY"] = settings.secret_key
     try:
-        from langfuse import get_client
+        from langfuse import Langfuse
         from langfuse.langchain import CallbackHandler
 
-        client = get_client()
+        client = Langfuse(host=settings.host, public_key=settings.public_key, secret_key=settings.secret_key, mask=_masked)
         if not client.auth_check():
             return Tracer()
         return Tracer(CallbackHandler(), client, host=settings.host, auth=(settings.public_key, settings.secret_key))

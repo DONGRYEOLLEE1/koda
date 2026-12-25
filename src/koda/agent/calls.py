@@ -11,7 +11,7 @@ import shlex
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
-from ..approvals import acts_on_a_server, command_text, is_read_only
+from ..approvals import WHY, acts_on_a_server, command_text, is_read_only, names_private
 from ..artifacts import MASK, redact
 from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
 from ..denygate import OWN_BROWSER, SET_ASIDE, check_command
@@ -149,7 +149,7 @@ class Gate:
     def asks(self, call: dict) -> bool:
         name, args = call["name"], call["args"] or {}
         if name == "run_readonly_command":      # without a sandbox it is a shell like the other one
-            return not can_seal() and not is_read_only(command_text(args), self.root)
+            return not is_read_only(command_text(args), self.root) and (not can_seal() or names_private(command_text(args), self.root))
         if (name in SAFE_TOOLS or name in self._mcp_auto) and not acts_on_a_server(name, args):
             return False
         return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self.root)
@@ -161,6 +161,8 @@ class Gate:
         if not self.asks(call):
             return None
         shown = call["args"]
+        if call["name"] in SHELL_TOOLS and (hit := check_command(command_text(shown), self.root)):
+            shown = {**shown, WHY: hit[1]}      # koda knows what will be lost, and the user may not know git
         if getattr(self._approver, "auto", False):
             ok = self._approver(call["name"], shown)
         else:       # a person may take minutes, and on the event loop the question would also hold up cancelling the turn

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left
 from pathlib import Path
 
 from .config import store_of
@@ -12,7 +13,7 @@ MASK = "[REDACTED]-by-koda"        # nobody else writes this, so an edit that wo
 
 # Only shapes real credentials have. The model copies tool output back into edits, so ordinary code such as `password: str` must come through unchanged.
 _TOKENS = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"\bGOCSPX-[\w\-]{20,}|\bya29\.[\w\-]{20,}|\bpypi-AgE[\w\-]{16,}|\bdop_v1_[a-f0-9]{32,}|\bSG\.[\w\-]{16,}\.[\w\-]{16,}|\bxapp-[\w\-]{16,}|\bwhsec_[A-Za-z0-9]{16,}|hooks\.slack\.com/services/[\w/]{20,}|\b\d{8,10}:AA[\w\-]{30,}"
     r"|\b(?:sk|pk-lf)-(?=[\w\-]*\d)[A-Za-z0-9_\-]{16,}"
     r"|\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"
     r"|\bgh[opsu]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{16,}|\bglpat-[A-Za-z0-9_\-]{16,}"
@@ -28,6 +29,12 @@ _LINE_END = r"(?=[\"']?\s*(?:#.*)?$)"
 _NO_TYPE = r"(?![\w.]+(?:Array|Hash|Key|String|Token)(?:\s|$))"     # `secret: Uint8Array` is code
 # In these the value is masked and group 1, the name before it, is kept.
 _ASSIGNED = [
+    # .netrc, .docker/config.json, .npmrc, an Azure connection string and what aws prints
+    re.compile(r"((?:^|\s)machine\s+\S+\s+login\s+\S+\s+password\s+)\S+"),
+    re.compile(r"(\"auth\":\s*\")(?=[A-Za-z+/=]*\d)[A-Za-z0-9+/=]{8,}(?=\")"),
+    re.compile(r"(:_(?:authToken|auth|password)=)[^\s$][^\s]{7,}"),
+    re.compile(r"(?i)(\bAccountKey=)[A-Za-z0-9+/=]{20,}"),
+    re.compile(r"(\"(?:SecretAccessKey|SessionToken|secret_access_key)\":\s*\")[^\"\s$<{%][^\"\s]{15,}(?=\")"),
     # NAME=value without spaces, as in .env files and `env` output.
     re.compile(rf"{_LINE_START}(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]*{_SECRET_NAME}[A-Z0-9_]*|{_SECRET_NAME})=[\"']?)"
                r"(?!\d+[\"']?$)[^\s\"'$<(\[{/~.][^\s\"'(\[{]{7,}" + _LINE_END),
@@ -45,9 +52,48 @@ _ASSIGNED = [
 ]
 
 
+_KEY_BEGIN, _KEY_END = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+_KEY_LINE = re.compile(r"(?:\S{1,200}:\d+:|\s*\d+[|:])?[\s+\-\"']*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info): .*)[\s\"',\\n+]*")
+_KEY_TEXT = re.compile(r"[A-Za-z0-9+/=]{40}|^\W*(?:\d+[|:]\s?)?M[A-Z][A-Za-z0-9+/]")          # each begins with M, or is an OpenSSH one with long lines
+_LONGEST_KEY = 200          # lines
+
+
+def _hide_keys(text: str) -> tuple[str, int]:
+    """The same for private keys, whole or as far as `head` and `tail` show them. A line that only speaks of one, as a test does, stays."""
+    lines = text.split("\n")
+    ends = [i for i, line in enumerate(lines) if _KEY_END.search(line)]
+    if not ends and not _KEY_BEGIN.search(text):
+        return text, 0
+    kept, total, i = [], 0, 0
+    while i < len(lines):
+        line, begin, last = lines[i], _KEY_BEGIN.search(lines[i]), i
+        if begin:
+            at = bisect_left(ends, i)
+            if at < len(ends) and ends[at] - i <= _LONGEST_KEY and (end := list(_KEY_END.finditer(lines[ends[at]]))[-1]) and (any(map(_KEY_TEXT.search, lines[i + 1:ends[at]])) if ends[at] > i else end.start() > begin.start()):
+                last, line = ends[at], line[:begin.start()] + MASK + lines[ends[at]][end.end():]
+            else:
+                while last + 1 < len(lines) and _KEY_LINE.fullmatch(lines[last + 1]):
+                    last += 1
+                if last > i:
+                    line = line[:begin.start()] + MASK
+        elif end := _KEY_END.search(line):
+            above = len(kept)
+            while above and _KEY_LINE.fullmatch(kept[above - 1]):
+                above -= 1
+            if above < len(kept):
+                del kept[above:]
+                line = MASK + line[end.end():]
+        total += line != lines[i]
+        kept.append(line)
+        i = last + 1
+    return "\n".join(kept), total
+
+
 def redact(text: str) -> tuple[str, int]:
     """(text with MASK over what has the shape of a real credential, how many were masked)."""
+    text, keys = _hide_keys(text)
     text, total = _TOKENS.subn(MASK, text)
+    total += keys
     for pat in _ASSIGNED:
         text, n = pat.subn(lambda m: m.group(1) + MASK, text)
         total += n

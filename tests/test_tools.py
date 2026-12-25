@@ -211,6 +211,22 @@ def test_atomic_write_preserves_exec_bit(make_workspace):
     assert "new" in (ws.root / "run.sh").read_text(encoding="utf-8")
 
 
+def test_a_file_keeps_its_mode_also_where_it_cannot_keep_its_owner(make_workspace, monkeypatch):
+    ws = make_workspace({"run.sh": "old\n"})
+    script = ws.root / "run.sh"
+    script.chmod(0o750)
+    other = next((g for g in os.getgroups() if g != script.stat().st_gid), None)
+    if other is None:
+        pytest.skip("this user is in one group only")
+    os.chown(script, -1, other)
+
+    def refused(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(os, "chown", refused)
+    {t.name: t for t in make_editor_tools(ws)}["edit_file"].invoke({"path": "run.sh", "old": "old", "new": "new"})
+    assert script.stat().st_mode & 0o777 == 0o750 and script.read_text() == "new\n"
+
+
 def test_edit_replace_all(make_workspace):
     ws = make_workspace({"a.py": "v\nv\nv\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}

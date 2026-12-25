@@ -1,15 +1,17 @@
 """The operating system's own guard for shell commands: bubblewrap on Linux, sandbox-exec on macOS."""
 from __future__ import annotations
 
-import atexit
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 
+from .. import proc
+from ..files import _ask_git
 from ..workspace import SandboxError, Workspace
 
 _no_sandbox_warned = False
@@ -52,15 +54,41 @@ def guard() -> str:
 
 
 # Where package managers keep what they have downloaded. Without these no `npm install` works.
-_STORES = (".cache", ".npm", ".cargo/registry", ".cargo/git", "go/pkg", ".m2/repository", ".gradle", ".yarn", ".bun/install/cache", ".local/share/pnpm", ".local/share/uv")
+_STORES = (".cache", ".npm", ".cargo/registry", ".cargo/git", "go/pkg", ".m2/repository", ".gradle", ".yarn", ".bun/install/cache", ".local/share/pnpm", ".local/share/uv", ".nuget/packages")
+_MADE_FOR = {".npm": "npm", ".cargo/registry": "cargo", "go/pkg": "go", ".m2/repository": "mvn"}        # a first install could not make these itself where the home folder is read-only
+# What --dev leaves out and a program that computes needs.
+_DEVICES = ("/dev/dri", "/dev/kfd", "/dev/dxg", "/dev/kvm")
+_tmp = ""
 
 
-@lru_cache(maxsize=1)
 def _shared_tmp() -> str:
     """The /tmp of all commands of this koda. With a new one each, `pytest > /tmp/log` would leave nothing for the next command to read."""
-    folder = tempfile.mkdtemp(prefix="koda-tmp-")
-    atexit.register(shutil.rmtree, folder, ignore_errors=True)
-    return folder
+    global _tmp
+    if not os.path.isdir(_tmp):         # the system clears /tmp of what nobody has touched for days
+        _tmp = tempfile.mkdtemp(prefix="koda-tmp-")
+        proc.temp_folders.append(_tmp)
+    return _tmp
+
+
+def _home() -> Path | None:
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _written_too(ws: Workspace) -> list[str]:
+    """What a command has to write outside the workspace: the stores, the environment that is active, and the data of git where the workspace is a part or a worktree of a repository."""
+    home, out = _home(), [os.environ.get(name, "") for name in ("VIRTUAL_ENV", "CONDA_PREFIX")]
+    if home:
+        for name, program in _MADE_FOR.items():
+            if shutil.which(program):
+                with suppress(OSError):
+                    (home / name).mkdir(parents=True, exist_ok=True)
+        out += [str(home / name) for name in _STORES]
+    if (r := _ask_git(ws.root, "rev-parse", "--git-common-dir")) and r.stdout.strip():
+        out.append(str((ws.root / os.fsdecode(r.stdout.strip())).resolve()))
+    return [p for p in dict.fromkeys(out) if os.path.isdir(p) and not Path(p).resolve().is_relative_to(ws.root)]
 
 
 def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
@@ -71,10 +99,16 @@ def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
     root = ["--bind" if writable else "--ro-bind", str(ws.root), str(ws.root)]
     if ws.root.is_relative_to("/tmp"):      # bwrap cannot make this folder itself where /tmp is read-only
         (Path(_shared_tmp()) / ws.root.relative_to("/tmp")).mkdir(parents=True, exist_ok=True)
-    stores = [str(p) for name in _STORES if (p := Path.home() / name).is_dir()] if writable else []
-    return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", "--proc", "/proc", "--bind" if writable else "--ro-bind", _shared_tmp(), "/tmp",
+    stores = _written_too(ws) if writable else []
+    devices = [d for d in (*_DEVICES, *map(str, Path("/dev").glob("nvidia*"))) if os.path.exists(d)]
+    agent = os.path.dirname(os.environ.get("SSH_AUTH_SOCK", ""))
+    return ["bwrap", "--ro-bind", "/", "/", *root, "--dev", "/dev", *(arg for d in devices for arg in ("--dev-bind", d, d)), "--proc", "/proc", "--bind" if writable else "--ro-bind", _shared_tmp(), "/tmp",
             *(root if ws.root.is_relative_to("/tmp") else []),      # the new /tmp hides what was mounted there before
-            *(arg for p in stores for arg in ("--bind", p, p)), "--die-with-parent", "--new-session", "--"]
+            *(("--ro-bind-try", agent, agent) if writable and agent.startswith("/tmp/") else ()),        # of a connection with ssh -A. Below a /tmp that is read-only no folder can be made for it
+            *(arg for p in stores for arg in ("--bind", p, p)),
+            *(() if writable else _without_private(ws)),
+            *(arg for name in ("TMPDIR", "TMP", "TEMP") if name in os.environ for arg in ("--setenv", name, "/tmp")),
+            "--die-with-parent", "--"]         # no --new-session: koda has started one, and what a command leaves running has to stay in its group
 
 
 def _temp_folders() -> list[tuple[str, str]]:
@@ -109,7 +143,7 @@ def writable_places() -> str:
     """For the system prompt: what a command can write, where that is not everything."""
     if not _has_bwrap():
         return ""
-    stores = ", ".join(f"~/{name}" for name in _STORES if (Path.home() / name).is_dir())
+    stores = ", ".join(f"~/{name}" for name in _STORES if (home := _home()) and (home / name).is_dir())
     return "셸이 쓸 수 있는 곳: 작업 폴더, `/tmp`(이 koda 의 명령끼리만 보인다)" + (f", {stores}" if stores else "") + ". 다른 곳은 읽기 전용이니 `Read-only file system` 이 나오면 쓰는 위치를 바꿔라"
 
 
@@ -170,8 +204,7 @@ def _readonly_bwrap_prefix(ws: Workspace) -> list[str] | None:
     for d in ("/etc/ld.so.conf.d", "/etc/alternatives"):        # awk and others are links into the second on Debian
         if os.path.isdir(d):
             prefix += ["--ro-bind", d, d]
-    prefix += ["--chdir", str(ws.root), "--"]
-    return prefix
+    return [*prefix, *_without_private(ws), "--chdir", str(ws.root), "--"]
 
 
 _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -192,8 +225,22 @@ def _has_seatbelt() -> bool:
 
 
 # No network and no sockets (docker), no other processes, settings or programs. What is left can look at everything and compute. Nobody was asked about these commands, and git alone can start whatever the config of a repository names.
-_SEALED = ('(deny network*)(deny signal)(allow signal (target same-sandbox))(deny appleevent-send)(deny user-preference-write)'
+_SEALED = ('(deny lsopen)(deny network*)(deny signal)(allow signal (target same-sandbox))(deny appleevent-send)(deny user-preference-write)'
            '(deny process-exec* (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl"))')
+
+
+# What no command nobody was asked about has to read, however it comes to the name. Not the logins of gh and the like: without them it would report that nobody is logged in.
+_PRIVATE = (".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".pgpass", ".docker/config.json", ".koda", ".zsh_history", ".zsh_sessions", ".bash_history", ".python_history", ".node_repl_history", ".psql_history")
+
+
+def _private_places(ws: Workspace) -> list[Path]:
+    home = _home()
+    return [p for name in _PRIVATE if (p := home / name).exists() and not ws.root.is_relative_to(p.resolve())] if home else []
+
+
+def _without_private(ws: Workspace) -> list[str]:
+    """For bubblewrap: an empty folder or file in the place of each."""
+    return [arg for p in _private_places(ws) for arg in (("--tmpfs", str(p.resolve())) if p.is_dir() else ("--ro-bind", "/dev/null", str(p.resolve())))]
 
 
 def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
@@ -207,7 +254,8 @@ def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
                f'(deny file-write* (subpath "{root}"))'    # last rule wins, also for a workspace under a temp directory
                # ps and top are setuid programs, which a sandbox does not start. They cannot write.
                '(allow process-exec* (literal "/bin/ps") (literal "/usr/bin/top") (with no-sandbox))')
-    return [_SANDBOX_EXEC, "-p", profile + _SEALED]
+    private = "".join(f'(deny file-read* (subpath "{str(p.resolve())}"))' for p in _private_places(ws) if '"' not in str(p) and "\\" not in str(p))
+    return [_SANDBOX_EXEC, "-p", profile + _SEALED + private]
 
 
 def readonly_prefix(ws: Workspace) -> list[str] | None:

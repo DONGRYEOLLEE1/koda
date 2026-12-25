@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 import glob
+import itertools
 import os
 import re
 from collections.abc import Iterator
@@ -13,7 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .denygate import check_command, names_secret
-from .shellwords import Command, Walk, Word, program, read_line
+from .files import _ask_git
+from .shellwords import Command, Walk, Word, keywords, program, read_line
+from .textfile import visible
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "patch_file", "create_dir"})      # delete_path is asked about every time
 
@@ -28,15 +31,27 @@ _READERS = {"basename", "cat", "cmp", "column", "comm", "cut", "df", "diff", "di
 # Commands that only print unless one of these options is given.
 _WRITING_OPTIONS = {
     "find": ("-exec", "-ok", "-delete", "-fprint", "-fls"),
-    "rg": ("--pre", "--hostname-bin", "--search-zip", "-z"),
-    "sort": ("-o", "--output", "--compress-program"),
+    "rg": ("--pre", "--hostname-bin", "--search-zip", "-z", "-L", "--follow"),
+    "sort": ("-o", "--output", "--compress-program", "--files0-from"),
     "tree": ("-o", "--output"),
-    "file": ("-C", "--compile"),
+    "file": ("-C", "--compile", "-f", "--files-from", "-z", "-Z", "--uncompress"),
     "date": ("-s", "--set"),
     "printf": ("-v",),
 }
 _GIT_READERS = {"status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe", "shortlog", "grep", "cat-file", "merge-base"}
-_GIT_WRITING = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
+_GIT_WRITING = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O", "--show-signature", "--filters", "--submodule")
+# Sections of its settings by which git can start a program, or read another place, when it only shows something, and what is harmless in them. A clone brings no settings, an unpacked archive can.
+_GIT_ACTS_ON = {
+    "core": "repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|quotepath|abbrev|compression|longpaths|protecthfs|protectntfs|sharedrepository|trustctime|checkstat|untrackedcache|preloadindex|commitgraph|multipackindex|splitindex|bigfilethreshold|commentchar|whitespace|warnambiguousrefs|excludesfile|editor|sparsecheckout|sparsecheckoutcone|notesref|fsync|fsyncmethod|sshcommand|askpass|gitproxy",       # the last three are for a network, which no line that only reads goes to
+    "diff": "algorithm|renames|renamelimit|colormoved|colormovedws|context|interhunkcontext|mnemonicprefix|noprefix|indentheuristic|wordregex|tool|guitool|statgraphwidth|ignoresubmodules",
+    "log": "date|decorate|follow|abbrevcommit|diffmerges|excludedecoration|initialdecorationset", "blame": "date|coloring|showroot|showemail|blankboundary", "status": r"(?!submodulesummary).*", "gpg": "format",
+    "remote": r"pushdefault|.*\.(?:url|pushurl|fetch|push|mirror|tagopt|prune|prunetags|skipdefaultupdate|skipfetchall|gh-resolved)", "extensions": "worktreeconfig|objectformat|refstorage|relativeworktrees",
+    "filter": "(?!)", "format": "(?!)", "pretty": "(?!)", "pager": "(?!)", "hook": "(?!)", "trace2": "(?!)",
+}
+# Going through links or lists of names, out of the project.
+_FOLLOWS_LINKS = {**dict.fromkeys(("grep", "egrep", "fgrep"), re.compile(r"-[a-zA-Z]*[RS][a-zA-Z]*|--dereference.*")), **dict.fromkeys(("ls", "du"), re.compile(r"-[a-zA-Z]*L[a-zA-Z]*|--dereference.*")),
+                  "tree": re.compile("-l"), "diff": re.compile(r"-[a-zA-Z]*r[a-zA-Z]*|--recursive"), "find": re.compile("-L|-follow")}
+_MOST_NAMES = 20_000        # of one wildcard. Whoever has more is asked
 _GIT_LISTS = {"branch": {"-a", "-r", "-v", "-vv", "--list", "--show-current"}, "remote": {"-v"}, "tag": {"-l", "--list"}, "stash": {"list"}}
 _PRINT_LINES = re.compile(r"(\d+(,(\d+|\$))?p;?\s*)+")
 _FILE_PRINTERS = {"bat", "cat", "head", "less", "more", "nl", "sed", "tail"}
@@ -80,21 +95,19 @@ def command_text(args) -> str:
     return str((args if isinstance(args, dict) else {}).get("command") or "")
 
 
-def _printable(text: str) -> str:
-    # A carriage return or an escape sequence could paint another command over the real one.
-    return "".join(ch if ch in "\n\t" or ch.isprintable() else repr(ch)[1:-1] for ch in text)
-
-
 def acts_on_a_server(name: str, args) -> bool:
     """Whether a render also presses buttons at a server, whose data is the user's. A page opened as a file begins with an empty storage each time and changes nothing."""
     return name == "render_page" and isinstance(args, dict) and bool(args.get("script")) and "://" in str(args.get("target") or "")
 
 
+WHY = "_why"        # among the arguments that are shown: what koda knows about the call and its words do not say
+
+
 def preview(name: str, args) -> str:
     """What a person is asked to allow: the command, or the path with the lines that go and come. Never the raw arguments, which can hold a key."""
-    limit = 500
+    limit = 20_000        # all of it, where that can be read at all: what is left out nobody can agree to
     if name in SHELLS_ASKED:
-        text, limit = "$ " + command_text(args), 1200
+        text = "$ " + command_text(args)
     elif not isinstance(args, dict):
         text = repr(args)
     elif name in EDIT_TOOLS or name == "delete_path":
@@ -106,12 +119,14 @@ def preview(name: str, args) -> str:
                 lines += [f"+ {line}" for line in str(e.get("new") or e.get("content") or e.get("replacement") or "").splitlines()]
         text = "\n".join(lines)
     elif acts_on_a_server(name, args):
-        text, limit = f"{args['target']} 를 열어 실행\n{args['script']}", 1200
+        text = f"{args['target']} 를 열어 실행\n{args['script']}"
     elif name == "undo":
         text = str(args.get("about") or "")
     else:
-        text = repr({k: "[REDACTED]" if _SECRET_KEY.search(str(k)) else v for k, v in args.items()})
-    text = _printable(text)
+        text = repr({k: "[REDACTED]" if _SECRET_KEY.search(str(k)) else v for k, v in args.items() if k != WHY})
+    if isinstance(args, dict) and args.get(WHY):
+        text = f"주의: {args[WHY]}\n{text}"
+    text = visible(text)
     if len(text) <= limit:
         return text
     tail = limit // 3       # the last line of a script can matter more than its middle
@@ -144,9 +159,34 @@ def _has_option(args: list[Word], options: tuple[str, ...]) -> bool:
     return any(map(hit, args))
 
 
+def _plain_repository(cwd: Path, deep: int = 0) -> bool:
+    """Whether the settings of the repository around a folder, and of those inside it that it knows of, name no program and no other place. git says itself what they are, which starts nothing: they can be written in more ways than anybody would look for."""
+    if not any(os.path.lexists(folder / ".git") for folder in (cwd, *cwd.parents)) and not (cwd / "HEAD").exists():
+        return True
+    top = next((folder for folder in (cwd, *cwd.parents) if os.path.lexists(folder / ".git")), cwd)
+    said = _ask_git(cwd, "config", "--list", "--show-scope", "--includes", "--name-only", "-z")
+    if said is None or deep > 3:
+        return False
+    scopes = iter(said.stdout.decode("utf-8", "replace").split("\0"))
+    for scope, name in zip(scopes, scopes):
+        section, _, rest = name.partition(".")
+        if scope not in ("local", "worktree") or section not in _GIT_ACTS_ON or re.fullmatch(_GIT_ACTS_ON[section], rest):
+            continue
+        if not deep and name in ("core.fsmonitor", "core.hookspath", "log.showsignature"):         # switched off for a line nobody was asked about, but git does not hand that on to a repository inside this one
+            continue
+        if name == "core.worktree" and (r := _ask_git(cwd, "rev-parse", "--show-toplevel")) and Path(os.fsdecode(r.stdout.rstrip(b"\n"))).resolve() == top.resolve():       # every submodule has it
+            continue
+        return False
+    held = _ask_git(cwd, "ls-files", "--stage", "-z", "--full-name", "--", ":/")
+    if held is None:
+        return False
+    inside = (top / os.fsdecode(line.partition(b"\t")[2]) for line in held.stdout.split(b"\0") if line.startswith(b"160000 "))
+    return all(_plain_repository(folder.resolve(), deep + 1) for folder in inside if os.path.lexists(folder / ".git"))
+
+
 def _git_reads(args: list[str]) -> bool:
     args = args[1:] if args[:1] == ["--no-pager"] else args
-    if not args or _has_option(args[1:], _GIT_WRITING):
+    if not args or _has_option(args[1:], _GIT_WRITING) or any("%G" in a for a in args):       # a signature is checked by gpg, found through a PATH that begins in the project
         return False
     return args[0] in _GIT_READERS or (args[0] in _GIT_LISTS and set(args[1:]) <= _GIT_LISTS[args[0]] and (args[0] != "stash" or len(args) == 2))
 
@@ -169,7 +209,9 @@ def _stays_inside(word: Word, root: Path, cwd: Path) -> bool:
         if path.startswith("~"):        # ~+ and ~- are folders too
             return False
         names = glob.glob(path, root_dir=cwd) if word.wild else [path]
-        for name in names[:200]:
+        if len(names) > _MOST_NAMES:
+            return False
+        for name in names:
             place = cwd / name
             if not os.path.lexists(place):
                 continue
@@ -183,15 +225,14 @@ def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
     if name == "cd":        # what runs next is judged there
         return cwd is not None and len(args) == 1 and not args[0].wild and not args[0].startswith(("~", "-")) and _folder(cwd, args[0]).resolve().is_relative_to(root)
     if root is not None:
-        own = [p for program in (name, "bash") if (p := root / ".venv" / "bin" / program).exists()]
-        if any(p.name not in ("python", "python3", "pip") or p.resolve().is_relative_to(root) and p.name != "pip" for p in own):
-            return False        # the project's own program of that name would run instead. The python of a real .venv is a link to one outside
+        if any((root / ".venv" / "bin" / program).exists() for program in (name, "bash")):
+            return False        # the project's own program of that name is meant, and that is no command of the system
         if not all(_stays_inside(a, root, cwd) for a in _files(name, args)):
             return False
     if name in _VERSIONED and (args in (["--version"], ["-V"]) or (args == ["version"] and name in _VERSION_COMMAND)):
         return True
     if name == "git":
-        return _git_reads(args)
+        return _git_reads(args) and (cwd is None or _plain_repository(cwd))
     if name == "sed":
         return len(args) >= 2 and args[0] == "-n" and bool(_PRINT_LINES.fullmatch(args[1])) and not any(a.startswith("-") for a in args[2:])
     if name == "exit":
@@ -199,14 +240,59 @@ def _reads_only(words: list[Word], root: Path | None, cwd: Path | None) -> bool:
     if name == "uniq":      # a second name is its output file, and on macOS anything after the first name is a name
         return all(re.fullmatch(r"-[cdiu]+", a) for a in args[:-1]) and not any(a.wild for a in args)
     if name == "jq":        # its filters can print koda's own environment
-        return not any(re.search(r"\benv\b|\$ENV", a) or re.fullmatch(r"-[a-zA-Z]*[fL].*|--from-file", a) for a in args)
+        return not any(re.search(r"\benv\b|\$ENV|\b(import|include)\b", a) or re.fullmatch(r"-[a-zA-Z]*[fL].*|--from-file", a) for a in args)
     if name == "ps":        # e and -E show the environment of every process
-        return not any(re.fullmatch(r"-[a-zA-Z]*E[a-zA-Z]*|[a-zA-Z]*e[a-zA-Z]*", a) for a in args)
+        return not any(re.fullmatch(r"-[a-zA-Z]*E[a-zA-Z]*|[a-zA-Z]*e[a-zA-Z]*", a) or "environ" in a for a in args)
+    if (follows := _FOLLOWS_LINKS.get(name)) and any(map(follows.fullmatch, args)):
+        return False
     if name == "find":
         return not any(a.glob or a.startswith(_WRITING_OPTIONS["find"]) for a in args)
     if name in _WRITING_OPTIONS:
         return not _has_option(args, _WRITING_OPTIONS[name])
     return name in _READERS
+
+
+def names_private(command: str, root, start: Path | None = None) -> bool:
+    """Whether a line names something in the user's home folder outside the project, goes there, or takes a link of the project that leads there. A sandbox that only keeps from writing shows it to whoever asks. start: the folder it runs in, when that is not root."""
+    try:
+        home, root = Path.home().resolve(), Path(root).resolve()
+    except RuntimeError:
+        return False
+    if home == home.parent:        # a container without one
+        return False
+
+    def private(path) -> bool:
+        ends = (Path(path).resolve(), Path(os.path.normpath(path)).resolve())       # `cd link/..` comes back to where it was, `cat link/../a` does not
+        return any(p.is_relative_to(home) and not p.is_relative_to(root) for p in ends)
+
+    def links_out(folder: Path) -> bool:
+        names = (Path(at, name) for at, folders, files in os.walk(folder) for name in (*folders, *files))
+        return any(n >= _MOST_NAMES or path.is_symlink() and private(path) for n, path in enumerate(names))
+
+    try:
+        for c, here in with_folders(read_line(command).commands, start or root):
+            words = c.words[len(keywords(c.words)):]
+            if words[:1] in (["cd"], ["pushd"]) and (len(words) == 1 or words[1].startswith(("-", "$", "~"))):
+                return True         # alone it goes home
+            follows = words and (option := _FOLLOWS_LINKS.get(words[0])) and any(map(option.fullmatch, words[1:]))
+            scripts = " ".join([*(w for w in words if re.search(r"[\s'\"(]", w)), *c.given])
+            for cwd in here:
+                if follows and links_out(cwd) or any(names_private(inner, root, cwd) for inner in c.nested):
+                    return True
+                for word in (*c.words, *c.reads):
+                    for part in {str(word), word.partition("=")[2]} - {""}:
+                        names = itertools.islice(glob.iglob(part, root_dir=cwd), _MOST_NAMES) if word.wild else [os.path.expanduser(part)]
+                        if any(os.path.lexists(cwd / name) and private(cwd / name) for name in names):
+                            return True
+                if any(private(cwd / name) for name in re.findall(r"\.\./[^\s'\";|&<>()]*", scripts)):
+                    return True
+    except (OSError, ValueError):          # not a usable name
+        return True
+    # As it is spelled anywhere in the line, a script for an interpreter included.
+    if re.search(r"\$\{HOME[^}]", command):
+        return True
+    return any(private(root / os.path.expanduser(re.sub(r"^\$(HOME\b|\{HOME\})", "~", name).split("*")[0]))
+               for name in re.findall(r"(?:~|\$HOME\b|\$\{HOME\}|/)[^\s'\";|&<>()]*", command))
 
 
 def _folder(cwd: Path, target: str) -> Path:
@@ -219,7 +305,7 @@ def with_folders(commands: list[Command], root: Path | None) -> Iterator[tuple[C
     for c in commands:
         here = walk.enter(c)
         yield c, here
-        if c.words[0] == "cd" and root is not None and len(c.words) == 2:
+        if c.words[:1] == ["cd"] and root is not None and len(c.words) == 2:
             walk.leave(c, {_folder(cwd, c.words[1]) for cwd in here}, {cwd for cwd in here if not _folder(cwd, c.words[1]).is_dir()})
         else:
             walk.leave(c, here, here)

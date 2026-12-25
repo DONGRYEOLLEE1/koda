@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from koda import artifacts
@@ -159,3 +161,27 @@ def test_long_lines_do_not_take_quadratic_time():
     for text in ("deadbeef" * 60000, "a" * 400000, "key " * 60000, "x:" * 100000, "http://" * 40000, "password: " * 20000, "-" * 200000, "a-" * 100000, "password: " + "aB1" * 60000, "password = " + "a1" * 90000):
         redact(text)
     assert time.monotonic() - t0 < 5
+
+
+BODY = "\n".join("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"[i:] + "x" * i for i in range(20))
+
+
+@pytest.mark.parametrize("text, left", [
+    (f"a\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n{BODY}\nAb3==\n-----END RSA PRIVATE KEY-----\nb", f"a\n{MASK}\nb"),
+    (f"a\n-----BEGIN PRIVATE KEY-----\n{BODY}", f"a\n{MASK}"),                                   # head
+    (f"{BODY}\n-----END PRIVATE KEY-----\nb", f"{MASK}\nb"),                                      # tail
+    ("1| -----BEGIN PRIVATE KEY-----\n2| " + BODY.replace("\n", "\n3| ") + "\n4| x = 1", f"1| {MASK}\n4| x = 1"),
+    ('{"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n", "a": 1}', f'{{"private_key": "{MASK}\\n", "a": 1}}'),
+])
+def test_a_private_key_is_hidden_as_far_as_it_is_there(text, left):
+    assert redact(text)[0] == left
+
+
+def test_what_only_speaks_of_a_key_is_shown_and_no_text_takes_long():
+    test = 'def test_new():\n    assert new_key().startswith("-----BEGIN PRIVATE KEY-----")\n\n\ndef test_other():\n    assert "-----END PRIVATE KEY-----" in text\n'
+    config = '{"auth": "required", "auth": "Authentication", "secret_access_key": "${AWS_SECRET_ACCESS_KEY}"}\npypi-attestation-models==0.0.22\n'
+    assert redact(test + "x\n" * 300 + config) == (test + "x\n" * 300 + config, 0)
+    for line in ("-----BEGIN PRIVATE KEY-----\n", "-----END PRIVATE KEY-----\n", BODY[:64] + "\n", "a" * 100_000 + "\n", "machine login "):
+        began = time.perf_counter()
+        redact(line * (1_000_000 // len(line)))
+        assert time.perf_counter() - began < 5

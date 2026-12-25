@@ -20,6 +20,7 @@ from koda.tools import sandbox
 from koda.tools.readonly_shell import _readonly_env, make_readonly_shell_tools
 from koda.tools.sandbox import _seatbelt_works
 from koda.tools.shell import _workspace_env, make_shell_tools, only_real_repositories, shell_argv
+from koda.workspace import Workspace
 
 
 def _run(command, tmp_path, timeout=10.0):
@@ -112,7 +113,7 @@ def test_projects_can_work_with_bare_repositories_but_nobody_is_led_into_one(mak
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
     env = _workspace_env(make_workspace())
     guarded = only_real_repositories(env)
-    assert env["GIT_CONFIG_COUNT"] == "1" and guarded["GIT_CONFIG_COUNT"] == "3" and guarded["GIT_CONFIG_KEY_0"] == "user.name" and guarded["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
+    assert env["GIT_CONFIG_COUNT"] == "1" and guarded["GIT_CONFIG_COUNT"] == "5" and guarded["GIT_CONFIG_KEY_0"] == "user.name" and guarded["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
     assert _readonly_env(make_workspace())["GIT_CONFIG_KEY_0"] == "safe.bareRepository"
 
 
@@ -182,12 +183,52 @@ def test_commands_share_a_temp_folder_and_write_to_the_stores_of_package_manager
     ws = make_workspace()
     first, second, looking = sandbox._bwrap_prefix(ws), sandbox._bwrap_prefix(ws), sandbox._bwrap_prefix(ws, writable=False)
     assert first == second and looking[looking.index("/tmp") - 1] == first[first.index("/tmp") - 1] and Path(first[first.index("/tmp") - 1]).is_dir()        # `pytest > /tmp/log` and then `tail /tmp/log`
-    assert " ".join(["--bind", str(home / ".npm")]) in " ".join(first) and ".cargo" not in " ".join(first)
+    assert " ".join(["--bind", str(home / ".npm")]) in " ".join(first) and ".gradle" not in " ".join(first)
     assert "~/.npm" in load_project(ws.root).environment and "/tmp" in load_project(ws.root).environment
 
 
-def test_nothing_is_said_about_places_where_everything_can_be_written(make_workspace):
+def test_a_command_under_bwrap_has_what_it_needs_outside_the_workspace(tmp_path, with_bwrap, monkeypatch):
+    repo, env = (tmp_path / "shop").resolve(), (tmp_path / "conda").resolve()
+    (repo / "packages/web").mkdir(parents=True)
+    env.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name, value in {"CONDA_PREFIX": str(env), "TMPDIR": "/scratch/me", "SSH_AUTH_SOCK": "/tmp/ssh-x/agent.1"}.items():
+        monkeypatch.setenv(name, value)
+    argv = sandbox._bwrap_prefix(Workspace(repo / "packages/web"))
+    said = " ".join(argv)
+    assert f"--bind {repo / '.git'} " in said and f"--bind {env} " in said and "--setenv TMPDIR /tmp" in said and "--ro-bind-try /tmp/ssh-x" in said
+    assert "--new-session" not in argv          # what a command leaves running would leave the group koda watches
+    shutil.rmtree(sandbox._shared_tmp())        # by the system, after days
+    assert Path(sandbox._bwrap_prefix(Workspace(repo))[argv.index("/tmp") - 1]).is_dir() or Path(sandbox._shared_tmp()).is_dir()
+
+
+def test_nothing_is_said_about_places_where_everything_can_be_written(make_workspace, monkeypatch):
+    monkeypatch.setattr(sandbox, "_has_bwrap", lambda: False)
     assert "쓸 수 있는 곳" not in load_project(make_workspace().root).environment
+
+
+def test_what_nobody_was_asked_about_does_not_reach_keys_and_histories(make_workspace, with_bwrap, home):
+    # However it comes to their names: an interpreter can put them together.
+    (home / ".ssh").mkdir()
+    (home / ".netrc").write_text("machine x login y password z\n")
+    (home / ".aws").symlink_to(home / "gone")          # a link that leads nowhere is no place to mount anything
+    ws = make_workspace()
+    for argv in (sandbox._bwrap_prefix(ws, writable=False), sandbox.sealed_prefix(ws)):
+        said = " ".join(argv)
+        assert f"--tmpfs {home.resolve()}/.ssh " in said and f"--ro-bind /dev/null {home.resolve()}/.netrc " in said and "gone" not in said
+    assert ".netrc" not in " ".join(sandbox._bwrap_prefix(ws))         # somebody has agreed to these
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="seatbelt is macOS only")
+def test_keys_and_histories_are_closed_on_macos_too(make_workspace, home):
+    if not _seatbelt_works():
+        pytest.skip("already inside a sandbox")
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id").write_text("made up")
+    (home / "notes.txt").write_text("seen")
+    prefix = sandbox.sealed_prefix(make_workspace())
+    seen, closed = (subprocess.run([*prefix, "/bin/cat", str(home / name)], capture_output=True, text=True) for name in ("notes.txt", ".ssh/id"))
+    assert seen.stdout == "seen" and closed.returncode and not closed.stdout
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="seatbelt is macOS only")

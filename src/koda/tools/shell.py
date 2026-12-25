@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+from functools import lru_cache
 from typing import Literal
 
 from langchain_core.tools import tool
@@ -18,14 +20,20 @@ DANGEROUS_TOOLS = {"run_command"}
 # Nobody can answer a prompt or save an editor buffer behind a tool call.
 NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
                    "PYTHONUNBUFFERED": "1"}     # output goes to a file, where Python would hold it back until the end: a script that still runs looks stuck then
-_BASH = shutil.which("bash") or "bash"      # found once in koda's own PATH, not in a project's .venv/bin
+_BASH = shutil.which("bash") or shutil.which("sh") or "sh"      # found once in koda's own PATH, not in a project's .venv/bin. Alpine has no bash
+
+
+@lru_cache(maxsize=1)
+def _knows_pipefail() -> bool:
+    """bash and the ash of BusyBox do, dash does not."""
+    return _BASH.endswith("bash") or subprocess.run([_BASH, "-o", "pipefail", "-c", ":"], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
 
 
 def only_real_repositories(env: dict) -> dict:
     """The environment of a command nobody was asked about. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start; an unpacked archive can bring a real one with a monitor. Commands somebody agreed to do without this, because the tests of a project may work with bare repositories."""
     n = int(count) if (count := env.get("GIT_CONFIG_COUNT", "")).isdecimal() else 0       # the user's own pairs stay
-    return {**env, "GIT_CONFIG_COUNT": str(n + 2), f"GIT_CONFIG_KEY_{n}": "safe.bareRepository", f"GIT_CONFIG_VALUE_{n}": "explicit",
-            f"GIT_CONFIG_KEY_{n + 1}": "core.fsmonitor", f"GIT_CONFIG_VALUE_{n + 1}": "false"}
+    pairs = {"safe.bareRepository": "explicit", "core.fsmonitor": "false", "core.hooksPath": os.devnull, "log.showSignature": "false"}
+    return {**env, "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_COUNT": str(n + len(pairs)), **{f"GIT_CONFIG_{part}_{i}": text for i, pair in enumerate(pairs.items(), n) for part, text in zip(("KEY", "VALUE"), pair)}}
 
 
 def _workspace_env(ws: Workspace) -> dict:
@@ -33,9 +41,15 @@ def _workspace_env(ws: Workspace) -> dict:
     env = {**os.environ, **NON_INTERACTIVE}
     venv_bin = ws.root / ".venv" / "bin"
     if venv_bin.is_dir():
-        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH') or os.defpath}"
         env["VIRTUAL_ENV"] = str(ws.root / ".venv")
     return env
+
+
+def for_unasked(env: dict, ws: Workspace) -> dict:
+    """The environment of a command nobody was asked about: nothing of the repository decides what it starts. `npm --version` looks for its node in PATH, too."""
+    own = f"{ws.root / '.venv' / 'bin'}{os.pathsep}"
+    return only_real_repositories({name: value.removeprefix(own) if name == "PATH" else value for name, value in env.items()})
 
 
 _ENDS_WITH_ANSWER = "koda 는 이번 답을 내면 바로 끝나고 뒤에서 도는 것도 그때 함께 꺼진다. 사용자가 이어서 쓸 서버면 켜 두었다고 하지 말고 직접 띄울 명령을 알려 줘라."
@@ -43,7 +57,7 @@ _ENDS_WITH_ANSWER = "koda 는 이번 답을 내면 바로 끝나고 뒤에서 �
 
 def shell_argv(command: str, reads: bool = False) -> list[str]:
     """With pipefail, or the exit code of `pytest … | tail` would be the 0 of tail. Not for a line that only reads: there `grep … | head -3 && …` would end at the head, which stops the grep once it has its three lines."""
-    return [_BASH, *(() if reads else ("-o", "pipefail")), "-c", command]
+    return [_BASH, *(() if reads or not _knows_pipefail() else ("-o", "pipefail")), "-c", command]
 
 
 def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) -> list:
@@ -74,7 +88,7 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
                         f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
             prefix = None
             if reads:       # nobody was asked, so it runs where it could not write either
-                prefix, env = readonly_prefix(ws), only_real_repositories(env)
+                prefix, env = readonly_prefix(ws), for_unasked(env, ws)
             ended = seen.watch(command, ws.root) if seen else None
             result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
             said = proc.report(result, command, timeout, ends)
