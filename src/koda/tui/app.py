@@ -421,14 +421,13 @@ class KodaTui(App):
             from langchain_core.messages import SystemMessage
 
             from ..agent.context import count_tokens, schema_tokens
-            from ..agent.run import system_prompt
+            from ..agent.run import system_prompt, tools_of
             from ..skills import load_skills
-            from ..tools import make_all_tools
 
             def size(*parts) -> int:
                 return count_tokens([SystemMessage(system_prompt("koda", *parts))])
 
-            skills, builtin = load_skills(self._ws.root), make_all_tools(self._ws)
+            skills, builtin = load_skills(self._ws.root), tools_of(self.runner.session, self._ws)
             base, with_skills = size(), size(skills)
             with_memory = size(skills, None, self._memory.read())
             items = sum(len(self._memory.items(k)) for k in SCOPES)

@@ -7,6 +7,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from langchain_core.messages import ToolMessage
@@ -362,6 +363,19 @@ _TITLE_TRIES = 2
 _BRIEF = 512        # tokens of thinking for writing something down
 
 
+def _more_tools(session: Session, ws: Workspace, memory: Memory, undo: UndoTool, mcp_tools=(), vision=None, props_url: str = "", methods=None, on_phase=lambda p: None) -> dict:
+    """What an agent of a session has besides the tools for files and commands, as arguments of Agent."""
+    return {"extra_tools": [*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, methods, lambda: session.jobs.ports() | servers_in(ws.root))],
+            "own_tools": [*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *undo.tools()],
+            "store": ArtifactStore(ws.root, session.id), "skills": load_skills(ws.root)}
+
+
+def tools_of(session: Session, ws: Workspace) -> list:
+    """The tools of koda's own that the agent of a session has, for whoever wants to know what they take of the window. None of them is called."""
+    log, nobody = ToolLog(ws.root), SimpleNamespace(bind_tools=lambda tools, **kw: None)
+    return list(Agent(nobody, nobody, ws, None, None, None, log=log, **_more_tools(session, ws, Memory(ws.root), UndoTool(session, log))).loop.calls.tools.values())
+
+
 async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list) -> tuple[Agent, dict]:
     """The agent of a session as the settings want it, and what the caller may show of it."""
     # In a thread, because a server that computes takes its time to answer, and stopping has to work meanwhile.
@@ -394,17 +408,15 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
     vision = build_vision_model(settings, fast, provider)
     base_url = settings.vision_base_url or (settings.local_base_url if provider == "local" else settings.openai_base_url)
     props_url = base_url.rstrip("/").removesuffix("/v1") + "/props"
-    skills, project, memory, undo = load_skills(ws.root), load_project(ws.root, model_name, settings.context_budget_tokens), Memory(ws.root), UndoTool(session, log)
+    project, memory, undo = load_project(ws.root, model_name, settings.context_budget_tokens), Memory(ws.root), UndoTool(session, log)
+    more = _more_tools(session, ws, memory, undo, mcp_tools, vision, props_url, _vision_methods(settings), on_phase)
     agent = Agent(
         thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
-        head=Head(session, skills, project, memory),
-        extra_tools=[*with_own_names(mcp_tools), *make_vision_tools(ws, vision, props_url), *make_screen_tools(ws, vision, props_url, _vision_methods(settings), lambda: session.jobs.ports() | servers_in(ws.root))],
-        store=ArtifactStore(ws.root, session.id), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
+        head=Head(session, more["skills"], project, memory), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
-        skills=skills, window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
+        window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        own_tools=[*make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: "\n".join(e.data["text"] for e in session.transcript.entries if e.kind == "user")), *undo.tools()],
-        about={"undo": undo.about, "delete_path": _what_goes(ws)}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id)
+        about={"undo": undo.about, "delete_path": _what_goes(ws)}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
     agent.loop.local = provider == "local"
     return agent, {"model": model_name, "provider": provider}
 
