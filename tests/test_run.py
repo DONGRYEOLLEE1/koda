@@ -281,3 +281,25 @@ def test_a_folder_the_agent_has_renamed_itself_is_still_the_one_that_was_named(r
     run(calls(("run_command", {"command": "mv 사진 사진_2025"})), calls(("run_command", {"command": "cd 사진_2025 && mkdir jpg && mv 바다.jpg jpg/"})), says("했습니다."),
         task="사진 폴더 이름에 연도 붙이고 안에 있는 거 확장자별로 나눠줘", session=Session(run.root), approver=nobody)
     assert (run.root / "사진_2025/jpg/바다.jpg").exists()
+
+
+def test_the_agent_gets_back_what_the_user_had_not_committed(run):
+    import re
+    import subprocess
+    git = lambda *args: subprocess.run(["git", "-C", str(run.root), "-c", "user.name=a", "-c", "user.email=a@a", *args], check=True, capture_output=True)
+    data = run.root / "bookings.json"
+    data.write_text("[1]\n")
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    data.write_text("[1, 2]\n")          # of the user, since then
+
+    def nobody(name, args):
+        return True
+    nobody.auto = True
+
+    def from_the_copy(messages):
+        place = re.search(r"내용을 (\S+) 아래에", messages[-1].text)[1]
+        return calls(("run_command", {"command": f"cp {place}/bookings.json bookings.json"}))
+    run(calls(("run_command", {"command": "echo '[1, 2, 99]' > bookings.json"})), calls(("run_command", {"command": "git checkout bookings.json"})), from_the_copy, says("고쳤습니다."), task="예약이 안 될 때가 있어. 고쳐줘", session=Session(run.root), approver=nobody)
+    assert data.read_text() == "[1, 2]\n"

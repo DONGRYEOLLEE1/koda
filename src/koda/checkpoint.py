@@ -312,6 +312,13 @@ class Checkpoints:
         about = json.loads(self._git("cat-file", "blob", f"{snap}:about"))
         return {"inside": {}, **about, **{kind: set(about[kind]) for kind in ("left_out", "ignored", "empty", "beside")}}
 
+    def held(self, snap, path: str) -> bytes | None:
+        """What a file held at the time of a snapshot, None when the snapshot does not say."""
+        try:
+            return self._git("cat-file", "blob", f"{snap}:files/{path}") if isinstance(snap, str) and snap != TOO_SLOW else None
+        except (OSError, ValueError):
+            return None
+
     # --- what changed, and whose work it is ---
 
     def _diff(self, before: str, after: str) -> tuple[list[Change], dict[str, str]]:

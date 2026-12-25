@@ -121,9 +121,9 @@ _INSTEAD = {
 class Gate:
     """approver: (tool name, args) -> bool. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at shell commands before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, taken_for=None):
-        """about: {tool: function of its arguments}. What the user is asked where the arguments do not tell, None for a call that changes nothing. taken_for(call): see namesake."""
-        self._approver, self._about, self._taken_for = approver, about or {}, taken_for
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, against=None):
+        """about: {tool: function of its arguments}. What the user is asked where the arguments do not tell, None for a call that changes nothing. against(call): (what a person has to know about a call, what the model is told where nobody is asked), or None."""
+        self._approver, self._about, self._against = approver, about or {}, against
         self.root = root
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
         self._log = log
@@ -163,18 +163,17 @@ class Gate:
         shown = call["args"]
         if call["name"] in SHELL_TOOLS and (hit := check_command(command_text(shown), self.root)):
             shown = {**shown, WHY: hit[1]}      # koda knows what will be lost, and the user may not know git
-        other = await in_thread(self._taken_for, call) if self._taken_for else None
+        to_know = await in_thread(self._against, call) if self._against else None
         if getattr(self._approver, "auto", False):
-            if other:
-                return tool_error(call, f"실행하지 않았다: 사용자가 말한 '{other[0]}' 은(는) 이 워크스페이스에 없고, 이 호출은 이름만 비슷한 '{other[1]}' 을(를) 옮기거나 지운다. "
-                                        "다른 방법으로도 대신 하지 마라. 무엇이 없고 무엇이 있는지 알리고, 어느 것인지 묻는 말로 답을 끝내라.")
+            if to_know:
+                return tool_error(call, f"실행하지 않았다: {to_know[1]}")
             ok = self._approver(call["name"], shown)
         else:       # a person may take minutes, and on the event loop the question would also hold up cancelling the turn
             try:
                 if (tell := self._about.get(call["name"])) and (shown := await in_thread(tell, call["args"] or {})) is None:
                     return None
-                if other:
-                    shown = {**shown, WHY: ". ".join(filter(None, [f"요청에 적은 '{other[0]}' 은(는) 없다. 이것은 이름이 비슷한 '{other[1]}' 에 하는 일이다", shown.get(WHY)]))}
+                if to_know:
+                    shown = {**shown, WHY: ". ".join(filter(None, [to_know[0], shown.get(WHY)]))}
                 ok = await in_thread(self._approver, call["name"], shown)
             except asyncio.CancelledError:
                 if stop := getattr(self._approver, "cancel", None):

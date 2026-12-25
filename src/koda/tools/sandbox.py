@@ -118,6 +118,17 @@ def _temp_folders() -> list[tuple[str, str]]:
     return [(name, place) for place in ("/tmp", tempfile.gettempdir()) for name in dict.fromkeys((place, os.path.realpath(place)))]
 
 
+def put_out(files: dict[str, bytes]) -> str:
+    """Lays files into a fresh folder of the temp folder, for a command to take from there. Returns the folder as commands name it."""
+    name, place = _temp_folders()[0]
+    folder = Path(tempfile.mkdtemp(prefix="koda-", dir=place))
+    proc.temp_folders.append(str(folder))
+    for path, data in files.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_bytes(data)
+    return f"{name}/{folder.name}"
+
+
 def temp_file(path: str, root: Path) -> Path | None:
     """What a command finds in the temp folder under this path, None for a path that leads elsewhere."""
     for name, place in _temp_folders():

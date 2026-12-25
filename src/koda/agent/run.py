@@ -48,6 +48,7 @@ from ..tools import make_all_tools, make_readonly_tools, with_own_names
 from ..tools.artifact import make_artifact_tools
 from ..tools.memory import make_memory_tool
 from ..tools.recall import make_recall_tool
+from ..tools.sandbox import put_out
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
@@ -58,6 +59,7 @@ from ..transcript import Transcript, text_of
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
+from .discards import discards
 from .recall import about_foreign, has_foreign, has_slips, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
 from .namesake import names_in, names_something, taken_for
@@ -167,7 +169,7 @@ class Agent:
         seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, remark=None, **thinking) -> Loop:
-        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about, self._taken_for), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark)
+        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about, self._against), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark)
         return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, **thinking)
 
     # --- sub-agent ---
@@ -237,9 +239,26 @@ class Agent:
             self.log.job_done(text)
         return "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name="run_command")).content) for text in reports)
 
+    def _against(self, call: dict) -> tuple[str, str] | None:
+        """What speaks against a call and its words do not show: (for a person, for the model)."""
+        try:
+            if other := self._taken_for(call):
+                return (f"요청에 적은 '{other[0]}' 은(는) 없다. 이것은 이름이 비슷한 '{other[1]}' 에 하는 일이다",
+                        f"사용자가 말한 '{other[0]}' 은(는) 이 워크스페이스에 없고, 이 호출은 이름만 비슷한 '{other[1]}' 을(를) 옮기거나 지운다. 다른 방법으로도 대신 하지 마라. 무엇이 없고 무엇이 있는지 알리고, 어느 것인지 묻는 말로 답을 끝내라.")
+            before = self.log.checkpoint
+            if lost := discards(call, self._said(), self.ws.root, before and (lambda path: self.checkpoints.held(before, path))):
+                names = ", ".join(lost)
+                return (f"{names} 에는 이 요청 전부터 커밋하지 않은 내용이 있고, 함께 사라진다",
+                        f"{names} 에는 이 요청 전부터 커밋하지 않은 내용이 있었고, 이 명령은 그것까지 없앤다. " + (f"요청을 시작할 때의 내용을 {put_out(lost)} 아래에 같은 경로로 꺼내 두었다. 네가 바꾼 것만 되돌리려면 그 파일로 덮어써라." if before else "네가 바꾼 것은 아직 없으니 그대로 두어라."))
+        except Exception:           # a fault of koda's own must not keep a call from running
+            pass
+        return None
+
+    def _said(self) -> str:
+        return "\n".join(e.data["text"] for e in self.loop.transcript.entries[self.loop.turn.start:] if e.kind == "user")
+
     def _taken_for(self, call: dict) -> tuple[str, str] | None:
-        entries, start = self.loop.transcript.entries, self.loop.turn.start
-        said = "\n".join(e.data["text"] for e in entries[start:] if e.kind == "user")
+        entries, start, said = self.loop.transcript.entries, self.loop.turn.start, self._said()
         known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data.get("content")) for e in entries[:start] if e.kind in ("user", "ai"))
         if self._found is None and names_something(said):
             self._found = names_in(self.ws.root)
