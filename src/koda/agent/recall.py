@@ -123,6 +123,7 @@ _NAMED = re.compile(f"[(\\[「『“‘\"'`](?:{_FOREIGN.pattern}|\\s)++[)\\]」
 _SLIPPED = "방금 쓴 한국어에 다른 나라 말이 섞였다"
 _MEANT = re.compile(r"중국|(?<![메파])일본|러시아|우크라이나|불가리아|몽골|키릴|베트남|태국|다국어|국제화|현지화|(?<![가-힣])(?:일어(?![나-낳서-섷])|[일중]문(?!일답)|간체|어원)|(?<![제권])한자(?![동료리바세식씩연원])|한문(?![구단맥법서자장제항])|번체(?![계크험])|번역|사자성어|고사성어|천자문|히라가나|가타카나|병음|외국어|(?<!개발)(?<!개발 )(?<!밍)(?<!밍 )(?<!어떤 )(?<!무슨 )언어 ?(?:선택|메뉴|설정|변경)|jlpt|hsk|chinese|japanese|kanji|i18n|locale|\bzh\b|\bja\b", re.I)      # no 일어 in 일어나다, no 한자 in 접근 제한자 and 한자리, no 한문 in 한문장, no 번체 in 한번체크, no 일본 in 메일본문
 _TOKEN, _TOKEN_END, _TOKEN_START = 300, re.compile(r"[^ \n\t。！？]*\Z"), re.compile(r"[^ \n\t。！？]*[。！？]?")        # what is written together, and how long that can be. Chinese has no blank between two sentences
+_VERB = re.compile(r" (?:되|됐|돼|된|될|하|했|해|한|할)[가-힣]*[.,]?(?![\w])")
 _STAMMER = re.compile("([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]{2,12}?)(?:[—–…、，,. -]*\\1){2,}")       # the model has gone in circles: 没有找到没有找到没有找到
 _MOST_SPOTS, _MOST_ALONE = 30, 8         # in one request, and how many of those that were not taken get a request of their own
 
@@ -171,6 +172,8 @@ def _spots(answer: str, known: str, own: str = "") -> list[tuple[int, int, list[
         if gloss or around(code, m.start()) or used:
             continue
         start, end = m.start() - len(_TOKEN_END.search(answer[max(m.start() - _TOKEN, 0):m.start()])[0]), m.end() + len(_TOKEN_START.match(answer[m.end():m.end() + _TOKEN])[0])
+        if m.re is _MIXED and end == m.end() and (verb := _VERB.match(answer, end)):          # moved 됐고 is one word in Korean
+            end = verb.end()
         phrase, last = not answer[last:m.start()].strip(" "), m.end()         # bình thường: neither half of it says anything
         if out and (start < out[-1][1] or phrase):
             out[-1] = out[-1][0], max(end, out[-1][1]), [*out[-1][2], m[0]]
@@ -221,7 +224,7 @@ def _trusted(old: str, new: str, before: str, after: str, words: list[str]) -> s
     for word in words:
         bare = bare.replace(word, "", 1)
     at = old.find(words[0])
-    if len(words) == 1 and re.fullmatch("[가-힣 ]+", new) and _rest(old) and not re.match(r"\w", old[at + len(words[0]):]) and not any(word in new for word in _HANGUL_WORD.findall(bare)):
+    if len(words) == 1 and re.fullmatch("[가-힣 ]+", new) and _rest(old) and not re.match(r"\w", old[at + len(words[0]):]) and not any(word in new for word in _HANGUL_WORD.findall(bare)) and not (old[:at].strip() and new.startswith(old[:at].strip())):
         new = old[:at] + " " * bool(re.search(r"[\w)\]`]$", old[:at])) + new + old[at + len(words[0]):].translate(_WIDE)         # it was asked for all that is written together, and gave the word alone
     if old[-1:] in ("。", ".") and new[-1:].isalnum():
         new += "."

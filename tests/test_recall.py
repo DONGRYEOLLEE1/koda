@@ -345,6 +345,8 @@ def test_letters_behind_a_slip_go_with_it_and_those_in_front_stay(corrected):
     ("실제 클릭에서는 correctly 동작합니다.", "correctly", "올바르게", "실제 클릭에서는 올바르게 동작합니다."),
     ("- 참고: previously `index.html` 을 열었다", "previously", "이전에", "- 참고: 이전에 `index.html` 을 열었다"),
     ("정답을 보여given 채 머문다", "given", "보여 준", "정답을 보여 준 채 머문다"),
+    ("모두 제자리에 잘moved 됐고, 남은 것은 없다", "moved 됐고", "잘 옮겨졌고,", "모두 제자리에 잘 옮겨졌고, 남은 것은 없다"),           # the verb behind it goes with it
+    ("파일은 제자리에 잘moved", "moved", "잘 옮겼음", "파일은 제자리에 잘 옮겼음"),           # and not 잘 잘
     ("서버는 세션이 끝나면Together 정리됩니다.", "Together", "끝나면 함께", "서버는 세션이 끝나면 함께 정리됩니다."),
     ("제가 Previously 띄워 둔 서버", "Previously", "이전에", "제가 이전에 띄워 둔 서버"),
     ("첫 방문 então OS 설정을 따른다", "então", "이면", "첫 방문 이면 OS 설정을 따른다"),
