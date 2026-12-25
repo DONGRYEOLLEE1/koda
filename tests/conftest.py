@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from koda import llm
+from koda import llm, trust
 from koda.workspace import Workspace
 
 # koda 설정 계열 환경변수. 개발자 셸에 export 되어 있으면 ModelSettings 가 그 값을 읽어 테스트
@@ -29,7 +29,7 @@ def _forget_servers():
     """What koda learns about a model or a server holds for the whole process, and a test must not find what an earlier one left."""
     yield
     llm.set_structured_method("")
-    for learnt in (llm._UNSUPPORTED_METHODS, llm._output_limits, llm._windows, llm._probed, llm._efforts):
+    for learnt in (llm._UNSUPPORTED_METHODS, llm._output_limits, llm._windows, llm._probed, llm._efforts, trust._settled):
         learnt.clear()
 
 

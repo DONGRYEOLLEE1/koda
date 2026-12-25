@@ -17,6 +17,7 @@ from .mcp import (
     mcp_dirs,
     mcp_servers,
     remove_config,
+    set_enabled,
     write_config,
 )
 
@@ -167,7 +168,11 @@ def cmd_list(args) -> int:
 
 
 def cmd_remove(args) -> int:
-    path = remove_config(args.name, args.workspace, args.mcps_dir)
+    try:
+        path = remove_config(args.name, args.workspace, args.mcps_dir)
+    except ValueError as e:
+        _err(str(e))
+        return 1
     if path is None:
         _err(f"등록되지 않은 서버입니다: {args.name}")
         return 1
@@ -184,11 +189,7 @@ def _set_enabled(args, enabled: bool) -> int:
         path = config_path(args.name, "project", args.workspace, args.mcps_dir)
         write_config(path, args.name, {"enabled": enabled})
     else:           # 정의된 파일을 고친다(전역 정의면 모든 워크스페이스에 적용)
-        path = find_config(args.name, args.workspace, args.mcps_dir)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        spec = dict(data["mcpServers"][args.name])
-        spec["enabled"] = enabled
-        write_config(path, args.name, spec)
+        path = set_enabled(find_config(args.name, args.workspace, args.mcps_dir), args.name, enabled)
     print(f"{'켬' if enabled else '끔'}: {args.name} ({path})")
     return 0
 

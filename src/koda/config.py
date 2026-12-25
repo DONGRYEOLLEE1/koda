@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import re
+import shutil
 import unicodedata
 from functools import lru_cache
+from io import StringIO
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -57,12 +60,13 @@ def _as_on_disk(folder: Path) -> str:
 
 @lru_cache
 def _stores(home: Path) -> Path | None:
-    """The folder of all stores. Only the user may look into it, because it holds copies of files that nobody else may read. None where it cannot be written."""
+    """The folder of all stores. Only the user may look into it and into the home folder of koda around it, because they hold keys, what the user has said and copies of files that nobody else may read. None where it cannot be written."""
     place = home / "projects"
     try:
         place.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if place.stat().st_mode & 0o077:
-            place.chmod(0o700)
+        for folder in (home, place):
+            if folder.stat().st_mode & 0o077:
+                folder.chmod(0o700)
     except OSError:
         return None
     return place if os.access(place, os.W_OK) else None
@@ -77,17 +81,76 @@ def store_of(root: str | Path) -> Path:
     return stores / f"{name}-{hashlib.sha256(root.encode('utf-8', 'surrogateescape')).hexdigest()[:10]}"
 
 
+_MARKS, _MOST_MARKS = "folder.json", 50
+
+
+def _marks(root: Path) -> dict:
+    """What tells a folder under any name: the number the disk has for it, and those of some things in it. A disk gives the number of a deleted folder to a new one, but not all of them at once."""
+    with os.scandir(root) as entries:
+        inside = sorted((e.name, e.inode()) for e in entries)
+    return {"root": str(root), "number": root.stat().st_ino, "inside": dict(inside[:_MOST_MARKS])}
+
+
+def mark(root: Path) -> None:
+    """Writes down in the store of a folder which folder it belongs to, for the day it is renamed. One that lies in the folder itself goes with it."""
+    if (store := store_of(root)).is_relative_to(root):
+        return
+    try:
+        path, now = store / _MARKS, json.dumps(_marks(root), ensure_ascii=False)
+        if not path.is_file() or path.read_text(encoding="utf-8", errors="replace") != now:
+            path.write_text(now, encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        pass
+
+
+def follow(root: Path) -> str:
+    """Gives a folder that was renamed or moved the store it had under its old name, and returns that name. "" when it has one of its own or none is found."""
+    own = store_of(root)
+    if own.parent.name != "projects" or any((own / name).exists() for name in ("sessions", "memory.md")):
+        return ""
+    try:
+        here = _marks(root)
+        for path in own.parent.glob(f"*/{_MARKS}"):
+            was = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            same = sum(here["inside"].get(name) == number for name, number in was["inside"].items())
+            gone = not os.path.isdir(was["root"]) or os.path.samefile(was["root"], root)          # MyApp and myapp are one folder on a Mac
+            if path.parent != own and was["number"] == here["number"] and same and 2 * same >= len(was["inside"]) and gone:
+                if own.is_dir():        # with a log or the like, but nothing the user has said
+                    shutil.rmtree(own)
+                path.parent.rename(own)
+                mark(root)
+                return was["root"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return ""
+
+
 def _env_files(env_file: str | None = None) -> tuple[str, ...]:
-    """설정 파일 계층: ~/.koda/.env 를 깔고 CWD/.env 가 덮는다(뒤 파일이 우선). 명시값이 있으면 그것만 쓴다."""
+    """설정 파일 계층: ~/.koda/.env 를 깔고 CWD/.env 가 덮는다(뒤 파일이 우선). 명시값이 있으면 그것만 쓴다. The one of the folder counts only when the user has agreed to it (trust.py): any repository can bring one."""
+    from . import trust         # it asks this module what a setting is
     if env_file:
         return (env_file,)
     files = []
     home = koda_home()
     if home and (glob := home / ".env").is_file():
         files.append(str(glob))
-    if Path(".env").is_file():
+    if Path(".env").is_file() and trust.answer(Path.cwd()):
         files.append(".env")
     return tuple(files)
+
+
+def read_env(path: str | Path, interpolate: bool = True) -> dict[str, str]:
+    """{NAME: value} of a .env file, nothing when it cannot be read. The app it belongs to may have written it in any encoding."""
+    from dotenv import dotenv_values
+
+    from .textfile import NotTextError, decode
+    try:
+        if not Path(path).is_file():        # a link to a device has no end
+            return {}
+        text, _ = decode(Path(path).read_bytes())
+    except (OSError, NotTextError):
+        return {}
+    return {name: value for name, value in dotenv_values(stream=StringIO(text), interpolate=interpolate).items() if value is not None}
 
 
 # 모델명으로 유추하는 provider 프로필 — 모델만 바꿔도 base_url·파라미터 계열이 따라온다. 명시한 환경변수가 항상 우선.
@@ -104,11 +167,23 @@ PROVIDER_PROFILES = {
 def infer_provider(model: str) -> str | None:
     """모델명 접두로 provider 를 유추한다. 모르는 이름이면 None(자체 호스팅 등 → base_url 명시 필요)."""
     m = (model or "").lower()
+    m = m.removeprefix("ft:")
+    if "/" in m or m.startswith("gpt-oss"):         # deepseek/deepseek-v4 is the name of a gateway for it, and gpt-oss runs anywhere but at OpenAI
+        return None
     if m.startswith(("gpt-", "chatgpt-", "o1", "o3", "o4")):
         return "openai"
     if m.startswith("deepseek"):
         return "deepseek"
     return None
+
+
+def host_of(url: str) -> str:
+    return urlsplit(url).hostname or ""
+
+
+_HOSTS = {host_of(p["base_url"]): name for name, p in PROVIDER_PROFILES.items()}
+_OPENAI, _DEEPSEEK = _HOSTS
+_DEEPSEEK_KEY = re.compile(r"sk-[0-9a-f]{32}")
 
 
 # 프로필이 채우는 파생 값. provider 가 바뀌면 비워서 새 프로필로 다시 채운다.
@@ -129,10 +204,32 @@ def _env_given(*names: str) -> bool:
     return any(n in os.environ for n in names)
 
 
-class ModelSettings(BaseSettings):
+class _Settings(BaseSettings):
+    @classmethod
+    def names(cls) -> dict[str, tuple[str, ...]]:
+        """{field: the names under which a file can give it}. Not the name of the field itself where it has another one: the .env of an app is full of HOST, SECRET_KEY and OPENAI_MODEL."""
+        out = {}
+        for field, info in cls.model_fields.items():
+            alias = info.validation_alias or info.alias or field
+            out[field] = tuple(n.upper() for n in (alias.choices if isinstance(alias, AliasChoices) else [alias]))
+        return out
+
+    @classmethod
+    def from_files(cls, env_file: str | None = None, ignore_empty: bool = True):
+        """From the settings files, the later one over the earlier, and the environment over both. Read here and not by pydantic, which gives up on a file that is no UTF-8."""
+        said: dict[str, str] = {}
+        for path in _env_files(env_file):
+            said |= {name.upper(): value for name, value in read_env(path).items() if value or not ignore_empty}        # `NAME=` sets nothing, and so does not take away what another file has set
+        given, took = {name.upper() for name, value in os.environ.items() if value or not ignore_empty}, {}
+        for field, names in cls.names().items():
+            name = next((n for n in names if n in said), None)
+            if name and given.isdisjoint(names) and (said[name] or not ignore_empty):
+                took[(info := cls.model_fields[field]).alias or (names[0] if info.validation_alias else field)] = said[name]
+        return cls(_env_file=None, **took)
+
+
+class ModelSettings(_Settings):
     model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
         extra="ignore",
         env_ignore_empty=True,  # `NAME=` in a project's .env means "not set"
         populate_by_name=True,  # 필드명/alias 둘 다로 생성 가능(테스트 편의)
@@ -143,12 +240,14 @@ class ModelSettings(BaseSettings):
     primary: str = Field(default="openai", alias="PRIMARY")
     openai_model: str = Field(default="deepseek-v4-flash",
                               validation_alias=AliasChoices("MODEL", "OPENAI_MODEL_NAME"))
-    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
-    deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY")
+    # No key is ever printed with the settings: a crash report shows them. Requests take cloud_key, not these.
+    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY", repr=False)
+    deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY", repr=False)
     openai_base_url: str = Field(default="", alias="OPENAI_BASE_URL")  # 비면 프로필, 미유추 모델은 DeepSeek
+    openai_key_host: str = ""       # whose key OPENAI_API_KEY is: of the address it was given with, else OpenAI's own
     # OpenAI Responses API 사용 여부. 비면 프로필(OpenAI 만 True). 응답 content 가 블록 리스트로 온다.
     use_responses_api: bool | None = Field(default=None, alias="OPENAI_USE_RESPONSES_API")
-    local_api_key: str = Field(default="nothing", alias="LOCAL_API_KEY")
+    local_api_key: str = Field(default="nothing", alias="LOCAL_API_KEY", repr=False)
     local_base_url: str = Field(default="http://localhost:8080/v1", alias="LOCAL_OPENAI_BASE_URL")
     local_model: str = Field(default="local", alias="LOCAL_MODEL_NAME")
     # Unset: a missing cloud key may fall back to the local server, but a local setup never sends code to a cloud model on its own.
@@ -171,7 +270,7 @@ class ModelSettings(BaseSettings):
     # pins the structured-output method for that model alone.
     vision_model: str = Field(default="", alias="VISION_MODEL")
     vision_base_url: str = Field(default="", alias="VISION_BASE_URL")
-    vision_api_key: str = Field(default="", alias="VISION_API_KEY")
+    vision_api_key: str = Field(default="", alias="VISION_API_KEY", repr=False)
     vision_structured_method: str = Field(default="", alias="VISION_STRUCTURED_METHOD")
 
     # Tokens of thinking per reply, for the explorer and for the agent itself. Sent only to servers that take such a limit.
@@ -228,7 +327,8 @@ class ModelSettings(BaseSettings):
         """비워 둔 값을 모델명 프로필로 채운다. 명시한 값은 그대로 둔다."""
         provider = infer_provider(self.openai_model)
         prof = PROVIDER_PROFILES.get(provider or "", {})
-        if self._profile_is_stale(provider):
+        chosen, self.openai_key_host = bool(self.openai_key_host), self.openai_key_host or host_of(self.openai_base_url) or _OPENAI
+        if not chosen and self._profile_is_stale(provider):        # an address that /model has set is meant
             # 이전 provider 의 잔재를 비워 아래 채우기가 새 프로필로 다시 채우게 한다. base_url 만
             # 갈아치우면 structured_method 는 옛 값이 남아, DeepSeek 주소에 DeepSeek 이 거절하는
             # json_schema 를 보내는 식으로 더 나쁜 조합이 된다. 환경변수로 명시한 값은 건드리지 않는다.
@@ -241,16 +341,29 @@ class ModelSettings(BaseSettings):
         if not self.reasoning_style:
             self.reasoning_style = prof.get("reasoning_style", "effort")
         if not self.structured_method:
-            self.structured_method = prof.get("structured_method", "function_calling")
+            self.structured_method = "auto" if self.primary == "local" else prof.get("structured_method", "function_calling")       # what a local server can do has nothing to do with the cloud model beside it
         if self.use_responses_api is None:
-            self.use_responses_api = bool(prof.get("use_responses_api", False))
-        own_host = urlsplit(self.openai_base_url).hostname == urlsplit(PROVIDER_PROFILES["deepseek"]["base_url"]).hostname
-        if provider == "deepseek" and self.deepseek_api_key and (own_host or not self.openai_api_key):     # a gateway with a key of its own must not get this one
-            self.openai_api_key = self.deepseek_api_key
+            self.use_responses_api = bool(prof.get("use_responses_api", False)) and host_of(self.openai_base_url) == _OPENAI       # the servers of others have chat completions, and few have more
 
     @property
     def provider_name(self) -> str:
         return infer_provider(self.openai_model) or "custom"
+
+    @property
+    def cloud(self) -> str:
+        """Who is at openai_base_url: openai, deepseek or custom."""
+        return _HOSTS.get(host_of(self.openai_base_url), "custom")
+
+    @property
+    def cloud_key(self) -> str:
+        """The key for openai_base_url, "" when none of the user's was issued for it. The key of one company never goes to another."""
+        host = host_of(self.openai_base_url)
+        if host == _DEEPSEEK:
+            own = self.openai_key_host == host or self.openai_key_host == _OPENAI and _DEEPSEEK_KEY.fullmatch(self.openai_api_key)         # as an older koda had it: without an address, and it looks like one of theirs
+            return self.deepseek_api_key or (self.openai_api_key if own else "")
+        if self.openai_key_host != host:
+            return ""
+        return self.openai_api_key or (self.deepseek_api_key if host != _OPENAI and self.provider_name == "deepseek" else "")       # to a gateway that hands it on
 
     @field_validator("primary")
     @classmethod
@@ -289,51 +402,56 @@ class ModelSettings(BaseSettings):
 
 
 def switch_model(settings: ModelSettings, model: str, provider: str = "", base_url: str = "", api_key: str = "") -> ModelSettings:
-    """세션 중 모델 전환. provider 는 local|openai|deepseek 이며 비우면 모델명 접두로 유추하고, 유추가 안 되면 현재 provider 를 유지한다. .env 를 다시 읽지 않는다."""
-    values = settings.model_dump()
-    current = "local" if settings.primary == "local" else (settings.provider_name if settings.provider_name in ("openai", "deepseek") else "custom")
-    target = provider or infer_provider(model) or current
+    """세션 중 모델 전환. provider 는 local|openai|deepseek|custom 이며 비우면 모델명 접두로 유추하고, 유추가 안 되면 현재 provider 를 유지한다. .env 를 다시 읽지 않는다. A gateway of the user's own has models of every name, so a name alone never leads away from it."""
+    values, known = settings.model_dump(), infer_provider(model)
+    if known and settings.cloud == "custom":
+        known = "custom"
+    target = provider or known or ("local" if settings.primary == "local" else settings.cloud)
     if target not in ("local", "openai", "deepseek", "custom"):
         raise ValueError("provider 는 local·openai·deepseek 중 하나여야 합니다")
+    if (target == "local") != (settings.primary == "local"):
+        values["structured_method"] = ""
     if target == "local":
         values.update(primary="local", local_model=model)
         if base_url:
+            if host_of(base_url) != host_of(settings.local_base_url):
+                values["local_api_key"] = "nothing"
             values["local_base_url"] = base_url
         if api_key:
             values["local_api_key"] = api_key
-    else:
-        values.update(primary="openai", openai_model=model)
-        if target != current:                       # provider 가 바뀌면 base_url·reasoning·구조화 방식은 새 프로필을 따른다
-            values.update(_PROFILE_FIELDS)
-            if not api_key and values["openai_api_key"] == values["deepseek_api_key"]:
-                values["openai_api_key"] = ""       # DeepSeek 키가 겸용으로 복사돼 있던 것. 다른 provider 엔 못 쓴다
-        if base_url:
-            values["openai_base_url"] = base_url
-        if api_key:
-            values["deepseek_api_key" if target == "deepseek" else "openai_api_key"] = api_key
-            if target == "deepseek":
-                values["openai_api_key"] = api_key
+        return ModelSettings(_env_file=None, **values)  # type: ignore[call-arg]
+    values.update(primary="openai", openai_model=model)
+    if target != settings.cloud or base_url and host_of(base_url) != host_of(settings.openai_base_url):       # 주소가 바뀌면 reasoning·구조화 방식은 새 프로필을 따른다
+        if target == "custom" and not base_url:
+            raise ValueError("provider=custom 에는 base_url 이 필요합니다")
+        values.update(_PROFILE_FIELDS, openai_base_url=base_url or PROVIDER_PROFILES[target]["base_url"])
+    elif base_url:
+        values["openai_base_url"] = base_url
+    if api_key and host_of(values["openai_base_url"]) == _DEEPSEEK:
+        values["deepseek_api_key"] = api_key
+    elif api_key:
+        values.update(openai_api_key=api_key, openai_key_host=host_of(values["openai_base_url"]))
     return ModelSettings(_env_file=None, **values)  # type: ignore[call-arg]
 
 
 def load_model_settings(env_file: str | None = None) -> ModelSettings:
     """CLI/런타임 진입점. env_file 미지정 시 ~/.koda/.env 와 CWD/.env 를 겹쳐 읽는다(환경변수 > CWD > 전역)."""
-    files = _env_files(env_file)
-    if files:
-        return ModelSettings(_env_file=files)  # type: ignore[call-arg]
-    return ModelSettings()
+    return ModelSettings.from_files(env_file)
 
 
-class LangfuseSettings(BaseSettings):
+class LangfuseSettings(_Settings):
     """Langfuse 추적 설정. 키가 없으면 추적을 끈다(로컬 저장 없음)."""
 
-    model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore", populate_by_name=True,
-    )
+    model_config = SettingsConfigDict(extra="ignore")
 
     host: str = Field(default="http://localhost:28900", alias="LANGFUSE_HOST")
     public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
-    secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY")
+    secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY", repr=False)
+
+    @field_validator("host")
+    @classmethod
+    def _empty_is_not_given(cls, v: str) -> str:
+        return v or cls.model_fields["host"].default
 
     @property
     def enabled(self) -> bool:
@@ -341,7 +459,12 @@ class LangfuseSettings(BaseSettings):
 
 
 def load_langfuse_settings(env_file: str | None = None) -> LangfuseSettings:
-    files = _env_files(env_file)
-    if files:
-        return LangfuseSettings(_env_file=files)  # type: ignore[call-arg]
-    return LangfuseSettings()
+    return LangfuseSettings.from_files(env_file, ignore_empty=False)        # an empty key in the folder switches off the tracing that is set up for all
+
+
+def origin(name: str) -> str:
+    """Where a setting has its value from, for the user who has to change it. "" for one nobody has given. name: of the field or of the variable."""
+    names = ModelSettings.names().get(name) or (name.upper(),)
+    if name := next((n for n in names for given in os.environ if given.upper() == n and os.environ[given]), ""):
+        return f"환경변수 {name}"
+    return next((f"{Path(path).resolve()} 의 {n}" for path in reversed(_env_files()) for n, value in read_env(path).items() if n.upper() in names and value), "")

@@ -292,6 +292,8 @@ def test_what_an_app_has_written_since_does_not_hold_its_env_back(session, name,
 
 def test_a_name_the_user_has_changed_since_stays_when_an_older_edit_goes_back(session):
     put(session, components__Button_dot_tsx="x = 1\n")
+    if not (session.root / "Components").exists():
+        pytest.skip("this file system tells upper and lower case apart")
     play(session, "2 로", [calls(edit("x = 1", "x = 2", "components/Button.tsx")), says("했다")])
     for old, new in (("components", "tmp"), ("tmp", "Components")):
         (session.root / old).rename(session.root / new)

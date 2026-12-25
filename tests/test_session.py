@@ -3,8 +3,10 @@ from __future__ import annotations
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
+from koda import trust
 from koda.artifacts import ArtifactStore
-from koda.config import store_of
+from koda.config import follow, store_of
+from koda.memory import Memory
 from koda.session import Session, SessionBusy
 
 
@@ -115,6 +117,8 @@ def test_session_of_an_older_koda_goes_on(tmp_path):
     summary = [{"role": "user", "content": "[이전 대화 요약]\n넷을 했다"}, {"role": "assistant", "content": "확인했다."}]
     (folder / "full.json").write_text(json.dumps({"id": "full", "history": pairs, "turns": turns[4:]}))
     (folder / "cut.json").write_text(json.dumps({"id": "cut", "history": summary + pairs, "turns": turns}))
+    assert not Session.list_ids(tmp_path)           # they can have come with the repository
+    trust.settle(tmp_path, True)
     full, cut = Session.load(tmp_path, "full"), Session.load(tmp_path, "cut")
     assert [m.content for m in full.transcript.view()] == ["q4", "a4", "q5", "a5"] and full.history[-1]["content"] == "a5" and full.turns[0]["task"] == "q4"
     assert not list(store_of(tmp_path).glob("sessions/*"))         # looking changes nothing
@@ -281,8 +285,10 @@ def test_session_made_without_a_home_folder_goes_on_with_one(tmp_path, home):
     finally:
         home.chmod(0o700)
         koda.config._stores.cache_clear()
+    trust.settle(tmp_path, True)
     again = Session.load(tmp_path, "s")
     assert [m.text for m in again.transcript.view()] == ["기록\n\n질문 1", "답 1", "질문 2", "답 2"] and again.transcript.last("head") is None
+    assert again.elsewhere == ""          # the copy holds nothing that is not here
     with again.working():
         again.transcript.user("넷째")
     kept = Session.load(tmp_path, "s")
@@ -307,6 +313,7 @@ def test_session_a_koda_without_a_home_folder_is_at_work_in_is_left_alone(tmp_pa
     s.add_turn("하나", "답")
     inside(s.save)
     inside(lambda: ArtifactStore(tmp_path, "s").save("run", "output"))
+    trust.settle(tmp_path, True)
     with s.working():
         s.transcript.user("전부 옮겨줘")
         s.transcript.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "make"}, "id": "a"}]))
@@ -425,7 +432,26 @@ def test_deleted_session_leaves_no_outputs_behind(tmp_path):
     s.add_turn("질문", "답")
     s.save()
     ArtifactStore(tmp_path, "s").save("run", "secret output")
-    assert Session.delete(tmp_path, "s") and not [p for p in store_of(tmp_path).rglob("*") if p.is_file()]
+    assert Session.delete(tmp_path, "s") and [p.name for p in store_of(tmp_path).rglob("*") if p.is_file()] == ["folder.json"]
+
+
+def test_a_renamed_folder_keeps_what_koda_knows_of_it(tmp_path):
+    old, new, other = tmp_path / "my-app", tmp_path / "shop", tmp_path / "other"
+    for folder in (old, other):
+        folder.mkdir()
+        (folder / "app.py").write_text("x = 1\n")
+    s = Session(old, "s")
+    s.add_turn("질문", "답")
+    s.save()
+    Memory(old).remember("포트는 5000 이다")
+    assert not follow(other) and not follow(old)
+    old.rename(new)
+    (new / "more.py").write_text("")
+    assert not follow(other) and follow(new) == str(old)
+    assert Session.newest(new) == "s" and Memory(new).items("project") == ["포트는 5000 이다"] and not store_of(old).exists()
+    new.rename(tmp_path / "Shop")          # on a Mac still the same folder by both names
+    (store_of(tmp_path / "Shop") / "logs").mkdir(parents=True)           # koda mcp add was here first
+    assert follow(tmp_path / "Shop") == str(new) and Session.newest(tmp_path / "Shop") == "s"
 
 
 def test_one_folder_has_one_place_however_it_is_written(tmp_path):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import re
 import shutil
 import threading
@@ -12,21 +13,28 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage
 
-from .config import store_of
+from . import trust
+from .config import mark, store_of
 from .proc import Jobs
 from .seen import Seen
+from .textfile import tame
 from .tools import SAFE_TOOLS
 from .transcript import Transcript
 
 
 def _older(root: Path) -> Path:
-    """Where a koda before this one kept its sessions. They can still be opened and go on in the new place."""
+    """Where a koda before this one kept its sessions. They can still be opened and go on in the new place, once the user has said that they are theirs."""
     return root / ".koda" / "sessions"
+
+
+def _is_theirs(root: Path) -> bool:
+    return _older(root).is_dir() and bool(trust.answer(root))
 
 
 def _files(ws_root: str | Path) -> list[Path]:
     root = Path(ws_root).resolve()
-    return [p for d, kinds in ((store_of(root) / "sessions", (".json", ".jsonl")), (_older(root), (".json",))) if d.is_dir() for p in d.glob("*.json*") if p.suffix in kinds]
+    places = [(store_of(root) / "sessions", (".json", ".jsonl")), *([(_older(root), (".json",))] if _is_theirs(root) else [])]
+    return [p for d, kinds in places if d.is_dir() for p in d.glob("*.json*") if p.suffix in kinds]
 
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
@@ -38,8 +46,10 @@ def _taken(lock) -> bool:
     """Whether the lock is now ours. It goes when the file is closed, also when koda is killed."""
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except (BlockingIOError, PermissionError):
         return False
+    except OSError:         # a disk without locks, such as an NFS without lockd
+        pass
     return True
 
 
@@ -164,9 +174,13 @@ class Session:
             ensure_ascii=False, indent=1,
         )
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(_SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04x}", data), encoding="utf-8")      # half a character, as from a file name of another system, is valid in JSON only when it is written out
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(_SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04x}", data))      # half a character, as from a file name of another system, is valid in JSON only when it is written out
+            f.flush()
+            os.fsync(f.fileno())        # or the name could point at an empty file after a power cut
         tmp.replace(self.path)  # 원자적 교체
         self.transcript.keep()
+        mark(self.root)
         self._stamp = self.path.stat().st_mtime_ns
         return self.path
 
@@ -175,7 +189,7 @@ class Session:
         """FileNotFoundError when there is no such session. A session whose first turn was cut off has a transcript only. held: this process is at work in it."""
         s = cls(ws_root, session_id)
         log, meta = s.path.with_suffix(".jsonl"), s.path
-        if not meta.is_file():
+        if not meta.is_file() and _is_theirs(s.root):
             meta = _older(s.root) / meta.name
         if not meta.is_file() and log.is_file():
             s.transcript = Transcript.load(log)
@@ -183,9 +197,14 @@ class Session:
             s._show_cut_off(held)
             return s
         s._stamp = meta.stat().st_mtime_ns if meta == s.path else 0
-        data = json.loads(meta.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+        except ValueError:          # half a file. The conversation itself is in the log
+            if not log.is_file():
+                raise
+            data = {}
         s.turns = data.get("turns", [])
-        s.title = data.get("title", "")
+        s.title = tame(data.get("title", ""))
         s.title_tries = data.get("title_tries", 0)
         s.title_manual = data.get("title_manual", False)
         s.created_at = data.get("created_at") or meta.stat().st_mtime
@@ -195,7 +214,7 @@ class Session:
         s.reviewed = data.get("reviewed", len(s.turns))     # an older koda looked through every turn at once
         if log.is_file():
             s.transcript = Transcript.load(log)
-        elif (left := _older(s.root) / log.name).is_file():     # by a koda that could not write into its home folder, as in a container
+        elif (left := _older(s.root) / log.name).is_file() and _is_theirs(s.root):      # by a koda that could not write into its home folder, as in a container
             s.transcript.entries = Transcript.load(left).entries
             for e in s.transcript.entries:
                 if e.kind in ("head", "facts"):     # the system prompt is written anew, because this one can have come with the repository. Its place stays: entries point at others by number
@@ -224,6 +243,17 @@ class Session:
     def _busy(self) -> bool:
         """Whether some koda is at work in this session."""
         return _in_use(self._lock) or _in_use(self._left)
+
+    @property
+    def elsewhere(self) -> str:
+        """The copy with which an older koda has gone on since this one took the session over, else "". What was said there is not here."""
+        copy, here = _older(self.root) / self.path.name, {t["at"] for t in self.turns if t.get("at")}
+        try:
+            data = json.loads(copy.read_text(encoding="utf-8")) if here and _is_theirs(self.root) else {}
+            there = {at for t in data.get("turns", []) if (at := t.get("at"))}          # an older one does not note when a turn was, a koda in a container does
+            return str(copy) if (there - here if there else data.get("updated_at", 0) > min(here, default=0)) else ""
+        except _DAMAGED:
+            return ""
 
     def _stored(self, start: int) -> bool:
         """Whether the turn that began at this entry is here with its end, which the log does not have when it could not be saved at once."""
@@ -314,7 +344,10 @@ class Session:
         out = []
         for p in files.values():
             try:
-                data = json.loads(p.read_text(encoding="utf-8")) if p.suffix == ".json" else _first_turn_cut_off(p)
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8")) if p.suffix == ".json" else _first_turn_cut_off(p)
+                except ValueError:
+                    data = _first_turn_cut_off(p.with_suffix(".jsonl"))
                 mtime, turns = p.stat().st_mtime, data.get("turns") or []
                 answered = data.get("updated_at") or (mtime if turns else 0.0)   # 구버전 파일은 mtime 으로 대신한다
                 out.append({"id": p.stem, "title": data.get("title", ""), "turns": len(turns),

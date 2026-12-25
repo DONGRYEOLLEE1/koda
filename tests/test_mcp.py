@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from koda import trust
 from koda.config import store_of
 from koda.mcp import connect_mcp, load_mcp_configs, mcp_dirs, mcp_servers
 
@@ -209,6 +210,7 @@ def test_server_that_has_ended_is_opened_again_and_the_call_says_so(tmp_path):
     pids = tmp_path / "pids"
     (tmp_path / "mcps").mkdir()
     _write(tmp_path / "mcps", "t.json", {"mcpServers": {"t": {"command": sys.executable, "args": [str(tmp_path / "server.py"), str(pids)]}}})
+    trust.settle(tmp_path, True)
 
     def started():
         return [int(p) for p in pids.read_text().split()]
@@ -265,6 +267,7 @@ def test_server_goes_on_being_opened_when_the_turn_is_stopped(tmp_path):
     (tmp_path / "server.py").write_text(_SERVER.replace("import os, sys\n", "import os, sys, time\ntime.sleep(0.8)\n", 1))
     (tmp_path / "mcps").mkdir()
     _write(tmp_path / "mcps", "t.json", {"mcpServers": {"t": {"command": sys.executable, "args": [str(tmp_path / "server.py"), str(tmp_path / "pids")]}}})
+    trust.settle(tmp_path, True)
 
     async def go():
         [server] = await M.connect_mcp(tmp_path / "mcps", cwd=tmp_path)
@@ -341,6 +344,7 @@ for line in sys.stdin:
 """)
     (tmp_path / "mcps").mkdir()
     _write(tmp_path / "mcps", "f.json", {"mcpServers": {"f": {"command": sys.executable, "args": [str(tmp_path / "server.py"), answers]}}})
+    trust.settle(tmp_path, True)
 
     async def go():
         [server] = await M.connect_mcp(tmp_path / "mcps", cwd=tmp_path)
@@ -570,6 +574,7 @@ def test_stdio_child_stderr_goes_to_log_not_terminal(tmp_path, monkeypatch):
                      "import time; time.sleep(2)\n", encoding="utf-8")
     d = tmp_path / "mcps"; d.mkdir()
     _write(d, "noisy.json", {"mcpServers": {"noisy": {"command": f"{sys.executable} {noisy}"}}})
+    trust.settle(tmp_path, True)
     ws = tmp_path / "proj"; ws.mkdir()
 
     fd2_before = os.fstat(2)

@@ -7,12 +7,12 @@ from __future__ import annotations
 import fcntl
 import re
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date
 from pathlib import Path
 
 from .artifacts import redact
-from .config import koda_home, store_of
+from .config import koda_home, mark, store_of
 
 SCOPES = ("user", "project")
 _TITLES = {"user": "사용자", "project": "이 프로젝트"}
@@ -20,6 +20,10 @@ LIMITS = {"user": 1500, "project": 2500}        # characters. All of it stands i
 MAX_ENTRY = 200
 _LINE = re.compile(r"(?:[-*] )?(?:(\d{4}-\d\d-\d\d) )?(.+)")      # a line somebody wrote by hand counts too
 _INVISIBLE = re.compile(r"[\x00-\x1f\x7f​-‏‪-‮⁠-⁯﻿]")
+
+
+class MemoryFull(ValueError):
+    """Its text tells the agent what to do. Somebody who types /remember cannot name an entry to replace."""
 
 
 def parse_remember(arg: str) -> tuple[str, str]:
@@ -44,6 +48,19 @@ def project_of(root: Path) -> Path:
     return common.parent if common.name == ".git" else common
 
 
+_OLD_FILES = ("memory/semantic.md", "memory/procedural.md", "memory/episodic.md", "memory.md")
+
+
+def left_in(root: Path) -> list[str]:
+    """What an older koda has remembered in the folder itself."""
+    lines = []
+    for path in (root / ".koda" / name for name in _OLD_FILES):
+        if path.is_file():
+            with suppress(OSError):
+                lines += [m.group(2).strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if (m := _LINE.fullmatch(line.strip()))]
+    return lines
+
+
 def _same(text: str) -> str:
     return text.casefold().rstrip(" .!")
 
@@ -59,9 +76,9 @@ def _age(day: str) -> str:
 class Memory:
     def __init__(self, ws_root: str | Path):
         self._root = Path(ws_root).resolve()
-        home = koda_home()
+        home, self.project = koda_home(), project_of(self._root)
         self._files = {"user": home / "memory" / "user.md"} if home else {}
-        if home and (store := store_of(project_of(self._root))).is_relative_to(home):       # one in the workspace can have come with the repository
+        if home and (store := store_of(self.project)).is_relative_to(home):       # one in the workspace can have come with the repository
             self._files["project"] = store / "memory.md"
 
     def _file(self, scope: str) -> Path | None:
@@ -75,19 +92,21 @@ class Memory:
         try:
             lines = path.read_text(encoding="utf-8").splitlines() if path else []
         except OSError:
-            lines = self._from_older_koda() if scope == "project" else []
+            lines = []
         return [(m.group(1) or "", m.group(2).strip()) for line in lines if (m := _LINE.fullmatch(line.strip()))]
 
     def items(self, scope: str) -> list[str]:
         return [text for _, text in self.entries(scope)]
 
-    def _from_older_koda(self) -> list[str]:
-        """Facts and rules an older koda kept in the workspace. Files that came with the repository are not koda's own."""
-        folder = self._root / ".koda"
-        found = [p for p in (folder / "memory" / "semantic.md", folder / "memory" / "procedural.md", folder / "memory.md") if p.is_file()]
-        if not found or _git(self._root, "ls-files", "--", ".koda"):
-            return []
-        return [line for p in found for line in p.read_text(encoding="utf-8", errors="replace").splitlines()]
+    def take_over(self) -> tuple[int, int]:
+        """The entries an older koda has left in the workspace, once the user has said that they are theirs: (how many are here now, how many did not fit)."""
+        lines, left = left_in(self._root), 0
+        for line in lines:
+            try:
+                self.remember(line)
+            except ValueError:
+                left += 1
+        return len(lines) - left, left
 
     def read(self) -> str:
         """The text for the system prompt."""
@@ -98,7 +117,8 @@ class Memory:
     def _changing(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path.with_suffix(".lock"), "w") as lock:      # two sessions can learn something at the same time
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            with suppress(OSError):         # some network disks have no locks
+                fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
     def remember(self, text: str, scope: str = "project", replaces: str = "") -> bool:
@@ -127,13 +147,21 @@ class Memory:
             elif text:
                 entries.append((date.today().isoformat(), text))
             if text and sum(len(t) + 14 for _, t in entries) > max(LIMITS[scope], before * bool(replaces.strip())):      # an older koda allowed more, and a full memory must still take a correction
-                raise ValueError(f"기억이 가득 찼다({LIMITS[scope]}자). 낡거나 덜 중요한 항목 하나를 replaces 로 가리켜 바꾸어라. 지금 항목:\n" + self._list(entries[:-1]))
+                raise MemoryFull(f"기억이 가득 찼다({LIMITS[scope]}자). 낡거나 덜 중요한 항목 하나를 replaces 로 가리켜 바꾸어라. 지금 항목:\n" + self._list(entries[:-1]))
             if path.is_file():
                 path.with_suffix(".bak").write_bytes(path.read_bytes())
             tmp = path.with_suffix(".tmp")
             tmp.write_text("".join(f"- {day + ' ' if day else ''}{t}\n" for day, t in entries), encoding="utf-8")
             tmp.replace(path)
+        if scope == "project":
+            mark(self.project)
         return True
+
+    def refused(self, e: Exception) -> str:
+        """Why an entry was not kept, for the user."""
+        if isinstance(e, MemoryFull):
+            return f"기억이 가득 찼습니다. 필요 없는 줄을 지우고 다시 하세요: {' 또는 '.join(str(p) for p in self._files.values() if p.is_file())}\n에이전트에게 말로 시켜도 됩니다. 예: \"기억에서 낡은 항목을 정리해줘\""
+        return f"기억하지 못했습니다: {e}"
 
     @staticmethod
     def _list(entries) -> str:

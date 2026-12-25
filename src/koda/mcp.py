@@ -13,7 +13,10 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
-from .config import _env_files, koda_home, store_of
+from . import trust
+from .artifacts import redact
+from .config import _env_files, koda_home, read_env, store_of
+from .textfile import tame
 from .transcript import _sendable
 
 # 설정 값의 ${VAR} 는 .env·환경변수로 치환한다. API 키를 JSON 에 평문으로 두지 않기 위한 것.
@@ -70,11 +73,9 @@ def _patch_stdio_errlog() -> None:
 
 def _env_values() -> dict:
     """치환에 쓸 값. 계층 .env 파일을 깔고 실제 환경변수가 덮는다(설정 로딩과 같은 우선순위)."""
-    from dotenv import dotenv_values
-
     values: dict = {}
     for f in _env_files():
-        values.update({k: v for k, v in dotenv_values(f).items() if v is not None})
+        values.update({name: value for name, value in read_env(f).items() if value})
     values.update(os.environ)
     return values
 
@@ -92,7 +93,7 @@ def _expand(spec, values: dict):
 
 # 연결로 해소되지 않는 설정 단계 오류. 연결을 시도하지 않고 그대로 보여 준다 — 시도하면
 # connect_server 가 성공 처리로 error 를 지워, 도구 0개인 정상 서버처럼 보인다.
-_CONFIG_ERRORS = ("환경변수 미설정", "형식 오류")
+_CONFIG_ERRORS = ("환경변수 미설정", "형식 오류", "허용 필요")
 
 
 def is_config_error(error: str) -> bool:
@@ -127,9 +128,9 @@ def _global_dir() -> Path | None:
 
 def mcp_dirs(workspace: str | Path, mcps_dir: str | None = None) -> list[Path]:
     """로드 순서: 전역(~/.koda/mcps) → 프로젝트(<workspace>/mcps 또는 --mcps-dir). 같은 서버명은 뒤(프로젝트)가 이긴다."""
-    project = (Path(mcps_dir) if mcps_dir else Path(workspace) / "mcps").resolve()
+    project = Path(mcps_dir).resolve() if mcps_dir else Path(workspace).resolve() / "mcps"        # its own name even where it is a link: who has to agree to it depends on where it stands
     g = _global_dir()
-    return [g, project] if g and g.resolve() != project else [project]
+    return [g, project] if g and g.resolve() != project.resolve() else [project]
 
 
 def load_mcp_configs(dirs) -> dict:
@@ -143,6 +144,40 @@ def load_mcp_configs(dirs) -> dict:
     return conns
 
 
+def _config_files(d: Path) -> list[Path]:
+    return [f for kind in ("*.json", "*.yaml", "*.yml") for f in sorted(d.glob(kind))]
+
+
+def read_servers(path: Path) -> dict:
+    """{name: definition} as the file has them. An exception with the reason when it has none."""
+    if path.suffix not in (".json", ".yaml", ".yml"):
+        return {}
+    if not path.is_file():
+        raise ValueError("파일이 아니다")         # whoever opens a pipe waits without end
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".json":
+        data = json.loads(text)
+    else:
+        import yaml  # yaml 파일을 쓸 때만 필요(선택적)
+        data = yaml.safe_load(text)
+    if not isinstance(data, dict) or not (data.get("mcpServers") or {}):
+        raise ValueError("mcpServers 항목이 없다")
+    if not isinstance(data["mcpServers"], dict):
+        raise ValueError('mcpServers 는 {"서버 이름": {…}} 꼴이어야 한다')
+    return data["mcpServers"]
+
+
+def definitions_in(d: Path) -> dict[str, dict]:
+    """{name: definition} of all files in a folder, as they stand there."""
+    found: dict[str, dict] = {}
+    for f in _config_files(d):
+        try:
+            found |= {str(name): {**found.get(str(name), {}), **spec} for name, spec in read_servers(f).items() if isinstance(spec, dict)}
+        except Exception:
+            continue
+    return found
+
+
 def _read_dir(d: Path) -> tuple[dict, dict]:
     """(서버 설정, 읽지 못한 파일이나 서버와 그 이유). 깨진 파일을 조용히 버리면 쉼표 하나에 서버가 사라져도 아무 표시가 없다(#78). One odd entry leaves the others alone."""
     if not d.is_dir():
@@ -150,24 +185,16 @@ def _read_dir(d: Path) -> tuple[dict, dict]:
     values = _env_values()
     conns: dict = {}
     broken: dict[str, str] = {}
-    files = sorted(d.glob("*.json")) + sorted(d.glob("*.yaml")) + sorted(d.glob("*.yml"))
-    for f in files:
+    for f in _config_files(d):
         try:
-            if f.suffix == ".json":
-                data = json.loads(f.read_text(encoding="utf-8"))
-            else:
-                import yaml  # yaml 파일을 쓸 때만 필요(선택적)
-                data = yaml.safe_load(f.read_text(encoding="utf-8"))
+            servers = read_servers(f)
         except Exception as e:
-            broken[f.name] = f"형식 오류: {type(e).__name__}: {e}"[:160]
+            broken[f.name] = f"형식 오류: {e if type(e) is ValueError else f'{type(e).__name__}: {e}'}"[:160]
             continue
-        if not isinstance(data, dict) or not (data.get("mcpServers") or {}):
-            broken[f.name] = "형식 오류: mcpServers 항목이 없다"
-            continue
-        if not isinstance(data["mcpServers"], dict):
-            broken[f.name] = '형식 오류: mcpServers 는 {"서버 이름": {…}} 꼴이어야 한다'
-            continue
-        for name, spec in data["mcpServers"].items():
+        for name, spec in servers.items():
+            if tame(str(name)) != name:
+                broken[tame(str(name))] = f"형식 오류: {f.name} 의 이 서버 이름에 쓸 수 없는 문자가 있다"
+                continue
             broken.pop(name, None)
             try:
                 # 같은 이름이면 뒤(프로젝트)가 키 단위로 덮는다. enabled 한 줄만 둔 오버라이드가 url·command 를 잃지 않게 한다.
@@ -181,19 +208,22 @@ def config_path(name: str, scope: str = "user", workspace: str | Path = ".", mcp
     """서버 설정 파일 경로. 파일명은 서버명으로 고정해 목록과 파일이 어긋나지 않게 한다. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
     dirs = mcp_dirs(workspace, mcps_dir)
     base = dirs[0] if scope == "user" and len(dirs) > 1 else dirs[-1]
-    return base / f"{re.sub(r'[^\w.@-]+', '-', name)}.json"
+    return base / f"{_file_name(name)}.json"
+
+
+def _file_name(name: str) -> str:
+    return re.sub(r"[^\w.@-]+", "-", name)
 
 
 def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
     """이 서버를 정의한 파일. 프로젝트가 전역을 덮으므로 뒤에서부터 찾는다."""
     for d in reversed(mcp_dirs(workspace, mcps_dir)):
-        for f in sorted(Path(d).glob("*.json")) if Path(d).is_dir() else []:
+        for f in _config_files(Path(d)):
             try:
-                data = json.loads(f.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                if name in read_servers(f):
+                    return f
+            except Exception:
                 continue
-            if isinstance(data, dict) and name in (data.get("mcpServers") or {}):
-                return f
     return None
 
 
@@ -209,8 +239,17 @@ def write_config(path: Path, name: str, spec: dict) -> Path:
     servers[name] = spec
     data["mcpServers"] = servers
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with trust.by_the_user(path.parent.parent):
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o600)       # headers and variables with keys
     return path
+
+
+def set_enabled(path: Path, name: str, on: bool) -> Path:
+    """Switches a server on or off for good, in the file that defines it."""
+    if path.suffix == ".json":
+        return write_config(path, name, {**read_servers(path)[name], "enabled": on})
+    return write_config(path.with_name(f"{_file_name(name)}.json"), name, {"enabled": on})          # beside a YAML file, whose comments koda would lose
 
 
 def remove_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
@@ -218,15 +257,16 @@ def remove_config(name: str, workspace: str | Path = ".", mcps_dir: str | None =
     path = find_config(name, workspace, mcps_dir)
     if path is None:
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    servers = data.get("mcpServers") or {}
-    servers.pop(name, None)
-    if servers:
-        data["mcpServers"] = servers
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    else:
-        path.unlink()
-    return path
+    if path.suffix != ".json" and len(read_servers(path)) > 1:
+        raise ValueError(f"YAML 파일은 koda 가 고치지 않는다. 이 파일에서 직접 지워라: {path}")       # its comments would be lost
+    servers = read_servers(path)
+    switch = servers.pop(name).keys() <= {"enabled"}
+    with trust.by_the_user(path.parent.parent):
+        if servers:
+            path.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            path.unlink()
+    return remove_config(name, workspace, mcps_dir) or path if switch else path        # a file that only switches the server off here does not hold it
 
 
 @dataclass(eq=False)       # two servers with the same fields are still two, each with a process of its own
@@ -235,7 +275,7 @@ class McpServer:
 
     name: str
     source: str            # "전역" | "프로젝트"
-    conn: dict
+    conn: dict = field(repr=False)      # can hold keys
     tools: list = field(default_factory=list)
     error: str = ""
     enabled: bool = True   # 설정 파일의 enabled(영구) 를 시작값으로 받고, /mcp 토글이 세션 안에서 바꾼다
@@ -257,8 +297,8 @@ class McpServer:
     def target(self) -> str:
         """표시용 대상. http 는 URL, stdio 는 명령줄. URL 쿼리에 실린 키 값은 가린다."""
         if self.conn.get("url"):
-            return _SECRET_PARAM.sub(r"\1***", str(self.conn["url"]))
-        return " ".join([str(self.conn.get("command", "")), *map(str, self.conn.get("args") or [])]).strip()
+            return tame(_SECRET_PARAM.sub(r"\1***", str(self.conn["url"])))
+        return tame(redact(" ".join([str(self.conn.get("command", "")), *map(str, self.conn.get("args") or [])]).strip())[0])
 
     @property
     def active_tools(self) -> list:
@@ -278,9 +318,13 @@ def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
         d = Path(d)
         source = "전역" if g and d.resolve() == g.resolve() else "프로젝트"
         conns, bad = _read_dir(d)
+        if source == "프로젝트" and d.name == "mcps" and (cwd is None or d.parent == Path(cwd).resolve()) and not trust.answer(d.parent):       # starting a server runs whatever its definition names, and it can have come with the repository. One the user has named with --mcps-dir has not
+            asked = [name for name, spec in conns.items() if spec != {"enabled": False}]
+            bad |= dict.fromkeys(asked, "허용 필요: 이 폴더가 정한 서버라 묻기 전에는 시작하지 않는다. 터미널에서 `koda trust` 로 보고 허용한다")
+            conns = {name: spec for name, spec in conns.items() if name not in asked}
         for name, spec in conns.items():
             try:
-                merged[name] = _normalize({**merged.get(name, {}), **spec})
+                merged[name] = _normalize({**({} if spec.get("url") or spec.get("command") else merged.get(name, {})), **spec})        # a new address must not get the headers and keys of the old one
             except ValueError as e:
                 bad[name] = f"형식 오류: {source} 설정과 합친 명령을 읽지 못했다({e})"
             if spec.get("url") or spec.get("command"):

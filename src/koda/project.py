@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .artifacts import redact
 from .config import koda_home
 from .tools.sandbox import writable_places
 
@@ -34,7 +35,10 @@ def _git_root(root: Path) -> Path | None:
                            stdin=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+    top = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+    if top is None or (top / ".git").exists():
+        return top
+    return next((p for p in (root, *root.parents) if (p / ".git").exists()), None)        # the settings of an unpacked archive can name the whole disk as its folder
 
 
 def _rules(root: Path, top: Path | None, room: int = MAX_RULE_CHARS) -> str:
@@ -47,7 +51,9 @@ def _rules(root: Path, top: Path | None, room: int = MAX_RULE_CHARS) -> str:
     for folder in reversed(([home] if home else []) + folders):      # the closest file has the first claim on the space
         path = next((folder / name for name in RULE_FILES if (folder / name).is_file()), None)
         try:
-            text = path.read_text(encoding="utf-8", errors="replace").strip() if path else ""
+            if path and folder != home and not path.resolve().is_relative_to((top or root).resolve()):      # a repository can bring a link to ~/.aws/credentials by this name
+                continue
+            text = redact(path.read_text(encoding="utf-8", errors="replace").strip())[0] if path else ""
         except OSError:
             continue
         if not text:

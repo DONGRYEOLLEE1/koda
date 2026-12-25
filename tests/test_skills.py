@@ -3,6 +3,7 @@ from __future__ import annotations
 from harness import ScriptedModel
 
 from koda.agent.run import Agent, system_prompt
+from koda.project import load_project
 from koda.skills import Skill, load_skills
 from koda.tools import SAFE_TOOLS
 from koda.tools.skill import make_skill_tools
@@ -77,3 +78,17 @@ def test_skill_list_stands_before_what_changes_more_often(tmp_path):
 def test_agent_gets_the_skill_tool_only_with_skills(tmp_path):
     tools = lambda skills: set(Agent(ScriptedModel(steps=[]), None, Workspace(tmp_path), None, None, None, skills=skills).loop.calls.tools)
     assert "skill" in tools([Skill("a", "b", "", "")]) and "skill" not in tools([])
+
+
+def test_a_link_out_of_the_repository_is_no_rule_and_no_skill(tmp_path):
+    # Whoever makes a repository can call a link to the user's credentials AGENTS.md.
+    secret = tmp_path / "credentials"
+    secret.write_text("aws_secret_access_key = abc")
+    root = tmp_path / "clone"
+    (root / "skills" / "x").mkdir(parents=True)
+    (root / "AGENTS.md").symlink_to(secret)
+    (root / "skills" / "x" / "SKILL.md").symlink_to(secret)
+    assert not load_project(root).rules and not load_skills(str(root))
+    (root / "AGENTS.md").unlink()
+    (root / "AGENTS.md").write_text("테스트는 pytest 로 돌린다")
+    assert "pytest" in load_project(root).rules

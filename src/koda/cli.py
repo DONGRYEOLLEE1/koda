@@ -10,23 +10,24 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 # with_structured_output 의 Pydantic v2 직렬화 과정에서 나오는 경고는 무해하므로 억제한다.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
 from langchain_core.callbacks import BaseCallbackHandler
 
-from . import proc
+from . import __version__, proc, trust
 from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
-from .config import load_model_settings
+from .config import follow, load_model_settings, origin
 from .llm import explain
-from .memory import Memory, parse_remember
+from .memory import Memory, parse_remember, project_of
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
 from .notes import ASIDE
 from .session import Session, SessionBusy
 from .session_turn import UNDO_MARKS, SessionTurn, Undo
-from .textfile import printable
+from .textfile import printable, tame, visible
 from .workspace import Workspace
 
 _PHASE = {"verify": "🔍 검증 중", "edit": "검증에서 걸린 것을 고치는 중"}
@@ -105,7 +106,7 @@ def _say(text: str) -> None:
         if any(state & (select.POLLERR | select.POLLHUP) for _, state in pipe.poll(0)):
             return
     with suppress(BrokenPipeError):
-        sys.stdout.write(text)
+        sys.stdout.write(tame(text))
         sys.stdout.flush()
 
 
@@ -206,7 +207,7 @@ class MarkdownStreamRenderer:
             end = self._buffer[-2:]
             text = "\n\n"[len(end) - len(end.rstrip("\n")):] + text
         self._over = False
-        self._buffer += text
+        self._buffer += (text := tame(text))
         if self._status != self._phase_status:
             self._status = self._phase_status  # 내용 생성 시작 → "생각 중" 표시 해제
         self._char_since_flush += len(text)
@@ -225,16 +226,16 @@ class MarkdownStreamRenderer:
             self._answer, self._over = min(self._answer, len(self._buffer)), self._was_over if broke else True
         elif phase.startswith("tool:") or phase == "edit":
             self._over, self._answer = True, len(self._buffer)
-        label = self._status = _format_phase(phase)
+        label = self._status = tame(_format_phase(phase))
         if not phase.startswith("think:"):      # that is for the status line alone: a label for each would fill the scrollback
             self._phase_status = label
             # Through the console that owns the region. A second one would lose track of the cursor.
-            self._console.print(label, style="dim italic")
+            self._console.print(label, style="dim italic", markup=False)
         self._render()
 
     def finalize(self, answer: str | None = None, written: str | None = None):
         """Closes the region and prints its text for good, or the answer in its place. Also before a question, which a region as tall as the window would push off the screen. What is written later opens a new one. written: see PlainRenderer."""
-        text, self._buffer, self._replies, self._answer = answer if answer and answer.strip() else self._buffer, "", [0], 0
+        text, self._buffer, self._replies, self._answer = tame(answer) if answer and answer.strip() else self._buffer, "", [0], 0
         if self._live:
             self._live.update("")       # stop() draws the last frame once more in full length, and what scrolls off the window with it cannot be taken back
             self._live.stop()
@@ -266,6 +267,21 @@ class _Replies(BaseCallbackHandler):
 
     def on_tool_start(self, serialized, input_str, **kwargs) -> None:
         self._renderer.on_call()
+
+
+_NO = ("", "n", "no")
+_NO_ANSWER = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."
+
+
+def _agrees(question: str) -> bool:
+    """A question of koda's own on the terminal."""
+    sys.stderr.write(f"{question} (y/N): ")
+    while True:
+        sys.stderr.flush()
+        line = sys.stdin.readline()
+        if (answer := line.strip().lower()) in ("y", "yes") or answer in _NO or not line:
+            return answer in ("y", "yes")
+        sys.stderr.write(f"{_NO_ANSWER} (y/N): ")
 
 
 class TerminalAsk:
@@ -302,9 +318,14 @@ class TerminalAsk:
         choices = ["y 이번 한 번", *(f"{key} 이번 세션 동안 {scope.label} 허용" for key, scope in scopes.items()), "Enter 거부"]
         self._forget_typed()
         sys.stderr.write(f"\n[승인 필요] {name}\n{preview(name, args)}\n  {' · '.join(choices)}: ")
-        sys.stderr.flush()
-        answer = self._read(stop).strip().lower()
-        return True if answer in ("y", "yes") else scopes.get(answer, False)
+        while True:
+            sys.stderr.flush()
+            answer = self._read(stop).strip().lower()
+            if answer in ("y", "yes") or answer in scopes:
+                return scopes.get(answer, True)
+            if answer in _NO or not sys.stdin.isatty():
+                return False
+            sys.stderr.write(f"  {_NO_ANSWER} {' · '.join(choices)}: ")
 
     def _forget_typed(self) -> None:
         """What was typed before the question appeared does not answer it. A whole line was the next request, unless it looks like an answer to an earlier question."""
@@ -367,6 +388,52 @@ async def _run_with_heartbeat(coro, on_phase, approver=None, interval: float = 3
             on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
 
 
+def _look_around(ws: Workspace, trusted: bool = False) -> None:
+    """Before anything of the folder counts: what it has settled for koda is shown and asked about, and a folder that was renamed gets back what koda has kept of it. trusted: the user has agreed for this once, with --trust."""
+    for folder in dict.fromkeys((ws.root, project_of(ws.root))):
+        if was := follow(folder):
+            trust.moved(was, folder)
+            _err(f"이 폴더의 예전 이름({was})에서 쓰던 세션과 기억, 되돌리기 기록을 이어서 씁니다.")
+    for folder in _folders(ws.root):
+        if trusted:
+            trust.settle(folder, True, once=True)
+            continue
+        said = trust.answer(folder)
+        if said is None and sys.stdin.isatty() and sys.stderr.isatty():
+            said = _ask_to_trust(folder)
+        if not said:
+            _err(f"이 폴더가 정한 설정은 쓰지 않습니다: {', '.join(dict.fromkeys(what.split()[0] for what, *_ in trust.brought(folder)))}  (보고 정하려면: koda trust, 이번만 쓰려면: --trust)")
+
+
+def _folders(root: Path) -> list[Path]:
+    """The folder koda is started in, whose .env it reads, and the one it works in."""
+    return list(dict.fromkeys((Path.cwd().resolve(), root)))
+
+
+def _ask_to_trust(folder: Path) -> bool:
+    items = trust.brought(folder)
+    _err(f"\n{visible(str(folder))} 에는 koda 가 시작하면서 따를 설정이 있습니다.\n{trust.shown(items)}\n"
+         f"모두 {len(items)}가지입니다. 직접 만들었거나 믿을 수 있는 폴더일 때만 허용하세요. 남에게서 받은 폴더라면 모르는 프로그램이 실행되고 키와 코드가 새 나갈 수 있습니다.")
+    yes = _agrees("허용할까요?")
+    _settle(folder, yes, items)
+    return yes and bool(trust.answer(folder))       # it can have changed while the question stood there
+
+
+def _settle(folder: Path, yes: bool, items: list) -> bool:
+    """items: what the user was shown. False when the answer holds only as long as this koda."""
+    if not (kept := trust.settle(folder, yes, items)):
+        _err("홈 폴더에 쓸 수 없어 이 답은 이번 실행에만 남습니다. 다음에도 쓰려면 실행할 때 --trust 를 붙이세요.")
+    if yes and trust.left_by_older(folder):
+        try:
+            here, left = Memory(folder).take_over()
+        except OSError as e:
+            _err(f"예전 기억을 옮기지 못했습니다: {e}")
+        else:
+            if left:
+                _err(f"예전 기억 {here + left}개 중 {left}개는 길거나 자리가 없어 옮기지 않았습니다: {folder / '.koda'}")
+    return kept
+
+
 def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> Session | None:
     """The session to go on with, or a new one. None when there is none of that name. go_on: the newest one."""
     if go_on and not session_id and not (session_id := Session.newest(ws.root)):
@@ -385,6 +452,8 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
         _err(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})")
         return None
     _err(f"세션 재개: {session.id} (턴 {len(session.turns)}개 로드)")
+    if session.elsewhere:
+        _err(f"예전 버전의 koda 로도 이 세션을 이어 썼습니다. 거기서 나눈 대화는 여기에 없고 {session.elsewhere} 에 있습니다.")
     return session
 
 
@@ -414,7 +483,7 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
     except (Exception, KeyboardInterrupt) as e:
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():
-            _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, load_model_settings())}")
+            _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, mcp['settings'])}")
             log = turn.session.transcript
             if stopped and log.unfinished >= 0:         # a second press can have broken off what the first had the agent stop. Before the agent had the request nothing of this turn runs
                 asyncio.run(turn.session.jobs.stop_slow(log.answered_at))
@@ -444,16 +513,17 @@ def _exit_code(result: dict) -> int:
 
 
 def _cmd_run(args) -> int:
+    ws = Workspace(args.workspace)
+    _look_around(ws, args.trust)
     if (rc := _preflight_config(need_server=True)) is not None:
         return rc
-    ws = Workspace(args.workspace)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
     session.jobs.until_answer = True
     ask = TerminalAsk()
     approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
-    result, stopped, _ = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir)
+    result, stopped, _ = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir, settings=load_model_settings())
     if result is None:
         if session.turns:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
@@ -481,7 +551,7 @@ def farewell() -> None:
 def _err(msg: str) -> None:
     """While somebody reads it. With `2>&1 | tee` Ctrl+C ends that for stderr too, and the turn still has to be stored. The pipe stays broken, so a conversation nobody can follow ends at its next prompt."""
     with suppress(OSError):
-        sys.stderr.write(msg + "\n")
+        sys.stderr.write(tame(msg) + "\n")
         sys.stderr.flush()
 
 
@@ -501,13 +571,19 @@ def _preflight_config(need_server: bool = False) -> int | None:
     try:
         settings = load_model_settings()
     except ValidationError as e:
-        _err(f"설정값이 잘못됐습니다: {e}")
+        for wrong in e.errors():
+            field = str(wrong["loc"][0]) if wrong["loc"] else ""
+            _err(f"설정값이 잘못됐습니다: {field}={wrong['input']} ({wrong['msg'].removeprefix('Value error, ')})" + (f"\n  읽은 곳: {where}" if (where := origin(field)) else ""))
         return 2
     provider, _reason = select_provider(settings)
-    if provider == "openai" and not settings.openai_api_key:
-        key_env = "DEEPSEEK_API_KEY" if settings.provider_name == "deepseek" else "OPENAI_API_KEY"
-        _err(f"API 키가 없습니다. 모델 '{settings.openai_model}' ({settings.provider_name}, {settings.openai_base_url}) 에 쓸 키를 넘기세요:")
-        _err(f"  export {key_env}=...")
+    if provider == "openai" and not settings.cloud_key:
+        key_env = "DEEPSEEK_API_KEY" if settings.cloud == "deepseek" else "OPENAI_API_KEY"
+        _err(f"API 키가 없습니다. 모델 '{settings.openai_model}' 을(를) {settings.openai_base_url} 에서 쓰려면 그곳의 키를 넘기세요:")
+        _err(f"  export {key_env}=...    # 이 터미널에서만. 계속 쓰려면 ~/.koda/.env 에 {key_env}=... 한 줄로 적어 두세요")
+        if settings.openai_api_key:
+            _err(f"  # 지금 있는 OPENAI_API_KEY 는 {settings.openai_key_host} 의 키라서 다른 곳으로 보내지 않습니다")
+        if where := origin("openai_model"):
+            _err(f"  # 모델 이름은 여기서 읽었습니다: {where}")
         _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=deepseek-v4-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
         _err(f"  # 로컬 llama.cpp 를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=... (현재 {settings.local_base_url} 미응답)")
         return 2
@@ -532,9 +608,7 @@ def _undo(session, arg: str = "") -> None:
         todo, skipped = undo.plan()
         if todo and sys.stdin.isatty():
             _err(f"되돌릴 요청: {task}\n" + "\n".join(f"  {path} ({UNDO_MARKS[mark]})" for mark, path in todo[:20]) + (f"\n  외 {len(todo) - 20}개" if len(todo) > 20 else ""))
-            sys.stderr.write("되돌릴까요? (y/N): ")
-            sys.stderr.flush()
-            if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            if not _agrees("되돌릴까요?"):
                 _err("그대로 둡니다.")
                 return
         restored, skipped = undo.run()
@@ -555,6 +629,7 @@ def _undo(session, arg: str = "") -> None:
         _err("되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip")
 
 
+_CHAT_COMMANDS = "명령: /help /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)"
 _MOST_LEFT = 100_000        # requests of a batch koda counts when it ends early
 
 
@@ -580,9 +655,10 @@ def _never_read() -> list[str]:
 
 def _cmd_chat(args) -> int:
     """멀티턴 REPL. stdin 이 tty 가 아니면 줄 단위 배치 실행(파이프 검증 경로)."""
+    ws = Workspace(args.workspace)
+    _look_around(ws, args.trust)
     if (rc := _preflight_config()) is not None:
         return rc
-    ws = Workspace(args.workspace)
     ask = TerminalAsk()
     if args.yolo:
         approver = _auto_approver
@@ -590,7 +666,7 @@ def _cmd_chat(args) -> int:
         approver = SessionApprover(ask, ws.root)
     else:
         approver = ask.refuse
-    memory = Memory(ws.root)
+    memory, settings = Memory(ws.root), load_model_settings()        # once: a line of .env that changes on the way must not send the conversation somewhere else
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
     if not (args.resume or args.go_on):
@@ -607,7 +683,7 @@ def _cmd_chat(args) -> int:
 
     interactive = sys.stdin.isatty()
     if interactive:
-        _err("명령: /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)")
+        _err(_CHAT_COMMANDS)
 
     code, unsaved = 0, False
     while True:
@@ -638,7 +714,7 @@ def _cmd_chat(args) -> int:
             try:
                 _err(f"기억함({scope})." if memory.remember(note, scope) else "이미 기억하고 있습니다.")
             except (OSError, ValueError) as e:
-                _err(f"기억하지 못했습니다: {e}")
+                _err(memory.refused(e))
             continue
         if line == "/memory":
             try:
@@ -653,7 +729,7 @@ def _cmd_chat(args) -> int:
             continue
         if line == "/compact":
             try:
-                before, after = asyncio.run(compact(session, ws, mcp_tools=mcp_tools))
+                before, after = asyncio.run(compact(session, ws, settings, mcp_tools=mcp_tools))
                 _err(f"문맥 압축: 약 {before:,} → {after:,} 토큰")
             except SessionBusy as e:
                 _err(str(e))
@@ -661,7 +737,11 @@ def _cmd_chat(args) -> int:
                 _err(f"문맥 압축을 끝내지 못했습니다({type(e).__name__}). 대화는 그대로입니다.")
             continue
 
-        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "턴 실패", mcp_tools=mcp_tools)
+        if interactive and line.startswith("/") and "/" not in (name := line.split()[0])[1:]:        # as in the TUI: a slip is no request, but one can begin with a path
+            _err(_CHAT_COMMANDS if name == "/help" else f"알 수 없는 명령: {name}\n{_CHAT_COMMANDS}")
+            continue
+
+        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "턴 실패", mcp_tools=mcp_tools, settings=settings)
         unsaved = unsaved if saved is None else not saved       # what a turn could not write goes with the next that can
         if stopped and ask.typed:       # as the terminal itself forgets on Ctrl+C what was typed ahead
             _err("실행하지 않은 요청: " + " · ".join(t.strip()[:200] for t in ask.typed))
@@ -685,7 +765,7 @@ def _cmd_chat(args) -> int:
     if interactive and len(session.turns) > max(opened_with, session.reviewed):
         _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
         try:
-            for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory), 30)):
+            for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory, settings), 30)):
                 _err(f"  + 기억({scope}): {note}")
             session.save()
         except (Exception, KeyboardInterrupt):
@@ -702,15 +782,40 @@ def _cmd_chat(args) -> int:
     return code
 
 
+def _cmd_trust(args) -> int:
+    """What the folder has settled for koda, and whether that counts."""
+    code = 0
+    for folder in _folders(Workspace(args.workspace).root):
+        if not (what := trust.shown(items := trust.brought(folder))):
+            print(f"{folder}: koda 에 정해 둔 것이 없습니다.")
+        elif args.yes or args.no:
+            kept = _settle(folder, args.yes, items)
+            print(f"{folder}: {('허용했습니다' if args.yes else '쓰지 않습니다') if kept else '저장하지 못했습니다'}\n{what}")
+            code = code if kept else 1
+        elif sys.stdin.isatty():
+            _ask_to_trust(folder)
+        else:
+            print(f"{folder}: {({True: '허용함', False: '쓰지 않음', None: '아직 정하지 않음'})[trust.answer(folder)]}\n{what}")
+            code = 0 if trust.answer(folder) else 1
+    return code
+
+
+_INSTALL = 'uv tool install --python 3.13 --force "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/koda"'         # by the address: the name alone belongs to another package on PyPI
+
+
 def _cmd_tui(args) -> int:
     """Textual TUI. lazy import — textual(extra: tui) 미설치 환경에서 run/chat 경로는 영향받지 않는다."""
+    if not (sys.stdin.isatty() and sys.__stderr__.isatty()):        # Textual reads keys from the one and draws on the other, and would wait for ever
+        _err('koda 의 화면에는 터미널이 필요합니다(ssh -t …, docker run -it …). 터미널 없이 쓰려면: koda run "할 일"')
+        return 2
     try:
         from .tui.app import run_tui
     except ModuleNotFoundError as e:
         if (e.name or "").split(".")[0] == "textual":
-            _err('textual 미설치 — TUI extra 로 설치: uv tool install "koda[tui]"  (개발: uv sync --extra tui)')
+            _err(f"textual 미설치. TUI extra 로 설치: {_INSTALL}  (개발: uv sync --extra tui)")
             return 2
         raise
+    _look_around(Workspace(args.workspace), args.trust)
     if (rc := _preflight_config()) is not None:
         return rc
     return run_tui(args)
@@ -725,11 +830,13 @@ def main(argv=None) -> int:
         o.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션 재개", **again)
         o.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션 재개", **again)
         o.add_argument("--mcps-dir", help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다", **again)
+        o.add_argument("--trust", action="store_true", help="이 폴더가 정한 mcps/ 와 .env 를 이번 실행에만 허용", **again)
         o.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)", **again)
         return o
 
     # 서브커맨드 없이 `koda [옵션]` 만 실행하면 TUI 로 진입한다 (사람용 기본 진입점).
     p = argparse.ArgumentParser(prog="koda", parents=[options()], description="로컬 LLM 기반 coding-agent koda")
+    p.add_argument("--version", action="version", version=f"koda {__version__}")
     p.set_defaults(func=_cmd_tui)
     sub = p.add_subparsers(dest="cmd")
     behind = options(default=argparse.SUPPRESS)
@@ -741,8 +848,13 @@ def main(argv=None) -> int:
     pc = sub.add_parser("chat", parents=[behind], help="멀티턴 대화 REPL (세션 저장/재개, 영구 메모리)")
     pc.set_defaults(func=_cmd_chat)
 
-    pt = sub.add_parser("tui", parents=[behind], help='Textual TUI 조종석 (사람용 · extra 필요: uv tool install "koda[tui]")')
+    pt = sub.add_parser("tui", parents=[behind], help=f"Textual TUI 조종석 (사람용 · extra 필요: {_INSTALL})")
     pt.set_defaults(func=_cmd_tui)
+
+    pw = sub.add_parser("trust", parents=[behind], help="폴더가 koda 에 정해 둔 것(mcps/, .env, 예전 .koda)을 보고 허용하거나 거둔다")
+    pw.add_argument("--yes", action="store_true", help="묻지 않고 허용 (스크립트용)")
+    pw.add_argument("--no", action="store_true", help="허용을 거둔다")
+    pw.set_defaults(func=_cmd_trust)
 
     from .mcpcli import register as _register_mcp
     _register_mcp(sub)
@@ -764,6 +876,9 @@ def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):     # a program that starts koda can have set them not to wait for a reader who is slow
         with suppress(OSError, ValueError, AttributeError):
             os.set_blocking(stream.fileno(), True)
+    if not os.path.isdir(args.workspace):       # a slip must not make a new project of that name
+        _err(f"작업할 폴더가 없습니다: {args.workspace}\n  --workspace 에 있는 폴더를 적으세요. 새 폴더라면 먼저 만드세요.")
+        return 2
     try:
         return args.func(args)
     except KeyboardInterrupt:

@@ -49,6 +49,8 @@ def load_skills(ws_root: str) -> list[Skill]:
     result: list[Skill] = []
     for md_path in sorted(skills_dir.glob("*/SKILL.md")):
         try:
+            if not md_path.is_file() or not md_path.resolve().is_relative_to(Path(ws_root).resolve()):      # a device without an end, or a link to a private file
+                continue
             text = md_path.read_text(encoding="utf-8")
             fm = _parse_frontmatter(text)
             name = fm.get("name") or md_path.parent.name
