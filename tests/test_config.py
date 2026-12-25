@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from koda import trust
-from koda.config import ModelSettings, load_model_settings, switch_model
+from koda.config import ModelSettings, clear_out, load_model_settings, store_of, switch_model
 
 _ENV_KEYS = [
     "PRIMARY", "LOCAL_API_KEY", "LOCAL_OPENAI_BASE_URL", "LOCAL_MODEL_NAME",
@@ -354,3 +354,34 @@ def test_a_fine_tuned_model_stays_with_openai(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "oa")
     there = switch_model(ModelSettings(_env_file=None), "ft:gpt-5.5:acme::abc", provider="openai")
     assert there.openai_base_url == "https://api.openai.com/v1" and there.cloud_key == "oa"
+
+
+def test_the_bulk_of_folders_nobody_has_worked_in_for_months_goes(tmp_path, home):
+    import os
+    import time
+    long_ago = time.time() - 100 * 86400
+    stores = {}
+    for name in ("old", "used", "here", "linked"):
+        (tmp_path / name).mkdir()
+        stores[name] = store = store_of(tmp_path / name)
+        for kept in ("sessions/s.json", "memory.md", "undone/20260101-0000-aaaa/a.txt", "checkpoints/HEAD", "artifacts/s/001-run.txt"):
+            (store / kept).parent.mkdir(parents=True, exist_ok=True)
+            (store / kept).write_text("x")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere/mine.txt").write_text("x")
+    (stores["linked"] / "checkpoints/HEAD").unlink()
+    (stores["linked"] / "checkpoints").rmdir()
+    (stores["linked"] / "checkpoints").symlink_to(tmp_path / "elsewhere")
+    (stores["used"] / "artifacts.old").mkdir()          # koda ended in the middle of it
+    for name, store in stores.items():
+        for path in (store / "sessions/s.json", store):
+            if name != "used" or path == store:
+                os.utime(path, (long_ago, long_ago))
+    left = lambda name: sorted(p.name for p in stores[name].iterdir())
+    clear_out(tmp_path / "here")
+    assert left("old") == ["memory.md", "sessions", "undone"] and left("here") == left("used") == ["artifacts", "checkpoints", "memory.md", "sessions", "undone"]
+    assert (tmp_path / "elsewhere/mine.txt").exists() and "artifacts" not in left("linked")
+    (stores["old"] / "artifacts").mkdir()
+    os.utime(stores["old"], (long_ago, long_ago))
+    clear_out(tmp_path / "here")
+    assert "artifacts" in left("old")           # once a day is enough

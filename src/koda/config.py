@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import time
 import unicodedata
 from functools import lru_cache
 from io import StringIO
@@ -123,6 +124,32 @@ def follow(root: Path) -> str:
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return ""
+
+
+_UNUSED_S, _EVERY_S = 90 * 86400, 86400
+_BULKY = "checkpoints", "artifacts"         # nearly all of what koda keeps on the disk
+
+
+def clear_out(root: Path) -> None:
+    """The snapshots and the stored outputs of folders in which nobody has worked for three months go, at most once a day. No /undo asks for them any more. What was said, what is remembered and what an undo has put aside stay, and so does everything of root, where work begins now."""
+    if (home := koda_home()) is None or (stores := _stores(home)) is None:
+        return
+    said, now = stores / ".cleared", time.time()
+    try:
+        if said.exists() and now - said.stat().st_mtime < _EVERY_S:
+            return
+        said.touch()
+        for store in stores.iterdir():
+            if store.is_symlink() or not store.is_dir() or store == store_of(root):
+                continue
+            if now - max(p.stat().st_mtime for p in (store, *(store / "sessions").glob("*.json*"))) > _UNUSED_S:
+                for name in _BULKY:
+                    if (store / name).is_dir() and not (store / name).is_symlink():
+                        (store / name).rename(store / f"{name}.old")         # in one step: a koda that begins there at this moment finds none, and not half of one
+            for name in _BULKY:         # also what was left when koda ended in the middle of it
+                shutil.rmtree(store / f"{name}.old", ignore_errors=True)
+    except OSError:
+        pass
 
 
 def _env_files(env_file: str | None = None) -> tuple[str, ...]:

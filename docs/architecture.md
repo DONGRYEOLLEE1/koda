@@ -94,10 +94,12 @@ What koda keeps about a workspace lies in `~/.koda/projects/<name>-<hash>/`, a f
 | `sessions/<id>.jsonl` | The conversation, one line per message, written when the message is complete and before its tools run |
 | `sessions/<id>.json` | The title, and the request, answer and verdict of each turn |
 | `artifacts/<id>/` | Tool output that was cut, up to 2 MB each, with credentials masked |
-| `checkpoints/` | The snapshots for the verifier and `/undo` |
+| `checkpoints/` | The snapshots for the verifier and `/undo`, up to 1 GB |
 | `undone/` | Files that `/undo` has replaced: those of the last ten times, and any other for 60 days |
 | `memory.md` | The memory of the project, shared by all worktrees of a repository |
 | `running/` | While koda is open: the commands in the background, for the next koda should this one be killed |
+
+When nobody has worked in a folder for 90 days, its `artifacts/` and `checkpoints/` go. The sessions, the memory and `undone/` stay.
 
 Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that an older koda left in `<workspace>/.koda/sessions/` can still be opened once you have agreed to them ([safety.md](safety.md#what-a-folder-brings)). A folder that is renamed or moved on the same disk keeps its store: koda recognises it by the numbers the disk has given it and its files.
 

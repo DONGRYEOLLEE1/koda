@@ -20,7 +20,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from . import __version__, proc, trust
 from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
-from .config import follow, load_model_settings, origin
+from .config import clear_out, follow, load_model_settings, origin
 from .llm import explain
 from .memory import Memory, parse_remember, project_of
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
@@ -394,6 +394,7 @@ def _look_around(ws: Workspace, trusted: bool = False) -> None:
         if was := follow(folder):
             trust.moved(was, folder)
             _err(f"이 폴더의 예전 이름({was})에서 쓰던 세션과 기억, 되돌리기 기록을 이어서 씁니다.")
+    threading.Thread(target=clear_out, args=(ws.root,), daemon=True).start()
     for folder in _folders(ws.root):
         if trusted:
             trust.settle(folder, True, once=True)
