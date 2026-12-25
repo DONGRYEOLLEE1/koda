@@ -497,12 +497,13 @@ class SessionApprover:
 
     def __call__(self, name: str, args) -> bool:
         stop = self._stop
-        if self.grants.covers(name, args):
+        told = isinstance(args, dict) and WHY in args         # that is said to a person each time, whatever they have allowed for the session
+        if not told and self.grants.covers(name, args):
             return True
         with self._one:     # explorers that work side by side can ask at the same moment, and then an answer could reach the wrong question
             if stop.is_set():
                 return False
-            if self.grants.covers(name, args):      # by the answer to the question before
+            if not told and self.grants.covers(name, args):      # by the answer to the question before
                 return True
             answer = self._ask(name, args, self.grants.offers(name, args), stop)
             if isinstance(answer, Scope):

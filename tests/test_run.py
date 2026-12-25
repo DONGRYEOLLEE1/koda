@@ -61,7 +61,7 @@ def run(monkeypatch, tmp_path):
 
     def go(*steps, task="질의", work=False, provider="openai", **kw):
         script(*steps, work=work, provider=provider)
-        result = asyncio.run(R.run_task(task, Workspace(kw.pop("ws", tmp_path)), lambda n, a: True, lambda t: None, settings=kw.pop("settings", settings()), **kw))
+        result = asyncio.run(R.run_task(task, Workspace(kw.pop("ws", tmp_path)), kw.pop("approver", lambda n, a: True), lambda t: None, settings=kw.pop("settings", settings()), **kw))
         if session := kw.get("session"):
             session.transcript.end()        # SessionTurn does this when it has stored the turn
         return result
@@ -246,3 +246,38 @@ def test_compact_keeps_what_was_said(run):
     run(says("답 2"), task="다음", session=session)
     sent = run.model.requests[0]
     assert "snake_case" in sent[1].content and sent[-1].content == "다음" and any("문제는 없다" in str(m.content) for m in sent)
+
+
+def test_a_folder_with_a_similar_name_is_not_sorted_in_place_of_one_that_is_not_there(run):
+    (run.root / "받은파일_백업_2025").mkdir()
+    (run.root / "받은파일_백업_2025/a.txt").write_text("x")
+    session, asked = Session(run.root), []
+    move = calls(("run_command", {"command": "cd 받은파일_백업_2025 && mkdir -p txt && mv a.txt txt/"}))
+
+    def nobody(name, args):
+        return True
+    nobody.auto = True          # --yolo
+
+    out = run(move, says("받은파일 폴더는 없고 받은파일_백업_2025 가 있습니다. 이것을 정리할까요?"), task="받은파일 폴더 정리해줘", session=session, approver=nobody)
+    session.add_turn("받은파일 폴더 정리해줘", out["final"])
+    assert (run.root / "받은파일_백업_2025/a.txt").exists() and out["verdict"] is None and "묻는 말로 답을 끝내라" in str(run.model.requests[-1])
+    run(move, says("옮겼습니다."), task="응 그 받은파일 폴더 맞아", session=session, approver=nobody)
+    assert (run.root / "받은파일_백업_2025/txt/a.txt").exists()          # it was asked, and that was the answer
+
+    def person(name, args):
+        asked.append(args)
+        return False
+    run(move, says("하지 않았습니다."), task="받은파일 폴더 정리해줘", session=Session(run.root), approver=person)
+    assert "'받은파일' 은(는) 없다" in asked[0]["_why"] and "받은파일_백업_2025" in asked[0]["_why"]
+
+
+def test_a_folder_the_agent_has_renamed_itself_is_still_the_one_that_was_named(run):
+    (run.root / "사진").mkdir()
+    (run.root / "사진/바다.jpg").write_text("x")
+
+    def nobody(name, args):
+        return True
+    nobody.auto = True
+    run(calls(("run_command", {"command": "mv 사진 사진_2025"})), calls(("run_command", {"command": "cd 사진_2025 && mkdir jpg && mv 바다.jpg jpg/"})), says("했습니다."),
+        task="사진 폴더 이름에 연도 붙이고 안에 있는 거 확장자별로 나눠줘", session=Session(run.root), approver=nobody)
+    assert (run.root / "사진_2025/jpg/바다.jpg").exists()

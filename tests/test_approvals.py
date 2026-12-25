@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from koda.approvals import Grants, Scope, SessionApprover, check_result, command_text, ends_with_check, is_read_only, names_private, preview
+from koda.approvals import WHY, Grants, Scope, SessionApprover, check_result, command_text, ends_with_check, is_read_only, names_private, preview
 from koda.tools.shell import for_unasked
 from koda.workspace import Workspace
 
@@ -271,6 +271,14 @@ def test_edits_and_tools(tmp_path):
     assert g.offers("delete_path", {"path": "a"}) == []
     g.add(g.offers("web_search", {"q": "x"})[0])
     assert g.covers("web_search", {"q": "y"}) and not g.covers("web_fetch", {})
+
+
+def test_what_koda_has_to_say_about_a_call_is_said_whatever_was_allowed(tmp_path):
+    asked = []
+    approver = SessionApprover(lambda name, args, offers, stop: asked.append(args) or True, tmp_path)
+    approver.grants.add(Scope("shell", "모든 셸 명령"))
+    assert approver("run_command", {"command": "mv a b"}) and not asked
+    assert approver("run_command", {"command": "mv a b", WHY: "다른 폴더다"}) and len(asked) == 1
 
 
 def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):

@@ -60,6 +60,7 @@ from .calls import Calls, Gate, Limits, Output, in_thread
 from .context import Context
 from .recall import about_foreign, has_foreign, has_slips, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
+from .namesake import names_in, names_something, taken_for
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
 
@@ -157,6 +158,7 @@ class Agent:
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
         transcript = transcript if transcript is not None else Transcript()
         self._explored = 0
+        self._found = None          # the names in the workspace before the request has changed any, see namesake
         self._work_wanted = False
         seen = seen if seen is not None else Seen()
         tools = [*make_all_tools(ws, self.jobs, seen), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
@@ -165,7 +167,7 @@ class Agent:
         seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, remark=None, **thinking) -> Loop:
-        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark)
+        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about, self._taken_for), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark)
         return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, **thinking)
 
     # --- sub-agent ---
@@ -234,6 +236,14 @@ class Agent:
         for text in reports:
             self.log.job_done(text)
         return "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name="run_command")).content) for text in reports)
+
+    def _taken_for(self, call: dict) -> tuple[str, str] | None:
+        entries, start = self.loop.transcript.entries, self.loop.turn.start
+        said = "\n".join(e.data["text"] for e in entries[start:] if e.kind == "user")
+        known = "\n".join(e.data["text"] if e.kind == "user" else text_of(e.data.get("content")) for e in entries[:start] if e.kind in ("user", "ai"))
+        if self._found is None and names_something(said):
+            self._found = names_in(self.ws.root)
+        return taken_for(call, said, known, self.ws.root, self._found) if self._found else None
 
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
