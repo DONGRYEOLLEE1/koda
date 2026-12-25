@@ -13,10 +13,13 @@
     }
   },
 
+  // Sessions, memory and settings lie in ~/.koda and have to outlive a rebuild.
+  "mounts": ["source=koda-home,target=/home/vscode/.koda,type=volume"],
+  "onCreateCommand": "sudo chown vscode:vscode /home/vscode/.koda",
+
   // uv installs koda (with the TUI) from this checkout, editable, so changes to the
-  // source run immediately. bubblewrap is deliberately not installed: koda enables
-  // its shell sandbox whenever bwrap is on PATH, and unprivileged containers often
-  // can't create the namespaces bwrap needs.
+  // source run immediately. bubblewrap is not installed, because unprivileged
+  // containers often can't create the namespaces it needs.
   "postCreateCommand": "curl -LsSf https://astral.sh/uv/install.sh | sh && \"$HOME/.local/bin/uv\" tool install --force --python 3.13 --editable '.[tui]'",
   "remoteEnv": { "PATH": "${containerEnv:PATH}:/home/vscode/.local/bin" },
   "postAttachCommand": "echo 'koda is installed. Run: koda   (asks before writes and commands; headless: koda run \"<task>\" --workspace .)'",

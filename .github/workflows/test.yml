@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 3 * * 1"         # a new release of a library breaks koda without a change here
 
 jobs:
   test:
@@ -54,3 +56,15 @@ jobs:
       - run: uv sync --extra tui
 
       - run: uv run python -m pytest --ignore=tests/test_live_llm.py -q
+
+  # What somebody gets who installs koda today: the newest versions pyproject.toml allows, and the Python of install.sh.
+  newest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - run: uv venv --python 3.13 && uv pip install --upgrade -e '.[tui]' pytest
+
+      - run: .venv/bin/python -m pytest --ignore=tests/test_live_llm.py -q

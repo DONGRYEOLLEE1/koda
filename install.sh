@@ -149,7 +149,10 @@ do_install() {
     has git || err "git is required (uv fetches koda from a git repository). Install git and re-run."
     ensure_uv
 
-    spec="koda[tui] @ ${SOURCE}@${REF}"
+    # uv makes the environment anew from this line, so an extra the user has added has to stand in it again.
+    extras=tui
+    if grep -qs '"visual"' "$(uv tool dir 2>/dev/null)/koda/uv-receipt.toml" || ls -d "$(uv tool dir 2>/dev/null)"/koda/lib/python*/site-packages/playwright >/dev/null 2>&1; then extras=tui,visual; fi
+    spec="koda[$extras] @ ${SOURCE}@${REF}"
     previous=$(installed_version)
     if [ -n "$previous" ]; then
         step "koda $previous is already installed, upgrading from ref '$REF'"
@@ -192,7 +195,7 @@ do_install() {
             note "install bubblewrap (e.g. 'sudo apt install bubblewrap') to run shell commands in an OS sandbox. Without it only koda's deny list and approval gate apply."
         fi
     else
-        note "macOS has no bubblewrap, so shell commands run without an OS sandbox; koda's deny list and approval gate still apply (see docs/safety.md)."
+        note "on macOS only the commands nobody is asked about run in an OS sandbox; for those you approve, koda's deny list and approval gate apply (see docs/safety.md)."
     fi
 
     say ""
