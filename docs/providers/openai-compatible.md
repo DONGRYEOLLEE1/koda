@@ -12,13 +12,7 @@ export OPENAI_BASE_URL=https://my-host/v1
 export OPENAI_API_KEY=...               # 서버가 키를 안 보면 아무 값이나
 ```
 
-Windows (PowerShell)
-
-```powershell
-$env:MODEL = "my-model"
-$env:OPENAI_BASE_URL = "https://my-host/v1"
-$env:OPENAI_API_KEY = "..."
-```
+Windows 에서는 WSL2 안에서 위 Linux 블록을 쓴다. koda 는 Windows 에서 바로 돌지 않는다.
 
 ## 실행
 

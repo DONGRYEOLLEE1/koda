@@ -11,12 +11,7 @@ export OPENAI_API_KEY=sk-...
 export MODEL=gpt-5.6-terra
 ```
 
-Windows (PowerShell)
-
-```powershell
-$env:OPENAI_API_KEY = "sk-..."
-$env:MODEL = "gpt-5.6-terra"
-```
+Windows 에서는 WSL2 안에서 위 Linux 블록을 쓴다. koda 는 Windows 에서 바로 돌지 않는다.
 
 키는 https://platform.openai.com/api-keys 에서 발급한다.
 
@@ -32,7 +27,7 @@ koda
 `MODEL` 만 바꾼다. DeepSeek 와 번갈아 쓰려면 키를 둘 다 export 해 두고 `MODEL` 만 바꾸면 된다.
 
 - reasoning 모델(gpt-5 계열 등): 그대로 쓴다.
-- reasoning 파라미터를 모르는 모델(gpt-4o 계열 등): `export REASONING_STYLE=off` 를 추가한다.
+- temperature 나 추론 강도를 받지 않는 모델도 따로 설정할 것이 없다. koda 가 첫 거절을 보고 빼고 보낸다.
 
 ## 알아둘 것
 

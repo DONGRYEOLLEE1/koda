@@ -98,7 +98,7 @@ What koda keeps about a workspace lies in `~/.koda/projects/<name>-<hash>/`, a f
 | `undone/` | Files that `/undo` has replaced: those of the last ten times, and any other for 60 days |
 | `memory.md` | The memory of the project, shared by all worktrees of a repository |
 
-Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that an older koda left in `<workspace>/.koda/sessions/` can still be opened.
+Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that an older koda left in `<workspace>/.koda/sessions/` can still be opened once you have agreed to them ([safety.md](safety.md#what-a-folder-brings)). A folder that is renamed or moved on the same disk keeps its store: koda recognises it by the numbers the disk has given it and its files.
 
 **A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. One koda at a time works in a session, and a second window is told so.
 

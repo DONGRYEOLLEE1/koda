@@ -59,7 +59,7 @@ uv sync --extra tui --extra visual
 .venv/bin/python -m playwright install chromium
 ```
 
-Without either, `render_page` returns an error that tells the agent to go on without seeing the screen; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `python -m playwright install chromium` with the interpreter that has Playwright.
+Without either, `render_page` returns an error that tells the agent to go on without seeing the screen; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium`.
 
 ## Settings
 

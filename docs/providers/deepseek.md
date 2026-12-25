@@ -11,14 +11,9 @@ export DEEPSEEK_API_KEY=sk-...
 export MODEL=deepseek-v4-flash      # 생략 가능 (기본값)
 ```
 
-Windows (PowerShell)
+Windows 에서는 WSL2 안에서 위 Linux 블록을 쓴다. koda 는 Windows 에서 바로 돌지 않는다.
 
-```powershell
-$env:DEEPSEEK_API_KEY = "sk-..."
-$env:MODEL = "deepseek-v4-flash"
-```
-
-키는 https://platform.deepseek.com/api_keys 에서 발급한다. `DEEPSEEK_API_KEY` 가 없으면 `OPENAI_API_KEY` 를 대신 쓴다.
+키는 https://platform.deepseek.com/api_keys 에서 발급한다. `OPENAI_API_KEY` 에 넣은 키는 DeepSeek 키의 형식일 때만 DeepSeek 으로 보낸다.
 
 ## 실행
 

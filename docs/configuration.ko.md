@@ -2,17 +2,17 @@
 
 [English](configuration.md) · **한국어** · [README](../README.ko.md) 로 돌아가기
 
-셸 환경변수 → 현재 디렉터리의 `.env` → `~/.koda/.env` 순으로 읽고, 앞의 것이 이긴다. 비워 둔 값은 주지 않은 것으로 본다. 전체 항목은 [`.env.example`](../.env.example).
+셸 환경변수 → 현재 디렉터리의 `.env` → `~/.koda/.env` 순으로 읽고, 앞의 것이 이긴다. 비워 둔 값은 주지 않은 것으로 본다. 폴더의 `.env` 는 거기 적힌 것을 보고 허용한 뒤에만 쓴다([safety.ko.md](safety.ko.md#폴더가-가져온-설정)). 전체 항목은 [`.env.example`](../.env.example).
 
 ## provider
 
 | provider | `MODEL` | 키 | 비고 |
 |---|---|---|---|
 | **DeepSeek** (기본) | `deepseek-*` (기본 `deepseek-v4-flash`) | `DEEPSEEK_API_KEY` | Chat Completions, 구조화 출력은 function calling. `deepseek-v4-flash` 는 DeepSeek 가 아직 받아 주는 퇴역한 이름이고, 요청은 DeepSeek-V4.1-Flash 가 처리한다. DeepSeek 문서와 데모·벤치마크는 `deepseek-flash` 를 쓴다. |
-| **OpenAI** | `gpt-*`, `o1`·`o3`·`o4`, `chatgpt-*` | `OPENAI_API_KEY` | Chat Completions 가 도구와 reasoning 을 함께 받지 않아 Responses API 로 보낸다. reasoning 을 모르는 모델(gpt-4o 류)은 `REASONING_STYLE=off`. |
+| **OpenAI** | `gpt-*`, `o1`·`o3`·`o4`, `chatgpt-*` | `OPENAI_API_KEY` | Chat Completions 가 도구와 reasoning 을 함께 받지 않아 Responses API 로 보낸다. temperature 나 추론 강도처럼 모델이 받지 않는 값은 koda 가 거절을 보고 배워 빼고 보낸다. |
 | **llama.cpp** (로컬) | 임의, `LOCAL_MODEL_NAME` 으로 | 서버가 요구하면 `LOCAL_API_KEY` | `PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1 REASONING_STYLE=qwen STRUCTURED_METHOD=json_schema` |
 
-그 밖의 OpenAI 호환 서버(vLLM, 프록시)는 `MODEL`·`OPENAI_BASE_URL`·`OPENAI_API_KEY` 로 붙는다. Anthropic API 는 OpenAI 호환이 아니라 지원하지 않는다.
+그 밖의 OpenAI 호환 서버(vLLM, 프록시)는 `MODEL`·`OPENAI_BASE_URL`·`OPENAI_API_KEY` 로 붙는다. 키는 받은 곳으로만 보낸다. `OPENAI_API_KEY` 는 `OPENAI_BASE_URL` 의 키이고 주소가 없으면 OpenAI 의 키라서, DeepSeek 이나 다른 곳으로는 가지 않는다. Anthropic API 는 OpenAI 호환이 아니라 지원하지 않는다.
 
 프로필을 고르는 방식, `PRIMARY=local` 폴백, 세션 중 provider 바꾸기는 [features.ko.md 의 provider](features.ko.md#provider).
 
@@ -26,6 +26,7 @@
 - `KODA_TEMPERATURE`(기본은 없음): 에이전트와 탐색 에이전트의 샘플링. 주지 않으면 로컬 서버는 자기 기본값을 쓰고 다른 provider 에는 0 을 보낸다. 판정·제목 같은 짧은 판단은 언제나 0 이다. koda 는 작업 중인 프로젝트의 `.env` 도 읽고 그 프로젝트의 앱이 자기 `TEMPERATURE` 를 쓸 수 있어서, 이 값과 다음 값에는 koda 의 이름을 붙였다.
 - `KODA_MAX_OUTPUT_TOKENS`(32768): 사고까지 포함한 응답 하나의 상한. 프롬프트가 남긴 자리가 좁으면 koda 가 줄여 요청한다. 서버가 너무 크다고 거절하면 그 답에서 허용 한도를 읽어 다시 요청하고, 끝날 때까지 그 한도를 쓴다.
 - `FALLBACK_ENABLED`(기본은 없음): 먼저 쓰기로 한 쪽을 쓸 수 없을 때 반대쪽으로 넘어가도 되는지. 주지 않으면 클라우드 키가 없을 때 떠 있는 로컬 서버로는 넘어가지만, `PRIMARY=local` 이 클라우드 모델로 넘어가지는 않는다. `true` 는 양쪽 다 허용하고 `false` 는 둘 다 막는다.
+- `STRUCTURED_METHOD`(기본은 없음): 판정처럼 짧은 답을 받는 방식. `json_schema`·`function_calling`·`auto`. 주지 않으면 provider 를 따르고, `PRIMARY=local` 이면 둘 다 시도해 서버가 받는 쪽을 쓴다.
 - `LOCAL_MODEL_NAME`: 서버에 없는 이름이고 서버가 띄운 모델이 하나뿐이면 koda 가 그 모델을 쓰고 화면에 알린다.
 - `CONTEXT_BUDGET_TOKENS`(122000): 프롬프트와 응답을 합친 크기. [features.ko.md 의 컨텍스트 창](features.ko.md#컨텍스트-창)을 본다. 로컬 서버가 더 작은 창을 알려 주거나, 서버가 프롬프트를 거절하면서 창 크기를 알려 주면 그 크기로 낮춘다. 로컬 서버의 창이 32,000 토큰이 안 되면 koda 가 알린다. 더 크게 띄우는 편이 좋다.
 - `KODA_MCP_AUTO_APPROVE`: [safety.ko.md](safety.ko.md)(2계층)와 [mcp/](mcp/README.md).
@@ -39,7 +40,7 @@
 |---|---|---|
 | `VISION_MODEL` | 비움 | 이미지 호출용 모델. 비우면 fast 모델(생각을 끈 주 모델)이 받는다. |
 | `VISION_BASE_URL` | 비움 | 그 모델의 엔드포인트. 비우면 실제로 쓰는 provider(주 provider 가 죽어 폴백했으면 그쪽) 주소. llama.cpp 비전 지원을 `/props` 로 확인하는 주소이기도 하다. |
-| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 실제로 쓰는 provider 의 키. |
+| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 실제로 쓰는 provider 의 키를 쓰되 호스트가 같을 때만 쓴다. |
 | `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 구조화 출력 방식(`json_schema`, `function_calling`, `auto`). 비우면 `STRUCTURED_METHOD` 를 따른다. |
 
 화면 도구가 하는 일과 설치할 것: [visual.ko.md](visual.ko.md).

@@ -20,15 +20,7 @@ export REASONING_EFFORT=medium
 export LOCAL_OPENAI_BASE_URL=http://llm-gateway.example.com:4000/v1
 ```
 
-Windows (PowerShell)
-
-```powershell
-$env:PRIMARY = "local"
-$env:LOCAL_OPENAI_BASE_URL = "http://llm-gateway.example.com:4000/v1"
-$env:LOCAL_MODEL_NAME = "qwen3.8-27b"
-$env:LOCAL_API_KEY = "<LiteLLM Virtual Key>"
-$env:REASONING_EFFORT = "medium"
-```
+Windows 에서는 WSL2 안에서 위 Linux 블록을 쓴다. koda 는 Windows 에서 바로 돌지 않는다.
 
 키는 `inner-inference/.env` 의 `LITELLM_SDK_API_KEY`(LiteLLM Virtual Key)다. 게이트웨이는 키 없이는 `/v1/models` 도 401 을 돌려주므로 반드시 넣는다.
 

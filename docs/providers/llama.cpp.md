@@ -21,14 +21,7 @@ export LOCAL_MODEL_NAME=Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf
 export REASONING_STYLE=qwen STRUCTURED_METHOD=json_schema
 ```
 
-Windows (PowerShell)
-
-```powershell
-$env:PRIMARY = "local"
-$env:LOCAL_OPENAI_BASE_URL = "http://localhost:8080/v1"
-$env:LOCAL_MODEL_NAME = "Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf"
-$env:REASONING_STYLE = "qwen"; $env:STRUCTURED_METHOD = "json_schema"
-```
+Windows 에서는 WSL2 안에서 위 Linux 블록을 쓴다. koda 는 Windows 에서 바로 돌지 않는다.
 
 ## 실행
 

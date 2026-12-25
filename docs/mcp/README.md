@@ -30,7 +30,7 @@ koda mcp list
 | 범위 | 위치 | 등록 | 쓰이는 곳 |
 |---|---|---|---|
 | 전역 (기본) | `~/.koda/mcps/` | `koda mcp add …` | 모든 워크스페이스. exa·context7 같은 범용 서버 |
-| 프로젝트 | `<workspace>/mcps/` | `koda mcp add --scope project …` | 그 워크스페이스에서만 |
+| 프로젝트 | `<workspace>/mcps/` | `koda mcp add --scope project …` | 그 워크스페이스에서만. 직접 더하지 않은 서버는 `koda trust` 로 허용해야 시작한다 |
 
 - 전역을 먼저 읽고 프로젝트를 나중에 읽는다. 같은 서버명이면 프로젝트가 **키 단위로** 덮는다. 그래서 `"enabled": false` 한 줄만 둔 프로젝트 파일로 전역 서버를 그 워크스페이스에서만 끌 수 있다(`koda mcp disable <이름> --here` 가 이 파일을 만든다)
 - 프로젝트 폴더는 `--mcps-dir <경로>` 로 바꾼다
@@ -72,7 +72,7 @@ GITHUB_TOKEN=...
 ```
 
 - **작은따옴표로 감싼다.** 큰따옴표면 셸이 `${EXA_API_KEY}` 를 먼저 풀어, 키 값이 설정 파일에 그대로 기록된다
-- 값은 `~/.koda/.env` 를 깔고 작업 디렉터리의 `.env` 가 덮으며, 셸 환경변수가 가장 우선한다
+- 값은 `~/.koda/.env` 를 깔고 현재 디렉터리의 `.env`(`koda trust` 로 허용한 폴더만)가 덮으며, 셸 환경변수가 가장 우선한다
 - 참조한 변수가 없으면 그 서버는 연결하지 않고 `환경변수 미설정: EXA_API_KEY` 로 표시한다
 - URL 쿼리에 실린 키 값은 `/mcp` 화면, `koda mcp list`, 연결 오류에서 `***` 로 가린다
 
