@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage
 
 from . import trust
 from .config import mark, store_of
-from .proc import Jobs
+from .proc import Jobs, survivors
 from .seen import Seen
 from .textfile import tame
 from .tools import SAFE_TOOLS
@@ -68,6 +68,10 @@ def _first_turn_cut_off(log: Path) -> dict:
     return {"turns": [{"task": first["text"]}], "updated_at": log.stat().st_mtime} if first else {}
 
 
+def _book(root: Path) -> Path:
+    return store_of(root) / "running"
+
+
 class SessionBusy(RuntimeError):
     """Another koda is at work in this session."""
 
@@ -80,7 +84,7 @@ class Session:
         self.id = session_id or uuid.uuid4().hex[:8]
         self.path = store_of(self.root) / "sessions" / f"{self.id}.json"
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
-        self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
+        self.jobs = Jobs(_book(self.root))      # commands that go on in the background, for as long as koda runs
         self.seen = Seen()              # and what the agent has read of the files
         self.moving = threading.Lock()  # held while an undo puts files back
         self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo","request"}], request: its entry in the log
@@ -329,6 +333,15 @@ class Session:
         if s._busy() or s.transcript.answer:
             return ""
         return (s.title or " ".join(s.transcript.entries[start].data["text"].split())[:40]) if (start := s.transcript.unfinished) >= 0 and not s._stored(start) else ""
+
+    @staticmethod
+    def left_running(ws_root: str | Path) -> str:
+        """What the last koda has started here and could not end, because it was killed itself. For the user, else ""."""
+        root, lines = Path(ws_root).resolve(), []
+        for group, text, ports in survivors(_book(root), root):
+            at = f" (포트 {', '.join(sorted(ports))})" if ports else ""
+            lines.append(f"\n  {' '.join(tame(text).split())[:80]}{at}  끄려면: kill -- -{group}")
+        return "지난번 koda 가 강제로 꺼지면서 끄지 못한 명령이 아직 돌고 있습니다." + "".join(lines) if lines else ""
 
     @classmethod
     def list_ids(cls, ws_root: str | Path) -> list[str]:

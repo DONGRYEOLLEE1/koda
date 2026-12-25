@@ -436,6 +436,8 @@ def _settle(folder: Path, yes: bool, items: list) -> bool:
 
 def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> Session | None:
     """The session to go on with, or a new one. None when there is none of that name. go_on: the newest one."""
+    if up := Session.left_running(ws.root):
+        _err(up)
     if go_on and not session_id and not (session_id := Session.newest(ws.root)):
         _err("이 폴더에는 이어서 할 세션이 없습니다")
         return None

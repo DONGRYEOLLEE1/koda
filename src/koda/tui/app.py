@@ -1838,6 +1838,7 @@ def run_tui(args) -> int:
 
     if left:
         notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록(Ctrl+B)에서 열면 이어서 할 수 있습니다.".strip()
+    notice = f"{notice}\n{Session.left_running(ws.root)}".strip()
     app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice, window=window, effort=effort)
     # Textual 은 stderr 에 화면을 그린다. fd 2 는 건드리지 않고, stdio MCP 서버의 로그만 파일로 간다(mcp._patch_stdio_errlog).
     log = child_log_path(ws.root)

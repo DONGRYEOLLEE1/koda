@@ -97,6 +97,7 @@ koda 는 파일을 바꿀 수 있는 첫 호출 전에 워크스페이스 스냅
 | `checkpoints/` | verifier 와 `/undo` 가 쓰는 스냅샷 |
 | `undone/` | `/undo` 가 밀어낸 파일. 최근 열 번은 늘, 나머지는 60일 동안 남긴다 |
 | `memory.md` | 프로젝트에 대한 기억. 한 저장소의 worktree 가 모두 함께 쓴다 |
+| `running/` | koda 가 켜져 있는 동안 뒤에서 도는 명령. 강제로 종료됐을 때 다음 koda 가 읽는다 |
 
 렌더한 화면만 워크스페이스의 `.koda/renders/` 에 둔다. 예전 koda 가 `<workspace>/.koda/sessions/` 에 남긴 세션도 허용하면 열 수 있다([safety.ko.md](safety.ko.md#폴더가-가져온-설정)). 폴더 이름을 바꾸거나 같은 디스크 안에서 옮겨도 기록은 따라간다. 디스크가 폴더와 그 안의 파일에 붙인 번호로 알아본다.
 

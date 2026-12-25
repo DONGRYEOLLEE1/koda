@@ -285,7 +285,7 @@ import asyncio, os, signal, sys, threading, time
 from pathlib import Path
 from koda import proc
 from koda.tools.shell import shell_argv
-how, here, env, jobs = sys.argv[1], Path(sys.argv[2]), dict(os.environ), proc.Jobs()
+how, here, env, jobs = sys.argv[1], Path(sys.argv[2]), dict(os.environ), proc.Jobs(Path(sys.argv[2]) / "book")
 jobs.start("a server that does not listen", shell_argv("sleep 46.41 & trap '' TERM; sleep 46.42; sleep 46.42"), here, env)
 if how == "exit":
     time.sleep(0.4)
@@ -304,7 +304,44 @@ def test_everything_ends_with_koda(tmp_path, how, code):
     # A closed terminal sends SIGHUP, and Python runs no exit handlers then.
     r = _python(_KODA, how, str(tmp_path))
     assert r.returncode == code, r.stderr
-    assert not _alive("46.4")
+    assert not _alive("46.4") and not list((tmp_path / "book").iterdir())
+
+
+def test_what_a_killed_koda_has_left_is_named_at_the_next_start(tmp_path):
+    root, book = tmp_path.resolve(), tmp_path.resolve() / "book"
+    r = _python(_KODA, "SIGKILL", str(root))
+    assert r.returncode == -signal.SIGKILL
+    [(group, text, ports)] = proc.survivors(book, root)
+    try:
+        assert text == "a server that does not listen" and ports == set() and not proc.survivors(book, root / "elsewhere")
+    finally:
+        os.killpg(group, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while proc.survivors(book, root) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not list(book.iterdir())
+
+
+@pytest.mark.parametrize("note", ['{"1": "npm', "[1, 2]", "3", '{"abc": "x"}', '{"1": 5}', "", '{"1": "somebody else\'s"}'])
+def test_an_odd_note_ends_no_start(tmp_path, note):
+    (tmp_path / "book/4999999").mkdir(parents=True)
+    (tmp_path / "book/4999999/a.json").write_text(note)
+    (tmp_path / "book" / ("9" * 30)).mkdir()
+    assert proc.survivors(tmp_path / "book", tmp_path) == [] and [f.name for f in (tmp_path / "book").iterdir()] == ["9" * 30]
+
+
+def test_the_servers_of_a_koda_in_another_window_are_none_that_were_left(tmp_path):
+    server = subprocess.Popen(["sleep", "46.44"], cwd=tmp_path, start_new_session=True)
+    try:
+        for koda in (os.getpid(), 4999999):
+            (tmp_path / "book" / str(koda)).mkdir(parents=True)
+            (tmp_path / "book" / str(koda) / "a.json").write_text(f'{{"{server.pid}": "npm run dev"}}')
+        root = tmp_path.resolve()
+        assert proc.survivors(root / "book", root) == [(server.pid, "npm run dev", set())]          # once: the other one is at work
+        assert len(list((root / "book").iterdir())) == 2
+    finally:
+        server.terminate()
+        server.wait()
 
 
 def test_under_nohup_a_hang_up_stays_ignored():

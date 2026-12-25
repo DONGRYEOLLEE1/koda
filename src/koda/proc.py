@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import json
 import os
 import re
 import shutil
@@ -158,6 +159,13 @@ def _lsof(*what: str) -> Iterator[tuple[int, str]]:
             pid = int(line[1:])
         elif line.startswith("n"):
             yield pid, line[1:]
+
+
+def _folders_of(*pids: int) -> list[str]:
+    """Where these processes work."""
+    if _PROC.is_dir():
+        return [at for pid in pids for at in _links(pid, "cwd")]
+    return [at for _, at in _lsof("-d", "cwd", "-p", ",".join(map(str, pids)))]
 
 
 _LISTENING = "-iTCP", "-sTCP:LISTEN"
@@ -432,10 +440,33 @@ def _new_log() -> Path:
     return Path(path)
 
 
+def survivors(book: Path, root: Path) -> list[tuple[int, str, set[str]]]:
+    """(process group, command, ports) of what still runs in the workspace since a koda was killed, which could end nothing then. book: see Jobs."""
+    found = []
+    for folder in (f for f in book.glob("[0-9]*") if f.name.isdecimal() and len(f.name) < 10):
+        with suppress(ProcessLookupError, PermissionError):
+            os.kill(int(folder.name), 0)
+            continue            # that koda is at work
+        noted: dict[int, str] = {}
+        for path in folder.glob("*.json"):
+            with suppress(OSError, ValueError, TypeError, AttributeError):         # half a file, or none of koda's
+                noted |= {int(group): str(text) for group, text in json.loads(path.read_text(encoding="utf-8")).items()}
+        members: dict[int, list[int]] = {}
+        for pid, _, group, *_ in _processes():
+            members.setdefault(group, []).append(pid)
+        up = [(group, text, pids) for group, text in noted.items() if (pids := members.get(group)) and any(Path(at).is_relative_to(root) for at in _folders_of(*pids))]       # a number can belong to somebody else by now
+        found += [(group, text, _listens(*pids)) for group, text, pids in up]
+        if not up:
+            shutil.rmtree(folder, ignore_errors=True)
+    return found
+
+
 class Jobs:
     """The commands of one session that go on after their call has returned."""
 
-    def __init__(self) -> None:
+    def __init__(self, book: Path | None = None) -> None:
+        """book: a folder to note them in, for the koda that comes after one that was killed."""
+        self._book = book / str(os.getpid()) if book else None
         self._jobs: dict[int, Job] = {}
         self._last = 0
         self._kept: list[Job] = []          # all there ever were, also those that are done with
@@ -447,9 +478,23 @@ class Jobs:
         self._last += 1
         command.text = text
         self._jobs[self._last] = job = Job(self._last, text, command, background)
+        self._note()
         self._watch()
         self._kept.append(job)
         return job
+
+    def _note(self) -> None:
+        if self._book is None:
+            return
+        page, up = self._book / f"{id(self)}.json", {c.pid: c.text for c in (*(j.command for j in self.running()), *self._left)}
+        with suppress(OSError):
+            if up:
+                self._book.mkdir(parents=True, exist_ok=True)
+                page.write_text(json.dumps(up, ensure_ascii=False), encoding="utf-8")
+                if str(self._book) not in temp_folders:
+                    temp_folders.append(str(self._book))
+            else:
+                page.unlink(missing_ok=True)
 
     def _watch(self) -> None:
         """Looks after the logs for as long as something runs."""
@@ -534,6 +579,7 @@ class Jobs:
         """It is over. Its log goes, unless something it has left behind still writes there."""
         if command.left_behind():
             self._left.append(command)
+            self._note()
             self._watch()
         else:
             self._drop(command)
