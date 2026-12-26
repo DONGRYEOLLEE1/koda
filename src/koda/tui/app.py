@@ -19,6 +19,7 @@ from textual.widgets.option_list import Option
 
 from ..cli import _err, farewell, open_session, retry_text, server_lost
 from .. import claude
+from ..tools import todo
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
 from ..proc import still_up
@@ -153,7 +154,7 @@ class SessionRun:
         self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
         self.reply_at = self.reply_draft_at = 0
         self.answer_from = self.answer_draft_at = 0     # and where the answer began that it may be a part of
-        self.called = False                 # the running reply has asked for a tool
+        self.called = self.listed = False   # the running reply has asked for a tool, or for nothing but a new list of what there is to do
         self.prose_text = ""             # 열려 있는 산문 세그먼트의 원문
         self.prose_stream = None
         self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
@@ -263,7 +264,7 @@ class KodaTui(App):
     StepLine > Contents { padding: 0 0 0 2; }
     .work-line { color: $text-muted; height: 1; }
     .work-line:hover, .work-line:focus { color: $text; }
-    #todo { height: auto; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
+    #todo { height: auto; max-height: 8; text-wrap: nowrap; text-overflow: ellipsis; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
     StepLine Static { color: $text-muted; }
     StepLine.-run CollapsibleTitle { color: $text-disabled; }
     StepLine.-fail CollapsibleTitle { color: $error; }
@@ -1049,7 +1050,7 @@ class KodaTui(App):
             t.append(self._spin() + " ", style=f"bold {accent}")
             t.append("승인 대기" if run.approval is not None else run.label or _WORKING, style="bold")
             if run.detail:
-                t.append(f" · {run.detail[:60]}" + (f" 외 {len(run.tool_steps) - 1}" if len(run.tool_steps) > 1 else ""), style="dim")
+                t.append(f" · {' '.join(run.detail.split())[:60]}" + (f" 외 {len(run.tool_steps) - 1}" if len(run.tool_steps) > 1 else ""), style="dim")
             t.append(f" · {elapsed_text(elapsed)}", style=f"bold {time_color}")
             if run.think_tok:
                 t.append(f" · 생각 중 ~{run.think_tok} tok", style="dim italic")
@@ -1350,7 +1351,7 @@ class KodaTui(App):
         run.draft = run.prose_text = ""
         run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
         run.answer_from = run.answer_draft_at = 0
-        run.called = False
+        run.called = run.listed = False
         run.prose_stream = None
         run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
         run.cur_group = run.prose_group = run.cur_explore = None
@@ -1384,7 +1385,7 @@ class KodaTui(App):
 
     def _end_turn(self, run: SessionRun | None = None) -> None:
         run = run or self._active
-        run.busy = False
+        run.busy, run.todos = False, []
         # 산문 세그먼트 스트림은 _on_turn_done/_on_turn_failed 가 _close_prose 로 이미 닫았다(여긴 방어).
         run.prose_stream = None
         # 턴 종료 시 미완 스텝 정리. worker 가 툴 도중 죽으면(ToolEnd 미도착) 진행 상태가 영구히
@@ -1423,10 +1424,12 @@ class KodaTui(App):
     @on(ReplyStart)
     async def _on_reply_start(self, msg: ReplyStart) -> None:
         run = self._run_of(msg)
-        if run.called:          # a call that ran has closed the paragraph. One that was refused or cut has not
+        if run.called or run.listed:        # a call that ran has closed the paragraph. One that was refused or cut has not
             await self._close_prose(run)
-            self._answer_starts(run)
-            run.called = False
+            if run.called:                  # words in front of a new list alone can be the report itself
+                self._answer_starts(run)
+            run.called = run.listed = False
+        run.detail = ""             # a call that was declined or refused never began, and nothing else says that it is over
         run.reply_md, run.reply_at, run.reply_draft_at = run.prose_md, len(run.prose_text) if run.prose_md else 0, len(run.draft)
         if run.label != _AWAY:      # the next try at a server that is away begins like any reply. The first word from it ends the wait
             self._goes_on(run)
@@ -1499,10 +1502,10 @@ class KodaTui(App):
             name = phase[5:]
             self._goes_on(run)
             run.detail = tool_title(name, {})       # it is still being written. What it is for stands at its end
-            run.called = True
+            run.called, run.listed = run.called or name != todo.NAME, True
             return
         if phase.startswith(("agent:", "todo:")):       # its line in the conversation says it, or the list
-            if phase.endswith(" · 시작") and (step := next((s for s in run.agents.values() if s.waits and f" · {s.given} · " in phase), None)):
+            if phase.endswith(" · 시작") and (step := next((s for s in run.agents.values() if s.waits and f" · {s.given[:60]} · " in phase), None)):
                 step.start()
             return
         if phase.startswith("mcp:"):
@@ -1522,7 +1525,7 @@ class KodaTui(App):
 
     async def _drop_prose(self, run: SessionRun, whole: bool) -> None:
         """The text that does not count goes away, and nothing else: of an attempt that failed the reply alone, of an answer koda sends back (whole) every reply it took. The steps stay, because the tools did run."""
-        group, run.called = run.prose_group, False
+        group, run.called, run.listed = run.prose_group, False, False
         await self._close_prose(run)
         md, run.reply_md = run.reply_md, None
         if whole:
@@ -1551,7 +1554,7 @@ class KodaTui(App):
         final = (result.get("final") or "").strip()
         await self._close_prose(run)
         self._fold(run)
-        await self._sum_up(run)
+        await self._sum_up(run, f"{result.get('written') or ''}\n{final}")
         await self._correct(run, result.get("corrected") or {})
         # 스트림 전면 유실일 때만 정본을 산문 세그먼트로 폴백 mount — 스트림된 세그먼트가 있으면
         # 통째 교체 시 멀티툴 턴의 중간 산문이 소실되므로 그대로 둔다.
@@ -1677,9 +1680,11 @@ class KodaTui(App):
         if todos:
             box.update(todo_text(todos))
 
-    async def _sum_up(self, run: SessionRun) -> None:
-        """One line in front of a turn that took several steps, see WorkLine."""
-        way = [w for w in run.turn_widgets[:run.answer_from] if not isinstance(w, DiffBlock) and w.is_attached]
+    async def _sum_up(self, run: SessionRun, answer: str) -> None:
+        """One line in front of a turn that took several steps, see WorkLine. Whatever is a part of the answer stays, wherever it stands: what was answered before the user added something, or an answer that koda has fallen back on."""
+        flat = lambda text: " ".join(text.split())
+        whole = flat(answer)
+        way = [w for w in run.turn_widgets[:run.answer_from] if not isinstance(w, DiffBlock) and w.is_attached and not (isinstance(w, Markdown) and flat(w.source.strip().rsplit("\n\n", 1)[-1]) in whole)]          # its end is what counts: a remark can stand in front of it in the same piece
         steps = [s for w in way for s in (w.steps() if isinstance(w, ProcessGroup) else [w] if isinstance(w, AgentStep) else [])]
         if len(way) < 2 or not steps:
             return
@@ -1741,6 +1746,8 @@ class KodaTui(App):
             group = await self._group(run)
         self._keep_up(run)
         await group.add(ReasoningStep(msg.text))
+        if group is not run.cur_group:      # it stands in front of words that are being written, and no step joins it any more
+            group.summarize()
 
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:

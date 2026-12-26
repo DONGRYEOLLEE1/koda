@@ -1590,6 +1590,56 @@ def test_a_turn_is_summed_up_and_folds_when_the_next_one_begins(tmp_path):
     asyncio.run(go())
 
 
+def test_no_part_of_the_answer_folds_away(tmp_path):
+    from koda.tui.model import Delivered, ReplyStart, ToolEnd, ToolStart
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        if task == "다음":
+            return _result(final="답")
+        post(ToolStart("1", "read_file", "읽기 · a.py", ("읽음", "a.py")))
+        post(ToolEnd("1", "1| x", name="read_file"))
+        on_token("원인은 a.py 의 첫 줄입니다.")
+        post(Delivered(["파일이 몇 개인지도 알려줘"]))
+        post(ToolStart("2", "list_files", "파일 목록", ("목록", ".")))
+        post(ToolEnd("2", "a.py", name="list_files"))
+        post(ReplyStart())
+        on_token("## 보고\n\n파일은 하나입니다.")
+        on_phase("tool:todo_write")
+        post(ReplyStart())
+        on_token("모두 마쳤습니다.")
+        return _result(final="원인은 a.py 의 첫 줄입니다.\n\n모두 마쳤습니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "찾아줘")
+            assert await _wait(pilot, _turn_done(app))
+            await _submit(pilot, "다음")
+            assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
+            assert [w.source for w in app.query("Markdown.answer") if w.display] == ["원인은 a.py 의 첫 줄입니다.", "## 보고\n\n파일은 하나입니다.", "모두 마쳤습니다.", "답"]
+            assert not any(g.display for g in app.query(ProcessGroup))
+    asyncio.run(go())
+
+
+def test_the_list_takes_a_row_for_each_item_and_goes_with_the_turn(tmp_path):
+    from koda.tui.widgets import todo_text
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        kw["extra_callbacks"][0].on_tool_start({"name": "todo_write"}, "", run_id="1", inputs={"todos": [{"content": "가" * 60 + str(i), "status": "pending"} for i in range(8)]})
+        await asyncio.sleep(1.5)
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            box = app.query_one("#todo")
+            assert await _wait(pilot, lambda: box.display) and box.size.height <= 8 and app.conv.size.height >= 8
+            assert await _wait(pilot, _turn_done(app)) and not app._active.todos
+    asyncio.run(go())
+
+
 def test_the_list_of_things_to_do_stands_there_while_the_agent_works(tmp_path):
     import threading
 

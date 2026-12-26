@@ -100,7 +100,7 @@ _SUMMARY_LIMIT = 60
 _SENTENCE_LIMIT = 80
 _TASK_LIMIT, _NOW_LIMIT = 60, 48        # of a sub-agent: what it was given, and what it does at the moment
 MAX_EXPLORE = 32        # 한 탐색 줄에 병합하는 최대 건수
-_EXIT = re.compile(r"^exit_code=(\d+)\n")
+_EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 
 
 def elapsed_text(secs: int) -> str:
