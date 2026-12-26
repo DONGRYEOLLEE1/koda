@@ -64,8 +64,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # the installer clones it once more
 
       - uses: astral-sh/setup-uv@v5
+
+      - run: KODA_SOURCE="git+file://$PWD" sh install.sh --ref "$(git rev-parse HEAD)"
+
+      # Away from the sources. Without a key it says what is missing.
+      - run: cd "$(mktemp -d)" && koda --version && koda run hi 2>&1 | tee said.txt; grep -q DEEPSEEK_API_KEY said.txt
 
       - run: uv venv --python 3.13 && uv pip install --upgrade -e '.[tui,claude]' pytest
 
