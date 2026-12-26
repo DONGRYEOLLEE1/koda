@@ -1551,6 +1551,31 @@ def test_steps_fold_into_a_sentence_when_the_agent_speaks(tmp_path):
     asyncio.run(go())
 
 
+def test_a_narrow_window_shows_what_a_sub_agent_does(tmp_path):
+    from rich.cells import cell_len
+
+    from koda.tui.model import ToolStart
+    from koda.tui.widgets import AgentStep
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        post(ToolStart("ka", "delegate", "주소와 적립금 문의를 고치고 회귀 테스트를 더하기", starts="ka"))
+        post(ToolStart("1", "run_command", "주소 테스트 실행", agent="ka"))
+        await asyncio.sleep(3)
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(70, 30)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, lambda: app.query(AgentStep) and "주소 테스트 실행" in str(app.query_one(AgentStep).title))
+            step = app.query_one(AgentStep)
+            assert await _wait(pilot, lambda: 0 < cell_len(str(step.title)) <= step.content_size.width and str(step.title).startswith("◆ 주소와") and "…" in str(step.title))
+            await pilot.resize_terminal(170, 30)
+            assert await _wait(pilot, lambda: str(step.title).startswith("◆ 하위 에이전트 · 주소와 적립금 문의를 고치고 회귀 테스트를 더하기 · 일하는 중 · 도구 1번 · "))
+    asyncio.run(go())
+
+
 def test_a_turn_is_summed_up_and_folds_when_the_next_one_begins(tmp_path):
     from koda.tui.model import ToolEnd, ToolStart
     from koda.tui.widgets import AgentStep, DiffBlock, WorkLine

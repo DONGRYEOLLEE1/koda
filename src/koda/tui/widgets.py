@@ -7,6 +7,7 @@ from collections import Counter
 
 from rich.console import Group
 from rich.syntax import Syntax
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -98,6 +99,7 @@ class PromptArea(TextArea):
 _TITLE_LIMIT = 110      # 스텝 제목 한 줄 상한. 넘치면 … 으로 끊고 전체는 본문에 둔다
 _SUMMARY_LIMIT = 60
 _SENTENCE_LIMIT = 80
+_WIDE = 100             # columns of a conversation in which every line has room for its label
 _TASK_LIMIT, _NOW_LIMIT = 60, 48        # of a sub-agent: what it was given, and what it does at the moment
 MAX_EXPLORE = 32        # 한 탐색 줄에 병합하는 최대 건수
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
@@ -249,6 +251,15 @@ class DiffBlock(Static):
                          classes="diff-block", markup=False)
 
 
+def _fit(text: str, cells: int) -> str:
+    """As much of the text as goes into so many columns, of which a Korean letter takes two."""
+    if cell_len(text) <= cells:
+        return text
+    while text and cell_len(text) > cells - 1:
+        text = text[:-1]
+    return f"{text.rstrip()}…"
+
+
 class AgentStep(StepLine):
     """A sub-agent: one line with what it was given to do, what it does at the moment and how long it has been at it. Behind the line stand its steps and its report."""
 
@@ -272,8 +283,18 @@ class AgentStep(StepLine):
     def _refresh_title(self) -> None:
         self._secs = self._secs if self._ended else int(time.monotonic() - self._t0)
         state = self._ended or ("차례를 기다리는 중" if self.waits else "일하는 중")
-        parts = [f"{self._glyph} {self._what}", _cut(self._given, _TASK_LIMIT), state, f"도구 {self._used}번" if self._used else "", "" if self.waits else elapsed_text(self._secs), "" if self._ended else _cut(self._doing, _NOW_LIMIT)]
-        self.title = Content(" · ".join(filter(None, parts)))
+        line = lambda *parts: " · ".join(filter(None, parts))
+        given, used, took = _cut(self._given, _TASK_LIMIT), f"도구 {self._used}번" if self._used else "", "" if self.waits else elapsed_text(self._secs)
+        doing, room = "" if self._ended else _cut(" ".join(self._doing.split()), _NOW_LIMIT), self.content_size.width - 3
+        name = f"{self._glyph} {given}" if 0 < room < _WIDE else line(f"{self._glyph} {self._what}", given)         # in a narrow window the sign alone says who it is
+        said = line(name, state, used, took, doing)
+        if 0 < room < cell_len(said):       # what it does now is worth more than its whole name
+            rest = line(state, took, doing)
+            said = line(_fit(name, max(12, room - cell_len(rest) - 3)), rest)
+        self.title = Content(said)
+
+    def on_resize(self) -> None:
+        self._refresh_title()
 
     def tick(self) -> None:
         """Once a second while it works."""
