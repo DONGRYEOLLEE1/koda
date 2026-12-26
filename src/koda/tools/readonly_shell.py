@@ -59,8 +59,8 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
             command: 한 줄 셸 명령(파이프·글롭 허용). 예 `grep -rn TODO src | head`
             timeout: 초 단위 실행 상한
         """
-        if not isinstance(command, str):
-            return "오류: command 는 문자열이어야 한다."
+        if not isinstance(command, str) or not command.strip():
+            return "오류: command 는 비어 있지 않은 문자열이어야 한다."
         hit = check_command(command, ws.root)  # 유한한 재앙 deny-list 만 하드 차단
         if hit is not None:
             return f"거부됨(안전 차단): {hit[1]}. 이 명령은 조사 경로에서 실행할 수 없다."

@@ -78,6 +78,8 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) ->
         기다리거나 멈춘다. 개발 서버·`--watch` 처럼 **끝나지 않는 프로세스는 `background=True`** 로 띄워라.
         바로 작업 번호를 돌려주니, 기동 여부는 포트를 두드리거나 `job(action="read")` 로 확인한다.
         """
+        if not command.strip():         # it would end with exit code 0 and look like a check that passed
+            return "오류: command 가 비어 있다. 실행할 명령을 적어라."
         reads = is_read_only(command, ws.root)
         argv, env = shell_argv(command, reads), _workspace_env(ws)
         ends = _ENDS_WITH_ANSWER if jobs.until_answer else proc.ENDS_WITH_KODA
