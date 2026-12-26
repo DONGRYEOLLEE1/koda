@@ -155,6 +155,31 @@ def test_the_tokens_of_a_sub_agent_count():
     assert [(type(m).__name__, m.input_tokens, m.output_tokens) for m in got] == [("UsageUpdate", 100, 7)]
 
 
+@pytest.mark.parametrize("side_by_side", [True, False])
+def test_one_that_waits_for_its_turn_hears_it_too(ws, side_by_side):
+    import asyncio
+    typed, said, first = ["세 번째 줄은 건드리지 마"], [], []
+
+    def server(messages):
+        who = piece(messages)
+        if not who:
+            return says("끝") if any(m.type == "tool" for m in messages) else give("a", "b")
+        if who in (first or [who]):         # while it works the user says something, and the other one has not begun
+            first[:] = [who]
+            said.extend(typed)
+            typed.clear()
+            return says("첫째 끝")
+        return says("들었다" if any("세 번째 줄은 건드리지 마" in m.text for m in messages) else "못 들었다")
+
+    run = Run(ws, [server], work=False, inbox=lambda: [said.pop()] if said else [])
+    run.agent._places = asyncio.Semaphore(1)
+    if side_by_side:
+        run.agent.loop.calls.at_once = frozenset({"delegate"})
+    run()
+    reports = [e.data["content"] for e in run.transcript.entries if e.kind == "tool"]
+    assert "들었다" in reports and "못 들었다" not in reports
+
+
 def test_a_report_that_speaks_of_failures_is_no_failure():
     from koda.agent.toollog import is_error
     assert not is_error("실패하던 테스트 3건을 고쳤다") and is_error("실패: old 를 찾지 못했다") and is_error("실패(앵커 불일치): a.py")

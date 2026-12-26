@@ -156,14 +156,20 @@ class Head:
 
 
 class _Ears:
-    """What the user says while they work. The agent and each of its sub-agents hear all of it, and each once."""
+    """What the user says while they work. The agent hears it at its next step, and each of its sub-agents hears whatever the agent has not heard yet: it was not told of that when it was given its piece."""
 
     def __init__(self, inbox):
         self._inbox, self._said = inbox, []
+        self._known = 0         # how much of it the agent has heard
 
-    def listen(self, wrap=str):
-        """An inbox of one's own, for what is said from now on."""
-        at = len(self._said)
+    def heard(self) -> list[str]:
+        self._said += self._inbox()
+        new, self._known = self._said[self._known:], len(self._said)
+        return new
+
+    def listener(self, wrap):
+        """The inbox of a sub-agent."""
+        at = self._known
 
         def heard() -> list[str]:
             nonlocal at
@@ -199,7 +205,7 @@ class Agent:
         seen = seen if seen is not None else Seen()
         tools = [*make_all_tools(ws, self.jobs, seen), *self.extra_tools, self._explore_tool(), self._delegate_tool(), *make_todo_tool(lambda todos: on_phase(f"todo:{in_words(todos)}")), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
-                               tools, max_calls, on_token, on_phase, self._ears.listen(), self._snapshot, head.write if head else None, self._remark, self._running, brief=brief_model, short=short_model, thinks=thinks)
+                               tools, max_calls, on_token, on_phase, self._ears.heard, self._snapshot, head.write if head else None, self._remark, self._running, brief=brief_model, short=short_model, thinks=thinks)
         seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, remark=None, facts=str, **thinking) -> Loop:
@@ -252,7 +258,7 @@ class Agent:
                 own, seen = Transcript(), Seen()
                 tools = [*make_all_tools(self.ws, self.jobs, seen), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else []), *make_recall_tool(own)]
                 loop = self._loop(self.loop.model, system_prompt("worker", project=self.project), own, tools, WORK_CALLS, lambda t: None, lambda p: self.on_phase(p) if p.startswith("tool:") else None,
-                                  self._ears.listen(_said_to_all.format), self._snapshot, remark=partial(self._remark, own=own))
+                                  self._ears.listener(_said_to_all.format), self._snapshot, remark=partial(self._remark, own=own))
                 loop.local, loop.answered = self.loop.local, True
                 seen.whole = loop.calls.output.whole
                 broke = ""
