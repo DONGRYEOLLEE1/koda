@@ -166,7 +166,7 @@ def test_events_routed(tmp_path):
             await _submit(pilot, "수정해줘")
             assert await _wait(pilot, _turn_done(app))
             # 툴 이벤트는 활동바 롤업 tally 로 누적된다 (workspace_ 접두 제거)
-            assert "write_file" in app._active.tools
+            assert app._active.detail == "파일 쓰기"
             assert app._active.draft == "다시 쓴 본문"             # retry 가 1차 부분 스트림 폐기
             # 검증 결과·판정 근거·trace 는 우측 패널 폐지 후 턴 footer 에 인라인된다
             footer = "\n".join(_footers(app))
@@ -569,7 +569,8 @@ def test_tool_target_classifies_explore_tools():
     # 탐색성 도구만 (종류, 대상) 을 주고, 편집·실행·일반 MCP 는 None 이라 병합되지 않는다.
     assert tool_target("read_file", {"path": "a.py"}) == ("읽음", "a.py")
     assert tool_target("search_text", {"query": "add"}) == ("검색", '"add"')
-    assert tool_target("run_readonly_command", {"command": "ls -la"}) == ("조사", "ls -la")
+    assert tool_target("run_readonly_command", {"command": "ls -la"}) == ("조사", "$ ls -la")
+    assert tool_target("run_readonly_command", {"command": "ls -la", "description": "파일  목록 보기"}) == ("조사", "파일 목록 보기")
     assert tool_target("query-docs", {}) == ("문서", "query-docs")
     assert tool_target("web_search_exa", {"query": "koda"}) == ("웹", '"koda"')
     assert tool_target("edit_file", {"path": "a.py"}) is None
@@ -1078,7 +1079,7 @@ def test_reasoning_step_lands_in_group_before_open_prose(tmp_path):
             assert step.collapsed and step.title.plain == "∙ 이 질문은 단순하다."   # 첫 문장만, 원문은 본문
             assert "바로 답한다" in _static_text(step._body)
             group = app.query_one(ProcessGroup)
-            assert group.collapsed and group.title.startswith("과정 · 사고 1 · ")   # 완료 후 접힘
+            assert group.collapsed and str(group.title).startswith("사고 1번 · ")   # 완료 후 접힘
 
     asyncio.run(go())
 
@@ -1132,7 +1133,7 @@ def test_explore_merge_and_split_rules(tmp_path):
             app.post_message(ToolStart("r1", "read_file", "읽기 · a.py", ("읽음", "a.py")))
             app.post_message(ToolStart("r2", "read_file", "읽기 · b.py", ("읽음", "b.py")))
             app.post_message(ToolStart("r3", "search_text", "검색 · add", ("검색", '"add"')))
-            app.post_message(ToolStart("r4", "run_readonly_command", "$ ls -la", ("조사", "ls -la")))
+            app.post_message(ToolStart("r4", "run_readonly_command", "$ ls -la", ("조사", "$ ls -la")))
             assert await _wait(pilot, lambda: app.query(ExploreStep) and app.query_one(ExploreStep).count == 4)
             ex = app.query_one(ExploreStep)
             assert ex.title.plain == '⏺ 탐색 · a.py, b.py 읽음 · "add" 검색 · $ ls -la'
@@ -1171,7 +1172,7 @@ def test_older_steps_of_a_long_turn_fold_while_it_goes_on(tmp_path):
             app.post_message(ToolStart("last", "run_command", "$ make"))
             assert await _wait(pilot, lambda: len(app.query(StepLine)) == ProcessGroup.FULL + 4)
             first, second = app.query(ProcessGroup)
-            assert first.collapsed and first.title.startswith(f"과정 · 실행 {ProcessGroup.FULL + 3} · ")
+            assert first.collapsed and str(first.title).startswith(f"명령 {ProcessGroup.FULL + 3}개 실행 · ")
             assert not second.collapsed and [s.title.plain for s in second.query(StepLine)] == ["⏺ $ make"]
     asyncio.run(go())
 
@@ -1440,7 +1441,7 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
                 assert await _wait(pilot, seen), n
                 state["step"] = n
             assert await _wait(pilot, lambda: bool(app.query(StepLine)))
-            assert await _wait(pilot, shows("run_command")) and "생각 중" not in _static_text(app.query_one("#activity"))       # the thinking is over, the command runs
+            assert await _wait(pilot, shows("$ sleep 60")) and "생각 중" not in _static_text(app.query_one("#activity"))       # the thinking is over, the command runs
             state["step"] = 5
             assert await _wait(pilot, shows("모델 서버를 기다리는 중"))
             await asyncio.sleep(0.3)
@@ -1513,6 +1514,150 @@ def test_an_effort_somebody_names_is_used(tmp_path, given, effort, said, status)
             await _submit(pilot, "/status")
             assert await _wait(pilot, lambda: bool(app.screen.query("#info_body"))) and status in _static_text(app.screen.query_one("#info_body"))
             assert L.coder_thinks(app._settings, "openai") is (status.startswith("effort=") or status == "사고 켬")
+    asyncio.run(go())
+
+
+def test_steps_fold_into_a_sentence_when_the_agent_speaks(tmp_path):
+    from koda.tui.model import ToolEnd, ToolStart
+    from koda.tui.tool_handler import tool_target, tool_title
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        for i, (name, args, out) in enumerate([("read_file", {"path": "a.py"}, "1| x"), ("read_file", {"path": "b.py"}, "1| y"), ("search_text", {"query": "x"}, "a.py:1:x"), ("run_command", {"command": "pytest -q"}, "exit_code=1\n1 failed"), ("run_command", {"command": "git status"}, "exit_code=0\n")]):
+            post(ToolStart(str(i), name, tool_title(name, args), tool_target(name, args)))
+            post(ToolEnd(str(i), out, name=name))
+        on_token("a.py 가 원인입니다. 고치겠습니다.")
+        for i, out in (("8", "exit_code=0\n12 passed"), ("9", None)):
+            post(ToolStart(i, "run_command", "$ pytest -q"))
+            if out:
+                post(ToolEnd(i, out, name="run_command"))
+                on_token("\n통과했습니다.")
+        await asyncio.sleep(60)
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, lambda: len(app.query(ProcessGroup)) == 3)
+            first, second, third = app.query(ProcessGroup)
+            assert first.collapsed and str(first.title).startswith("파일 2개 읽음 · 검색 1번 · 명령 2개 실행(1개 실패) · ")
+            assert second.collapsed and str(second.title).startswith("⏺ $ pytest -q  ⎿ 12 passed · ")       # one alone says it by itself
+            assert not third.collapsed and str(third.title) == "실행 중"
+            first.collapsed = False
+            first.summarize()
+            assert not first.collapsed          # whoever has opened it is reading it
+            await pilot.press("ctrl+c")
+            assert await _wait(pilot, lambda: not app._active.busy) and third.collapsed and "(중단됨)" in str(third.title)
+    asyncio.run(go())
+
+
+def test_a_turn_is_summed_up_and_folds_when_the_next_one_begins(tmp_path):
+    from koda.tui.model import ToolEnd, ToolStart
+    from koda.tui.widgets import AgentStep, DiffBlock, WorkLine
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        if task == "짧은 질문":
+            return _result(final="답")
+        post(ToolStart("1", "read_file", "읽기 · a.py", ("읽음", "a.py")))
+        post(ToolEnd("1", "1| x", name="read_file"))
+        on_token("a.py 를 고치겠습니다.")
+        post(ToolStart("2", "edit_file", "수정 · a.py"))
+        post(ToolEnd("2", "수정함: a.py\n@@ -1 +1 @@\n-x\n+y", name="edit_file"))
+        post(ToolStart("3", "delegate", "화면 고치기", starts="k"))
+        post(ToolEnd("3", "고쳤다", name="delegate"))
+        on_token("모두 고쳤습니다.")
+        return _result(final="모두 고쳤습니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, _turn_done(app))
+            line = app.query_one(WorkLine)
+            assert "작업함 · 파일 1개 읽음 · 수정 1번 · 하위 에이전트 1개" in _static_text(line) and _conv_types(app)[1] == "WorkLine"
+            hidden = lambda: [type(w).__name__ for w in app.conv.children if not w.display]
+            assert not hidden()
+            await _submit(pilot, "짧은 질문")
+            assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
+            assert hidden() == ["ProcessGroup", "Markdown", "ProcessGroup", "AgentStep"]          # what it has changed and its answer stay
+            assert app.query_one(DiffBlock).display and _static_text(line).startswith("▸ ") and len(app.query(WorkLine)) == 1      # the short one needs none
+            line.on_click()
+            assert not hidden() and app.query_one(AgentStep).display
+            await _submit(pilot, "짧은 질문")
+            assert await _wait(pilot, lambda: len(_footers(app)) == 3 and not app._active.busy)
+            assert not hidden()             # somebody has opened it to read
+    asyncio.run(go())
+
+
+def test_the_list_of_things_to_do_stands_there_while_the_agent_works(tmp_path):
+    import threading
+
+    from koda.tui.tool_handler import ToolActivityHandler
+    from koda.tui.widgets import todo_text
+    go_on = threading.Event()
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        handler = kw["extra_callbacks"][0]
+        handler.on_tool_start({"name": "todo_write"}, "", run_id="1", inputs={"todos": [{"content": "읽기", "status": "completed"}, {"content": "고치기", "status": "in_progress"}, {"content": "확인", "status": "pending"}]})
+        handler.on_tool_end("목록을 고쳤다", run_id="1")
+        await asyncio.to_thread(go_on.wait)
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            box = app.query_one("#todo")
+            assert not box.display
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, lambda: box.display)
+            assert _static_text(box) == "할 일 1/3\n ✓ 읽기\n ▸ 고치기\n ○ 확인" and not app.query(StepLine)
+            go_on.set()
+            assert await _wait(pilot, _turn_done(app)) and not box.display
+    asyncio.run(go())
+    long = [{"content": f"일 {i}", "status": "completed" if i < 7 else "in_progress" if i == 7 else "pending"} for i in range(20)]
+    assert todo_text(long).plain.splitlines() == ["할 일 7/20", " ✓ 일 5", " ✓ 일 6", " ▸ 일 7", " ○ 일 8", " ○ 일 9", " ○ 일 10", "   외 14개"]
+
+
+def test_a_sub_agent_has_a_line_that_tells_what_it_does(tmp_path):
+    import threading
+
+    from koda.tui.model import ToolEnd, ToolStart
+    from koda.tui.widgets import AgentStep
+    go_on = threading.Event()
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        post(ToolStart("1", "run_command", "$ git status"))
+        post(ToolEnd("1", "exit_code=0\n", name="run_command"))
+        for key, title in (("ka", "화면 고치기"), ("kb", "서버 고치기")):          # two at once
+            post(ToolStart(key, "delegate", title, starts=key))
+        post(ToolStart("2", "read_file", "읽기 · a.py", ("읽음", "a.py"), agent="ka"))
+        post(ToolEnd("2", "1| x", name="read_file", agent="ka"))
+        post(ToolStart("3", "edit_file", "수정 · a.py", agent="ka"))
+        post(ToolEnd("3", "수정함: a.py\n@@ -1 +1 @@\n-x\n+y", name="edit_file", agent="ka"))
+        post(ToolStart("4", "run_command", "$ npm test", agent="kb"))
+        await asyncio.to_thread(go_on.wait)
+        post(ToolEnd("4", "exit_code=0\n", name="run_command", agent="kb"))
+        post(ToolEnd("ka", "a.py 를 고쳤다", name="delegate"))
+        post(ToolEnd("kb", "오류: 하위 에이전트가 보고 없이 끝났다.", name="delegate"))
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await _submit(pilot, "둘 다 고쳐줘")
+            assert await _wait(pilot, lambda: len(app.query(AgentStep)) == 2 and "npm test" in str(app.query(AgentStep)[1].title))
+            screen, server = app.query(AgentStep)
+            assert "하위 에이전트 · 화면 고치기 · 일하는 중 · 도구 2번" in str(screen.title) and str(screen.title).endswith("수정 · a.py")
+            assert _conv_types(app)[-3:] == ["ProcessGroup", "AgentStep", "AgentStep"] and app.query_one(ProcessGroup).collapsed and not app.query("DiffBlock")      # its own edits stay behind its line
+            assert len(screen.query(StepLine)) == 2
+            go_on.set()
+            assert await _wait(pilot, _turn_done(app))
+            assert " · 끝남 · 도구 2번 · " in str(screen.title) and " · 실패 · 도구 1번 · " in str(server.title) and screen.collapsed
+            screen.collapsed = False
+            await pilot.pause()
+            assert "a.py 를 고쳤다" in _static_text(screen._body)
     asyncio.run(go())
 
 

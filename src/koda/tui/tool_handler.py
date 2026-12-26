@@ -5,9 +5,10 @@ import re
 
 from langchain_core.callbacks import BaseCallbackHandler
 
-from ..notes import ASIDE
+from ..notes import ASIDE, AT_WORK, SUB_AGENTS, agent_key
+from ..tools import todo
 from ..transcript import text_of
-from .model import DIFF_TOOLS, ReasoningEnd, ReplyStart, ToolEnd, ToolStart, UsageUpdate
+from .model import DIFF_TOOLS, ReasoningEnd, ReplyStart, TodoList, ToolEnd, ToolStart, UsageUpdate
 
 _OUTPUT_LIMIT = 2000  # 툴 output 표시 상한 (긴 파일 내용·셸 출력 절단)
 _REASONING_LIMIT = 6000  # 사고 내용 표시 상한. 어려운 문제는 8k 자를 넘기도 한다
@@ -28,13 +29,18 @@ def _shown(text: str, limit: int) -> str:
     return _redact(text[:limit]) + (" …(생략)" if len(text) > limit else "")
 
 
+def _about(args: dict) -> str:
+    """What a command does, in the words of the agent: few people can read a shell line in passing."""
+    return " ".join(str(args.get("description") or "").split())[:80]
+
+
 def tool_title(name: str, args: dict) -> str:
     """도구 + 완성된 args → 표시용 제목. 결정론으로 만들며, 예상 키가 없으면 도구 이름으로 폴백한다."""
     args = args if isinstance(args, dict) else {}
     short = name
     if name in ("run_command", "run_readonly_command"):
         cmd = args.get("command") or ""
-        return f"$ {cmd}".strip() if cmd else "$ (명령)"
+        return _about(args) or (f"$ {cmd}".strip() if cmd else "명령")
     path = args.get("path")
     if name == "read_file":
         return f"읽기 · {path}" if path else "파일 읽기"
@@ -57,8 +63,8 @@ def tool_title(name: str, args: dict) -> str:
         return f"삭제 · {path}" if path else "삭제"
     if name == "undo":
         return "앞 요청 되돌리기"
-    if name == "explore":
-        return "탐색 위임"
+    if name in SUB_AGENTS:
+        return str(args.get("title") or args.get(SUB_AGENTS[name]) or ("탐색 위임" if name == "explore" else "일 맡기기"))
     if name == "parse_screen":
         return f"화면 분석 · {path}" if path else "화면 분석"
     if name == "render_page":
@@ -71,7 +77,7 @@ def tool_title(name: str, args: dict) -> str:
 
 
 # 연속으로 오면 한 줄로 병합하는 탐색성 도구. 편집·실행 도구가 오면 병합이 끊긴다.
-_EXPLORE_KINDS = {"read_file": "읽음", "list_files": "목록", "search_text": "검색", "run_readonly_command": "조사", "explore": "위임"}
+_EXPLORE_KINDS = {"read_file": "읽음", "list_files": "목록", "search_text": "검색", "run_readonly_command": "조사"}
 _DOCS_MCP = {"query-docs", "resolve-library-id"}
 _WEB_MCP = re.compile(r"web_search|crawl|scrape")
 
@@ -87,10 +93,7 @@ def tool_target(name: str, args: dict) -> tuple[str, str] | None:
     if kind == "검색":
         return kind, f'"{args.get("query") or ""}"'
     if kind == "조사":
-        cmd = args.get("command") or ""
-        return kind, str(cmd)[:40]
-    if kind == "위임":
-        return kind, str(args.get("question") or args.get("task") or "")[:30]
+        return kind, _about(args) or f"$ {str(args.get('command') or '')[:40]}"
     if name in _DOCS_MCP:
         return "문서", name
     if _WEB_MCP.search(name):
@@ -109,21 +112,29 @@ class ToolActivityHandler(BaseCallbackHandler):
         name = (serialized or {}).get("name") or "tool"
         self._names[str(run_id)] = name
         args = inputs if isinstance(inputs, dict) else {}
-        self._post(ToolStart(str(run_id), name, tool_title(name, args), tool_target(name, args)))
+        if name == todo.NAME:           # the list itself stands on the screen, so there is no step to show
+            self._post(TodoList([t if isinstance(t, dict) else t.model_dump() for t in args.get("todos") or []]))
+            return
+        starts = agent_key(args.get(SUB_AGENTS[name])) if name in SUB_AGENTS else ""
+        self._post(ToolStart(str(run_id), name, tool_title(name, args), tool_target(name, args), AT_WORK.get(), starts, _shown(str(args.get("command") or ""), _OUTPUT_LIMIT)))
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         name = self._names.pop(str(run_id), "")
+        if name == todo.NAME:
+            return
         limit = _EDIT_OUTPUT_LIMIT if name in DIFF_TOOLS else _OUTPUT_LIMIT
-        self._post(ToolEnd(str(run_id), _shown(_to_text(output), limit), ok=True, name=name))
+        self._post(ToolEnd(str(run_id), _shown(_to_text(output), limit), ok=True, name=name, agent=AT_WORK.get()))
 
-    # A call beside the conversation, such as a judge's, is no reply of the agent. Only its tokens count.
+    # A call beside the conversation, such as a judge's, is no reply of the agent. Only its tokens count. A sub-agent has a conversation of its own, so nothing of its replies belongs here.
 
     def on_chat_model_start(self, serialized, messages, *, run_id=None, tags=None, **kwargs) -> None:
-        if ASIDE not in (tags or ()):
+        if ASIDE not in (tags or ()) and not AT_WORK.get():
             self._post(ReplyStart())
 
     def on_llm_end(self, response, *, run_id=None, tags=None, **kwargs) -> None:
         # 스트리밍이어도 여기엔 청크가 합쳐진 메시지가 온다. reasoning_content 는 서버가 본문과 따로 주는 사고 내용.
+        if AT_WORK.get():
+            return
         for gens in getattr(response, "generations", None) or []:
             for g in gens:
                 msg = getattr(g, "message", None)
@@ -137,7 +148,7 @@ class ToolActivityHandler(BaseCallbackHandler):
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
         name = self._names.pop(str(run_id), "")
         if not isinstance(error, asyncio.CancelledError):       # the user stopped the turn, and the screen says so itself
-            self._post(ToolEnd(str(run_id), f"오류: {type(error).__name__}: {error}", ok=False, name=name))
+            self._post(ToolEnd(str(run_id), f"오류: {type(error).__name__}: {error}", ok=False, name=name, agent=AT_WORK.get()))
 
 
 def _to_text(output) -> str:

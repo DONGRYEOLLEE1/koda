@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import re
 import time
+from collections import Counter
 
 from rich.console import Group
 from rich.syntax import Syntax
@@ -16,6 +17,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from ..agent.toollog import is_error
 from ..approvals import preview as _args_preview
 from ..mcp import child_log_path
 from .model import DIFF_TOOLS
@@ -96,8 +98,16 @@ class PromptArea(TextArea):
 _TITLE_LIMIT = 110      # 스텝 제목 한 줄 상한. 넘치면 … 으로 끊고 전체는 본문에 둔다
 _SUMMARY_LIMIT = 60
 _SENTENCE_LIMIT = 80
+_TASK_LIMIT, _NOW_LIMIT = 60, 48        # of a sub-agent: what it was given, and what it does at the moment
 MAX_EXPLORE = 32        # 한 탐색 줄에 병합하는 최대 건수
 _EXIT = re.compile(r"^exit_code=(\d+)\n")
+
+
+def elapsed_text(secs: int) -> str:
+    """47s / 4m 07s / 1h 02m 09s"""
+    if secs < 60:
+        return f"{secs}s"
+    return f"{secs // 60}m {secs % 60:02d}s" if secs < 3600 else f"{secs // 3600}h {secs % 3600 // 60:02d}m {secs % 60:02d}s"
 
 
 def _cut(text: str, limit: int) -> str:
@@ -115,6 +125,12 @@ def first_line(output: str, limit: int = _SUMMARY_LIMIT) -> str:
     return _cut(head, limit)
 
 
+def went_wrong(output: str, ok: bool) -> bool:
+    """Whether a call ended badly: with an error, or as a command with another exit code than 0. That is a normal step of the work, so it is counted and not painted red."""
+    m = _EXIT.match(output)
+    return not ok or is_error(output) or bool(m and m.group(1) != "0")
+
+
 def first_sentence(text: str, limit: int = _SENTENCE_LIMIT) -> str:
     """사고 원문의 첫 문장(마침표·줄바꿈 기준). 모델 언어를 바꾸지 않는다."""
     head = re.split(r"(?<=[.。!?])\s|\n", text.strip(), maxsplit=1)[0].strip()
@@ -124,12 +140,13 @@ def first_sentence(text: str, limit: int = _SENTENCE_LIMIT) -> str:
 class StepLine(Collapsible):
     """과정 한 줄. `⏺ 제목 ⎿ 요약` 이고 클릭하면 출력 전체. 상태(진행·성공·실패)는 CSS 클래스로 색만 바꾼다."""
 
-    def __init__(self, title: str, name: str = "", glyph: str = "⏺") -> None:
-        self._label = title
+    def __init__(self, title: str, name: str = "", glyph: str = "⏺", command: str = "") -> None:
+        self._label, self._command = title, command
         self._tool_name = name   # DOMNode 가 _name 을 위젯 name 으로 예약하므로 충돌 회피
         self._glyph = glyph
         self._summary = ""
-        self._body = Static("실행 중…", markup=False)
+        self.failed = False
+        self._body = Static(f"$ {command}" if command else "실행 중…", markup=False)
         super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run")
         self._refresh_title()
 
@@ -145,6 +162,7 @@ class StepLine(Collapsible):
 
     def finish(self, output: str, ok: bool) -> None:
         self.set_state(ok)
+        self.failed = went_wrong(output, ok)
         self._summary = first_line(output)
         self._refresh_title()
         summary, _, body = output.partition("\n")
@@ -152,7 +170,7 @@ class StepLine(Collapsible):
             # 편집 성공: 요약줄은 평문(Text), diff 본문만 Syntax("diff")로 토큰 채색(전체 줄 배경 X — solid-블록 회피).
             self._body.update(Group(Text(summary), Syntax(body, "diff", theme="ansi_dark", word_wrap=False)))
         else:
-            self._body.update(output or "(출력 없음)")
+            self._body.update((f"$ {self._command}\n" if self._command else "") + (output or "(출력 없음)"))
 
 
 class ExploreStep(StepLine):
@@ -160,6 +178,7 @@ class ExploreStep(StepLine):
 
     def __init__(self) -> None:
         self._entries: list[tuple[str, str, str]] = []   # (run_id, 종류, 대상)
+        self._commands: dict[str, str] = {}
         self._outputs: dict[str, tuple[str, bool]] = {}
         super().__init__("탐색")
 
@@ -168,11 +187,20 @@ class ExploreStep(StepLine):
         return len(self._entries)
 
     @property
+    def entries(self) -> list[tuple[str, str, str]]:
+        return self._entries
+
+    def lost(self, kind: str = "") -> int:
+        """How many of them ended badly, of one kind or of all."""
+        return sum(went_wrong(*self._outputs[run_id]) for run_id, what, _ in self._entries if run_id in self._outputs and kind in ("", what))
+
+    @property
     def full(self) -> bool:
         return self.count >= MAX_EXPLORE
 
-    def add(self, run_id: str, kind: str, target: str) -> None:
+    def add(self, run_id: str, kind: str, target: str, command: str = "") -> None:
         self._entries.append((run_id, kind, target))
+        self._commands[run_id] = command
         self.set_state(None)
         self._label = "탐색 · " + " · ".join(self._segments())
         self._refresh_title()
@@ -186,7 +214,7 @@ class ExploreStep(StepLine):
             elif kind in ("읽음", "목록", "검색"):
                 out.append(f"{target} {kind}")
             elif kind == "조사":
-                out.append(f"$ {target}")
+                out.append(target)
             else:
                 out.append(f"{kind} {target}")
         return out
@@ -200,7 +228,7 @@ class ExploreStep(StepLine):
         parts = []
         for rid, kind, target in self._entries:
             body, _ = self._outputs.get(rid, ("실행 중…", True))
-            parts.append(f"--- {kind} {target}\n{body or '(출력 없음)'}")
+            parts.append(f"--- {kind} {target}\n" + (f"$ {self._commands[rid]}\n" if self._commands[rid] else "") + (body or "(출력 없음)"))
         self._body.update("\n".join(parts))
 
 
@@ -221,16 +249,96 @@ class DiffBlock(Static):
                          classes="diff-block", markup=False)
 
 
+class AgentStep(StepLine):
+    """A sub-agent: one line with what it was given to do, what it does at the moment and how long it has been at it. Behind the line stand its steps and its report."""
+
+    def __init__(self, kind: str, task: str) -> None:
+        self._what, self._given = kind, " ".join(task.split())
+        self._t0, self._secs, self._used, self._doing = time.monotonic(), 0, 0, "시작하는 중"
+        self._ended = ""
+        self._explore: ExploreStep | None = None
+        super().__init__(task, glyph="◆")
+        self._body.update("일하는 중…")
+
+    def _refresh_title(self) -> None:
+        self._secs = self._secs if self._ended else int(time.monotonic() - self._t0)
+        parts = [f"{self._glyph} {self._what}", _cut(self._given, _TASK_LIMIT), self._ended or "일하는 중", f"도구 {self._used}번" if self._used else "", elapsed_text(self._secs), "" if self._ended else _cut(self._doing, _NOW_LIMIT)]
+        self.title = Content(" · ".join(filter(None, parts)))
+
+    def tick(self) -> None:
+        """Once a second while it works."""
+        if not self._ended and int(time.monotonic() - self._t0) != self._secs:
+            self._refresh_title()
+
+    async def begin(self, run_id: str, name: str, title: str, target: tuple[str, str] | None, command: str = "") -> StepLine:
+        """The line for a call of the sub-agent."""
+        self._used, self._doing = self._used + 1, title
+        self._refresh_title()
+        fresh = target is None or self._explore is None or self._explore.full
+        if target is None:
+            self._explore, step = None, StepLine(title, name, command=command)
+        else:
+            step = self._explore = ExploreStep() if fresh else self._explore
+            step.add(run_id, *target, command)
+        if fresh:
+            await self.query_one(Collapsible.Contents).mount(step, before=self._body)
+        return step
+
+    def finish(self, output: str, ok: bool) -> None:
+        self._refresh_title()
+        self.set_state(ok)
+        self.failed = not ok or is_error(output)
+        self._ended = "실패" if self.failed else "끝남"
+        self._refresh_title()
+        self._body.update(f"보고\n{output or '(보고 없음)'}")
+
+
+def tally(steps) -> Counter:
+    """What was done in these steps. files: the names of those that were read."""
+    done: Counter = Counter()
+    files: set[str] = set()
+    for step in steps:
+        if isinstance(step, ReasoningStep):
+            done["thoughts"] += 1
+        elif isinstance(step, AgentStep):
+            done["agents"] += 1
+        elif isinstance(step, ExploreStep):
+            for _, kind, target in step.entries:
+                if kind == "읽음":
+                    files.add(target)
+                else:
+                    done[{"목록": "looks", "검색": "looks", "조사": "commands"}.get(kind, "others")] += 1
+            done["lost"] += step.lost("조사")
+            done["wrong"] += step.lost() - step.lost("조사")
+        elif step._tool_name == "run_command":
+            done["commands"] += 1
+            done["lost"] += step.failed
+        else:
+            changes = step._tool_name in DIFF_TOOLS or step._tool_name in ("write_file", "create_dir", "delete_path")
+            done["edits" if changes else "others"] += 1
+            done["wrong"] += step.failed
+    done["files"] = len(files)
+    return done
+
+
+def in_short(done: Counter) -> str:
+    said = [f"파일 {done['files']}개 읽음" if done["files"] else "", f"검색 {done['looks']}번" if done["looks"] else "",
+            f"명령 {done['commands']}개 실행" + (f"({done['lost']}개 실패)" if done["lost"] else "") if done["commands"] else "",
+            f"수정 {done['edits']}번" if done["edits"] else "", f"도구 {done['others']}번" if done["others"] else "", f"{done['wrong']}개 실패" if done["wrong"] else "",
+            f"하위 에이전트 {done['agents']}개" if done["agents"] else ""]
+    return " · ".join(filter(None, said)) or f"사고 {done['thoughts']}번"
+
+
 class ProcessGroup(Collapsible):
-    """한 턴의 연속 스텝 묶음. 진행 중엔 펼쳐 두고, 턴이 끝나면 summarize 로 요약 제목 한 줄로 접는다."""
+    """The steps between two things the agent says. Open while they run, then one line that says what was done."""
 
     FULL = 40       # steps. Each one more has the whole open group laid out again: after 400 calls the screen stood still for 0.7 s at every call
 
     def __init__(self) -> None:
         self._t0 = time.monotonic()
         self._added = 0
-        self._folding = False
-        super().__init__(title="과정", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
+        self._folding = self.told = False
+        super().__init__(title="실행 중", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
 
     @property
     def full(self) -> bool:
@@ -240,22 +348,21 @@ class ProcessGroup(Collapsible):
         self._added += 1
         await self.query_one(Collapsible.Contents).mount(step)
 
+    def _what_was_done(self) -> str:
+        acts = [s for s in self.steps() if not isinstance(s, ReasoningStep)]
+        if len(acts) == 1 and not (isinstance(acts[0], ExploreStep) and acts[0].count > 1):       # a single one says more by itself
+            return str(acts[0].title)
+        return in_short(tally(self.steps()))
+
+    def steps(self) -> list[StepLine]:
+        return [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
+
     def summarize(self) -> None:
-        counts = {"사고": 0, "탐색": 0, "편집": 0, "실행": 0, "도구": 0}
-        for step in self.query(StepLine):
-            if isinstance(step, ReasoningStep):
-                counts["사고"] += 1
-            elif isinstance(step, ExploreStep):
-                counts["탐색"] += step.count
-            elif step._tool_name in DIFF_TOOLS or step._tool_name in ("write_file", "create_dir", "delete_path"):
-                counts["편집"] += 1
-            elif step._tool_name == "run_command":
-                counts["실행"] += 1
-            else:
-                counts["도구"] += 1
-        parts = [f"{k} {n}" for k, n in counts.items() if n]
-        elapsed = int(time.monotonic() - self._t0)
-        self.title = " · ".join(["과정", *parts, f"{elapsed}s"])
+        """Folds the group, once: whoever opens it again wants to read it."""
+        if self.told:
+            return
+        self.told = True
+        self.title = Content(f"{self._what_was_done()} · {elapsed_text(int(time.monotonic() - self._t0))}")
         self._folding, self.collapsed = not self.collapsed, True
 
     def scroll_visible(self, *args, **kwargs) -> None:
@@ -263,6 +370,43 @@ class ProcessGroup(Collapsible):
         if not self._folding:
             super().scroll_visible(*args, **kwargs)
         self._folding = False
+
+
+class WorkLine(Static):
+    """Stands in front of all a turn did on its way to the answer, says how much that was, and folds it away. What was changed and the answer stay."""
+
+    can_focus = True
+    BINDINGS = [("enter", "turn", "접기·펼치기")]
+
+    def __init__(self, text: str, way: list) -> None:
+        self._says, self._way = text, way
+        self.touched = False
+        super().__init__(f"▾ {text}", classes="work-line", markup=False)
+
+    def show_way(self, shown: bool) -> None:
+        for w in self._way:
+            w.display = shown
+        self.update(f"{'▾' if shown else '▸'} {self._says}")
+
+    def action_turn(self) -> None:
+        self.touched = True
+        self.show_way(not (self._way and self._way[0].display))
+
+    def on_click(self) -> None:
+        self.action_turn()
+
+
+def todo_text(todos: list[dict], rows: int = 6) -> Text:
+    """The list for the screen: around what is being done when it is longer than there is room for."""
+    now = next((i for i, t in enumerate(todos) if t["status"] != "completed"), len(todos))
+    first = max(0, min(now - 2, len(todos) - rows))
+    out = Text(f"할 일 {sum(t['status'] == 'completed' for t in todos)}/{len(todos)}", style="bold")
+    for t in todos[first:first + rows]:
+        mark, style = {"completed": ("✓", "dim"), "in_progress": ("▸", "bold")}.get(t["status"], ("○", ""))
+        out.append(f"\n {mark} {_cut(' '.join(t['content'].split()), 90)}", style=style)
+    if left := len(todos) - min(len(todos), rows):
+        out.append(f"\n   외 {left}개", style="dim")
+    return out
 
 
 class Question(ModalScreen[object]):

@@ -100,18 +100,29 @@ class CompactDone(SessionMessage):
 class ToolStart(SessionMessage):
     """툴 실행 시작 (langchain on_tool_start). run_id 로 ToolEnd 와 매칭하며, raw args 는 싣지 않는 표시 전용 채널이다. target 은 탐색성 도구일 때 (종류, 대상) 이고 그 외는 None."""
 
-    def __init__(self, run_id: str, name: str, title: str, target: tuple[str, str] | None = None) -> None:
+    def __init__(self, run_id: str, name: str, title: str, target: tuple[str, str] | None = None, agent: str = "", starts: str = "", command: str = "") -> None:
+        """agent: the sub-agent that makes the call. starts: the one that begins to work with it. command: what a shell is given, for whoever opens the line."""
         self.run_id = run_id
         self.name = name
         self.title = title
         self.target = target
+        self.agent, self.starts, self.command = agent, starts, command
+        super().__init__()
+
+
+class TodoList(SessionMessage):
+    """What there is to do, as the agent has it now."""
+
+    def __init__(self, todos: list[dict]) -> None:
+        self.todos = todos
         super().__init__()
 
 
 class ToolEnd(SessionMessage):
     """툴 실행 종료. output 은 redaction+길이 절단이 끝난 표시용 문자열, ok 는 성공 여부, name 은 도구 이름(diff 렌더 분기용)."""
 
-    def __init__(self, run_id: str, output: str, ok: bool = True, name: str = "") -> None:
+    def __init__(self, run_id: str, output: str, ok: bool = True, name: str = "", agent: str = "") -> None:
+        self.agent = agent
         self.run_id = run_id
         self.output = output
         self.ok = ok

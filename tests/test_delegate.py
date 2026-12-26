@@ -110,3 +110,15 @@ def test_no_more_than_so_many(ws, monkeypatch):
     run = Run(ws, [give("a", "b"), edit("a"), says("a 끝"), says("끝")])
     run()
     assert "맡길 수 있는 횟수를 다 썼다" in run.model.requests[-1][-1].text
+
+
+def test_the_screen_can_tell_whose_call_it_is(ws):
+    from koda.notes import agent_key
+    from koda.tui.tool_handler import ToolActivityHandler
+    seen = []
+    run = Run(ws, [give("a"), edit("a"), says("끝"), says("다 했다")], callbacks=[ToolActivityHandler(seen.append)])
+    run()
+    key = agent_key("a.py 의 x 를 2 로 바꾼다")
+    starts = [(m.name, m.title, m.agent, m.starts) for m in seen if type(m).__name__ == "ToolStart"]
+    assert starts == [("delegate", "a 고치기", "", key), ("edit_file", "수정 · a.py", key, "")]
+    assert [type(m).__name__ for m in seen].count("ReplyStart") == 2           # of the agent the user talks to, and of no other

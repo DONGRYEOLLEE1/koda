@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections import Counter
 from functools import partial
 
 from rich.cells import cell_len
@@ -45,6 +44,7 @@ from .model import (
     ReplyStart,
     TokenChunk,
     TurnCancelled,
+    TodoList,
     ToolEnd,
     ToolStart,
     TurnDone,
@@ -53,7 +53,9 @@ from .model import (
     tamed,
 )
 from .runner import TuiTurnRunner
+from .tool_handler import tool_title
 from .widgets import (
+    AgentStep,
     ApprovalModal,
     ConfirmScreen,
     DiffBlock,
@@ -68,6 +70,11 @@ from .widgets import (
     SessionPanel,
     SessionPicker,
     StepLine,
+    WorkLine,
+    elapsed_text,
+    in_short,
+    tally,
+    todo_text,
 )
 
 _HINT = "요청 입력…  (Alt+Enter·Ctrl+J 줄바꿈 · /help 명령 · Ctrl+Q 종료)"
@@ -154,12 +161,14 @@ class SessionRun:
         self.prose_group: ProcessGroup | None = None
         self.cur_explore: ExploreStep | None = None
         self.tool_steps: dict = {}       # run_id → StepLine (ToolStart↔ToolEnd 매칭)
+        self.agents: dict[str, AgentStep] = {}      # sub-agents of this turn, by their key, see notes
+        self.todos: list[dict] = []
+        self.work: WorkLine | None = None           # of the last turn that is over
         self.turn_t0 = 0.0
         self.review_timer = None         # 조용해지면 기억할 것을 훑는 타이머
         self.think_tok = 0               # reasoning 진행 (think:N) — 토큰 도착 시 해제
         self.label = ""                  # 활동바 단계 라벨
         self.detail = ""                 # 현재 실행 중인 도구명
-        self.tools: Counter = Counter()  # 턴 전체 툴 tally(활동바 롤업)
         self.tokens = [0, 0]             # 세션 누적 입력/출력 토큰 (/status)
         self.left_out = 0                # requests that are not on the screen any more
 
@@ -251,6 +260,9 @@ class KodaTui(App):
     ProcessGroup CollapsibleTitle, StepLine CollapsibleTitle { color: $text-muted; padding: 0; }
     ProcessGroup > Contents { padding: 0 0 0 2; }
     StepLine > Contents { padding: 0 0 0 2; }
+    .work-line { color: $text-muted; height: 1; }
+    .work-line:hover, .work-line:focus { color: $text; }
+    #todo { height: auto; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
     StepLine Static { color: $text-muted; }
     StepLine.-run CollapsibleTitle { color: $text-disabled; }
     StepLine.-fail CollapsibleTitle { color: $error; }
@@ -359,6 +371,7 @@ class KodaTui(App):
             with Vertical(id="main"):
                 with Vertical(id="conv_stack"):
                     yield self._active.conv
+                yield Static("", id="todo", markup=False)
                 yield Static("", id="activity", markup=False)
                 yield Static(self._statusline_text(), id="statusline", markup=False)
                 yield OptionList(id="path_picker")
@@ -376,7 +389,7 @@ class KodaTui(App):
         self.register_theme(KODA_DARK)
         self.theme = "koda-dark"
         self._active.conv.display = True
-        self.query_one("#activity", Static).display = False
+        self.query_one("#activity", Static).display = self.query_one("#todo", Static).display = False
         self.query_one("#path_picker", OptionList).display = False
         self._activity_timer = self.set_interval(0.125, self._tick_activity, pause=True)
         if self.size.width < 100:
@@ -999,27 +1012,19 @@ class KodaTui(App):
         run.think_tok = 0
         run.label = label
         run.detail = ""
-        run.tools = Counter()   # 롤업 초기화 — 새 턴 시작 깜빡임·/compact 잔존 방지
         self._sync_activity()
         self._tick_activity()
 
     def _sync_activity(self) -> None:
         """활동바 표시와 타이머를 활성 세션·전체 실행 상태에 맞춘다. 배경 세션이 돌면 타이머는 계속 돈다(패널 스피너)."""
         self.query_one("#activity", Static).display = self._active.busy
+        self._show_todos()
         self.query_one("#prompt", PromptArea).placeholder = _BUSY_HINT if self._active.busy else _HINT
         if self._at_work:
             self._activity_timer.resume()
         else:
             self._activity_timer.pause()
 
-    @staticmethod
-    def _fmt_elapsed(secs: int) -> str:
-        """Codex CLI 스타일 경과시간: 47s / 4m 07s / 1h 02m 09s."""
-        if secs < 60:
-            return f"{secs}s"
-        if secs < 3600:
-            return f"{secs // 60}m {secs % 60:02d}s"
-        return f"{secs // 3600}h {secs % 3600 // 60:02d}m {secs % 60:02d}s"
 
     def _tick_activity(self) -> None:
         if not self.is_running:     # closing takes the widgets away one after the other
@@ -1039,17 +1044,16 @@ class KodaTui(App):
             accent = self._theme_color("accent")
             t.append(self._spin() + " ", style=f"bold {accent}")
             t.append("승인 대기" if run.approval is not None else run.label or _WORKING, style="bold")
-            rollup = self._rollup(run.tools).lstrip(" ·").strip()
-            if rollup:                                   # 턴 툴 롤업 우선 (read×3 edit×2)
-                t.append(f" · {rollup}", style="dim")
-            elif run.detail:
-                t.append(f" · {run.detail}", style="dim")
-            t.append(f" · {self._fmt_elapsed(elapsed)}", style=f"bold {time_color}")
+            if run.detail:
+                t.append(f" · {run.detail[:60]}" + (f" 외 {len(run.tool_steps) - 1}" if len(run.tool_steps) > 1 else ""), style="dim")
+            t.append(f" · {elapsed_text(elapsed)}", style=f"bold {time_color}")
             if run.think_tok:
                 t.append(f" · 생각 중 ~{run.think_tok} tok", style="dim italic")
             if run.queue:
                 t.append(f" · 대기 중인 요청 {len(run.queue)}건", style="bold")
             self.query_one("#activity", Static).update(t)
+            for agent in run.agents.values():
+                agent.tick()
         if self._active.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
             self._refresh_statusline()
         # 패널의 세션별 상태(스피너·승인 대기)도 같은 주기로 갱신한다.
@@ -1060,12 +1064,6 @@ class KodaTui(App):
         for run in self._runs.values():     # an app that ends for any reason leaves nothing working without a screen
             run.runner.cancel_turn()
             run.runner.cancel_review()
-
-    def _rollup(self, tools: Counter) -> str:
-        """툴 호출 tally 를 'read×3 edit×2' 로 압축 (claude-statusbar frequency tally)."""
-        if not tools:
-            return ""
-        return " · " + " ".join(f"{n}×{c}" if c > 1 else n for n, c in tools.items())
 
     def _spin(self) -> str:
         return _SPINNER[self._spin_i]
@@ -1352,6 +1350,10 @@ class KodaTui(App):
         run.prose_stream = None
         run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
         run.cur_group = run.prose_group = run.cur_explore = None
+        run.agents, run.todos = {}, []
+        if run.work is not None and run.work.is_attached and not run.work.touched:
+            run.work.show_way(False)        # the way to an answer that has been read makes room for the next one
+        run.work = None
         run.turn_widgets = []
         # 질의 Static 은 turn_widgets 에 안 넣는다 — retry 시 산문/툴만 폐기하고 질의는 보존.
         # 산문 세그먼트는 lazy mount(툴 직전 빈 세그먼트 방지).
@@ -1367,6 +1369,15 @@ class KodaTui(App):
                         exclusive=True, group=f"turn-{run.session.id}")
         self.refresh_panel()
 
+    def _fold(self, run: SessionRun) -> None:
+        """What is left open when a turn ends. A call whose end never came was stopped with it."""
+        for run_id, step in run.tool_steps.items():
+            self._finish_step(step, run_id, "(중단됨)", ok=False)
+        run.tool_steps = {}
+        for w in run.turn_widgets:
+            if isinstance(w, ProcessGroup):
+                w.summarize()
+
     def _end_turn(self, run: SessionRun | None = None) -> None:
         run = run or self._active
         run.busy = False
@@ -1374,9 +1385,7 @@ class KodaTui(App):
         run.prose_stream = None
         # 턴 종료 시 미완 스텝 정리. worker 가 툴 도중 죽으면(ToolEnd 미도착) 진행 상태가 영구히
         # 남는다. 성공 턴은 이미 비어 no-op.
-        for run_id, step in run.tool_steps.items():
-            self._finish_step(step, run_id, "(중단됨)", ok=False)
-        run.tool_steps = {}
+        self._fold(run)
         run.approval = None
         if not self.is_running:     # closing takes the widgets away one after the other
             return
@@ -1431,6 +1440,13 @@ class KodaTui(App):
         run.prose_stream = Markdown.get_stream(md)
         # 본문이 시작되면 스텝 구간이 끊긴다. 이 단락 도중 도착하는 사고는 단락 앞 그룹(prose_group)에 들어간다.
         run.prose_group = run.cur_group
+        self._group_ends(run)
+
+    @staticmethod
+    def _group_ends(run: SessionRun) -> None:
+        """What was done so far folds into one line, and the next step begins a group of its own. Not while something in it still runs: then it folds when the turn ends."""
+        if run.cur_group is not None and not run.tool_steps:
+            run.cur_group.summarize()
         run.cur_group = run.cur_explore = None
 
     async def _close_prose(self, run: SessionRun) -> None:
@@ -1478,10 +1494,11 @@ class KodaTui(App):
         if phase.startswith("tool:"):
             name = phase[5:]
             self._goes_on(run)
-            run.detail = name
+            run.detail = tool_title(name, {})       # it is still being written. What it is for stands at its end
             run.called = True
-            run.tools[name] += 1  # 활동바 롤업 tally
             return
+        if phase.startswith(("agent:", "todo:")):
+            return              # its line in the conversation says it, or the list
         if phase.startswith("mcp:"):
             self.notify(phase[4:], timeout=3)
             return
@@ -1527,9 +1544,8 @@ class KodaTui(App):
         result = msg.result
         final = (result.get("final") or "").strip()
         await self._close_prose(run)
-        for w in run.turn_widgets:
-            if isinstance(w, ProcessGroup):
-                w.summarize()
+        self._fold(run)
+        await self._sum_up(run)
         await self._correct(run, result.get("corrected") or {})
         # 스트림 전면 유실일 때만 정본을 산문 세그먼트로 폴백 mount — 스트림된 세그먼트가 있으면
         # 통째 교체 시 멀티툴 턴의 중간 산문이 소실되므로 그대로 둔다.
@@ -1577,9 +1593,7 @@ class KodaTui(App):
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
         run = self._run_of(msg)
         await self._close_prose(run)
-        for w in run.turn_widgets:
-            if isinstance(w, ProcessGroup):
-                w.summarize()
+        self._fold(run)
         kept = f"그때까지 한 일: {msg.did} (/undo 로 파일 수정을 되돌릴 수 있음)" if msg.did else "실행된 것은 없음"
         await run.conv.mount(Static(Text(f"⏹ 중단됨 · {kept}", style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
         run.conv.anchor()
@@ -1591,9 +1605,7 @@ class KodaTui(App):
         run = self._run_of(msg)
         run.failed = True   # 패널에 ✕ 로 남는다. 다음 턴을 시작하면 지워진다
         await self._close_prose(run)
-        for w in run.turn_widgets:
-            if isinstance(w, ProcessGroup):
-                w.summarize()
+        self._fold(run)
         err_color = f"bold {self._theme_color('error')}"
         did = f"\n그때까지 한 일: {msg.did}" if msg.did else ""
         await run.conv.mount(Static(Text(f"턴 실패: {msg.error}{did}", style=err_color), classes="turn-footer"))
@@ -1647,28 +1659,66 @@ class KodaTui(App):
         run.turn_widgets.append(group)   # retry 폐기 대상(스텝은 그룹과 함께 제거된다)
         return group
 
+    @on(TodoList)
+    def _on_todos(self, msg: TodoList) -> None:
+        self._run_of(msg).todos = msg.todos
+        self._show_todos()
+
+    def _show_todos(self) -> None:
+        """While the agent works. Afterwards the answer says what became of it."""
+        todos, box = self._active.todos if self._active.busy else [], self.query_one("#todo", Static)
+        box.display = bool(todos)
+        if todos:
+            box.update(todo_text(todos))
+
+    async def _sum_up(self, run: SessionRun) -> None:
+        """One line in front of a turn that took several steps, see WorkLine."""
+        way = [w for w in run.turn_widgets[:run.answer_from] if not isinstance(w, DiffBlock) and w.is_attached]
+        steps = [s for w in way for s in (w.steps() if isinstance(w, ProcessGroup) else [w] if isinstance(w, AgentStep) else [])]
+        if len(way) < 2 or not steps:
+            return
+        run.work = WorkLine(f"{elapsed_text(int(time.monotonic() - run.turn_t0))} 작업함 · {in_short(tally(steps))}", way)
+        await run.conv.mount(run.work, before=run.turn_widgets[0])
+
     @on(ToolStart)
     async def _on_tool_start(self, msg: ToolStart) -> None:
         # 툴 진입 → 현재 산문 세그먼트를 닫아 다음 토큰이 새 세그먼트를 열게 한다(시간순 인터리브).
         run = self._run_of(msg)
         self._goes_on(run)
         self._keep_up(run)
+        run.detail = msg.title
+        if msg.agent:
+            if (agent := run.agents.get(msg.agent)) is not None and agent.is_attached:
+                run.tool_steps[msg.run_id] = await agent.begin(msg.run_id, msg.name, msg.title, msg.target, msg.command)
+            return
+        if msg.starts:
+            await self._agent_starts(run, msg)
+            return
         group = await self._group(run)
         self._answer_starts(run)
         # mount(await) 전에 매핑에 넣는다. 그 사이 턴이 끝나면 _end_turn 의 미완 스텝 정리가 이 스텝을 놓친다.
         if msg.target is None:
             run.cur_explore = None      # 편집·실행 도구는 탐색 병합을 끊는다
-            step = StepLine(msg.title, msg.name)
+            step = StepLine(msg.title, msg.name, command=msg.command)
             run.tool_steps[msg.run_id] = step
             await group.add(step)
         else:
             fresh = run.cur_explore is None or not run.cur_explore.is_attached or run.cur_explore.full
             if fresh:
                 run.cur_explore = ExploreStep()
-            run.cur_explore.add(msg.run_id, *msg.target)
+            run.cur_explore.add(msg.run_id, *msg.target, msg.command)
             run.tool_steps[msg.run_id] = run.cur_explore
             if fresh:
                 await group.add(run.cur_explore)
+
+    async def _agent_starts(self, run: SessionRun, msg: ToolStart) -> None:
+        """A sub-agent has a line of its own in the conversation, which stays when the steps around it fold."""
+        await self._close_prose(run)
+        self._group_ends(run)
+        step = run.tool_steps[msg.run_id] = run.agents[msg.starts] = AgentStep("탐색 에이전트" if msg.name == "explore" else "하위 에이전트", msg.title)
+        await run.conv.mount(step)
+        run.turn_widgets.append(step)
+        self._answer_starts(run)
 
     @on(ReasoningEnd)
     async def _on_reasoning_end(self, msg: ReasoningEnd) -> None:
@@ -1690,9 +1740,13 @@ class KodaTui(App):
     async def _on_tool_end(self, msg: ToolEnd) -> None:
         run = self._run_of(msg)
         step = run.tool_steps.pop(msg.run_id, None)
+        if not run.tool_steps:
+            run.detail = ""
         if step is None:
             return
         self._finish_step(step, msg.run_id, msg.output, msg.ok)
+        if msg.agent:           # its edits stand behind its line, and the answer says what came of them
+            return
         if not msg.ok:
             run.cur_explore = None      # 실패가 섞이면 다음 탐색은 새 줄
             if [t for s in self._mcp for t in s.active_tools] != self._mcp_tools:       # the call has found out that a server has ended
@@ -1714,7 +1768,7 @@ class KodaTui(App):
         self._keep_up(run)
         await run.conv.mount(block)
         run.turn_widgets.append(block)
-        run.cur_group = run.cur_explore = None   # 이후 스텝은 diff 아래 새 그룹으로 (시간순 유지)
+        self._group_ends(run)   # 이후 스텝은 diff 아래 새 그룹으로 (시간순 유지)
 
     @staticmethod
     def _finish_step(step, run_id: str, output: str, ok: bool) -> None:
