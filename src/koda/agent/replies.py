@@ -24,9 +24,12 @@ _ENDLESS = "endless"        # as the finish reason of a reply that koda has brok
 _TOO_MUCH_TEXT = "(koda: 방금 응답은 버렸다. 생각을 답에 길게 늘어놓았고 끝날 기미가 없었다. 더 따지지 말고, 지금 아는 것으로 다음 한 단계를 정해 바로 도구를 호출하라. 정말 할 수 없는 일이면 무엇이 왜 안 되는지 짧게 답하라. 사용자가 청한 긴 글이나 코드를 쓰던 중이었으면 처음부터 다시 써라.)"
 _IN_CIRCLES = "circles"     # ... because it said the same thing over and over
 _SAME_AGAIN = "(koda: 방금 응답은 같은 말이 끝없이 되풀이되어 끊고 버렸다. 지금 할 일로 돌아가 다음 도구를 호출하거나, 처음부터 다시 짧게 답하라. 사용자가 그런 되풀이를 청한 것이면 다시 써라.)"
+_ARGS_IN_CIRCLES = "args"   # ... or wrote the same thing over and over into a tool call
+_SAME_ARGS = "(koda: 방금 도구 호출은 같은 글이 끝없이 되풀이되어 끊고 버렸다. 아무것도 실행되지 않았고 바뀐 파일도 없다. 되풀이되던 부분을 빼고 다시 호출하라. 같은 줄이 정말 그만큼 필요하면 그것을 만드는 짧은 명령을 실행하라.)"
 _ENOUGH = "enough"          # ... and it was to stand all the same
 _FILTERED = "(koda: 모델 서비스의 내용 필터가 여기서 답을 끊었다. 요청을 다르게 적거나 다른 모델을 써야 한다.)"
 _ROUND, _ROUNDS, _ROUND_CHARS = 600, 4, 600         # characters one round of it may have, how many there are at least, characters in all
+_LOOK_EVERY = 500           # characters of a tool call. None of 3,064 recorded ones repeats a piece for as long as _ROUND_CHARS, but a file can have equal rows, so it is let go on for MAYBE_CHARS
 MAYBE_CHARS, WANTED_CHARS = 4_000, 12_000           # what the user has asked for ends by itself, so a second try has this much room to do so. As much as somebody may have asked for
 _BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
 _AS_IF_SENT_AGAIN = "again"
@@ -42,27 +45,33 @@ _KEPT_ARG_CHARS = 400
 _NO_NAME = re.compile(r"[^A-Za-z0-9_-]+")
 
 
-def _in_circles(text: str) -> bool:
-    """Whether a text has come to say one thing over and over. Small models get caught in it now and then, and only the output limit would end that, minutes later."""
-    tail = text[-_ROUND * _ROUNDS:]
-    return len(tail) >= _ROUND_CHARS and any(tail.endswith(tail[-n:] * max(_ROUNDS, -(-_ROUND_CHARS // n))) for n in range(1, _ROUND + 1))
+def _in_circles(text: str, chars: int = _ROUND_CHARS) -> bool:
+    """Whether a text has come to say one thing over and over, for at least so many characters. Models get caught in it now and then, and only the output limit would end that, minutes later."""
+    tail = text[-max(chars + _ROUND, _ROUND * _ROUNDS):]
+    return len(tail) >= chars and any(tail.endswith(tail[-n:] * max(_ROUNDS, -(-chars // n))) for n in range(1, _ROUND + 1))
 
 
 async def receive(stream, on_token, on_phase, most: int = 0, circles: int = 0, stands: bool = False, alone: bool = False) -> AIMessage:
-    """One reply from the model, passed on piece by piece while it arrives. It is broken off, see endless(), when its text outside of code blocks grows longer than most characters before a call, or goes in circles and has more than so many. stands: what has gone in circles is kept as it is and not dropped. alone: nobody has spoken since the model did, so a thought that begins with it, see believes_again(), is broken off as well."""
+    """One reply from the model, passed on piece by piece while it arrives. It is broken off, see endless(), when its text outside of code blocks grows longer than most characters before a call, or goes in circles and has more than so many. So does a tool call that writes one thing over and over. stands: a text that has gone in circles is kept as it is and not dropped. alone: nobody has spoken since the model did, so a thought that begins with it, see believes_again(), is broken off as well."""
     async def leave(why: str) -> AIMessage:
         if close := getattr(stream, "aclose", None):
             await close()       # or the server would write on
         return AIMessage("", response_metadata={"finish_reason": why})
 
     chunks: list = []
-    thinking, told, written, look_at, called, thought = 0, 0.0, "", _ROUND_CHARS, False, ""
+    thinking, told, written, look_at, called, thought, args, unread = 0, 0.0, "", _ROUND_CHARS, False, "", "", 0
     async for chunk in stream:
         chunks.append(chunk)
         for call in getattr(chunk, "tool_call_chunks", None) or []:
             called = True
             if name := call.get("name"):
                 on_phase(f"tool:{name}")
+            if piece := call.get("args"):
+                args, unread = (args + piece)[-WANTED_CHARS - _ROUND:], unread + len(piece)
+                if unread >= _LOOK_EVERY:
+                    unread = 0
+                    if _in_circles(args, max(circles, MAYBE_CHARS)):
+                        return await leave(_ARGS_IN_CIRCLES)
         if text := text_of(chunk.content):
             on_token(text)
             written += text
@@ -118,12 +127,12 @@ def believes_again(message) -> bool:
 def says_its_end(meta: dict | None) -> bool | None:
     """Whether the server has said how this reply ended. None when koda has broken it off, which says nothing about the server."""
     reason = (meta or {}).get("finish_reason")
-    return None if reason in (_ENDLESS, _IN_CIRCLES, _ENOUGH, _AS_IF_SENT_AGAIN) else bool(reason)
+    return None if reason in (_ENDLESS, _IN_CIRCLES, _ARGS_IN_CIRCLES, _ENOUGH, _AS_IF_SENT_AGAIN) else bool(reason)
 
 
 def endless(message) -> bool:
     """Whether koda has done so because there was no end to it. A model whose thought ran into its limit can go on thinking in the text, page after page, until the output limit ends it."""
-    return _reason(message) in (_ENDLESS, _IN_CIRCLES)
+    return _reason(message) in (_ENDLESS, _IN_CIRCLES, _ARGS_IN_CIRCLES)
 
 
 def filtered(message) -> bool:
@@ -184,8 +193,8 @@ def _own_ids(calls: list[dict]) -> list[dict]:
 def sort_out(reply: AIMessage, tools=(), circled: bool = False, stands: bool = False) -> Sorted:
     """tools: the names there are. circled: the last try went in circles. stands: this one may."""
     if endless(reply):
-        circles = _reason(reply) == _IN_CIRCLES
-        return Sorted(None, note=_SAME_AGAIN if circles else _TOO_MUCH_TEXT, bad=True, circles=circles)
+        why = _reason(reply)
+        return Sorted(None, note={_IN_CIRCLES: _SAME_AGAIN, _ARGS_IN_CIRCLES: _SAME_ARGS}.get(why, _TOO_MUCH_TEXT), bad=True, circles=why != _ENDLESS)
     reply = _names(reply, tools)
     if (said := text_of(reply.content)) != reply.text:      # a refusal. Its block comes without the id the Responses API expects back, and other servers do not know it, so it stays as plain words
         reply = reply.model_copy(update={"content": said})

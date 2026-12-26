@@ -1125,6 +1125,31 @@ def test_what_goes_round_at_every_try_is_what_the_user_wants(ws, ending):
     assert after()["answer"] == "뒤의 답" and len(after.model.requests) == 1
 
 
+def test_a_call_that_writes_one_thing_over_and_over_is_broken_off():
+    """gpt-5.2 filled an edit of one line with "# end" for 278 seconds, until the output limit."""
+    from langchain_core.messages import AIMessageChunk
+    from koda.agent.replies import MAYBE_CHARS, WANTED_CHARS, receive, sort_out
+    sent = []
+
+    async def stream(text):
+        yield AIMessageChunk("고치겠습니다.")
+        yield AIMessageChunk("", tool_call_chunks=[{"name": "edit_file", "args": '{"path": "a.py", "new": "return a + b\\n', "id": "c1", "index": 0}])
+        for i in range(0, len(text), 20):
+            sent.append(text[i:i + 20])
+            yield AIMessageChunk("", tool_call_chunks=[{"name": None, "args": sent[-1], "id": None, "index": 0}])
+        yield AIMessageChunk("", tool_call_chunks=[{"name": None, "args": '"}', "id": None, "index": 0}], response_metadata={"finish_reason": "tool_calls"})
+
+    def reply(text, **bounds):
+        sent.clear()
+        return sort_out(asyncio.run(receive(stream(text), lambda t: None, lambda p: None, **bounds)))
+
+    got = reply("# end\\n" * 20_000)
+    assert got.bad and got.circles and got.keep is None and not got.calls and "바뀐 파일도 없다" in got.note and len("".join(sent)) < MAYBE_CHARS + 1200
+    row = "[0, 0, 0, 0, 0, 0, 0, 0],\\n"            # a map in a game
+    for text, bounds in ((row * 120, {}), ("".join(f"[{i}, 0, 0, 0],\\n" for i in range(3000)), {}), (row * 350, {"circles": WANTED_CHARS})):
+        assert [c["name"] for c in reply(text, **bounds).calls] == ["edit_file"]
+
+
 RESENT = "The user resent the same request. The file has already been changed, so I should just report completion."
 
 
