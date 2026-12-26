@@ -214,9 +214,10 @@ def test_what_nobody_was_asked_about_does_not_reach_keys_and_histories(make_work
     (home / ".netrc").write_text("machine x login y password z\n")
     (home / ".aws").symlink_to(home / "gone")          # a link that leads nowhere is no place to mount anything
     ws = make_workspace()
-    for argv in (sandbox._bwrap_prefix(ws, writable=False), sandbox.sealed_prefix(ws)):
+    in_tmp = home.resolve().is_relative_to("/tmp")          # as on Linux, see the next test
+    for argv, covers in ((sandbox._bwrap_prefix(ws, writable=False), not in_tmp), (sandbox.sealed_prefix(ws), True)):
         said = " ".join(argv)
-        assert f"--tmpfs {home.resolve()}/.ssh " in said and f"--ro-bind /dev/null {home.resolve()}/.netrc " in said and "gone" not in said
+        assert (f"--tmpfs {home.resolve()}/.ssh " in said) is covers and (f"--ro-bind /dev/null {home.resolve()}/.netrc " in said) is covers and "gone" not in said
     assert ".netrc" not in " ".join(sandbox._bwrap_prefix(ws))         # somebody has agreed to these
 
 
