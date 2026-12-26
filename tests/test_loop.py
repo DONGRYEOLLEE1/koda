@@ -643,6 +643,37 @@ def test_agent_writes_down_what_it_needs_before_a_cut(ws):
     assert any("알아낸 것을 적는 중" in p for p in run.phases)
 
 
+def test_reading_that_leads_nowhere_is_broken_up(ws):
+    """GPT-6 Luna opened six files at once, lost them at the next cut and opened them again, 14 times. It also took the order to call no tools, which is for the memo, to hold from then on."""
+    for i in range(90):
+        (ws / f"n{i}.txt").write_text("회의 이야기 " * 500 + f"담당은 사람{i} 이다")
+
+    def model(messages):
+        if "적어 둬라" in messages[-1].text:
+            return says("여기까지 읽었다")
+        n = len(run.log.calls)
+        if n == edits_at:
+            return calls(("write_file", {"path": "out.txt", "content": "사람0"}))
+        return calls(("read_file", {"path": f"n{n}.txt"})) if n < 90 else says("다 읽었다")
+
+    said = {}
+    for edits_at in (-1, 25):
+        run = Run(ws, [model], task="담당을 모아줘", work=False, window=40_000)
+        run()
+        said[edits_at] = [e.data["text"] for e in run.transcript.entries if e.kind == "note" and e.data["note"] == "jotted"]
+    assert len(said[-1]) > 4 and all("도구를 전과 똑같이 쓸 수 있으니" in t for t in said[-1][:2]) and all(f"{i}번 줄이는 동안 읽기만" in t for i, t in enumerate(said[-1][2:], 3))
+    first = next(i for i, t in enumerate(said[25]) if "읽기만" in t)
+    assert "3번 줄이는 동안" in said[25][first] and first > 2          # counted from the change on
+
+
+def test_what_counts_as_work():
+    from koda.agent.loop import changes_something
+    def runs(command):
+        return changes_something({"name": "run_command", "args": {"command": command}})
+    assert runs("./bin/book C-001 --amount 3000") and runs("sed -i '' 's/a/b/' a.py") and changes_something({"name": "edit_file", "args": {"path": "a"}})
+    assert not runs("git status --short") and not runs("python3 -m pytest -q") and not changes_something({"name": "read_file", "args": {"path": "a"}})
+
+
 def test_cut_comes_also_when_nothing_could_be_written_down(ws):
     def model(messages):
         if "적어 둬라" in messages[-1].text:

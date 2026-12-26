@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, SystemMessage
 
+from ..approvals import EDIT_TOOLS, check_result, command_text, is_read_only
 from ..llm import asked_to_wait, is_overflow, is_transient, learns, named_window, output_limit, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
@@ -24,6 +25,11 @@ _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
+_GO_ON_WORKING = "(koda: 적어 두었다. 도구를 부르지 말라는 것은 메모를 적는 동안뿐이었다. 이제 도구를 전과 똑같이 쓸 수 있으니, 다음 도구를 바로 호출해 하던 일을 이어서 하라.)"
+_IDLE_CUTS = 3          # cuts in a row without a change, before the model is told to
+_ONE_AT_A_TIME = ("(koda: 적어 두었다. 대화를 {times}번 줄이는 동안 읽기만 하고 바꾼 것이 없다. 여러 파일을 한꺼번에 읽어 창이 차고, 읽은 것이 다시 사라지기 때문이다. "
+                  "고치거나 적을 것이 있는 일이면 더 조사하지 말고 한 건만 골라, 그 파일의 필요한 곳만 읽고, 고치고, 확인하고, 끝났다고 표시한 뒤 다음 건으로 넘어가라. "
+                  "조사만 하는 일이면 지금까지 적어 둔 것으로 답할 수 있는지부터 보라. 도구는 전과 똑같이 쓸 수 있다.)")
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
 _ALL_OF_IT = "(koda: 작업하는 도중에 사용자가 한 말이다. 그만두거나 바꾸라는 말이면 그대로 따르고, 덧붙인 말이면 하던 일도 마저 끝내라. 답에는 앞의 요청에서 한 일까지 함께 적어라.)"
 _MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use
@@ -52,6 +58,13 @@ class Stop:
         if self.finish == "length":
             return "length_truncation"
         return "unknown" if self.finish == "unknown" else "no_content"
+
+
+def changes_something(call: dict) -> bool:
+    """Whether a call is work on the task and not a look at it. A test, a linter and a build are looks."""
+    if call["name"] == "run_command":
+        return not is_read_only(command := command_text(call["args"])) and not check_result(command)
+    return call["name"] in EDIT_TOOLS or call["name"] == "delete_path"
 
 
 @dataclass(frozen=True)
@@ -333,7 +346,17 @@ class Loop:
             self.transcript.note(kind, question)
             self.transcript.ai(AIMessage(text, usage_metadata=reply.usage_metadata))
             if at_work:
-                self.transcript.note("jotted", "(koda: 적어 두었다. 하던 일을 이어서 하라.)")
+                idle = self._cuts_without_work() + 1
+                self.transcript.note("jotted", _ONE_AT_A_TIME.format(times=idle) if idle >= _IDLE_CUTS else _GO_ON_WORKING)
+
+    def _cuts_without_work(self) -> int:
+        """Cuts in a row between which nothing was changed. A model that opens ten files at once fills its window with them, loses them again and never gets to the work: 14 times in eleven minutes in a test."""
+        cuts = 0
+        for e in reversed(self.transcript.entries[self.turn.start:]):
+            if e.kind == "ai" and any(changes_something(c) for c in e.data["calls"]):
+                break
+            cuts += e.kind == "note" and e.data["note"] == "jotted"
+        return cuts
 
     def _memos(self) -> int:
         """Tokens of what the agent has written down in the running request since it last put it all together."""
