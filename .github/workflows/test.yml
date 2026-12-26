@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "0 3 * * 1"         # a new release of a library breaks koda without a change here
 
+# A newer push to the same pull request makes the older run pointless, and machines with macOS are few.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
