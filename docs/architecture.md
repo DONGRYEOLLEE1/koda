@@ -106,7 +106,7 @@ When nobody has worked in a folder for 90 days, its `artifacts/` and `checkpoint
 
 Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that an older koda left in `<workspace>/.koda/sessions/` can still be opened once you have agreed to them ([safety.md](safety.md#what-a-folder-brings)). A folder that is renamed or moved on the same disk keeps its store: koda recognises it by the numbers the disk has given it and its files.
 
-**A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. One koda at a time works in a session, and a second window is told so.
+**A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. `/undo` takes such a turn back too, as far as the edit tools had changed files; what a command had changed is named and stays. One koda at a time works in a session, and a second window is told so.
 
 **The memory** is what the agent knows in the next session: short lines about you, in `~/.koda/memory/user.md` for all projects, and about this project. The agent adds one with the `remember` tool, and a review of the new turns adds what it has missed. A line about you always needs your own words as proof. How the project is tested and built koda writes down by itself: when `./dev test` has failed and `PROFILE=lab ./dev test` has worked with no edit in between, the next session begins with the second one. All of it joins the system prompt when a conversation begins, and that of each sub-agent. Limits and commands: [features.md](features.md#memory).
 
