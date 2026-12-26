@@ -284,14 +284,17 @@ class Agent:
         """The agent has written down itself what there is to do. An answer while some of it is open comes too early, or the list is behind."""
         left = [t for t in self._todos() if t["status"] != "completed"]
         added = self._said().removeprefix(self.loop.turn.task)
-        if not left or stop.empty or _ASKS.search(stop.now[-600:]) or _ENOUGH.search(added) or self.log.declined:
+        if not left or stop.empty or _ASKS.search(stop.now[-600:]) or _ENOUGH.search(added) or self._refused():
             return ""
         return load_prompt("list_retry").format(left=as_list(left))
 
+    def _refused(self) -> bool:
+        """Whether a call of this request was kept from running, by the user or by koda. What the agent then leaves open or asks for is right."""
+        return bool(self.log.refused) or any(e.kind == "tool" and str(e.data["content"]).startswith(HELD_BACK) for e in self.loop.transcript.entries[self.loop.turn.start:])
+
     async def _leave(self, stop: Stop) -> str:
         """An answer that asks in words whether a command may run, although koda asks that itself, and only where it has to. The work stops there, and with --yolo nobody is there to say yes."""
-        held = any(e.kind == "tool" and str(e.data["content"]).startswith(HELD_BACK) for e in self.loop.transcript.entries[self.loop.turn.start:])
-        asks = _LEAVE.search(stop.now[-400:]) and not self.log.refused and not held and not _ASK_FIRST.search(self._said())
+        asks = _LEAVE.search(stop.now[-400:]) and not self._refused() and not _ASK_FIRST.search(self._said())
         return load_prompt("leave_retry") if asks else ""
 
     async def _jobs_done(self, stop: Stop) -> str:
@@ -387,7 +390,7 @@ class Agent:
 
     async def _given_up(self, stop: Stop) -> str:
         """Work that was given up after reading alone, as the answer says itself. It stays the answer when the agent has no better one."""
-        if stop.empty or self.log.refused or not self._only_read() or not _LEFT.search(stop.now):
+        if stop.empty or self._refused() or not self._only_read() or not _LEFT.search(stop.now):
             return ""
         await self._judged(stop)
         return load_prompt("given_up_retry") if self._work_wanted else ""
