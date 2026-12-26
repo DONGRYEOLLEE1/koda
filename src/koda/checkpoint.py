@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -46,6 +47,7 @@ _MAX_STORE_KB = 1024 * 1024
 _MAX_LISTED = 60                        # changed files named to the verifier
 _KEPT_UNDONE, _KEEP_UNDONE_S = 10, 60 * 86400        # folders with the files that undos took away: the newest ones always, any other for two months
 _CLOCK_SLACK_S = 0.05                   # between our clock and the time stamps of a local disk
+_TICK_S = 0.01 if sys.platform.startswith("linux") else 0.0        # Linux stamps a file with the last tick of its clock, so far back at most
 _NOISE = (".pyc", ".DS_Store")
 _APP_DATA = re.compile(r"\.(?:log|pid|db|sqlite3?)(?:-(?:wal|shm|journal))?\Z", re.I)        # what an app writes where it runs
 _PLAIN_MODES = (0o644, 0o755)
@@ -364,10 +366,10 @@ class Checkpoints:
             probe.unlink()
         except OSError:
             stamp = start
-        ahead, grain = stamp - start, 2.0 if stamp == int(stamp) else 0.0
+        ahead, grain = 0.0 if -_TICK_S <= stamp - start <= time.time() - start else stamp - start, 2.0 if stamp == int(stamp) else 0.0
         slack, begun = grain + _CLOCK_SLACK_S + time.time() - start, log.began + ahead - grain
         commands = [(a + ahead - slack, b + ahead + slack) for a, b in log.busy()]
-        exact = [(a + ahead - grain, b + ahead + grain) for a, b in log.busy()]
+        exact = [(a + ahead - grain - _TICK_S, b + ahead + grain) for a, b in log.busy()]
         edits = sorted(((s.start + ahead - slack, s.end + ahead + slack, Path(path), s.times) for path, sights in log.sights.items() for s in sights), key=lambda edit: edit[0], reverse=True)
 
         def within(stamps, spans) -> bool:
@@ -392,8 +394,8 @@ class Checkpoints:
                     made |= not i and at == 0.0 < max(stamps)
                     if at >= begun:
                         return within([at], commands)
-                elif max(stamps) >= begun and (within(stamps, commands) or not within(stamps, edits)):
-                    return within(stamps, commands)
+                elif (since := [t for t in stamps if t >= begun]) and (within(since, commands) or not within(since, edits)):        # a file saved right before the turn may lie in the slack of its first command
+                    return within(since, commands)
             return made         # what is older than the turn, or was written by an edit tool, came to its place with a folder
         log.look()
         return ours, begun
