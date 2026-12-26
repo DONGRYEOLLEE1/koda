@@ -739,3 +739,15 @@ def test_a_full_pipe_nobody_reads_does_not_keep_koda_alive(tmp_path):
     started = time.monotonic()
     with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as ended:
         assert ended.wait(timeout=20) < 0 and time.monotonic() - started < 15
+
+
+def test_nothing_is_written_over_a_question(tmp_path):
+    from types import SimpleNamespace
+    shown, asks = [], SimpleNamespace(asking=True)
+    phases = C._Quiet(shown.append, asks)
+    for p in ("tool:read_file", "agent:하위 에이전트 · 화면 · 끝남"):          # a sub-agent works on beside the one that asks
+        phases(p)
+    assert not shown
+    asks.asking = False
+    phases("tool:edit_file")
+    assert shown == ["tool:read_file", "agent:하위 에이전트 · 화면 · 끝남", "tool:edit_file"]

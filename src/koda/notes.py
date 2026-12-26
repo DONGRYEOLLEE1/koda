@@ -15,9 +15,9 @@ SUB_AGENTS = {"explore": "question", "delegate": "task"}        # a tool that se
 AT_WORK: ContextVar[str] = ContextVar("at_work", default="")    # the sub-agent whose calls these are, see agent_key(). "" for the agent the user talks to
 
 
-def agent_key(task) -> str:
-    """The name of a sub-agent on the screen: the call that starts it and the agent itself both know its task."""
-    return hashlib.sha1(str(task).encode("utf-8", "replace")).hexdigest()[:12]
+def agent_key(*given) -> str:
+    """The name of a sub-agent on the screen, made of its arguments: the call that starts it and the agent itself both know them."""
+    return hashlib.sha1("\n".join(map(str, given)).encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def note(kind: str, text: str) -> HumanMessage:

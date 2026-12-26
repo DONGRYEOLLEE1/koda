@@ -118,7 +118,7 @@ class ToolActivityHandler(BaseCallbackHandler):
         if name == todo.NAME:           # the list itself stands on the screen, so there is no step to show
             self._post(TodoList([t if isinstance(t, dict) else t.model_dump() for t in args.get("todos") or []]))
             return
-        starts = agent_key(args.get(SUB_AGENTS[name])) if name in SUB_AGENTS else ""
+        starts = agent_key(args.get("title", ""), args.get(SUB_AGENTS[name])) if name in SUB_AGENTS else ""
         self._post(ToolStart(str(run_id), name, tool_title(name, args), tool_target(name, args), AT_WORK.get(), starts, _shown(str(args.get("command") or ""), _OUTPUT_LIMIT)))
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
@@ -136,13 +136,11 @@ class ToolActivityHandler(BaseCallbackHandler):
 
     def on_llm_end(self, response, *, run_id=None, tags=None, **kwargs) -> None:
         # 스트리밍이어도 여기엔 청크가 합쳐진 메시지가 온다. reasoning_content 는 서버가 본문과 따로 주는 사고 내용.
-        if AT_WORK.get():
-            return
         for gens in getattr(response, "generations", None) or []:
             for g in gens:
                 msg = getattr(g, "message", None)
                 text = (getattr(msg, "additional_kwargs", None) or {}).get("reasoning_content")
-                if text and text.strip() and ASIDE not in (tags or ()):
+                if text and text.strip() and ASIDE not in (tags or ()) and not AT_WORK.get():        # of a sub-agent the screen shows the steps, and counts the tokens
                     self._post(ReasoningEnd(str(run_id), _shown(text.strip(), _REASONING_LIMIT)))
                 usage = getattr(msg, "usage_metadata", None) or {}
                 if usage.get("input_tokens"):

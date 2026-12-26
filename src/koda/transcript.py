@@ -58,11 +58,14 @@ class Entry:
         return self._message
 
 
+BROKEN_OFF = "This part of the response was interrupted before it finished."        # what the service of Claude puts in the place of a report that a limit has cut. It goes back as it is, and is nobody's words
+
+
 def _words(block) -> str:
     if isinstance(block, str):
         return block
     kind = block.get("type", "text") if isinstance(block, dict) else ""
-    return (block.get("text") or block.get("refusal") or "") if kind in ("text", "refusal") else (block.get("thinking") or "") if kind == "thinking" else ""        # Claude reports on its work in a thought with text in it, see claude.py
+    return (block.get("text") or block.get("refusal") or "") if kind in ("text", "refusal") else (block.get("thinking") or "").replace(BROKEN_OFF, "") if kind == "thinking" else ""        # Claude reports on its work in a thought with text in it, see claude.py
 
 
 def _on_the_way(block) -> bool:
@@ -283,7 +286,7 @@ class Transcript:
         """The same as it was in front of `entry`."""
         if (start := self.unfinished) < 0:
             return ""
-        refuted = [e.n for e in self.entries[start:entry] if e.kind == "note" and e.data["note"] in ("job", "no_work", "verify") and not e.data.get("stands")]
+        refuted = [e.n for e in self.entries[start:entry] if e.kind == "note" and e.data["note"] in ("job", "leave", "todo", "given_up", "no_work", "verify") and not e.data.get("stands")]
         since = [e for e in self.entries[max([start, *refuted]):entry + 1] if not (e.kind == "note" and e.data["note"] == "cut")]         # the first half of an answer is one, too, when the user speaks before the second
         parts = [self.answer_in(start, e.n + 1).strip() for e, after in zip(since, since[1:]) if e.kind == "ai" and not e.data["calls"] and after.kind == "user"]
         return "\n\n".join(filter(None, parts))

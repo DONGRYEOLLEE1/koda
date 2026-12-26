@@ -42,11 +42,12 @@ REPORT = "report"               # kind of the note that asks for the answer alon
 
 @dataclass
 class Stop:
-    """Where the agent stopped. answer is what the user gets; empty_reason says why there is none. taken_back: koda has sent the agent on from this answer and told the screen that it does not count."""
+    """Where the agent stopped. answer is what the user gets; empty_reason says why there is none. taken_back: koda has sent the agent on from this answer and told the screen that it does not count. now: the part of the answer that was given at this stop, without what was answered before the user added something."""
 
     answer: str = ""
     finish: str = "unknown"
     taken_back: bool = False
+    now: str = ""
 
     @property
     def empty(self) -> bool:
@@ -230,7 +231,7 @@ class Loop:
 
     def _stop(self, reply) -> Stop:
         meta, answer = reply.response_metadata or {}, self.transcript.answer_in(self.turn.start).strip("\n")
-        return Stop("\n\n".join(filter(None, [self.turn.said, answer])) if answer.strip() else "", meta.get("finish_reason") or "unknown")
+        return Stop("\n\n".join(filter(None, [self.turn.said, answer])) if answer.strip() else "", meta.get("finish_reason") or "unknown", now=answer)
 
     # --- one reply ---
 

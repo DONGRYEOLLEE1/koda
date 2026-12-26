@@ -67,7 +67,8 @@ def test_the_review_does_not_put_one_rule_in_the_place_of_four(review, tmp_path)
     whole = "커밋 메시지는 'relay: ' 로 시작하고, 오류 문구는 한국어로 쓰고, gen/ 은 직접 고치지 않고, 기능을 바꾸면 CHANGELOG.md 에 한 줄을 더한다"
     review.memory.remember(whole)
     s = told(tmp_path, ("커밋 앞머리는 이제부터 '[relay] ' 로 하자", "알겠습니다"))
-    assert review(s, ("커밋 메시지는 '[relay] ' 로 시작한다", "project", "이제부터 '[relay] ' 로 하자", "'relay: ' 로 시작")) == [] and review.memory.items("project") == [whole]
+    assert review(s, ("커밋 메시지는 '[relay] ' 로 시작한다", "project", "이제부터 '[relay] ' 로 하자", "'relay: ' 로 시작")) and review.memory.items("project") == [whole, "커밋 메시지는 '[relay] ' 로 시작한다"]
+    review.memory.remember("", replaces="'[relay] ' 로 시작한다")
     s.reviewed = 0
     assert review(s, (whole.replace("relay: ", "[relay] "), "project", "이제부터 '[relay] ' 로 하자", "'relay: ' 로 시작")) and review.memory.items("project") == [whole.replace("relay: ", "[relay] ")]
 
@@ -110,6 +111,11 @@ def test_a_rule_that_changes_does_not_take_its_neighbours_with_it(tmp_path):
     said = tool.invoke({"text": "커밋 메시지는 '[relay] ' 로 시작한다", "replaces": "'relay: ' 로 시작"})
     assert whole in said and "아직 맞는 다른 내용" in said and memory.items("project") == ["커밋 메시지는 '[relay] ' 로 시작한다"]
     assert whole not in tool.invoke({"text": "", "replaces": "[relay]"})        # to forget is to forget
+    memory.remember("답은 짧게 쓰고, 주석은 영어로 쓰고, 이모지는 쓰지 않는다", "user")
+    [later] = make_memory_tool(memory, said=lambda: "주석은 이제 한국어로 써줘")         # another day: of the old entry only this is said
+    assert "quote 에는 위 항목" in later.invoke({"text": "주석은 한국어로 쓴다", "scope": "user", "replaces": "주석은 영어로", "quote": "주석은 이제 한국어로 써줘"})
+    assert later.invoke({"text": "답은 짧게 쓴다", "scope": "user", "quote": "답은 짧게 쓰고"}).startswith("기억했다")
+    assert "직접 한 말만" in later.invoke({"text": "답은 길게 쓴다", "scope": "user", "quote": "답은 길게"})
 
 
 def test_remember_tool_tells_the_model_what_went_wrong(tmp_path):

@@ -25,13 +25,14 @@ def as_list(todos: list[dict]) -> str:
 
 
 def last_list(entries) -> list[dict]:
-    """The newest list in these entries of a conversation."""
+    """The newest list in these entries of a conversation. One that was refused, for a slip in its JSON for example, leaves the one before in force."""
+    taken = {e.data["call"] for e in entries if e.kind == "tool" and e.data["ok"]}
     for e in reversed(entries):
         for call in reversed(e.data["calls"] if e.kind == "ai" else []):
-            if call["name"] == NAME:
+            if call["name"] == NAME and call["id"] in taken:
                 try:
                     return [Todo.model_validate(t).model_dump() for t in call["args"].get("todos") or []]
-                except (ValueError, AttributeError):        # it was refused, so the one before still holds
+                except (ValueError, AttributeError):
                     continue
     return []
 

@@ -86,10 +86,9 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
         proof = _flat(f.evidence)
         if len(proof) < 4 or not (proof in words or f.scope == "project" and proof in map(_flat, commands)):
             continue
-        if len(memory.holding(f.replaces, f.scope)) > 2 * len(f.text) + 20:       # it holds more than this, and nobody would see it go
-            continue
+        more = len(memory.holding(f.replaces, f.scope)) > 2 * len(f.text) + 20          # it holds more than this, and nobody would see that go. Both stand then, and their days tell which is newer
         try:
-            if memory.remember(f.text, f.scope, f.replaces):
+            if memory.remember(f.text, f.scope, "" if more else f.replaces):
                 saved.append((f.scope, f.text))
         except ValueError:
             continue

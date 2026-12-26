@@ -35,6 +35,40 @@ def test_a_question_may_come_before_the_end(tmp_path):
     assert run()["answer"].endswith("할까요?") and "todo" not in run.agent.loop.turn.objections
 
 
+def test_a_question_need_not_end_with_its_mark(tmp_path):
+    for asks in ("둘째는 어느 쪽으로 할까요?\n\n- 가: 빠르다\n- 나: 안전하다", "**둘째는 어느 쪽으로 할까요?**", "둘째에 쓸 이름을 알려 주세요."):
+        run = Run(files(tmp_path), [calls(EDIT, todo("completed", "pending")), says(asks)])
+        assert run()["answer"] == asks and not run.agent.loop.turn.objections
+
+
+def test_enough_is_enough(tmp_path):
+    said = ["그만하고 여기까지 한 것만 알려줘"]
+    run = Run(files(tmp_path), [calls(EDIT, todo("completed", "pending")), says("첫째까지 했습니다.")], inbox=lambda: [said.pop()] if said else [])
+    assert run()["answer"] == "첫째까지 했습니다." and not run.agent.loop.turn.objections
+
+
+def test_a_list_that_went_wrong_leaves_the_one_before(tmp_path):
+    run = Run(files(tmp_path), [calls(EDIT, todo("completed", "pending")), calls(("todo_write", {})), says("다 했습니다."), says("다 했습니다.")])
+    run()
+    assert run.agent.loop.turn.objections.count("todo") == 2         # the second item is still open
+
+
+def test_a_ticked_list_is_no_work(tmp_path):
+    run = Run(files(tmp_path), [calls(todo("completed")), says("고쳤습니다."), calls(EDIT), says("이제 고쳤습니다.")])
+    assert run()["answer"] == "이제 고쳤습니다." and "no_work" in run.notes(2)
+
+
+def test_a_request_that_goes_on_keeps_the_list_of_the_one_that_was_stopped(tmp_path):
+    first = Run(files(tmp_path), [calls(EDIT, todo("completed", "pending")), RuntimeError("away")])
+    try:
+        first()
+    except RuntimeError:
+        pass
+    first.transcript.note("stopped", "멈췄다")
+    later = Run(tmp_path, [says("다 했습니다."), calls(todo("completed", "completed")), says("둘 다 끝냈습니다.")], task="계속해", transcript=first.transcript, work=False)
+    assert later()["answer"] == "둘 다 끝냈습니다." and "todo" in later.agent.loop.turn.objections
+
+
 def test_a_list_of_an_earlier_request_binds_nobody(tmp_path):
     first = Run(files(tmp_path), [calls(EDIT, todo("completed", "pending")), says("어느 쪽으로 할까요?")])
     first()

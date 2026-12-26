@@ -119,6 +119,9 @@ _INSTEAD = {
 }
 
 
+HELD_BACK = "실행하지 않았다:"         # what koda has kept from running until the user has said which one is meant, or that it may
+
+
 class Gate:
     """approver: (tool name, args) -> bool. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at shell commands before anybody is asked."""
 
@@ -167,7 +170,7 @@ class Gate:
         to_know = await in_thread(self._against, call) if self._against else None
         if getattr(self._approver, "auto", False):
             if to_know:
-                return tool_error(call, f"실행하지 않았다: {to_know[1]}")
+                return tool_error(call, f"{HELD_BACK} {to_know[1]}")
             ok = self._approver(call["name"], shown)
         else:       # a person may take minutes, and on the event loop the question would also hold up cancelling the turn
             try:
@@ -419,12 +422,14 @@ class Calls:
         group: list[dict] = []
         self.output.together = max(1, len(calls))
         for call in [*map(self._normal, calls), None]:
-            if call is not None and (not _alone(call["name"]) or call["name"] in self.at_once):
+            works = call is not None and call["name"] in self.at_once
+            fits = call is not None and (works or not _alone(call["name"]))
+            if group and not (fits and works == (group[-1]["name"] in self.at_once)):        # a file that is read beside a sub-agent may be one it is about to change
+                await self._side_by_side(group, done)
+                group = []
+            if fits:
                 group.append(call)
-                continue
-            await self._side_by_side(group, done)
-            group = []
-            if call is not None:
+            elif call is not None:
                 done(await self.one(call))
 
     def _normal(self, call: dict) -> dict:

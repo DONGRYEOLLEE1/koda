@@ -112,13 +112,61 @@ def test_no_more_than_so_many(ws, monkeypatch):
     assert "맡길 수 있는 횟수를 다 썼다" in run.model.requests[-1][-1].text
 
 
+def test_a_sub_agent_may_not_overwrite_what_it_has_seen_in_part(tmp_path):
+    (tmp_path / "big.txt").write_text("".join(f"{i} " + "가" * 60 + "\n" for i in range(900)))
+    run = Run(tmp_path, [calls(("delegate", {"title": "줄이기", "task": "big.txt 를 정리한다"})), calls(("read_file", {"path": "big.txt"})), calls(("write_file", {"path": "big.txt", "content": "정리함\n"})), says("못 했다"), says("못 했습니다.")], work=False)
+    run()
+    assert len((tmp_path / "big.txt").read_text().splitlines()) == 900 and any("끝까지 본 기록이 없" in t for t in run.texts(3))
+
+
+def test_a_sub_agent_that_breaks_off_says_what_it_leaves(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    run = Run(tmp_path, [give("a"), edit("a"), ValueError("400 the prompt is no good"), says("a.py 까지 고쳤습니다.")])
+    run()
+    report = run.texts(3)[-1]
+    assert "도중에 멈췄다(ValueError: 400" in report and "a.py" in report and "남은 것만 이어서" in report and any(p.endswith("초") and "멈춤" in p for p in run.phases)
+
+
+def test_what_the_user_says_meanwhile_reaches_every_sub_agent(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    said = []
+    look = lambda messages: (said.append("a.py 는 건드리지 마"), calls(("read_file", {"path": "a.py"})))[1]
+    run = Run(tmp_path, [give("a"), look, says("건드리지 않았다"), says("건드리지 않았습니다.")], work=False, inbox=lambda: [said.pop()] if said else [])
+    run()
+    inside, after = "\n".join(run.texts(2)), "\n".join(run.texts(3))
+    assert "사용자가 이렇게 말했다" in inside and "a.py 는 건드리지 마" in inside and "a.py 는 건드리지 마" in after and "새로 시키는 일은 본 에이전트가" not in after
+
+
+def test_the_tokens_of_a_sub_agent_count():
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage
+
+    from koda.notes import AT_WORK
+    from koda.tui.tool_handler import ToolActivityHandler
+    got = []
+    handler = ToolActivityHandler(got.append)
+    said = AIMessage("", usage_metadata={"input_tokens": 100, "output_tokens": 7, "total_tokens": 107}, additional_kwargs={"reasoning_content": "생각"})
+    token = AT_WORK.set("ka")
+    try:
+        handler.on_llm_end(SimpleNamespace(generations=[[SimpleNamespace(message=said)]]), run_id="1")
+    finally:
+        AT_WORK.reset(token)
+    assert [(type(m).__name__, m.input_tokens, m.output_tokens) for m in got] == [("UsageUpdate", 100, 7)]
+
+
+def test_a_report_that_speaks_of_failures_is_no_failure():
+    from koda.agent.toollog import is_error
+    assert not is_error("실패하던 테스트 3건을 고쳤다") and is_error("실패: old 를 찾지 못했다") and is_error("실패(앵커 불일치): a.py")
+
+
 def test_the_screen_can_tell_whose_call_it_is(ws):
     from koda.notes import agent_key
     from koda.tui.tool_handler import ToolActivityHandler
     seen = []
     run = Run(ws, [give("a"), edit("a"), says("끝"), says("다 했다")], callbacks=[ToolActivityHandler(seen.append)])
     run()
-    key = agent_key("a.py 의 x 를 2 로 바꾼다")
+    key = agent_key("a 고치기", "a.py 의 x 를 2 로 바꾼다")
     starts = [(m.name, m.title, m.agent, m.starts) for m in seen if type(m).__name__ == "ToolStart"]
     assert starts == [("delegate", "a 고치기", "", key), ("edit_file", "수정 · a.py", key, "")]
     assert [type(m).__name__ for m in seen].count("ReplyStart") == 2           # of the agent the user talks to, and of no other

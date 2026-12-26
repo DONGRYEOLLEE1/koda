@@ -8,7 +8,7 @@ flowchart TD
         M["<b>model</b><br/>system prompt + tool schemas<br/>+ the conversation"]
         G["<b>every call</b><br/>names and limits<br/>① deny gate · ② approval"]
         T["<b>tool runs</b><br/>③ workspace, bwrap or sandbox-exec<br/>④ credentials masked, output cut"]
-        K["<b>checks on the result</b>, in order<br/>1 empty? · 2 another language? · 3 a command still runs?<br/>4 no work done? · 5 does the evidence agree?"]
+        K["<b>checks on the result</b>, in order<br/>1 empty? · 2 another language? · 3 a command still runs?<br/>4 stopped short? · 5 no work done? · 6 does the evidence agree?"]
         M -- calls --> G --> T -- results --> M
         M -- "no call" --> K
         K -. "a note into the same conversation" .-> M
@@ -16,12 +16,12 @@ flowchart TD
 
     V["<b>verifier</b> · one model call<br/>diff of two snapshots + koda's tool log<br/>+ the earlier requests<br/>→ pass, fail or unverified"]
     E(["<b>answer</b>"])
-    X["<b>explore</b> · read-only sub-agent<br/>its own conversation, only a summary back"]
+    X["<b>explore</b> and <b>delegate</b> · sub-agents<br/>each with a conversation of its own, only a report back"]
 
     IN --> M
-    K -- "5, when something was changed or run" --> V --> K
+    K -- "6, when something was changed or run" --> V --> K
     K -- "no objection left" --> E
-    T -. "explore(question)" .-> X
+    T -. "a question, or a piece of the work" .-> X
 
     subgraph CTX["when the window is nearly full"]
         direction LR

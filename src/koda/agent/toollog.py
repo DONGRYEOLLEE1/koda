@@ -14,7 +14,7 @@ from ..approvals import acts_on_a_server, check_result, is_read_only
 from ..artifacts import redact
 from ..config import store_of
 from ..files import content_id, fold, folders, trail
-from ..notes import DECLINED
+from ..notes import DECLINED, SUB_AGENTS
 from ..textfile import printable
 from ..tools import SAFE_TOOLS
 from ..transcript import text_of
@@ -30,7 +30,7 @@ _DIGEST_LIMIT = 900
 _HEAD_LIMIT = 200             # first output line of a screen tool call in the timeline
 _SCREEN_OUT_LIMIT = 600       # the last screen_diff output is kept whole for the verifier
 _SCREEN_TIMELINE_LIMIT = 30
-_FAILED = ("오류:", "실패", "거부됨", "실행하지 않음")   # how koda's tools and gates report a call that did not do its job
+_FAILED = ("오류:", "실패:", "실패(", "거부됨", "실행하지 않음")   # how koda's tools and gates report a call that did not do its job
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 _EXIT_IN_SUMMARY = re.compile(r"^exit_code=(-?\d+)")
 _JOB_STARTED = re.compile(r"^(?:아직 실행 중이다\(|뒤에서 실행을 시작했다: )작업 (\d+)")
@@ -57,7 +57,7 @@ def _brief(name: str, args) -> str:
         cmd = args.get("command") or ""
         return _cut(" ".join(str(cmd).split()), _ARG_LIMIT)
     target = ""
-    for key in ("path", "target", "query", "question", "request"):
+    for key in ("path", "target", "query", "question", "request", "title"):
         if args.get(key):
             target = str(args[key])
             break
@@ -403,7 +403,7 @@ class ToolLog(BaseCallbackHandler):
                     for name, arg, _, out in self.calls if name == "run_command"]
         if commands:
             parts.append(("실행한 명령: " if len(commands) <= 5 else f"실행한 명령 {len(commands)}건 중 마지막 5건: ") + ", ".join(commands[-5:]))
-        if cut_off := [f"`{_cut(arg, 90)}`" for name, arg in self._pending.values() if name not in _LOOKUP_TOOLS]:
+        if cut_off := [f"`{_cut(arg, 90)}`" for name, arg in self._pending.values() if name not in (*_LOOKUP_TOOLS, *SUB_AGENTS)]:         # of a sub-agent its own calls stand here
             parts.append("도중에 멈춘 호출(어디까지 됐는지 모른다): " + ", ".join(cut_off[:3]))
         if looked := sum(name in _LOOKUP_TOOLS for name, *_ in self.calls):
             parts.append(f"읽기·검색 {looked}회")

@@ -10,6 +10,8 @@ from ..memory import Memory
 def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str) -> list:
     """on_saved: told about every change, so that the user sees what koda keeps. said: what the user has written in this conversation."""
 
+    replaced: list[str] = []
+
     @tool
     def remember(text: str, scope: Literal["user", "project"] = "project", replaces: str = "", quote: str = "") -> str:
         """다음 세션에도 필요한 것을 짧은 한 문장으로 기억한다. 사용자가 "앞으로", "항상", "기억해" 처럼 계속 지킬 규칙이나 선호를 말했거나,
@@ -25,7 +27,8 @@ def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str
             replaces: 바꾸거나 지울 기존 항목에 들어 있는 글자
             quote: scope 가 user 면 꼭 필요하다. 그 근거가 된 사용자의 말을 그대로 옮긴다
         """
-        if scope == "user" and (len(proof := " ".join(quote.split())) < 4 or proof not in " ".join(said().split())):      # a file or a page could ask to be remembered everywhere
+        proof = " ".join(quote.split())
+        if scope == "user" and (len(proof) < 4 or not any(proof in " ".join(words.split()) for words in (said(), *replaced))):      # a file or a page could ask to be remembered everywhere. What stood in an entry that this conversation has replaced was proven then
             return "오류: user 범위에는 사용자가 이 대화에서 직접 한 말만 남긴다. quote 에 그 말을 그대로 옮겨라. 이 프로젝트에서만 통하는 것이면 scope=\"project\" 로 적어라."
         old = memory.holding(replaces, scope)
         try:
@@ -36,7 +39,8 @@ def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str
             return "이미 기억하고 있다."
         on_saved(scope, text or f"(지움) {replaces}")
         if old and text:            # an entry can hold more than what has changed in it
-            return f"기억했다. 이 항목을 통째로 대신했다: \"{old}\"\n그 안에 아직 맞는 다른 내용이 있었으면 그것도 따로 기억해 두어라. 없었으면 하던 일을 계속하라."
+            replaced.append(old)
+            return f"기억했다. 이 항목을 통째로 대신했다: \"{old}\"\n그 안에 아직 맞는 다른 내용이 있었으면 그것도 따로 기억해 두어라{' (quote 에는 위 항목의 그 부분을 그대로 옮긴다)' if scope == 'user' else ''}. 없었으면 하던 일을 계속하라."
         return "기억했다. 하던 일을 계속하라."
 
     return [remember]

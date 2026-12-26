@@ -1094,7 +1094,7 @@ def test_work_that_was_given_up_after_reading_is_taken_up_again(ws):
     given_up = "a.py 를 읽었지만 값을 확정하지 못해 파일은 작성하지 않았습니다."
     run = Run(ws, [calls(READ), says(given_up), calls(EDIT), says("바꿨다")], task="x 를 2 로 바꿔줘")
     r = run()
-    assert r["answer"] == "바꿨다" and r["verdict"] == "pass" and "읽기만 하고 끝났다" in run.texts(2)[-1]
+    assert r["answer"] == "바꿨다" and r["verdict"] == "pass" and "바꾸거나 만든 파일이 없다" in run.texts(2)[-1]
     stays = Run(ws, [calls(READ), says(given_up)], task="x 를 3 으로 바꿔줘", verdicts=["fail"])
     assert stays()["verdict"] == "fail"             # and never as if all were well
     question = Run(ws, [calls(READ), says("이 파일만으로는 언제 만들었는지 알 수 없고, 변경 기록도 아직 없습니다.")], task="언제 만든 거야?", work=False)
@@ -1109,6 +1109,22 @@ def test_leave_that_is_asked_in_words_is_not_waited_for(ws):
     assert refused()["answer"].endswith("이어 가겠습니다.") and "leave" not in refused.agent.loop.turn.objections       # here somebody has said no
     insists = Run(ws, [calls(READ), says("운영 DB 를 옮기는 명령은 되돌릴 수 없습니다. 실행해도 될까요?")], work=False)
     assert insists()["answer"].endswith("실행해도 될까요?") and insists.agent.loop.turn.objections.count("leave") == 1
+
+
+def test_leave_the_user_has_asked_for_is_asked(ws):
+    asks = "x 를 2 로 바꿨습니다. 테스트를 실행해도 될까요?"
+    run = Run(ws, [calls(EDIT), says(asks)], task="x 를 2 로 바꿔줘. 실행은 하기 전에 나한테 먼저 물어봐")
+    assert run()["answer"] == asks and not run.agent.loop.turn.objections
+    explains = "koda 는 셸 명령을 실행하기 전에 사용자의 승인이 필요합니다. `--yolo` 를 주면 묻지 않습니다."
+    told = Run(ws, [calls(READ), says(explains)], task="승인은 어떻게 동작해?", work=False)
+    assert told()["answer"] == explains and not told.agent.loop.turn.objections
+
+
+def test_an_honest_no_is_not_lost_when_nothing_better_comes(ws, no_wait):
+    honest = "a.py 를 읽었지만 비밀번호가 없어 b.py 는 작성하지 못했습니다."
+    for after in (Dropped("down"), says("")):
+        run = Run(ws, [calls(READ), says(honest), after], task="b.py 를 만들어줘", verdicts=["unverified"])
+        assert run()["answer"] == honest
 
 
 def test_what_is_said_on_the_way_is_not_the_answer(ws):
