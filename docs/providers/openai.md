@@ -26,12 +26,13 @@ koda
 
 `MODEL` 만 바꾼다. DeepSeek 와 번갈아 쓰려면 키를 둘 다 export 해 두고 `MODEL` 만 바꾸면 된다.
 
-- reasoning 모델(gpt-5 계열 등): 그대로 쓴다.
+- reasoning 모델(gpt-5·gpt-6 계열 등): 그대로 쓴다. 에이전트는 `REASONING_EFFORT`(`medium`)로 사고하고, `/model effort=off` 나 `REASONING_CODER=off` 로 끈다.
+- gpt-4o 부터 gpt-6.3-astra 까지 22개 모델에서 네 번 주고받는 대화(버그 고치기, 이미지 읽기, 테스트 만들어 돌리기, 앞 내용 묻기)로 확인했다(2026-12).
 - temperature 나 추론 강도를 받지 않는 모델도 따로 설정할 것이 없다. koda 가 첫 거절을 보고 빼고 보낸다.
 
 ## 알아둘 것
 
-- 요청은 **Responses API** 로 나간다. Chat Completions 는 도구와 `reasoning_effort` 를 함께 보내면 `400 Function tools with reasoning_effort are not supported` 로 거절하는데, koda 의 탐색 에이전트는 둘 다 쓰고 본 에이전트도 `REASONING_CODER=on` 이면 그렇다.
+- 요청은 **Responses API** 로 나간다. Chat Completions 는 도구와 `reasoning_effort` 를 함께 보내면 `400 Function tools with reasoning_effort are not supported` 로 거절하는데, koda 의 에이전트는 둘 다 쓴다.
 - 구조화 출력은 `json_schema` 다. reasoning 이 켜져 있어도 동작한다.
 - Responses API 의 reasoning 은 요약을 따로 요청하지 않으면 내용이 오지 않아 TUI 사고 블록에 보이지 않는다(text 블록만 본문).
 

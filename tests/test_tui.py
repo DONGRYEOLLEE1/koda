@@ -1469,7 +1469,9 @@ def test_status_names_the_local_model_while_it_answers_again(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("given, effort, said, status", [
-    ({}, "", "", "사고 끔"),                                                                # a cloud model does not think unless it is told to
+    ({}, "", "", "사고 끔"),                                                                # a cloud model does not think unless it is told to ...
+    ({"openai_model": "gpt-6-luna"}, "", "", "effort=medium ·"),                            # ... but for those of OpenAI
+    ({"openai_model": "gpt-6-luna"}, "off", "사고를 끈다", "사고 끔"),
     ({}, "high", "사고 강도: high", "effort=high ·"),
     ({"openai_model": "other"}, "high", "사고 강도: high", "effort=xhigh ·"),               # it has refused this one before
     ({"reasoning_coder": "on"}, "off", "사고를 끈다", "사고 끔"),
@@ -1490,7 +1492,7 @@ def test_an_effort_somebody_names_is_used(tmp_path, given, effort, said, status)
                 assert await _wait(pilot, lambda: _said(app, said))
             await _submit(pilot, "/status")
             assert await _wait(pilot, lambda: bool(app.screen.query("#info_body"))) and status in _static_text(app.screen.query_one("#info_body"))
-            assert L.coder_thinks(app._settings, "openai") is (effort == "high" and settings.reasoning_style != "off")
+            assert L.coder_thinks(app._settings, "openai") is (status.startswith("effort=") or status == "사고 켬")
     asyncio.run(go())
 
 

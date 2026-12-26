@@ -507,6 +507,14 @@ def test_what_was_learnt_about_one_effort_leaves_the_others_alone():
     assert [asked(effort)._get_request_payload([HumanMessage("x")])["reasoning_effort"] for effort in ("medium", "low", "xhigh")] == ["high", "low", "xhigh"]        # /model effort=low has to change something
 
 
+@pytest.mark.parametrize("given, thinks", [
+    ({"openai_model": "gpt-6-luna"}, True), ({"openai_model": "gpt-6-luna", "reasoning_coder": "off"}, False), ({"openai_model": "deepseek-v4"}, False),
+    ({"openai_model": "gpt-6-luna", "openai_base_url": "https://llm.example.com/v1"}, False), ({"openai_model": "gpt-6-luna", "use_responses_api": False}, False),
+])
+def test_the_agent_thinks_where_its_thoughts_come_back(given, thinks):
+    assert L.coder_thinks(_cfg(**given), "openai") is thinks
+
+
 def test_thinking_that_is_switched_off_stays_off(monkeypatch):
     _serve(monkeypatch, {"id": "chat", "reasoning": {"efforts": ["low", "high"]}})
     assert L.match_local_server(_cfg(local_model="chat", reasoning_effort="none"))[0].reasoning_effort == "none"

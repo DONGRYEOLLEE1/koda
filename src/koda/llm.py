@@ -200,6 +200,7 @@ class Endpoint:
 
 _LOCAL = Endpoint(None, True, True, False, 900.0)
 _DEEPSEEK = Endpoint(0, True, False, True, 600.0)
+_OPENAI = Endpoint(0, False, True, False, 600.0)        # over the Responses API, which gives a model its thoughts back after a tool call. Over chat completions OpenAI refuses to let it think beside tools
 _CLOUD = Endpoint(0, False, False, False, 600.0)
 _HUNG_S = 3600.0        # a local server that has not said a byte in this time never will
 _QUEUE_S = 900.0        # nor will a cloud service that only sends comments. DeepSeek keeps a request that long in its queue, and ten minutes are the most it promises
@@ -208,7 +209,9 @@ _QUEUE_S = 900.0        # nor will a cloud service that only sends comments. Dee
 def endpoint_for(settings: ModelSettings, provider: str) -> Endpoint:
     if provider == "local":
         return _LOCAL
-    return _DEEPSEEK if settings.provider_name == "deepseek" else _CLOUD
+    if settings.provider_name == "deepseek":
+        return _DEEPSEEK
+    return _OPENAI if settings.use_responses_api else _CLOUD
 
 
 # --- what an exception from a model call means ---

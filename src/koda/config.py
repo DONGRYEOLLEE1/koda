@@ -303,7 +303,7 @@ class ModelSettings(_Settings):
     # Tokens of thinking per reply, for the explorer and for the agent itself. Sent only to servers that take such a limit.
     thinking_budget_explore: int = Field(default=512, alias="THINKING_BUDGET_EXPLORE")
     thinking_budget_coder: int = Field(default=4096, alias="THINKING_BUDGET_CODER")
-    # Whether the agent thinks: on, off, or auto (on for a local model, where it was measured to help).
+    # Whether the agent thinks: on, off, or auto (on for a local model and for OpenAI, where it was measured to help).
     reasoning_coder: str = Field(default="auto", alias="REASONING_CODER")
 
     # Sampling of the agent. Unset: the server's own default on a local model (temperature 0 made Qwen4 repeat calls endlessly), 0 elsewhere.
