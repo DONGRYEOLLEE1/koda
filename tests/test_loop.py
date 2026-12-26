@@ -592,7 +592,7 @@ def test_words_of_the_user_reach_the_agent_at_the_next_step(ws):
     run = Run(ws, [calls(EDIT), calls(("write_file", {"path": "b.py", "content": "y"})), says("둘 다 했다")], inbox=inbox)
     run()
     assert run.texts(1)[-1].startswith("b.py 도 만들어줘\n") and "앞의 요청에서 한 일까지" in run.texts(1)[-1]       # its answer is for both
-    assert "덧붙인 요청) b.py 도 만들어줘" in run.model.judged[0]
+    assert "덧붙인 말" in run.model.judged[0] and "- b.py 도 만들어줘" in run.model.judged[0]
 
 
 def test_words_that_arrive_with_the_answer_go_on_in_the_same_turn(ws):
@@ -1099,6 +1099,18 @@ def test_work_that_was_given_up_after_reading_is_taken_up_again(ws):
     assert stays()["verdict"] == "fail"             # and never as if all were well
     question = Run(ws, [calls(READ), says("이 파일만으로는 언제 만들었는지 알 수 없고, 변경 기록도 아직 없습니다.")], task="언제 만든 거야?", work=False)
     assert question()["verdict"] is None and len(question.model.requests) == 2
+
+
+def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):
+    # "fix them all", then "leave b.py alone". The judge called it a failure that b.py was left alone, and the agent changed it after all.
+    said = ["b.py 는 다른 사람이 고치고 있으니 건드리지 마"]
+    run = Run(ws, [calls(EDIT), says("a.py 를 고쳤고 b.py 는 말씀대로 두었습니다.")], task="둘 다 고쳐줘", inbox=lambda: [said.pop()] if said else [])
+    run()
+    asked = run.model.judged[0]
+    assert asked.index("둘 다 고쳐줘") < asked.index("[일하는 도중에 사용자가 덧붙인 말") < asked.index("- b.py 는 다른 사람이") and "요청에서 빠졌다" in asked
+    failed = Run(ws, [calls(("edit_file", {"path": "a.py", "old": "x = 2", "new": "x = 3"})), says("고쳤습니다."), says("그대로 두었습니다.")], verdicts=["fail", "pass"])
+    failed()
+    assert "하지 말라고 한 것이 이 의견보다 앞선다" in failed.texts(2)[-1]
 
 
 def test_leave_that_is_asked_in_words_is_not_waited_for(ws):

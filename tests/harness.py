@@ -12,7 +12,7 @@ from pydantic import PrivateAttr
 
 from koda.agent.run import Agent
 from koda.agent.toollog import ToolLog
-from koda.agent.verify import Grounds, Verdict
+from koda.agent.verify import Grounds, LaterVerdict
 from koda.notes import note_kind
 from koda.workspace import Workspace
 
@@ -83,7 +83,7 @@ class ScriptedModel(BaseChatModel):
             v = self.verdicts[min(len(self._judged), len(self.verdicts)) - 1]
             if isinstance(v, Exception):
                 raise v
-            return Verdict(reasoning=f"근거 {len(self._judged)}", missing="빠진 요구" if v == "fail" else "", verdict=v)
+            return schema(reasoning=f"근거 {len(self._judged)}", missing="빠진 요구" if v == "fail" else "", verdict=v, **({"withdrawn": "b.py"} if schema is LaterVerdict else {}))
         return RunnableLambda(answer)
 
     def _generate(self, messages, stop=None, run_manager=None, **kw) -> ChatResult:

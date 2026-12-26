@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from ..llm import astructured, no_default
 from ..prompts import load_prompt
-from ..transcript import text_of
+from ..transcript import ADDED, text_of
 
 VERDICTS = ("pass", "fail", "unverified")
 
@@ -27,10 +27,19 @@ def _parse_verdict_text(text: str) -> str:
     return {"PASS": "pass", "FAIL": "fail"}.get(first, "unverified")
 
 
-async def _judge(model, vtask: str, config=None) -> tuple[str, str]:
+class LaterVerdict(BaseModel):
+    """The same for a request the user has added to while the work went on. What was taken out of it is named first, or it comes back as something that is missing."""
+
+    withdrawn: str = Field(description="사용자가 덧붙인 말로 요청에서 뺀 일. 건드리지 말라고 한 파일이나 부분에 대한 문의, 기능, 테스트가 모두 여기에 든다. 없으면 빈 글자")
+    reasoning: str = Field(description="withdrawn 을 뺀 나머지 요청이 이루어졌는지에 대한 근거 (한국어, 2문장 이내). withdrawn 에 적은 일이 되어 있지 않은 것은 맞는 결과다")
+    missing: str = Field(default="", json_schema_extra=no_default, description="fail 일 때만: withdrawn 을 뺀 나머지에서 충족되지 않은 요구나 어긴 금지와, 그것을 보여 주는 diff 줄이나 도구 출력 인용. 댈 수 없으면 fail 이 아니다")
+    verdict: Literal["pass", "fail", "unverified"] = Field(description="withdrawn 을 뺀 나머지 요청을 만족하고 금지를 지켰으면 pass, 증거가 미충족이나 금지 위반을 보여 주면 fail, 증거로 확인할 수 없으면 unverified")
+
+
+async def _judge(model, vtask: str, config=None, schema=Verdict) -> tuple[str, str]:
     """단일 구조화 판정 (tool-loop 없음 → 빠르고 안정적). 실패 시 텍스트 파싱 폴백. 판정하지 못한 것은 실패가 아니라 unverified 다."""
     msgs = [SystemMessage(load_prompt("verifier")), HumanMessage(vtask)]
-    v = await astructured(model, Verdict, msgs, config)
+    v = await astructured(model, schema, msgs, config)
     if v is not None:
         if v.verdict == "fail" and not v.missing.strip():
             return "unverified", v.reasoning
@@ -49,6 +58,15 @@ async def _judge(model, vtask: str, config=None) -> tuple[str, str]:
         return "unverified", f"검증을 실행하지 못했다: {type(e).__name__}"
 
 
+def _as_it_stands(task: str) -> str:
+    """The request with what the user has added during the work set apart. A judge that read both in one breath called it a failure, ten times of ten, that a file was left alone which the user had taken out of the request."""
+    first, *later = task.split(ADDED)
+    if not later:
+        return task
+    return (f"{first}\n\n[일하는 도중에 사용자가 덧붙인 말. 앞의 요청과 어긋나면 이 말이 이긴다. 여기서 하지 말라거나 빼라고 한 일은 요청에서 빠졌다. "
+            "그 일이 되어 있지 않은 것과 그 때문에 남은 실패는 누락이 아니라 맞는 결과다. 그것을 했으면 금지를 어긴 것이다]\n" + "\n".join(f"- {text}" for text in later))
+
+
 async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, config=None, context: str = "", rules: str = "") -> tuple[str, str]:
     """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim."""
     if not log.calls and not changed:
@@ -58,12 +76,12 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
             return "unverified", "실행된 것도 바뀐 것도 없다. 답변이 무엇을 했다고 적었다면 사실이 아니다."
         return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
     vtask = load_prompt("verifier_task").format(
-        task=task, answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
+        task=_as_it_stands(task), answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
     if context:
         vtask = f"[앞선 요청]\n{context}\n\n{vtask}"
     if rules:
         vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
-    return await _judge(model, vtask, config)
+    return await (_judge(model, vtask, config, LaterVerdict) if ADDED in task else _judge(model, vtask, config))
 
 
 class Grounds(BaseModel):

@@ -58,7 +58,7 @@ from ..tools.todo import as_list, in_words, last_list, make_todo_tool
 from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
-from ..transcript import Transcript, text_of
+from ..transcript import ADDED, Transcript, text_of
 from ..workspace import Workspace
 from .calls import HELD_BACK, Calls, Gate, Limits, Output, in_thread
 from .context import Context
@@ -283,7 +283,7 @@ class Agent:
     async def _list_done(self, stop: Stop) -> str:
         """The agent has written down itself what there is to do. An answer while some of it is open comes too early, or the list is behind."""
         left = [t for t in self._todos() if t["status"] != "completed"]
-        added = self._said().removeprefix(self.loop.turn.task)
+        added = " ".join(self.loop.turn.task.split(ADDED)[1:])
         if not left or stop.empty or _ASKS.search(stop.now[-600:]) or _ENOUGH.search(added) or self._refused():
             return ""
         return load_prompt("list_retry").format(left=as_list(left))
