@@ -50,7 +50,7 @@ curl -s -H "Authorization: Bearer $LOCAL_API_KEY" $LOCAL_OPENAI_BASE_URL/models
 
 | 증상 | 원인 → 조치 |
 |---|---|
-| `로컬 모델 서버가 응답하지 않습니다`, 또는 statusline 에 `deepseek-v4-flash` 가 뜸 (`FALLBACK_ENABLED=true`) | 헬스체크 실패 → 게이트웨이 기동 여부, `LOCAL_API_KEY`, 주소(WSL 안이면 `127.0.0.1`) 확인 |
+| `로컬 모델 서버가 응답하지 않습니다`, 또는 statusline 에 `deepseek-flash` 가 뜸 (`FALLBACK_ENABLED=true`) | 헬스체크 실패 → 게이트웨이 기동 여부, `LOCAL_API_KEY`, 주소(WSL 안이면 `127.0.0.1`) 확인 |
 | 답이 느리고 사고가 길다 | `REASONING_EFFORT=high` 가 `xhigh` 로 나가고 있다 → `medium` |
 | `Authentication` 401 | `LOCAL_API_KEY` 가 비었거나 틀림 |
 | `curl` 이 `000` / 연결 실패 | WSL 안에서 게이트웨이 호스트 주소를 씀 → `127.0.0.1:4000/v1` 로. 다른 PC 에서는 방화벽·VPN 확인 |

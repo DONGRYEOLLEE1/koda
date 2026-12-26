@@ -1491,14 +1491,14 @@ def test_status_names_the_local_model_while_it_answers_again(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("given, effort, said, status", [
-    ({}, "", "", "사고 끔"),                                                                # a cloud model does not think unless it is told to ...
-    ({"openai_model": "gpt-6-luna"}, "", "", "effort=medium ·"),                            # ... but for those of OpenAI
+    ({"openai_model": "other"}, "", "", "사고 끔"),                                         # a model koda does not know does not think unless it is told to
+    ({"openai_model": "gpt-6-luna"}, "", "", "effort=medium ·"),
     ({"openai_model": "gpt-6-luna"}, "off", "사고를 끈다", "사고 끔"),
     ({}, "high", "사고 강도: high", "effort=high ·"),
     ({"openai_model": "other"}, "high", "사고 강도: high", "effort=xhigh ·"),               # it has refused this one before
     ({"reasoning_coder": "on"}, "off", "사고를 끈다", "사고 끔"),
     ({"reasoning_style": "qwen"}, "high", "켜고 끄기만 한다", "사고 켬"),
-    ({"reasoning_style": "off"}, "high", "REASONING_STYLE=off", "모델이 정한 대로"),
+    ({"openai_model": "other", "reasoning_style": "off"}, "high", "REASONING_STYLE=off", "모델이 정한 대로"),
 ])
 def test_an_effort_somebody_names_is_used(tmp_path, given, effort, said, status):
     import koda.llm as L

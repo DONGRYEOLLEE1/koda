@@ -111,7 +111,8 @@ class ReasoningChatOpenAI(ChatOpenAI):
 
 # What koda can do without, and how a server may call it.
 _FIELDS = {"temperature": r"temperature", "stream_options": r"stream_options", "parallel_tool_calls": r"parallel_tool_calls", "max_completion_tokens": r"max_completion_tokens"}
-_EFFORT = re.compile(r"reasoning.?effort|reasoning is mandatory|parameter:? '?reasoning\b|support thinking|thinking mode|think value", re.I)
+_EFFORT = re.compile(r"reasoning_content|reasoning.?effort|reasoning is mandatory|parameter:? '?reasoning\b|support thinking|thinking mode|think value", re.I)
+_THOUGHTS_WANTED = re.compile(r"reasoning_content|thinking mode.{0,80}tool_choice|tool_choice.{0,80}thinking mode", re.I | re.S)
 _TURNS, _ITEMS = "turns", "items"       # no fields: a template that wants a word of the assistant between a tool result and the user, and thoughts the service has not kept
 _NOT_TAKEN = re.compile(r"unsupported|not support|only support|unknown|unrecognized|unexpected|not permitted|not allowed|not accept|mandatory|deprecated|cannot find field|only works in", re.I)
 _TOO_MUCH = re.compile(r"too large|too high|at most|less than|maximum|exceed", re.I)        # that is a limit, see output_limit()
@@ -159,6 +160,8 @@ def _other_effort(model, exc: BaseException, said: str, sent: dict | None) -> bo
     if effort_of(name, wanted) != asked:
         return True
     effort = effort_instead(exc, asked, _efforts_refused.get(name, ()))
+    if not effort and asked != "none" and _THOUGHTS_WANTED.search(said):        # koda has sent all it has. Work without thinking is better than none
+        effort = "none"
     if not effort and not _NOT_TAKEN.search(said):
         return None
     _efforts_refused.setdefault(name, set()).add(asked)
@@ -193,7 +196,7 @@ class Endpoint:
 
 
 _LOCAL = Endpoint(None, True, True, False, 900.0)
-_DEEPSEEK = Endpoint(0, True, False, True, 600.0)
+_DEEPSEEK = Endpoint(0, True, True, True, 600.0)         # it thinks unless it is told not to, and its maker has coding agents think as hard as they can
 _OPENAI = Endpoint(0, False, True, False, 600.0)        # over the Responses API, which gives a model its thoughts back after a tool call. Over chat completions OpenAI refuses to let it think beside tools
 _ANTHROPIC = Endpoint(None, False, True, False, 600.0)      # its thoughts are parts of the content and go back with it, see claude.py
 _CLOUD = Endpoint(0, False, False, False, 600.0)
@@ -550,6 +553,8 @@ def build_model(settings: ModelSettings, found: Probe | None = None):
     needs = endpoint_for(settings, provider)
     if needs is _ANTHROPIC:
         return ClaudeChat(model_name=model, openai_api_base=base, openai_api_key=key, max_tokens=reply_limit(settings, model), request_timeout=needs.silence_s), provider, reason
+    if needs is _DEEPSEEK:
+        _refused.setdefault(model, set()).add("max_completion_tokens")        # it knows this as max_tokens alone, and says nothing: a reply would end at its own 8,000
     chat = _chat(
         model, base, key,
         temperature=0,

@@ -269,7 +269,7 @@ class ModelSettings(_Settings):
     # 설정 파일 없이도 뜬다 — MODEL 과 그 provider 의 키만 환경변수로 넘기면 나머지는 프로필에서 채운다.
     # 로컬 llama.cpp 를 주로 쓰면 PRIMARY=local 로 바꾸고, 그때 API 는 폴백이 된다.
     primary: str = Field(default="openai", alias="PRIMARY")
-    openai_model: str = Field(default="deepseek-v4-flash",
+    openai_model: str = Field(default="deepseek-flash",
                               validation_alias=AliasChoices("MODEL", "OPENAI_MODEL_NAME"))
     # No key is ever printed with the settings: a crash report shows them. Requests take cloud_key, not these.
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY", repr=False)

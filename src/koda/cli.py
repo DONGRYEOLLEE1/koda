@@ -620,7 +620,7 @@ def _preflight_config(need_server: bool = False) -> int | None:
             _err(f"  # 지금 있는 OPENAI_API_KEY 는 {settings.openai_key_host} 의 키라서 다른 곳으로 보내지 않습니다")
         if where := origin("openai_model"):
             _err(f"  # 모델 이름은 여기서 읽었습니다: {where}")
-        _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=claude-sonnet-5-6 / MODEL=deepseek-v4-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
+        _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=claude-sonnet-5-6 / MODEL=deepseek-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
         _err(f"  # 로컬 llama.cpp 를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=... (현재 {settings.local_base_url} 미응답)")
         return 2
     if provider == "openai" and settings.cloud == "anthropic" and (said := claude.missing()):

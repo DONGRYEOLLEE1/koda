@@ -152,7 +152,7 @@ def test_model_name_infers_openai_profile(monkeypatch):
 def test_deepseek_uses_provider_key_then_falls_back_to_openai_key(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-oai")
-    s = ModelSettings(_env_file=None)                       # 기본 모델 deepseek-v4-flash
+    s = ModelSettings(_env_file=None)                       # 기본 모델 deepseek-flash
     assert s.cloud_key == "ds-key" and s.structured_method == "function_calling"
     monkeypatch.delenv("DEEPSEEK_API_KEY")
     assert ModelSettings(_env_file=None).cloud_key == ""        # the key of OpenAI, which many have in their shell, is not for DeepSeek
@@ -322,7 +322,7 @@ def test_vision_settings_load_from_env_file(tmp_path):
     env.write_text("VISION_MODEL=gemma-vl\nVISION_BASE_URL=https://v.example/v1\n", encoding="utf-8")
     s = ModelSettings(_env_file=str(env))
     assert s.vision_model == "gemma-vl" and s.vision_base_url == "https://v.example/v1"
-    assert s.openai_model == "deepseek-v4-flash"        # the main model is untouched
+    assert s.openai_model == "deepseek-flash"        # the main model is untouched
 
 
 def test_vision_base_url_and_method_are_validated():

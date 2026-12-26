@@ -69,7 +69,10 @@ class Server:
                     return self.send(400, {"error": {"message": why}})
                 if not body.get("stream"):         # the judges
                     answer = {"work": True, "unseen": False} if '"unseen"' in json.dumps(body.get("response_format") or {}) else {"reasoning": "ok", "missing": "", "verdict": "pass"}
-                    return self.send(200, {"id": "c", "object": "chat.completion", "created": 1, "model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(answer)}, "finish_reason": "stop"}]})
+                    said = {"role": "assistant", "content": json.dumps(answer)}
+                    if isinstance(asked := body.get("tool_choice"), dict):        # for a call that has to be made
+                        said = {"role": "assistant", "content": None, "tool_calls": [{"id": "j", "type": "function", "function": {"name": asked["function"]["name"], "arguments": json.dumps(answer)}}]}
+                    return self.send(200, {"id": "c", "object": "chat.completion", "created": 1, "model": "m", "choices": [{"index": 0, "message": said, "finish_reason": "stop"}]})
                 server.bodies.append(body)
                 reply = server.replies.pop(0)
                 if reply == "silence":

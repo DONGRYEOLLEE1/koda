@@ -8,7 +8,7 @@
 
 | provider | `MODEL` | 키 | 비고 |
 |---|---|---|---|
-| **DeepSeek** (기본) | `deepseek-*` (기본 `deepseek-v4-flash`) | `DEEPSEEK_API_KEY` | Chat Completions, 구조화 출력은 function calling. `deepseek-v4-flash` 는 DeepSeek 가 아직 받아 주는 퇴역한 이름이고, 요청은 DeepSeek-V4.1-Flash 가 처리한다. DeepSeek 문서와 데모·벤치마크는 `deepseek-flash` 를 쓴다. |
+| **DeepSeek** (기본) | `deepseek-*` (기본 `deepseek-flash`) | `DEEPSEEK_API_KEY` | Chat Completions, 구조화 출력은 function calling. 예전 이름 `deepseek-v4-flash` 도 되고, 같은 모델이 답한다. |
 | **OpenAI** | `gpt-*`, `o1`·`o3`·`o4`, `chatgpt-*` | `OPENAI_API_KEY` | Chat Completions 가 도구와 reasoning 을 함께 받지 않아 Responses API 로 보낸다. temperature 나 추론 강도처럼 모델이 받지 않는 값은 koda 가 거절을 보고 배워 빼고 보낸다. |
 | **Anthropic** | `claude-*` | `ANTHROPIC_API_KEY` | Anthropic 의 자체 API 로 보내고 프롬프트 캐시를 쓴다. `claude` extra 가 필요하다: `uv tool install --python 3.13 "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda"`. 같은 형식으로 말하는 게이트웨이는 `ANTHROPIC_BASE_URL` 에 적고, 키는 그곳의 것이 된다. |
 | **llama.cpp** (로컬) | 임의, `LOCAL_MODEL_NAME` 으로 | 서버가 요구하면 `LOCAL_API_KEY` | `PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1 REASONING_STYLE=qwen STRUCTURED_METHOD=json_schema` |
@@ -21,7 +21,7 @@
 
 `REASONING_STYLE`, `REASONING_EFFORT`, `REASONING_CODER`, `THINKING_BUDGET_CODER`, `THINKING_BUDGET_EXPLORE`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `FALLBACK_ENABLED`, `KODA_MCP_AUTO_APPROVE`, `LANGFUSE_*`. 필요 없는 것은 빼거나 비워 둔다.
 
-- `REASONING_CODER`(`auto`): 에이전트의 사고를 켤지 정한다. `on`, `off`, `auto` 중 하나이고, `auto` 는 로컬 모델과 OpenAI, Anthropic 이면 켜고 그 밖에는 끈다. GPT-6 Luna 로 작은 과제 26개를 두 번씩 재니 사고를 켰을 때 52번 중 47번, 껐을 때 37번 풀었고, 시간과 호출 수는 절반이었다. DeepSeek 과 게이트웨이는 재 보지 못했다. 탐색 에이전트는 언제나 켠다. TUI 에서는 `/model effort=medium` 으로 그 세션 동안 켜고 `/model effort=off` 로 끈다.
+- `REASONING_CODER`(`auto`): 에이전트의 사고를 켤지 정한다. `on`, `off`, `auto` 중 하나이고, `auto` 는 로컬 모델과 DeepSeek, OpenAI, Anthropic 이면 켜고 그 밖에는 끈다. GPT-6 Luna 로 작은 과제 26개를 두 번씩 재니 사고를 켰을 때 52번 중 47번, 껐을 때 37번 풀었고, 시간과 호출 수는 절반이었다. DeepSeek 는 만든 쪽의 기본값과 코딩 에이전트에 대한 권고를 따랐고, 게이트웨이와 함께 아직 재 보지 못했다. 탐색 에이전트는 언제나 켠다. TUI 에서는 `/model effort=medium` 으로 그 세션 동안 켜고 `/model effort=off` 로 끈다.
 - `REASONING_EFFORT`(`medium`): 사고를 켤 때 모델에 요청하는 강도. 모델에 있는 이름은 로컬 서버가 모델 목록에서 알려 주면(Splash) 거기서, 아니면 서버의 거절 답에서 읽는다. 정한 이름이 없으면 한 단계 높은 것을 쓴다. Qwen4 에는 `low`·`high`·`xhigh` 가 있어 `high` 로 돌고, 이것이 모델 제작사의 기본값이기도 하다. `low` 는 더 빨리 답하지만 실수가 늘어난다. 세션 중에는 `/model effort=low` 로 바꾸고, 그 뒤 서버가 대화 전체를 한 번 다시 읽는다.
 - `THINKING_BUDGET_CODER`(4096), `THINKING_BUDGET_EXPLORE`(512): 에이전트와 탐색 에이전트가 응답 하나에 쓰는 사고 토큰. 사고가 한도에서 잘리면 에이전트의 다음 응답은 그 1/4 만 받는다. 그러지 않으면 모델이 같은 생각을 처음부터 다시 한다. 이 값을 읽는 서버에만 보낸다. llama.cpp 와 Splash 이고, `REASONING_STYLE=qwen` 이면 vLLM 을 뺀 모든 서버다.
 - `KODA_TEMPERATURE`(기본은 없음): 에이전트와 탐색 에이전트의 샘플링. 주지 않으면 로컬 서버는 자기 기본값을 쓰고 다른 provider 에는 0 을 보낸다. 판정·제목 같은 짧은 판단은 언제나 0 이다. koda 는 작업 중인 프로젝트의 `.env` 도 읽고 그 프로젝트의 앱이 자기 `TEMPERATURE` 를 쓸 수 있어서, 이 값과 다음 값에는 koda 의 이름을 붙였다.

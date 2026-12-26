@@ -508,7 +508,7 @@ def test_what_was_learnt_about_one_effort_leaves_the_others_alone():
 
 
 @pytest.mark.parametrize("given, thinks", [
-    ({"openai_model": "gpt-6-luna"}, True), ({"openai_model": "gpt-6-luna", "reasoning_coder": "off"}, False), ({"openai_model": "deepseek-v4"}, False),
+    ({"openai_model": "gpt-6-luna"}, True), ({"openai_model": "gpt-6-luna", "reasoning_coder": "off"}, False), ({"openai_model": "deepseek-flash"}, True),
     ({"openai_model": "gpt-6-luna", "openai_base_url": "https://llm.example.com/v1"}, False), ({"openai_model": "gpt-6-luna", "use_responses_api": False}, False),
 ])
 def test_the_agent_thinks_where_its_thoughts_come_back(given, thinks):

@@ -21,7 +21,7 @@ koda 는 워크스페이스(작업 디렉터리) 안에서 파일을 읽고 고�
 ## 2. 준비물
 
 - Python 3.13 이상, [uv](https://docs.astral.sh/uv/)
-- OpenAI 호환 엔드포인트 하나와 그 키. 기본은 DeepSeek(`deepseek-v4-flash`)이고, OpenAI·로컬 llama.cpp·자체 호스팅 서버도 쓸 수 있다
+- OpenAI 호환 엔드포인트 하나와 그 키. 기본은 DeepSeek(`deepseek-flash`)이고, OpenAI·로컬 llama.cpp·자체 호스팅 서버도 쓸 수 있다
 - (선택) Docker. langfuse 추적 스택에 쓴다
 - (선택, Linux) bubblewrap. 셸 명령을 OS 수준으로 격리한다. macOS 에는 없어서 묻지 않고 돌리는 명령만 `sandbox-exec` 로 막고, 나머지 셸 명령에는 정적 차단 목록과 승인만 적용된다
 
@@ -105,7 +105,7 @@ koda 는 모델명으로 provider 를 유추해 base_url·reasoning 방식·구�
 
 | `MODEL` 접두 | provider | 키 |
 |---|---|---|
-| `deepseek-*` (기본 `deepseek-v4-flash`) | DeepSeek | `DEEPSEEK_API_KEY` |
+| `deepseek-*` (기본 `deepseek-flash`) | DeepSeek | `DEEPSEEK_API_KEY` |
 | `gpt-*` · `o1` · `o3` · `o4` · `chatgpt-*` | OpenAI | `OPENAI_API_KEY` |
 | `claude-*` | Anthropic (`claude` extra 필요) | `ANTHROPIC_API_KEY` |
 | 그 밖의 이름 | 자체 호스팅 | `OPENAI_BASE_URL` 을 직접 준다 |
