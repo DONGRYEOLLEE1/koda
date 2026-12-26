@@ -56,6 +56,8 @@ cd your-project
 koda                             # TUI. Asks before edits, MCP tools and commands that do more than print
 ```
 
+Another model takes its name and its key: `MODEL=gpt-6-luna` with `OPENAI_API_KEY`, `MODEL=claude-sonnet-5-6` with `ANTHROPIC_API_KEY` (extra `claude`), or a local server. `/model` changes it in the middle of a conversation. [Providers →](docs/configuration.md#providers)
+
 Headless: `koda run "add a sub() function to calc.py and test it" --yolo`. Exit code `0` means the turn finished (and a change passed the verifier), `1` a failed verdict or an empty answer, `2` a wrong setting, an unknown session, no model server or a crash, `3` a change the verifier could not confirm, `130` a run you stopped.
 
 `--continue` (`-c`) goes on with the last session of the folder, also after koda was killed: `koda -c`, `koda chat -c`, `koda run -c "go on"`.
@@ -63,6 +65,7 @@ Headless: `koda run "add a sub() function to calc.py and test it" --yolo`. Exit 
 ## Why koda
 
 - **One agent, one conversation.** The same agent answers, investigates, edits and runs commands, and keeps what it has read and done from one request to the next. [How →](docs/architecture.md)
+- **Sub-agents for large work.** A list of bugs or the same change in many modules is split by the agent itself, and up to four sub-agents work side by side, each with a line in the TUI that says what it is doing. Small requests stay with the one agent. [How →](docs/architecture.md#components)
 - **Judges changes from the diff and the tool log.** When a turn has changed or run something, a verifier reads the diff between two workspace snapshots and the tool calls koda recorded; the agent's own summary counts as a claim, not evidence. A fail has to name what is missing and goes back into the conversation once. What the evidence cannot settle is `unverified`, not a fail. The verdict itself is a model call, not a guarantee. [How →](docs/architecture.md#how-a-change-is-judged)
 - **Long sessions.** The prompt only grows at its end, so the server's prompt cache holds. When the window is nearly full, the agent writes down what it still needs, old tool results are shortened, and a record of what was said and done takes the place of the oldest part. Every earlier step can be looked up again. [How →](docs/architecture.md#the-context-window)
 - **Uses the screen as evidence.** For screenshot bug fixes, refactors that must not change the screen and design matching, the agent renders the page headless, parses captures with a vision model and compares two screens in code; the verifier reads that evidence before the agent's claims. It also tries the page, a front end together with its back end, and sees the faults that show only when it runs. Nothing to install on macOS. [Screen evidence →](docs/visual.md)
