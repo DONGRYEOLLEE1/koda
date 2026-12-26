@@ -11,12 +11,11 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, SystemMessage
 
-from ..approvals import EDIT_TOOLS, check_result, command_text, is_read_only
 from ..llm import asked_to_wait, is_overflow, is_transient, learns, named_window, output_limit, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
 from ..transcript import ADDED, MESSAGES, Transcript, text_of
-from .calls import Calls
+from .calls import Calls, changes_something
 from .context import Context, count_tokens
 from .record import compose
 from .replies import GO_ON, MAYBE_CHARS, WANTED_CHARS, believes_again, broken_off, endless, receive, says_its_end, sort_out, was_cut
@@ -58,13 +57,6 @@ class Stop:
         if self.finish == "length":
             return "length_truncation"
         return "unknown" if self.finish == "unknown" else "no_content"
-
-
-def changes_something(call: dict) -> bool:
-    """Whether a call is work on the task and not a look at it. A test, a linter and a build are looks."""
-    if call["name"] == "run_command":
-        return not is_read_only(command := command_text(call["args"])) and not check_result(command)
-    return call["name"] in EDIT_TOOLS or call["name"] == "delete_path"
 
 
 @dataclass(frozen=True)

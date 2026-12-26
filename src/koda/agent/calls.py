@@ -11,7 +11,7 @@ import shlex
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
-from ..approvals import WHY, acts_on_a_server, command_text, is_read_only, names_private
+from ..approvals import EDIT_TOOLS, WHY, acts_on_a_server, check_result, command_text, is_read_only, names_private
 from ..artifacts import MASK, redact
 from ..config import DEFAULT_CONTEXT_BUDGET, budget_scale
 from ..denygate import OWN_BROWSER, SET_ASIDE, check_command
@@ -188,31 +188,41 @@ class Gate:
 # --- limits ---
 
 _WARN_AT = 0.8
+_IN_ALL = 5             # a long list of repairs took 460 calls and was cut short with two of 42 to go
 _SAME_NOTE, _SAME_STOP = 3, 5      # identical calls in a row with an identical result: say so, then stop running them
 _SAME_END = 3                      # refusals of that same call before the run is wound up: the model is stuck
 _ROUND = 6                         # longest round of calls that is recognised when it comes again and again
 
 
+def changes_something(call: dict) -> bool:
+    """Whether a call is work on the task and not a look at it. A test, a linter and a build are looks."""
+    if call["name"] == "run_command":
+        return not is_read_only(command := command_text(call["args"])) and not check_result(command)
+    return call["name"] in EDIT_TOOLS or call["name"] == "delete_path"
+
+
 class Limits:
-    """How many calls one request may make. A limit has to end the run: refusing calls alone is a request the model can ignore, and it kept calling for hundreds of rounds in tests."""
+    """How many calls one request may make: so many without a change in between, which is a run that got lost, and _IN_ALL times as many altogether. A limit has to end the run: refusing calls alone is a request the model can ignore, and it kept calling for hundreds of rounds in tests."""
 
     def __init__(self, max_calls: int):
         self.max = max_calls
-        self.used = 0
+        self.used = self.idle = 0           # calls of the request, and those since the last change
         self._done: list[tuple] = []        # (call, result) in order
         self._insisted = 0
         self._warned = False
 
     @property
     def spent(self) -> bool:
-        return self.used >= self.max
+        return self.idle >= self.max or self.used >= self.max * _IN_ALL
 
     @property
     def over(self) -> str:
         """Why no more tools run, or "" while they may."""
         if self._insisted >= _SAME_END:
             return f"같은 호출을 {self._rounds()[1] + self._insisted}번 되풀이해 여기서 멈춘다"
-        return f"이 요청에 쓸 수 있는 도구 호출 {self.max}회를 모두 썼다" if self.spent else ""
+        if self.idle >= self.max:
+            return f"아무것도 바꾸지 않은 채 도구를 {self.max}번 호출했다"
+        return f"이 요청에 쓸 수 있는 도구 호출 {self.max * _IN_ALL}회를 모두 썼다" if self.spent else ""
 
     def forgive(self) -> None:
         """Repeated calls are forgotten, the number of calls is not."""
@@ -235,7 +245,7 @@ class Limits:
     def refusal(self, call: dict) -> ToolMessage | None:
         if over := self.over:
             return tool_error(call, f"실행하지 않음(도구 호출 상한): {over}. 더는 도구를 호출하지 말고, 지금까지 수집한 정보만으로 최종 답을 작성하라.")
-        self.used += 1
+        self.used, self.idle = self.used + 1, self.idle + 1
         size, rounds = self._rounds()
         if rounds >= _SAME_STOP and self._done[-size][0] == self._key(call):
             self._insisted += 1
@@ -246,12 +256,15 @@ class Limits:
         """Adds what the model should know about its own calls: repeated identical results, or a limit that comes near."""
         self._done = [*self._done[-_ROUND * _SAME_STOP:], (self._key(call), result.content)]
         self._insisted = 0
+        if changes_something(call) and (result.content.startswith("exit_code=0") if call["name"] == "run_command" else not is_error(result.content)):
+            self.idle, self._warned = 0, False
         size, rounds = self._rounds()
         if rounds >= _SAME_NOTE:
             result.content += f"\n(koda: 같은 호출{'' if size == 1 else f' {size}개'}{'을' if size == 1 else '를'} {rounds}번 되풀이했고 결과가 같다. 새로 알 수 있는 것이 없다.)"
-        if self.used >= max(1, int(self.max * _WARN_AT)) and not self._warned:
+        count, most = (self.idle, self.max) if self.used < self.max * _IN_ALL * _WARN_AT else (self.used, self.max * _IN_ALL)
+        if count >= max(1, int(most * _WARN_AT)) and not self._warned:
             self._warned = True
-            result.content += f"\n(koda: 도구 호출 {self.used}/{self.max}회. 남은 호출 안에서 수정과 확인을 마무리하라.)"
+            result.content += f"\n(koda: {'바꾼 것 없이 ' if most == self.max else ''}도구 호출 {count}/{most}회. 남은 호출 안에서 수정과 확인을 마무리하라.)"
         return result
 
 

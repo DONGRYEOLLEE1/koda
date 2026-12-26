@@ -315,12 +315,18 @@ def test_command_nobody_was_asked_about_cannot_write(ws, monkeypatch):
 
 def test_step_limit_ends_the_run(ws):
     n = iter(range(10_000))
-    run = Run(ws, [lambda m: calls(("run_command", {"command": f"echo {next(n)} > n.txt"}))], max_calls=12)
-    r = run()
+    run = Run(ws, [lambda m: calls(("run_command", {"command": f"cat a.py; echo {next(n)}"}))], max_calls=12)
+    run()
     assert len(run.log.calls) == 12 and len(run.model.requests) < 25
     assert run.model.options[12].get("tool_choice") == "none" and run.notes(12) == ["limit"]
-    assert any("도구 호출 9/12회" in t for t in run.texts(12))
-    assert r["verdict"] is not None
+    assert any("바꾼 것 없이 도구 호출 9/12회" in t for t in run.texts(12)) and "아무것도 바꾸지 않은 채 도구를 12번" in run.texts(12)[-1]
+
+
+def test_work_that_goes_on_has_more_calls_but_not_without_end(ws):
+    n = iter(range(10_000))
+    run = Run(ws, [lambda m: calls(("run_command", {"command": f"echo {next(n)} > n.txt"}))], max_calls=12)
+    r = run()
+    assert len(run.log.calls) == 60 and "도구 호출 60회를 모두 썼다" in run.texts(60)[-1] and r["verdict"] is not None
 
 
 def test_same_result_again_and_again_is_pointed_out_then_stopped(ws):
@@ -421,7 +427,7 @@ def test_refusal_that_a_shorter_reply_settles_costs_no_history(ws):
 
 
 def test_no_further_work_is_asked_for_when_no_tool_may_run(ws):
-    run = Run(ws, [calls(EDIT), says("여기까지 했다")], verdicts=["fail"], max_calls=1)
+    run = Run(ws, [calls(EDIT), calls(("read_file", {"path": "a.py"})), says("여기까지 했다")], verdicts=["fail"], max_calls=1)
     r = run()
     assert (r["answer"], r["verdict"], r["retries"]) == ("여기까지 했다", "fail", 0)
 

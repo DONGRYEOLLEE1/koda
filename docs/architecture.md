@@ -34,7 +34,7 @@ The last two ask the model in a call of its own, the others are plain code. When
 
 Neighbouring calls of read-only tools run side by side, every other call alone and in the order written. In the TUI, what you send while the agent works reaches it before its next reply and belongs to the same request.
 
-A request may take 400 tool calls. When the same call, or the same round of up to six calls, keeps coming back with the same result, koda says so after the third time and refuses it after the fifth. An agent that still insists is asked for its answer.
+A request may take 400 tool calls in a row that change nothing, and 2,000 in all. When the same call, or the same round of up to six calls, keeps coming back with the same result, koda says so after the third time and refuses it after the fifth. An agent that still insists is asked for its answer.
 
 ```mermaid
 flowchart TD
