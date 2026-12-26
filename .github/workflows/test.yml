@@ -30,6 +30,8 @@ jobs:
   # The job above has no Chromium, so the tests that draw pages with one skip there.
   chromium:
     runs-on: ubuntu-latest
+    env:        # Playwright keeps its browsers in the home folder, and every test gets a home folder of its own
+      PLAYWRIGHT_BROWSERS_PATH: /tmp/ms-playwright
     steps:
       - uses: actions/checkout@v4
 

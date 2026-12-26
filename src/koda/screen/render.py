@@ -371,6 +371,8 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
                         if not evaluate_isolated(page, "!!window.__koda_moving && window.__koda_moving()", own_world=True):
                             break
                         page.wait_for_timeout(100)
+            with contextlib.suppress(Exception):        # the picture holds animations still by itself and lets them go again, and the boxes, which are measured behind it, would show another moment
+                evaluate_isolated(page, webkit.STILL)
             shot: dict = {
                 "full_page": full_page, "scale": "css", "animations": "disabled", "caret": "hide",
                 "timeout": SCREENSHOT_TIMEOUT_MS,

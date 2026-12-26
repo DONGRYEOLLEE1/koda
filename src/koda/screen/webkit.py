@@ -253,7 +253,7 @@ _GUARD = r"""(() => {
   window.cancelAnimationFrame = (id) => { clearTimeout(late.get(id)); late.delete(id); drop(id); };
 })();"""
 # As Playwright does for a picture: what comes to an end is at its end, what goes on for ever is at its beginning.
-_STILL = """(() => { for (const a of document.getAnimations()) try { a.effect.getComputedTiming().iterations === Infinity ? a.cancel() : a.finish(); } catch (e) {} return 1; })()"""
+STILL = """(() => { for (const a of document.getAnimations()) try { a.effect.getComputedTiming().iterations === Infinity ? a.cancel() : a.finish(); } catch (e) {} return 1; })()"""
 
 
 @dataclass
@@ -428,7 +428,7 @@ def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, scri
     try:
         job = {
             "url": quote(url, safe="%:/?#[]@!$&'()*+,;=~"), "file": not origin, "lenient": False, "root": str(root), "folder": str(folder), "png": str(folder / "page.png"), "width": viewport[0], "height": viewport[1], "full": full_page, "tallest": tallest,
-            "patience": patience_s, "settle": settle_s, "init": init + _GUARD, "still": _STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origins)}
+            "patience": patience_s, "settle": settle_s, "init": init + _GUARD, "still": STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origins)}
         told, png = _run(folder, job, running)
         said, played = told.get("said") or [], told.get("played")
         if not origin and any(text.startswith(_MASKED) for _, text in said):        # where it went wrong, from a second look that takes the page less strictly than a browser does. The first one says what the user will see
