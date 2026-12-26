@@ -23,7 +23,7 @@ def test_no_workspace_prefixed_tool_names():
 def test_agent_and_verifier_know_the_screen_tools():
     for name in ("koda", "verifier"):
         text = (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
-        for tool in ("parse_screen", "render_page", "screen_diff"):
+        for tool in ("render_page",) if name == "koda" else ("parse_screen", "render_page", "screen_diff"):       # what render_page returns names the others
             assert tool in text, (name, tool)
     assert "소스 동일" in (_PROMPTS / "verifier.md").read_text(encoding="utf-8")
 

@@ -108,6 +108,8 @@ def preview(name: str, args) -> str:
     limit = 20_000        # all of it, where that can be read at all: what is left out nobody can agree to
     if name in SHELLS_ASKED:
         text = "$ " + command_text(args)
+        if isinstance(args, dict) and (about := " ".join(str(args.get("description") or "").split())):        # below the command, because it only is what the agent says of it
+            text += f"\n(에이전트의 설명: {about[:200]})"
     elif not isinstance(args, dict):
         text = repr(args)
     elif name in EDIT_TOOLS or name == "delete_path":

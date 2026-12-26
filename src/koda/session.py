@@ -269,7 +269,7 @@ class Session:
         if start < 0 or self._stored(start) or any(t.get("cut_off") == start for t in self.turns):
             return
         steps = [c["name"] for e in log.entries[start:] if e.kind == "ai" for c in e.data.get("calls") or []]
-        changed, verdict = any(name not in SAFE_TOOLS for name in steps), None
+        changed, verdict = any(name not in SAFE_TOOLS or name == "delegate" for name in steps), None
         if not held and self._busy():
             answer = "(다른 koda 창에서 작업 중이다.)"
         elif log.answer:        # it came, and only its check was missing

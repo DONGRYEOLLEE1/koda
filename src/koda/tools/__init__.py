@@ -14,6 +14,8 @@ SAFE_TOOLS = {
     "read_file", "search_text", "list_files", "run_readonly_command",
     "read_artifact", "analyze_image", "explore", "skill", "recall",
     "job",          # only commands koda has started, and those were asked about
+    "delegate",     # every call of the agent it starts is asked about by itself
+    "todo_write",   # a list on the screen
     "remember",     # one short line in koda's own files, which the user gets to see
     # Screen evidence tools: they only read the workspace and write under .koda/renders/.
     "parse_screen", "render_page", "screen_diff",

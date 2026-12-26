@@ -26,9 +26,9 @@ _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _GO_ON_WORKING = "(koda: 적어 두었다. 도구를 부르지 말라는 것은 메모를 적는 동안뿐이었다. 이제 도구를 전과 똑같이 쓸 수 있으니, 다음 도구를 바로 호출해 하던 일을 이어서 하라.)"
 _IDLE_CUTS = 3          # cuts in a row without a change, before the model is told to
-_ONE_AT_A_TIME = ("(koda: 적어 두었다. 대화를 {times}번 줄이는 동안 읽기만 하고 바꾼 것이 없다. 여러 파일을 한꺼번에 읽어 창이 차고, 읽은 것이 다시 사라지기 때문이다. "
-                  "고치거나 적을 것이 있는 일이면 더 조사하지 말고 한 건만 골라, 그 파일의 필요한 곳만 읽고, 고치고, 확인하고, 끝났다고 표시한 뒤 다음 건으로 넘어가라. "
-                  "조사만 하는 일이면 지금까지 적어 둔 것으로 답할 수 있는지부터 보라. 도구는 전과 똑같이 쓸 수 있다.)")
+_ONE_AT_A_TIME = ("(koda: 적어 두었다. 대화를 {times}번 줄이는 동안 읽기만 하고 바꾸거나 적은 파일이 없다. 한 번에 많이 읽어 창이 차고, 읽은 것이 다시 사라지기 때문이다. 앞으로는 한 번에 적게 읽어라. "
+                  "고칠 것이 여러 건이면 한 건만 골라 그 파일의 필요한 곳만 읽고, 고치고, 확인하고, 끝났다고 표시한 뒤 다음 건으로 넘어간다. "
+                  "로그나 자료를 조사하는 일이면 통째로 읽지 말고 명령으로 걸러 내고, 알아낸 값은 그때그때 `/tmp` 의 파일에 적어 둔다. 맡은 일은 끝까지 하라. 도구는 전과 똑같이 쓸 수 있다.)")
 _MERGE_FROM, _MERGED = 0.5, 0.35        # shares of a record: what the memos of a request may take together, and the one that replaces them
 _ALL_OF_IT = "(koda: 작업하는 도중에 사용자가 한 말이다. 그만두거나 바꾸라는 말이면 그대로 따르고, 덧붙인 말이면 하던 일도 마저 끝내라. 답에는 앞의 요청에서 한 일까지 함께 적어라.)"
 _MOST_TEXT = 12_000             # characters of text before a call, right after a thought that ran into its limit. In recorded runs none had more than 4,500 that was of use

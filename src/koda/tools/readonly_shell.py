@@ -44,7 +44,7 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
     """The shell of an explorer. What does more than read runs sealed off (sandbox.sealed_prefix)."""
 
     @tool
-    async def run_readonly_command(command: str, timeout: int = 60) -> str:
+    async def run_readonly_command(command: str, timeout: int = 60, description: str = "") -> str:
         """조사용 셸 명령을 실행한다(`bash -c`, 파이프·글롭·순차 조합 가능).
 
         **파일을 하나씩 반복해서 읽지 마라 — 파이프·글롭으로 한 콜에 훑어라.** 예:
@@ -58,6 +58,7 @@ def make_readonly_shell_tools(ws: Workspace) -> list:
         Args:
             command: 한 줄 셸 명령(파이프·글롭 허용). 예 `grep -rn TODO src | head`
             timeout: 초 단위 실행 상한
+            description: 이 명령이 하는 일을 사용자가 알아볼 한 구절
         """
         if not isinstance(command, str) or not command.strip():
             return "오류: command 는 비어 있지 않은 문자열이어야 한다."

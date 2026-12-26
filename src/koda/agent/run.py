@@ -37,7 +37,7 @@ from ..llm import (
 from ..diffscan import MAX_TOTAL_CHARS
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
-from ..notes import ASIDE
+from ..notes import ASIDE, AT_WORK, agent_key
 from ..planted import ordered, planted
 from ..project import Project, load_project
 from ..prompts import load_prompt
@@ -53,6 +53,7 @@ from ..tools.sandbox import put_out
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
+from ..tools.todo import as_list, in_words, last_list, make_todo_tool
 from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
@@ -69,6 +70,7 @@ from .verify import lacks_grounds, verify_edit
 
 MAX_CALLS = 400             # stops a run that got lost, it does not plan the work
 EXPLORE_CALLS = 30
+DELEGATES, WORK_CALLS, AT_ONCE = 40, 150, 4     # sub-agents per request, calls each may make without a change, and how many work side by side
 EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
@@ -76,6 +78,8 @@ JOB_NOTES = 3               # how often in a request
 _EARLIER, _WHOLE, _OTHERS = 9000, 6000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other
 _SAID = 800         # ... and of the answer before this request, which "yes, that one" replies to
 _CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
+_LEFT = re.compile(r"(?:완료|작성|생성|진행|처리|반영|마무리)(?:하|되)?지(?:는)? ?(?:않|못)|(?:만들|고치|바꾸|끝내|마치|적|넣)지(?:는)? ?못|아직 (?:없|끝나지|남|하지|만들|작성)|미완료|(?:만들|고칠|작성할|완료할|진행할|이어갈|끝낼) 수(?:는|가)? ?없")     # the work was not done, and the answer says so
+_LEAVE = re.compile(r"(?:실행|테스트|명령|호출|검증|빌드)[^.?!\n]{0,60}?(?:(?:승인|허가|허락|허용)(?:해 ?(?:주|도)|이 필요)|(?:해|돌려)도 (?:될까|괜찮을까))")      # may I run this? In 22 of 1,423 recorded answers, and each time nobody had said no
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
 
@@ -161,21 +165,23 @@ class Agent:
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
         transcript = transcript if transcript is not None else Transcript()
-        self._explored = 0
+        self._explored = self._delegated = 0
+        self._questions, self._edits, self._first_change = asyncio.Lock(), asyncio.Lock(), asyncio.Lock()        # what only one of several agents may do at a time
+        self._places = asyncio.Semaphore(AT_ONCE)
         self._found = None          # the names in the workspace before the request has changed any, see namesake
         self._orders: list[str] = []        # what files and outputs of this turn have told the agent to do behind the user's back, see planted
         self._work_wanted = False
         seen = seen if seen is not None else Seen()
-        tools = [*make_all_tools(ws, self.jobs, seen), *self.extra_tools, self._explore_tool(), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
+        tools = [*make_all_tools(ws, self.jobs, seen), *self.extra_tools, self._explore_tool(), self._delegate_tool(), *make_todo_tool(lambda todos: on_phase(f"todo:{in_words(todos)}")), *(make_artifact_tools(store) if store else []), *make_recall_tool(transcript, sessions, session_id), *own_tools, *make_skill_tools(list(skills))]
         self.loop = self._loop(model, head.current() if head else system_prompt("koda", skills, project), transcript,
                                tools, max_calls, on_token, on_phase, inbox, self._snapshot, head.write if head else None, self._remark, brief=brief_model, short=short_model, thinks=thinks)
         seen.whole = self.loop.calls.output.whole       # what is cut has not been seen
 
     def _loop(self, model, system: str, transcript: Transcript, tools: list, max_calls: int, on_token, on_phase, inbox=list, before_change=None, new_head=None, remark=None, **thinking) -> Loop:
-        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about, self._against), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark)
+        calls = Calls(tools, Gate(self.approver, self.ws.root, self.mcp_auto_approve, self.log, self._about, self._against, self._questions), Limits(max_calls), Output(self.store, self.window), self.callbacks, before_change, remark, self._edits)
         return Loop(model, system, transcript, Context(transcript, system, tools, self.window, self.max_output), calls, on_token, on_phase, self.callbacks, inbox, self._running, new_head, **thinking)
 
-    # --- sub-agent ---
+    # --- sub-agents ---
 
     def _explore_tool(self):
         @tool
@@ -190,7 +196,8 @@ class Agent:
             if self._explored >= EXPLORES:
                 return "오류: 이 요청에서 쓸 수 있는 탐색 횟수를 다 썼다. 지금까지 수집한 정보로 답하거나 직접 찾아라."
             self._explored += 1
-            self.on_phase("tool:explore(위임)")
+            self.on_phase(f"agent:탐색 에이전트 · {' '.join(question.split())[:60]}")
+            AT_WORK.set(agent_key(question))        # for this call alone: a tool runs in a context of its own
             tools = [*make_readonly_tools(self.ws), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else [])]
             loop = self._loop(self.explore_model, system_prompt("explore", project=self.project), Transcript(), tools, EXPLORE_CALLS, lambda t: None, lambda p: None, remark=self._remark)
             loop.local = self.loop.local
@@ -199,11 +206,50 @@ class Agent:
             return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
         return explore
 
+    def _delegate_tool(self):
+        @tool
+        async def delegate(title: str, task: str) -> str:
+            """일 한 덩어리를 하위 에이전트에게 맡긴다. 하위 에이전트는 자기 대화에서 파일을 읽고, 고치고, 확인한 뒤 보고만 돌려준다. 그 과정이 이 대화의 자리를 차지하지 않는다.
+            서로 독립인 일이 여러 덩어리일 때 쓴다(버그 목록, 모듈마다 같은 작업, 따로 만들 수 있는 부분들). 같은 파일을 건드리는 것은 한 덩어리로 묶고, 덩어리마다 한 응답에서 한 번씩 호출한다. 그러면 될 수 있는 한 동시에 돈다.
+            몇 단계로 끝나는 일, 순서대로 해야 하는 일은 맡기지 말고 직접 한다. 보고를 받으면 결과를 확인하고 합치는 것, 목록이나 표에 적는 것, 커밋은 네가 한다.
+
+            Args:
+                title: 사용자의 화면에 보일 짧은 이름 (스무 자 안팎. 예: "fileutils 버그 6건")
+                task: 맡길 일. 하위 에이전트는 이 대화를 모르고 사용자의 요청 원문만 본다. 무엇을 어디서 어떻게 해야 하는지, 끝난 것을 무엇으로 확인하는지, 건드리면 안 되는 것까지 빠짐없이 적는다
+            """
+            if self._delegated >= DELEGATES:
+                return "오류: 이 요청에서 맡길 수 있는 횟수를 다 썼다. 남은 일은 직접 하라."
+            self._delegated += 1
+            title, began = " ".join(title.split())[:60], time.monotonic()
+            async with self._places:
+                self.on_phase(f"agent:하위 에이전트 · {title} · 시작")
+                AT_WORK.set(agent_key(task))
+                tools = [*make_all_tools(self.ws, self.jobs, Seen()), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else [])]
+                loop = self._loop(self.loop.model, system_prompt("worker", project=self.project), Transcript(), tools, WORK_CALLS, lambda t: None, lambda p: self.on_phase(p) if p.startswith("tool:") else None,
+                                  before_change=self._snapshot, remark=self._remark)
+                loop.local = self.loop.local
+                stop = await loop.run(Turn(f"[사용자의 요청 원문. 배경으로만 읽는다]\n{self._said()}\n\n[맡은 일: {title}]\n{task}"), [Check("empty", _answered)])
+            self.on_phase(f"agent:하위 에이전트 · {title} · 끝남 · 도구 {loop.calls.limits.used}번 · {time.monotonic() - began:.0f}초")
+            return stop.answer or "오류: 하위 에이전트가 보고 없이 끝났다. 무엇이 바뀌었는지 직접 확인하라."
+        return delegate
+
     def _running(self) -> str:
-        """For a record: what goes on in the background."""
-        return "\n".join(["(koda: 지금 뒤에서 도는 작업)", *(f"- {j}" for j in self.jobs.all())]) if self.jobs.all() else ""
+        """For a record: what goes on in the background, and what there is to do."""
+        jobs, todos = self.jobs.all(), last_list(self.loop.transcript.entries[self.loop.turn.start:])
+        return "\n\n".join(filter(None, ["\n".join(["(koda: 지금 뒤에서 도는 작업)", *(f"- {j}" for j in jobs)]) if jobs else "", f"(koda: 네가 적은 할 일 목록)\n{as_list(todos)}" if todos else ""]))
 
     # --- checks at a stop ---
+
+    async def _list_done(self, stop: Stop) -> str:
+        """The agent has written down itself what there is to do. An answer while some of it is open comes too early, or the list is behind."""
+        left = [t for t in last_list(self.loop.transcript.entries[self.loop.turn.start:]) if t["status"] != "completed"]
+        if not left or stop.empty or stop.answer.rstrip().endswith("?") or self.log.declined:
+            return ""
+        return load_prompt("list_retry").format(left=as_list(left))
+
+    async def _leave(self, stop: Stop) -> str:
+        """An answer that asks in words whether a command may run, although koda asks that itself, and only where it has to. The work stops there, and with --yolo nobody is there to say yes."""
+        return load_prompt("leave_retry") if _LEAVE.search(stop.answer[-400:]) and not self.log.declined else ""
 
     async def _jobs_done(self, stop: Stop) -> str:
         """An answer that comes while a test run or a build still goes on is given too early. koda does the waiting, which costs no tokens, and the agent goes on with the result. It also hears of a server that died right after its start."""
@@ -275,10 +321,11 @@ class Agent:
 
     async def _snapshot(self) -> None:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
-        if self.log.checkpoint is None:
-            self.log.checkpoint = await in_thread(self.checkpoints.take, None, not self._ways_back())
-            if self.log.checkpoint == TOO_SLOW:
-                self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
+        async with self._first_change:          # another agent may be at it, and what it changes next would be in the second picture
+            if self.log.checkpoint is None:
+                self.log.checkpoint = await in_thread(self.checkpoints.take, None, not self._ways_back())
+                if self.log.checkpoint == TOO_SLOW:
+                    self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
 
     def _seen(self) -> str:
         """What the agent has looked at in this session, for the judge of an answer without tools."""
@@ -286,14 +333,14 @@ class Agent:
         return "\n".join(dict.fromkeys(lines[-60:]))
 
     async def _grounded(self, stop: Stop) -> str:
-        """An answer with no work behind it: fine for a question of general knowledge, not for a request to do something or for facts of the workspace. One that came after reading alone is only looked at when it speaks of work."""
+        """An answer with no work behind it: fine for a question of general knowledge, not for a request to do something or for facts of the workspace. One that came after reading alone is only looked at when it speaks of work, done or left undone."""
         read = bool(self.loop.tool_calls)
-        if stop.empty or self.log.declined or read and (self.log.checkpoint is not None or not _CLAIMS.search(stop.answer)):
+        if stop.empty or self.log.declined or read and (self.log.checkpoint is not None or not (_CLAIMS.search(stop.answer) or _LEFT.search(stop.answer))):
             return ""
         grounds = await lacks_grounds(self.fast, self.loop.turn.task, stop.answer, self._seen(), self.aside)
         self._work_wanted = bool(grounds and grounds.work)
         if read:
-            return load_prompt("claims_retry") if self._work_wanted else ""
+            return load_prompt("undone_retry" if _LEFT.search(stop.answer) else "claims_retry") if self._work_wanted else ""
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
 
     def _earlier(self) -> str:
@@ -368,7 +415,7 @@ class Agent:
         self.jobs.let_go()
         if over := [j for j in self.jobs.all() if not j.command.running]:
             self.loop.transcript.note("over", f"(koda: 뒤에서 돌던 작업이 그 사이 끝났다.\n\n{self._results(over)}\n\n작업의 결과는 여기까지다. 사용자의 말은 이 아래에 있다.)")
-        checks = [Check("empty", _answered), Check("language", self._readable, "retry:다른 언어"), Check("job", self._jobs_done, times=JOB_NOTES), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
+        checks = [Check("empty", _answered), Check("language", self._readable, "retry:다른 언어"), Check("job", self._jobs_done, times=JOB_NOTES), Check("leave", self._leave, "retry:승인을 말로 물음"), Check("todo", self._list_done, "retry:할 일 남음", times=2), Check("no_work", self._grounded, "retry:도구 미사용"), Check("verify", self._verified, "edit")]
         try:
             return turn, await self.loop.run(turn, checks)
         except asyncio.CancelledError:
@@ -462,6 +509,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
         about={"undo": undo.about, "delete_path": _what_goes(ws)}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
     agent.loop.local = provider == "local"
+    agent.loop.calls.at_once = frozenset() if agent.loop.local else frozenset({"delegate"})      # a server at home gives two requests half its speed each, and none of its cache
     return agent, {"model": model_name, "provider": provider}
 
 

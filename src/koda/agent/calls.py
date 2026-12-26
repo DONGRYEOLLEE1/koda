@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shlex
+from contextlib import nullcontext
 
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
@@ -121,9 +122,9 @@ _INSTEAD = {
 class Gate:
     """approver: (tool name, args) -> bool. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at shell commands before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, against=None):
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, against=None, turns=None):
         """about: {tool: function of its arguments}. What the user is asked where the arguments do not tell, None for a call that changes nothing. against(call): (what a person has to know about a call, what the model is told where nobody is asked), or None."""
-        self._approver, self._about, self._against = approver, about or {}, against
+        self._approver, self._about, self._against, self._turns = approver, about or {}, against, turns or nullcontext()      # turns: a lock, because several agents can have a question at once
         self.root = root
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
         self._log = log
@@ -174,7 +175,8 @@ class Gate:
                     return None
                 if to_know:
                     shown = {**shown, WHY: ". ".join(filter(None, [to_know[0], shown.get(WHY)]))}
-                ok = await in_thread(self._approver, call["name"], shown)
+                async with self._turns:
+                    ok = await in_thread(self._approver, call["name"], shown)
             except asyncio.CancelledError:
                 if stop := getattr(self._approver, "cancel", None):
                     stop()
@@ -198,7 +200,7 @@ def changes_something(call: dict) -> bool:
     """Whether a call is work on the task and not a look at it. A test, a linter and a build are looks."""
     if call["name"] == "run_command":
         return not is_read_only(command := command_text(call["args"])) and not check_result(command)
-    return call["name"] in EDIT_TOOLS or call["name"] == "delete_path"
+    return call["name"] in EDIT_TOOLS or call["name"] in ("delete_path", "delegate")
 
 
 class Limits:
@@ -230,7 +232,8 @@ class Limits:
 
     @staticmethod
     def _key(call: dict) -> tuple:
-        return call["name"], json.dumps(call["args"], sort_keys=True, ensure_ascii=False, default=str)
+        args = {k: v for k, v in call["args"].items() if k not in _HARMLESS} if isinstance(call["args"], dict) else call["args"]        # the same command under another heading is the same
+        return call["name"], json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
 
     def _rounds(self) -> tuple[int, int]:
         """(calls in a round, rounds) that the run ends with: the same calls with the same results, over and over. One call repeated is a round of one."""
@@ -356,7 +359,7 @@ class Output:
 
 def _alone(name: str) -> bool:
     """Whether later calls can depend on this one. A render only writes under .koda, but the comparison after it reads what it wrote; and who waits for a job wants its result before the next step."""
-    return name not in SAFE_TOOLS or name in ("render_page", "job", "remember")
+    return name not in SAFE_TOOLS or name in ("render_page", "job", "remember", "delegate")
 
 
 _HARMLESS = {"description", "explanation", "reason", "justification"}      # other harnesses ask for these; leaving them out changes nothing
@@ -403,8 +406,10 @@ def _left_out(tool, args: dict) -> str:
 class Calls:
     """before_change is awaited once, ahead of the first call that can change files. remark(call, result): what koda has to say behind the result of a call that went well."""
 
-    def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None, remark=None):
-        self.tools = {t.name: t for t in tools}
+    def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None, remark=None, edits=None):
+        """edits: a lock. Two agents that change one file at the same moment would each write what the other has not seen."""
+        self.tools, self._edits = {t.name: t for t in tools}, edits or nullcontext()
+        self.at_once: frozenset[str] = frozenset()      # tools that otherwise wait for each other and need not here
         self.gate, self.limits, self.output = gate, limits, output
         self._config = {"callbacks": list(callbacks)}
         self._before_change, self._remark = before_change, remark
@@ -414,7 +419,7 @@ class Calls:
         group: list[dict] = []
         self.output.together = max(1, len(calls))
         for call in [*map(self._normal, calls), None]:
-            if call is not None and not _alone(call["name"]):
+            if call is not None and (not _alone(call["name"]) or call["name"] in self.at_once):
                 group.append(call)
                 continue
             await self._side_by_side(group, done)
@@ -461,7 +466,8 @@ class Calls:
         if self._before_change and _alone(call["name"]) and self.gate.asks(call):
             await self._before_change()
         try:
-            result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
+            async with self._edits if call["name"] in EDIT_TOOLS else nullcontext():
+                result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
         except ValidationError as e:
             return tool_error(call, _what_is_wrong(tool, call["args"], e))
         except Exception as e:      # the model can react to an error; without this one missing permission ends the whole turn

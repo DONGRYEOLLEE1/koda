@@ -32,7 +32,7 @@ from .workspace import Workspace
 
 _PHASE = {"verify": "🔍 검증 중", "edit": "검증에서 걸린 것을 고치는 중"}
 _UNVERIFIED = 3      # exit code of `koda run`: the work is done but koda could not confirm it
-_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함", "endless": "끝날 기미가 없는 답을 끊고 다시 요청함"}
+_SENT_BACK = {"도구 미사용": "도구를 쓰지 않고 답해 다시 요청함", "다른 언어": "한국어가 아닌 말로 답해 다시 요청함", "job": "뒤에서 돌린 명령의 결과까지 보고 다시 답함", "할 일 남음": "할 일 목록에 남은 것이 있어 이어서 함", "승인을 말로 물음": "실행해도 되는지 말로 물어 직접 호출하게 함", "endless": "끝날 기미가 없는 답을 끊고 다시 요청함"}
 
 
 def server_lost(reason: str) -> bool:
@@ -64,6 +64,10 @@ def _format_phase(phase: str) -> str:
         return f"[{_PHASE[phase]}…]"
     if phase.startswith("tool:"):
         return f"· 도구 실행: {phase[5:]}"
+    if phase.startswith("agent:"):
+        return f"◆ {phase[6:]}"
+    if phase.startswith("todo:"):
+        return f"☐ 할 일 {phase[5:]}"
     if phase.startswith("retry:"):
         return f"· {retry_text(phase[6:])}"
     if phase.startswith("model:"):

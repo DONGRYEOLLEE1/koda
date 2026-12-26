@@ -1070,6 +1070,35 @@ def test_work_that_is_only_claimed_after_reading_is_sent_back(ws):
     assert liar()["verdict"] == "fail"
 
 
+def test_work_that_was_given_up_after_reading_is_taken_up_again(ws):
+    given_up = "a.py 를 읽었지만 값을 확정하지 못해 파일은 작성하지 않았습니다."
+    run = Run(ws, [calls(READ), says(given_up), calls(EDIT), says("바꿨다")], task="x 를 2 로 바꿔줘")
+    r = run()
+    assert r["answer"] == "바꿨다" and r["verdict"] == "pass" and "읽기만 하고 끝났다" in run.texts(2)[-1]
+    stays = Run(ws, [calls(READ), says(given_up)], task="x 를 3 으로 바꿔줘", verdicts=["fail"])
+    assert stays()["verdict"] == "fail"             # and never as if all were well
+    question = Run(ws, [calls(READ), says("이 파일만으로는 언제 만들었는지 알 수 없고, 변경 기록도 아직 없습니다.")], task="언제 만든 거야?", work=False)
+    assert question()["verdict"] is None and len(question.model.requests) == 2
+
+
+def test_leave_that_is_asked_in_words_is_not_waited_for(ws):
+    asks = "x 를 2 로 바꿨습니다. 명령 실행에는 승인이 필요해 아직 테스트는 돌리지 않았습니다. 실행해도 될까요?"
+    run = Run(ws, [calls(EDIT), says(asks), calls(("run_command", {"command": "true"})), says("바꿨고 테스트도 통과했습니다.")])
+    assert run()["answer"] == "바꿨고 테스트도 통과했습니다." and "거부된 호출은 없다" in run.texts(2)[-1]
+    refused = Run(ws, [calls(("run_command", {"command": "python3 a.py"})), says("명령 실행을 거부하셨습니다. 실행을 승인해 주시면 이어 가겠습니다.")], approver=lambda name, args: False)
+    assert refused()["answer"].endswith("이어 가겠습니다.") and "leave" not in refused.agent.loop.turn.objections       # here somebody has said no
+    insists = Run(ws, [calls(READ), says("운영 DB 를 옮기는 명령은 되돌릴 수 없습니다. 실행해도 될까요?")], work=False)
+    assert insists()["answer"].endswith("실행해도 될까요?") and insists.agent.loop.turn.objections.count("leave") == 1
+
+
+def test_what_is_said_on_the_way_is_not_the_answer(ws):
+    parts = [{"type": "text", "text": "테스트까지 확인했습니다.", "index": 1, "id": "msg_1", "phase": "commentary"}, {"type": "text", "text": "x 를 2 로 바꿨습니다.", "index": 2, "id": "msg_2", "phase": "final_answer"}]
+    run = Run(ws, [calls(EDIT), says(parts)])
+    assert run()["answer"] == "x 를 2 로 바꿨습니다." and "".join(run.tokens).endswith("테스트까지 확인했습니다.\n\nx 를 2 로 바꿨습니다.")
+    only = Run(ws, [calls(EDIT), says(parts[:1])])
+    assert only()["answer"] == "테스트까지 확인했습니다."         # better than nothing
+
+
 def test_question_about_what_was_done_is_answered_from_reading(ws):
     run = Run(ws, [calls(READ), says("지난주에 x 를 1 로 바꿨다")], task="언제 바꿨어?", work=False)
     assert run()["verdict"] is None and len(run.model.requests) == 2
