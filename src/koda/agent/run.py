@@ -452,10 +452,10 @@ class Agent:
         read = [arg for name, arg, ok, _ in self.log.calls if name == "read_file" and ok]
         for name in files_named(said):
             for path in (name, *(p for p in read if Path(p).name == name)):         # its folder is often left out
-                with suppress(OSError, ValueError, SandboxError):
+                with suppress(OSError, ValueError, RuntimeError, SandboxError):
                     place = self.ws.resolve(path)
                     rel = str(place.relative_to(self.ws.root))
-                    if room > 200 and rel not in touched and rel not in out and not names_secret(rel) and place.stat().st_size <= KEEP_TEXT_BYTES:
+                    if room > 200 and rel not in touched and rel not in out and not names_secret(rel) and place.is_file() and place.stat().st_size <= KEEP_TEXT_BYTES:
                         out[rel] = _both_ends(redact(printable(decode(place.read_bytes())[0].strip()))[0], min(room, _NAMED * 2 // 3))
                         room -= len(out[rel])
         return "\n\n".join(f"--- {rel}\n{text}" for rel, text in out.items())
