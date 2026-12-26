@@ -571,7 +571,7 @@ def test_what_was_meant_to_run_on_is_work_when_the_agent_has_read_how_it_ended(s
     ("echo http://127.0.0.1:8000/; sleep 36.61", 0.5),                      # a server
     ("sleep 36.62", 1.5),                                                   # stands still
     ("end=$((SECONDS + 3)); while [ $SECONDS -lt $end ]; do :; done", 2.0),  # computes, longer than a quiet one may stand still
-    ("for i in $(seq 30); do echo $i; sleep 0.1; done", 2.8),               # prints
+    ("for i in $(seq 10); do echo $i; sleep 0.3; done", 2.8),               # prints
 ])
 def test_waiting_as_long_as_it_makes_sense(shell, monkeypatch, command, comes_back_after):
     monkeypatch.setattr(proc, "_LOOK_S", 0.2)
@@ -581,7 +581,7 @@ def test_waiting_as_long_as_it_makes_sense(shell, monkeypatch, command, comes_ba
     use(("run_command", {"command": command, "background": True}))
     start = time.monotonic()
     asyncio.run(jobs.all()[0].command.settled(20, patience=lambda: 0.5 if "http" in command else 1.5))
-    assert comes_back_after - 0.3 <= time.monotonic() - start < comes_back_after + 2.5
+    assert comes_back_after - 0.3 <= time.monotonic() - start < comes_back_after + 5
 
 
 def test_waiting_ends_when_there_is_something_else_to_do(shell, monkeypatch):

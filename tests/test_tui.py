@@ -1041,7 +1041,8 @@ def test_drag_selection_copies_to_clipboard(tmp_path):
         async with app.run_test(size=(100, 30)) as pilot:
             await _submit(pilot, "질문")
             assert await _wait(pilot, _turn_done(app))
-            md = app.conv.query(".answer").first()
+            md, places = app.conv.query(".answer").first(), []
+            assert await _wait(pilot, lambda: places.append(md.region) or len(places) > 3 and len(set(places[-3:])) == 1 and md.region.height > 0)         # where it stays
             r = md.region
             await pilot.mouse_down(offset=(r.x, r.y))
             await pilot.hover(offset=(r.x + 6, r.y))

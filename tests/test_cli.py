@@ -610,6 +610,7 @@ def test_newest_session_goes_on(cli, tmp_path, capsys):
     first = Session.list_ids(tmp_path)[0]
     assert cli(["run", "둘", "--continue"], [_result("둘을 했다")]) == 0
     assert Session.list_ids(tmp_path) == [first] and cli.given[-1][1]["session"].id == first
+    time.sleep(0.02)        # Linux would give both files the time of the same tick
     cut = Session(tmp_path, "cut")
     cut.transcript.user("긴 일을 해줘")
     assert cli(["run", "새 일"], [_result("했다")]) == 0
