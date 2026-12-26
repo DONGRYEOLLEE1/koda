@@ -189,12 +189,13 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, turns=list, jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, turns=list, remembered=lambda runs: "", jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
         self.callbacks, self._about, self._turns = [*callbacks, *([] if self.log in callbacks else [self.log])], about, turns       # turns: Session.turns, those before this one
+        self._remembered = remembered       # Memory.read
         self.aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
@@ -261,7 +262,7 @@ class Agent:
                 AT_WORK.set(key)
                 own, seen = Transcript(), Seen()
                 tools = [*make_all_tools(self.ws, self.jobs, seen), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else []), *make_recall_tool(own)]
-                loop = self._loop(self.loop.model, system_prompt("worker", project=self.project), own, tools, WORK_CALLS, lambda t: None, lambda p: self.on_phase(p) if p.startswith("tool:") else None,
+                loop = self._loop(self.loop.model, system_prompt("worker", project=self.project, memory_text=self._remembered(self.log.runs)), own, tools, WORK_CALLS, lambda t: None, lambda p: self.on_phase(p) if p.startswith("tool:") else None,
                                   self._ears.listener(_said_to_all.format), self._snapshot, remark=partial(self._remark, own=own))
                 loop.local, loop.answered = self.loop.local, True
                 seen.whole = loop.calls.output.whole
@@ -609,7 +610,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        about={"undo": undo.about, "delete_path": _what_goes(ws)}, turns=lambda: session.turns, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
+        about={"undo": undo.about, "delete_path": _what_goes(ws)}, turns=lambda: session.turns, remembered=memory.read, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
     agent.loop.local = provider == "local"
     agent.loop.calls.at_once = frozenset() if agent.loop.local else frozenset({"delegate"})      # a server at home gives two requests half its speed each, and none of its cache
     return agent, {"model": model_name, "provider": provider}

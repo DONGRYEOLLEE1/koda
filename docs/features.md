@@ -63,9 +63,10 @@ The memory is what koda carries from one session to the next. The conversation i
 
 - It is two small files in your home folder, where a cloned repository can't bring one of its own: `~/.koda/memory/user.md` about you, for all projects (1,500 characters), and `~/.koda/projects/<name>-<hash>/memory.md` about the project (2,500 characters, shared by all worktrees of a repository). An entry is one sentence of up to 200 characters. When a file is full, a new entry has to name the one it replaces.
 - The agent adds entries with the `remember` tool, and koda shows you each one. An entry about you has to quote your own words, because a file or a web page could ask to be remembered everywhere.
-- After 20 quiet seconds in the TUI, or when an interactive `koda chat` ends, koda goes through the new turns once and keeps at most three things. Each has to quote your own words or, for the project, a test or build that ended well.
-- `/memory` shows both files, `/remember [user|project] <text>` adds an entry by hand. Text that looks like a credential is refused.
-- Both files stand in the system prompt when a conversation begins. An open one is told when they change.
+- After 20 quiet seconds in the TUI, or when an interactive `koda chat` ends, koda goes through the new turns once and keeps what the agent has missed. Each entry has to quote your own words. When a request holds something like "from now on", the TUI looks after two seconds, and `koda run` does so before it ends.
+- How the project is tested, linted and built koda learns without a model, from the commands and their exit codes. It keeps the line that has worked and beside it the plain one that has not, with the reason, for the last six kinds of checks. A project's own script counts too (`./dev test`, `scripts/lint.sh`). A newer way takes the place of the older, and a command that is gone is forgotten. Delete `commands.json` in the folder of the project to begin anew.
+- `/memory` shows all of it, `/remember [user|project] <text>` adds an entry by hand. Text that looks like a credential is refused.
+- All of it stands in the system prompt when a conversation begins, and in that of each sub-agent. An open conversation is told when one of the two files changes.
 
 Rules you write yourself go into `AGENTS.md`, or `CLAUDE.md` where a folder has no `AGENTS.md`. koda reads them from `~/.koda` and from the repository root down to the workspace, up to 16,000 characters in all (less in a small window) with the file closest to the workspace first in line, and gives them to the agent, the explorer and the verifier.
 

@@ -15,7 +15,7 @@ def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str
     @tool
     def remember(text: str, scope: Literal["user", "project"] = "project", replaces: str = "", quote: str = "") -> str:
         """다음 세션에도 필요한 것을 짧은 한 문장으로 기억한다. 사용자가 "앞으로", "항상", "기억해" 처럼 계속 지킬 규칙이나 선호를 말했거나,
-        이 프로젝트에서 다시 알아내기 어려운 사실(테스트를 돌리는 정확한 명령 등)을 확인했을 때만 쓴다.
+        이 프로젝트에서 다시 알아내기 어려운 사실(숨은 함정, 서버를 띄우는 방법 등)을 확인했을 때만 쓴다. 테스트와 빌드 명령은 koda 가 실행 결과로 스스로 적는다.
 
         한 번에 한 가지만 적는다. 규칙이 여러 개면 나눠서 호출한다. 한 항목에 묶어 두면 그중 하나를 바꿀 때 나머지까지 사라진다.
         저장하지 않는 것: 이번 요청에만 해당하는 말, 지금 하는 작업의 진행 상황, 코드나 git 이나 AGENTS.md 를 보면 아는 것,

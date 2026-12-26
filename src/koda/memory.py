@@ -4,15 +4,15 @@ They lie in the home folder and not in the workspace, so a cloned repository can
 """
 from __future__ import annotations
 
-import fcntl
 import re
 import subprocess
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from datetime import date
 from pathlib import Path
 
 from .artifacts import redact
 from .config import koda_home, mark, store_of
+from .ways import Ways, changing
 
 SCOPES = ("user", "project")
 _TITLES = {"user": "사용자", "project": "이 프로젝트"}
@@ -80,6 +80,7 @@ class Memory:
         self._files = {"user": home / "memory" / "user.md"} if home else {}
         if home and (store := store_of(self.project)).is_relative_to(home):       # one in the workspace can have come with the repository
             self._files["project"] = store / "memory.md"
+        self.ways = Ways(self._root, self.project)
 
     def _file(self, scope: str) -> Path | None:
         if scope not in SCOPES:
@@ -108,23 +109,17 @@ class Memory:
                 left += 1
         return len(lines) - left, left
 
-    def read(self) -> str:
-        """The text for the system prompt."""
+    def read(self, runs=()) -> str:
+        """The text for the system prompt. runs: see Ways.read()."""
         parts = [f"### {_TITLES[s]}\n" + "\n".join(f"- {text}{_age(day)}" for day, text in entries) for s in SCOPES if (entries := self.entries(s))]
+        if ways := self.ways.read(runs):
+            parts.append(f"### 이 프로젝트에서 통한 테스트·빌드 명령 (koda 가 실행 결과로 적었다)\n{ways}")
         return "\n\n".join(parts)
 
     def holding(self, part: str, scope: str) -> str:
         """The one entry with these words in it, which `replaces` would take away as a whole. "" when there is none, or more than one."""
         hits = [t for t in self.items(scope) if part.strip() and " ".join(part.split()) in t]
         return hits[0] if len(hits) == 1 else ""
-
-    @contextmanager
-    def _changing(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path.with_suffix(".lock"), "w") as lock:      # two sessions can learn something at the same time
-            with suppress(OSError):         # some network disks have no locks
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
 
     def remember(self, text: str, scope: str = "project", replaces: str = "") -> bool:
         """Adds an entry, or puts it in the place of the one that contains `replaces`. An empty text removes that one. False when it is there already. ValueError with the reason when it cannot be kept."""
@@ -136,7 +131,7 @@ class Memory:
             raise ValueError(f"한 항목은 {MAX_ENTRY}자까지다({len(text)}자). 핵심만 한 문장으로 줄여라")
         if redact(text)[1]:
             raise ValueError("비밀값처럼 보이는 것이 들어 있어 저장하지 않는다")
-        with self._changing(path):
+        with changing(path):
             entries = self.entries(scope)
             before = sum(len(t) + 14 for _, t in entries)
             if replaces.strip():

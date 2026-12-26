@@ -87,7 +87,7 @@ class Session:
         self.jobs = Jobs(_book(self.root))      # commands that go on in the background, for as long as koda runs
         self.seen = Seen()              # and what the agent has read of the files
         self.moving = threading.Lock()  # held while an undo puts files back
-        self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","worked","undo","request"}], request: its entry in the log
+        self.turns: list[dict] = []     # [{"at","task","answer","verdict","record","undo","request"}], request: its entry in the log
         self.reviewed = 0               # turns that have been looked through for things to remember
         self.title = ""                 # LLM 이 지은 세션 제목. langfuse trace 이름·세션 패널에 쓴다
         self.title_tries = 0            # 제목 생성 시도 횟수 (세션당 최대 2회)
@@ -137,10 +137,10 @@ class Session:
             out.append({"role": "assistant", "content": f"{t.get('answer', '')}\n\n(koda 검증: {doubt})" if doubt else t.get("answer", "")})
         return out
 
-    def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None, worked: list[str] = ()) -> None:
-        """record: what koda saw the turn do. worked: checks that ended well. undo: what taking its edits back needs (session_turn)."""
+    def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None) -> None:
+        """record: what koda saw the turn do. undo: what taking its edits back needs (session_turn)."""
         self.updated_at = time.time()
-        self.turns.append({"at": self.updated_at, "task": task, "answer": answer, "verdict": verdict, "record": record, "worked": list(worked), "undo": undo, "request": self.transcript.unfinished})
+        self.turns.append({"at": self.updated_at, "task": task, "answer": answer, "verdict": verdict, "record": record, "undo": undo, "request": self.transcript.unfinished})
 
     def _take_over(self) -> None:
         """Another window has saved this session since: its turns come first, then the ones only this window has. A turn that was taken back stays taken back."""
@@ -279,7 +279,7 @@ class Session:
             said = [log.answered_before(refused.n), log.answer_in(start, refused.n + 1).strip()] if refused else [log.answered]
             when = "그 뒤의 일을 하던 도중에" if any(said) else f"도구를 {len(steps)}번 쓴 뒤 답이 나오기 전에" if steps else "답이 나오기 전에"
             answer, verdict = "\n\n".join(filter(None, [*said, f"({when} koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"])), "fail" if refused else None
-        self.turns.append({"task": log.asked, "answer": answer, "verdict": verdict, "record": "", "worked": [], "cut_off": start,
+        self.turns.append({"task": log.asked, "answer": answer, "verdict": verdict, "record": "", "cut_off": start,
                            "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if changed else None})
         self.updated_at = log.entries[-1].at or self.updated_at
 

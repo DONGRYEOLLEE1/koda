@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from koda.approvals import WHY, Grants, Scope, SessionApprover, check_result, command_text, ends_with_check, is_read_only, names_private, preview
+from koda.approvals import WHY, Grants, Scope, SessionApprover, check_kind, check_result, command_text, ends_with_check, is_read_only, names_private, preview
 from koda.tools.shell import for_unasked
 from koda.workspace import Workspace
 
@@ -327,6 +327,16 @@ def test_questions_come_one_at_a_time_and_an_answer_covers_the_next(tmp_path):
 
 
 # --- what an exit code says ---
+
+@pytest.mark.parametrize("command, kind", [
+    ("python3 -m pytest -q a.py", "pytest"), ("uv run python -m pytest", "pytest"), ("npx tsc --noEmit", "tsc"), ("npm run test:unit", "npm run test:unit"), ("./gradlew test", "gradlew test"), ("make test", "make test"),
+    ("./dev test -v", "dev test"), ("python manage.py test shop", "manage.py test"), ("bash scripts/lint.sh", "lint.sh"), ("scripts/run-tests.sh", "run-tests.sh"), ("python3 tests/test_x.py", "test file"), ("node app.test.js", "test file"),
+    ("./server", ""), ("./bin/test-server", ""), ("./dev deploy", ""), ("./dev test:watch", ""), ("./dev test --watch", ""), ("python app.py", ""), ("/usr/bin/test -f a", ""), ("test -f a", ""), ("python check_prices.py", ""), ("bash -n a.sh", ""), ("make deploy", ""), ("", ""),
+])
+def test_a_check_has_a_name_whatever_starts_it(command, kind):
+    assert check_kind(command.split()) == kind and (check_result(command, 0) == "decides" or not kind)
+
+
 
 @pytest.mark.parametrize("command", [
     "pytest -q", "cd x && pytest -q 2>&1 | tail -40", "source v/bin/activate && python -m pytest", "pytest && ruff check .", "ls x; pytest", "pytest -q && echo ok", "(cd a && pytest) && (cd b && npm test)", "{ pytest; } | tail -3", "OUT=$(pytest -q)",

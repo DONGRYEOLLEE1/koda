@@ -18,6 +18,7 @@ from ..notes import DECLINED, SUB_AGENTS
 from ..textfile import printable
 from ..tools import SAFE_TOOLS
 from ..transcript import text_of
+from ..ways import why
 from ..workspace import Workspace
 
 _ARG_LIMIT = 200      # 명령 한 줄이 잘리면 검증자가 '확인 명령이 없다'고 오판한다
@@ -169,6 +170,7 @@ class ToolLog(BaseCallbackHandler):
         self.root = Path(root).resolve() if root else None
         self.began = time.time()
         self.calls: list[tuple[str, str, bool, str]] = []
+        self.runs: list[tuple[str, int, str] | None] = []       # what koda learns about the project from, see ways.found()
         self.refused: list[tuple[str, str, str]] = []        # (tool, argument, who or what stopped it); these calls never ran
         self.screen_calls: list[ScreenCall] = []
         self.checkpoint = None      # the workspace before the turn (Checkpoints.take), set by an edit turn
@@ -338,6 +340,10 @@ class ToolLog(BaseCallbackHandler):
     def _record(self, entry: tuple[str, str], ok: bool, summary: str, text: str) -> None:
         name, arg = entry
         self.calls.append((name, arg, ok, summary))
+        if name == "run_command" and (m := _EXIT.match(text)):
+            self.runs.append((self._full.get(len(self.calls) - 1, arg), int(m.group(1)), why(text[m.end():]) if int(m.group(1)) else ""))
+        elif name in EDIT_TOOLS and ok:
+            self.runs.append(None)
         if name in SCREEN_TOOLS:
             self.screen_calls.append(
                 ScreenCall(len(self.calls), name, arg, ok, _head(text), _cut(text.strip(), _SCREEN_OUT_LIMIT)))
@@ -359,11 +365,6 @@ class ToolLog(BaseCallbackHandler):
     def commands_that_write(self) -> list[str]:
         """Shell commands of the turn that may have changed files. A job of an earlier turn is not its work, although its end is on record here."""
         return [arg for i, (name, arg, *_) in enumerate(self.calls) if name == "run_command" and self._since.get(i) != -1 and not is_read_only(self._full.get(i, arg))]
-
-    def worked(self) -> list[str]:
-        """Tests, linters and builds of the turn that ended well, in full: commands worth remembering."""
-        return list(dict.fromkeys(self._full.get(i, arg) for i, (name, arg, _, out) in enumerate(self.calls)
-                                  if name == "run_command" and out.startswith("exit_code=0") and check_result(self._full.get(i, arg), 0) == "decides"))
 
     def _edits(self) -> list[int]:
         """Positions in calls of the edit tools that changed the project."""

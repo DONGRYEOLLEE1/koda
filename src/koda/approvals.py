@@ -75,6 +75,11 @@ _PYTHON = re.compile(r"python[\d.]*")
 
 # What says something about the project when it ends well, and what else can have given the exit code of a line.
 _CHECK_TASK = re.compile(r"(?i)(?<![a-z])(type|unit|pre|post|re)?-?(tests?|check|lint|build|compile|verify|validate|tsc|types|clippy|vet|ci|e2e|spec|coverage|all)(?![a-z])")
+# A script of the project's own, by its name or by the first word it is given: ./dev test, scripts/run-tests.sh, manage.py test. And a file of tests that is run by itself.
+_OWN_SCRIPT = re.compile(r"(?i)(?:run[-_]?)?(?:(?:unit|type|integration|all)[-_]?)?(?:tests?|check|lint|build|compile|verify|validate|types|ci|e2e|spec|coverage)(?:[-_](?:all|unit|types|e2e|ci|local))?")
+_OWN_TASK = re.compile(r"(?i)(?:unit[-_:]?|type[-_:]?)?(?:tests?|check|lint|build|compile|verify|validate|types|ci|e2e|spec|coverage)(?::[\w:-]+)?")
+_TEST_FILE = re.compile(r"(?i)tests?[_-][\w-]+\.\w+|[\w-]+[_-]tests?\.\w+|[\w-]+\.(?:test|spec)\.\w+")
+_INTERPRETER = re.compile(r"python[\d.]*|(?:ba|z|da)?sh|node|ruby|php|perl")
 # Formatters end well whatever they find, unless one of these words tells them to check.
 _FORMATTERS = {"black": {"--check"}, "fmt": {"--check"}, "isort": {"-c", "--check", "--check-only"}, "prettier": {"-c", "--check", "-l", "--list-different"}, "ruff": {"check", "--check"}}
 _RUNS_ON = re.compile(r"(?i)(dev|preview|serve|start|watch)[:_-]|.*[:_-]watch([:_-]|$)")        # start:test is a server, test:watch waits for the next change
@@ -362,10 +367,42 @@ def _is_check(words: list[str]) -> bool:
     if (name in ("bash", "sh") and first == ["-n"]) or (name == "node" and first in (["--check"], ["--test"])) or (_PYTHON.fullmatch(name) and first == ["-m"] and words[2:3] in (["py_compile"], ["compileall"], ["doctest"])):
         return True
     prefix = _prefix(words)
-    if not prefix or prefix[0] == "git" or _RUNS_NOTHING & set(words) or _RUNS_ON.match(prefix[-1]) or any(map(_WATCHES.fullmatch, words)):
+    if _RUNS_NOTHING & set(words) or any(map(_WATCHES.fullmatch, words)):
+        return False
+    if not prefix:
+        return bool(_own_check(words))
+    if prefix[0] == "git" or _RUNS_ON.match(prefix[-1]):
         return False
     tool = prefix[-1].rsplit("/", 1)[-1]
     return bool(_FORMATTERS[tool] & set(words[len(prefix):])) if tool in _FORMATTERS else tool in _CHECKERS or bool(_CHECK_TASK.search(tool))
+
+
+def _own_check(words: list[str]) -> str:
+    """The name of a check that is a script of the project's own, "" for anything else."""
+    for runner in _RUNNERS:
+        if tuple(words[:len(runner)]) == runner:
+            words = words[len(runner):]
+    given = bool(words) and bool(_INTERPRETER.fullmatch(words[0].rsplit("/", 1)[-1]))
+    script, *more = words[given:] or [""]
+    if not script or script[0] in "-/~$" or not given and "/" not in script:        # a program of the system
+        return ""
+    name, task = script.rsplit("/", 1)[-1], more[0] if more else ""
+    if _OWN_TASK.fullmatch(task) and not _RUNS_ON.match(task):
+        return f"{name} {task}"
+    return name if _OWN_SCRIPT.fullmatch(name.partition(".")[0]) else "test file" if _TEST_FILE.fullmatch(name) else ""
+
+
+def check_kind(words: list[str]) -> str:
+    """What a check is, whatever starts it: "pytest" for uv run pytest and for python3 -m pytest, "npm run typecheck", "dev test" for ./dev test. "" for what checks nothing, and for a look at the syntax of a file, which is the same in every project."""
+    if not words or not _is_check(words):
+        return ""
+    prefix = _prefix(words)
+    if not prefix:
+        return _own_check(words)
+    for runner in _RUNNERS:
+        if prefix[:len(runner)] == runner:
+            prefix = prefix[len(runner):]
+    return prefix[2] if prefix[1:2] == ("-m",) else " ".join((prefix[0].rsplit("/", 1)[-1], *prefix[1:]))
 
 
 def check_result(command: str, code: int | None = None) -> str:

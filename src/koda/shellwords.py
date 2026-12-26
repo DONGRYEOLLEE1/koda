@@ -334,14 +334,14 @@ WRAPPERS = {"env": {"-u", "-C", "-P", "-S", "--unset", "--chdir"}, "nohup": set(
 _RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!"}
 _BLOCKS = {"if", "for", "while", "until", "select", "case"}
 _BLOCK_ENDS = {"fi", "done", "esac"}
-_KEYWORDS = _RESERVED | _BLOCKS | _BLOCK_ENDS
+KEYWORDS = _RESERVED | _BLOCKS | _BLOCK_ENDS
 _MAX_PLACES = 1000          # every cd that can fail doubles them
 _ASSIGNMENT = re.compile(r"(\w+)(\+?)=")
 
 
 def keywords(words: list[str]) -> list[str]:
     """The words in front that only shape the line: do for, then !, done."""
-    return list(itertools.takewhile(_KEYWORDS.__contains__, words))
+    return list(itertools.takewhile(KEYWORDS.__contains__, words))
 
 
 _IN_ONE_WORD = {"env": re.compile(r"-[i0v]*S|--split-string=?"), "script": re.compile(r"-[aefq]*c|--command=?")}

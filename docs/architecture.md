@@ -99,6 +99,7 @@ What koda keeps about a workspace lies in `~/.koda/projects/<name>-<hash>/`, a f
 | `checkpoints/` | The snapshots for the verifier and `/undo`, up to 1 GB |
 | `undone/` | Files that `/undo` has replaced: those of the last ten times, and any other for 60 days |
 | `memory.md` | The memory of the project, shared by all worktrees of a repository |
+| `commands.json` | How its tests, linters and builds are run, learnt from what has worked |
 | `running/` | While koda is open: the commands in the background, for the next koda should this one be killed |
 
 When nobody has worked in a folder for 90 days, its `artifacts/` and `checkpoints/` go. The sessions, the memory and `undone/` stay.
@@ -107,7 +108,7 @@ Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that 
 
 **A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. One koda at a time works in a session, and a second window is told so.
 
-**The memory** is what the agent knows in the next session: short lines about you, in `~/.koda/memory/user.md` for all projects, and about this project. The agent adds one with the `remember` tool, and when it has been quiet for a while, a review of the new turns adds at most three. A line about you always needs your own words as proof. Both files join the system prompt when a conversation begins. Limits and commands: [features.md](features.md#memory).
+**The memory** is what the agent knows in the next session: short lines about you, in `~/.koda/memory/user.md` for all projects, and about this project. The agent adds one with the `remember` tool, and a review of the new turns adds what it has missed. A line about you always needs your own words as proof. How the project is tested and built koda writes down by itself: when `./dev test` has failed and `PROFILE=lab ./dev test` has worked with no edit in between, the next session begins with the second one. All of it joins the system prompt when a conversation begins, and that of each sub-agent. Limits and commands: [features.md](features.md#memory).
 
 ## Components
 

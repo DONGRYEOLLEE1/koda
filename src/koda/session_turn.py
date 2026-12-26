@@ -7,6 +7,7 @@ from contextlib import contextmanager, suppress
 from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
 from .files import readable
+from .memory import Memory
 from .session import Session
 
 
@@ -74,7 +75,10 @@ class SessionTurn:
             self.session.transcript.note(kind, text)
 
     def _store(self, answer: str, verdict: str | None) -> None:
-        self.session.add_turn(self.asked or self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints(), worked=self.log.worked())
+        self.session.add_turn(self.asked or self.task, answer, verdict, record=self.log.digest(), undo=self._checkpoints())
+        if self.log.runs:
+            with suppress(Exception):       # what koda learns from a turn is worth less than the turn
+                Memory(self.session.root).ways.learn(self.log.runs)
         self.session.save()
 
     def _checkpoints(self) -> dict | None:
