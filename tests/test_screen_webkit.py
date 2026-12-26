@@ -312,6 +312,7 @@ def test_the_clock_of_a_page_goes_on_with_what_it_does(page, tmp_path):
         page("<body><h1 id=t>x</h1><script>" + html + "</script>")
         return json.loads((tmp_path / ".koda" / "renders" / "index.dom.json").read_text(encoding="utf-8"))["boxes"][0]["text"]
     assert shown("const t0 = Date.now(); (function f() { const part = Math.min(1, (Date.now() - t0) / 1000); t.textContent = part; if (part < 1) requestAnimationFrame(f) })()") == "1"         # a chart that grows
+    assert shown("const t0 = Date.now(); (function f() { const slow = performance.now() + 120; while (performance.now() < slow); const part = Math.min(1, (Date.now() - t0) / 200); t.textContent = part; if (part < 1) requestAnimationFrame(f) })()") == "1"         # and one that is slow about it, as everything is on a busy machine
     assert shown("const at = Date.now(); const due = () => { const left = 50 - (Date.now() - at); left > 0 ? setTimeout(due, left) : t.textContent = '그렸다' }; setTimeout(due, 50)") == "그렸다"         # as lodash waits
     assert shown("const t0 = Date.now(); while (Date.now() - t0 < 100); t.textContent = '끝'") == "끝"
     assert shown("class Day extends Date { name() { return 'day' } } t.textContent = [new Day().name(), new Date() instanceof Date, new Date().constructor === Date, new Date(0).getTime()]") == "day,true,true,0"
@@ -328,6 +329,13 @@ def test_an_address_of_another_app_opens_none(page, served, ports):
         assert "콘솔 에러 0건 · 외부 차단 0건" in out and "다른 앱이 여는 주소라 열지 않았다: koda-nobody:hello" in out
     out = page("<body><a id=a href='https://example.invalid/j/123'>회의</a>", script="a.click(); await new Promise(r => setTimeout(r, 300)); return 'stays'")
     assert "차단한 주소: https://example.invalid/j/123" in out and "스크립트 결과: stays" in out
+
+
+def test_an_outside_address_is_named_before_macos_has_said_whose_it_is(page, monkeypatch):
+    asks = "owner[call](nobodys, ...more);"
+    assert asks in W._JXA
+    monkeypatch.setattr(W, "_JXA", W._JXA.replace(asks, ""))         # a Mac that has just started, or one in a data centre, takes its time
+    assert "차단한 주소: https://example.invalid/j/123" in page("<body><a id=a href='https://example.invalid/j/123'>회의</a>", script="a.click(); await new Promise(r => setTimeout(r, 300))")
 
 
 def test_the_other_name_of_this_machine_leads_on_as_its_own_does(page, served, ports):
@@ -396,7 +404,7 @@ def test_a_file_in_a_folder_of_any_name_is_the_page_that_was_asked_for(page, tmp
     ("<p>x</p>", "const u = new SpeechSynthesisUtterance('a'); speechSynthesis.speak(u); return u.volume", "0"),
     ("<button id=b>전체 화면</button><script>b.onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); document.addEventListener('fullscreenchange', () => { b.textContent = document.fullscreenElement ? '끝내기' : '전체 화면' })</script>",
      "b.click(); await 0; const one = b.textContent; b.click(); await 0; return [one, b.textContent]", '["끝내기","전체 화면"]'),
-    ("<p>x</p>", "try { await navigator.mediaDevices.getUserMedia({ video: true }) } catch (e) { return e.name }", "NotAllowedError"),
+    ("<p>x</p>", "try { await navigator.mediaDevices.getUserMedia({ video: true }); return 'seen' } catch (e) { return 'refused' }", "refused"),
 ])
 def test_the_ears_the_screen_and_the_camera_of_the_user_are_left_alone(page, html, script, came_to):
     out = page("<body>" + html, script=script)

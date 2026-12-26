@@ -95,7 +95,10 @@ function run(argv) {
     if (owner === $.LSAppLink) {
       const real = 'koda' + name, call = real.replace(/:(\w?)/g, (_, next) => next.toUpperCase());
       $.class_addMethod($.object_getClass(owner), real, $.method_getImplementation(place), 'v@:' + parts.map((part) => part === 'completionHandler:' ? '^v' : '@').join(''));
-      does = (url, ...more) => { owner[call](nobodys, ...more); };
+      does = (url, ...more) => {
+        if (/^http/.test(address(url)) && !job.origins.some((own) => address(url).startsWith(own + '/'))) keep(told.blocked, address(url));      // as the rules will. The answer can come after the picture
+        owner[call](nobodys, ...more);
+      };
     }
     ObjC.registerSubclass({ name: own, methods: { [name]: { types: [type, parts.map((part) => part === 'completionHandler:' ? 'void *' : 'id')], implementation: does } } });       // a block taken for an object would be released once too often
     $.method_setImplementation(place, $.method_getImplementation($.class_getInstanceMethod($[own], name)));
@@ -130,7 +133,7 @@ function run(argv) {
   told.at = ask('location.href');
   if (told.at === undefined) return JSON.stringify({hung: 'page'});
   if (!told.at || told.at === 'about:blank') return JSON.stringify({...told, at: ''});
-  wait(2.5, () => !ask('window.__koda_moving && window.__koda_moving()'));
+  wait(job.moving, () => !ask('window.__koda_moving && window.__koda_moving()'));
   let height = job.height, played = null;
   if (job.full) {
     const all = ask(job.measure) || height;
@@ -421,14 +424,14 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
     return [*answered[:first], *errors, *answered[first:], *(f"불러오지 못함: {address}" + (f" ({why})" if why else "") for address, why in missing.items()), *imports], list(blocked)
 
 
-def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float, running: list | None = None, servers: tuple[str, ...] = ()) -> Shot:
+def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float, moving_s: float, running: list | None = None, servers: tuple[str, ...] = ()) -> Shot:
     """servers: origins the page may ask beside its own. ConnectionError when the page did not open, Hung when it stands still in a loop, RuntimeError when there was nothing to open it with."""
     folder, running, origin = Path(tempfile.mkdtemp(prefix="koda-page-")), running if running is not None else [], _origin(url)
     origins = [origin, *servers]
     try:
         job = {
             "url": quote(url, safe="%:/?#[]@!$&'()*+,;=~"), "file": not origin, "lenient": False, "root": str(root), "folder": str(folder), "png": str(folder / "page.png"), "width": viewport[0], "height": viewport[1], "full": full_page, "tallest": tallest,
-            "patience": patience_s, "settle": settle_s, "init": init + _GUARD, "still": STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origins)}
+            "patience": patience_s, "settle": settle_s, "moving": moving_s, "origins": [o for o in origins if o], "init": init + _GUARD, "still": STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origins)}
         told, png = _run(folder, job, running)
         said, played = told.get("said") or [], told.get("played")
         if not origin and any(text.startswith(_MASKED) for _, text in said):        # where it went wrong, from a second look that takes the page less strictly than a browser does. The first one says what the user will see

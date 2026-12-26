@@ -28,6 +28,7 @@ LAUNCH_TIMEOUT_MS = 30_000
 GOTO_TIMEOUT_MS = 15_000
 SCREENSHOT_TIMEOUT_MS = 15_000
 SETTLE_MS = 300
+MOVING_S = 6            # a second and a half of the page's own time, on a slow machine
 DOC_HEIGHT_JS = "Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"
 MAX_CONSOLE_ERRORS = 50
 MAX_CONSOLE_CHARS = 300
@@ -50,16 +51,17 @@ _DICE = """(() => {
 # ... and so do those that print the time. The clock begins at noon and goes on with what the page does: a frame, a timer that has come, a loop that waits. One that stood still would leave a chart at the start of its growth.
 _OWN_CLOCK = """(() => {
   let now = %d, asked = 0, moved = -1000;
-  const until = now + 1500, Real = Date, frame = window.requestAnimationFrame, later = window.setTimeout, often = window.setInterval;
+  const wanted = new Set(), until = now + 1500, Real = Date, frame = window.requestAnimationFrame, drop = window.cancelAnimationFrame, later = window.setTimeout, often = window.setInterval;
   const reach = (t) => { if (t > now) { now = t; asked = 0; } };
   Real.now = () => { if (++asked > 1000) now++; return now; };
   window.Date = new Proxy(Real, { construct: (_, a, as) => Reflect.construct(Real, a.length ? a : [Real.now()], as), apply: () => new Real(now).toString() });
   Real.prototype.constructor = window.Date;
   const run = (f, a) => typeof f === 'function' ? f(...a) : (0, eval)(f);
-  window.requestAnimationFrame = (f) => { const due = now + 16; return frame((t) => { reach(due); moved = performance.now(); f(t); }); };
+  window.requestAnimationFrame = (f) => { const due = now + 16, id = frame((t) => { wanted.delete(id); reach(due); moved = performance.now(); f(t); }); wanted.add(id); return id; };
+  window.cancelAnimationFrame = (id) => { wanted.delete(id); drop(id); };
   window.setTimeout = (f, ms, ...a) => { const due = now + (+ms || 0); return later(() => { reach(due); run(f, a); }, ms); };
   window.setInterval = (f, ms, ...a) => { let due = now + (+ms || 0); return often(() => { reach(due); due = now + (+ms || 0); run(f, a); }, ms); };
-  window.__koda_moving = () => performance.now() - moved < 100 && (now < until || performance.now() < 1500);        // the picture waits for it
+  window.__koda_moving = () => (wanted.size > 0 || performance.now() - moved < 100) && (now < until || performance.now() < 1500);        // the picture waits for it, also where frames come slowly or, for a display that sleeps, not at all
 })();"""
 
 
@@ -367,7 +369,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
                 page.wait_for_timeout(SETTLE_MS)
             else:
                 with contextlib.suppress(Exception):        # a picture of what moves is better than none
-                    for _ in range(25):
+                    for _ in range(MOVING_S * 10):
                         if not evaluate_isolated(page, "!!window.__koda_moving && window.__koda_moving()", own_world=True):
                             break
                         page.wait_for_timeout(100)
@@ -408,7 +410,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
 def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> Shot:
     try:
         shot = webkit.shoot(target.url, ws.root, viewport, full_page, _played(script) if script else "", init=_init(script), measure=DOC_HEIGHT_JS, boxes=DOM_BOXES_JS,
-                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000, running=running, servers=target.servers)
+                            tallest=MAX_FULL_PAGE_HEIGHT, patience_s=GOTO_TIMEOUT_MS / 1000, settle_s=SETTLE_MS / 1000, moving_s=MOVING_S, running=running, servers=target.servers)
         shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
         return shot
     except webkit.Hung as e:
