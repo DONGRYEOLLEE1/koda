@@ -5,8 +5,10 @@ import json
 import os
 import re
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
 
@@ -132,13 +134,17 @@ class Sight(NamedTuple):
     end: float
 
 
-def _tell_others(root: Path, path: str, left: str | None, at: float) -> None:
-    """Every koda process has a file with what its edit tools did, for the others that work in the same folder."""
+ME = f"{os.getpid()}-{time.time_ns() // 1_000_000}"         # this process. Its number alone is given to another one some day
+_KEPT_S = 14 * 86400        # so long after a crash a turn can still be taken back
+
+
+def _tell_others(root: Path, turn: str, path: str, sight: Sight) -> None:
+    """Every koda process has a file with what its edit tools did, for the others that work in the same folder, and for the next one should this be killed."""
     try:
         folder = store_of(root) / "edits"
         folder.mkdir(parents=True, exist_ok=True)
-        with open(folder / f"{os.getpid()}.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps([at, path, left]) + "\n")
+        with open(folder / f"{ME}.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps([sight.end, path, sight.left, sight.found, sight.start, turn]) + "\n")
     except OSError:
         pass
 
@@ -147,12 +153,12 @@ def _left_by_others(root: Path, since: float) -> dict[str, str | None]:
     """{path: the content that another koda process has left there last, since that time}."""
     rows = []
     try:
-        files = [(p, p.stat().st_mtime) for p in (store_of(root) / "edits").glob("*.jsonl") if p.stem != str(os.getpid())]
+        files = [(p, p.stat().st_mtime) for p in (store_of(root) / "edits").glob("*.jsonl") if p.stem != ME]
         for p, changed in files:
-            if changed < time.time() - 86400:
+            if changed < time.time() - _KEPT_S:
                 p.unlink(missing_ok=True)
             elif changed >= since:
-                rows += [(at, fold(name), left) for at, name, left in map(json.loads, p.read_text(encoding="utf-8").splitlines()) if at >= since]
+                rows += [(at, fold(name), left) for at, name, left, *_ in map(json.loads, p.read_text(encoding="utf-8").splitlines()) if at >= since]
     except (OSError, ValueError):
         pass
     return {name: left for _, name, left in sorted(rows, key=lambda row: row[0])}
@@ -167,13 +173,14 @@ class ToolLog(BaseCallbackHandler):
 
     def __init__(self, root: str | Path | None = None) -> None:
         """root: the workspace. With it the log also sees what the edit tools do to their files."""
-        self.root = Path(root).resolve() if root else None
+        self.root, self.id = Path(root).resolve() if root else None, uuid4().hex[:12]
         self.began = time.time()
         self.calls: list[tuple[str, str, bool, str]] = []
         self.runs: list[tuple[str, int, str] | None] = []       # what koda learns about the project from, see ways.found()
         self.refused: list[tuple[str, str, str]] = []        # (tool, argument, who or what stopped it); these calls never ran
         self.screen_calls: list[ScreenCall] = []
         self.checkpoint = None      # the workspace before the turn (Checkpoints.take), set by an edit turn
+        self.blind = False          # whether commands of the turn may have changed something that this log does not know
         self._pending: dict[str, tuple[str, str]] = {}
         self._commands: dict[str, str] = {}         # shell commands in full; calls only keep their beginning
         self._full: dict[int, str] = {}             # ... by position in calls
@@ -190,6 +197,18 @@ class ToolLog(BaseCallbackHandler):
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
         self._others, self._asked = {}, 0.0         # what other koda processes have left in the files, and when they were asked
         self._since: dict[int, int] = {}            # position in calls of its result: the same number, -1 for a job of an earlier turn
+
+    @classmethod
+    def rescued(cls, root: str | Path, checkpoint: str, by: str, turn: str, began: float) -> ToolLog:
+        """The log of a turn whose koda was killed, as far as it had told the others of it: what its edit tools did, those of its sub-agents too. Of commands it knows nothing, so what they have changed counts as somebody else's."""
+        log = cls(root)
+        log.checkpoint, log.began, log.blind = checkpoint, began, True
+        with suppress(OSError, ValueError):
+            for line in (store_of(log.root) / "edits" / f"{by}.jsonl").read_text(encoding="utf-8").splitlines():
+                end, path, left, found, start, whose = json.loads(line)
+                if whose == turn:
+                    log._sights.setdefault(path, []).append(Sight(found, [], left, start, end))
+        return log
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, metadata=None, **kwargs) -> None:
         name, call, now = (serialized or {}).get("name") or "tool", str(run_id), time.time()
@@ -266,19 +285,19 @@ class ToolLog(BaseCallbackHandler):
             path, sight = look
             left = self._content(path)
             if left != sight.found or (left is None and ok):
-                self._sights.setdefault(path, []).append(sight._replace(left=left, end=now))
+                self._sights.setdefault(path, []).append(seen := sight._replace(left=left, end=now))
                 _last[self.root, fold(path)] = self, left, now
                 if self.root:
-                    _tell_others(self.root, path, left, now)
+                    _tell_others(self.root, self.id, path, seen)
 
     def was_put_back(self, path: str, found: str, start: float) -> None:
         """The undo tool has been at this file, which is as certain as a call of an edit tool."""
         path, now = path.rstrip("/"), time.time()
         left = self._content(path)
-        self._sights.setdefault(path, []).append(Sight(found, [], left, start, now))
+        self._sights.setdefault(path, []).append(seen := Sight(found, [], left, start, now))
         self.returned.add(path)
         _last[self.root, fold(path)] = self, left, now
-        _tell_others(self.root, path, left, now)
+        _tell_others(self.root, self.id, path, seen)
 
     @property
     def sights(self) -> dict[str, list[Sight]]:

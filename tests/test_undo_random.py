@@ -9,6 +9,8 @@ from collections import Counter
 import pytest
 from test_checkpoint import Turn, _repo, _tree, _write
 
+from koda.agent.toollog import ME, ToolLog
+
 FILES = {"app.py": "app\n", "docs/index.html": "page\n", "docs/x.md": "x\n", "public/logo.png": "logo", "conf/app.py": "conf\n", "uploads/a.jpg": "photo a", "uploads/b.jpg": "photo b", "uploads/sub/c.jpg": "photo c",
          "dist/index.html": "build\n", "dist/img/logo.png": "built logo", "dist/.env": "KEY=dist", ".env": "KEY=root", "conf/.env": "KEY=conf", "conf/data/d.json": "data"}
 RULES = ["/uploads/\n/dist/\n.env\n/conf/data/\n", "uploads/\ndist/\n.env\ndata/\n"]
@@ -41,18 +43,32 @@ def step(pick, root, name):
     return move
 
 
+def by_tool(pick, root, turn, name):
+    """What the agent does with its edit tools."""
+    files = [path for path in _tree(root) if path != ".gitignore"]
+    if files and pick.random() < 0.2:
+        turn.delete(path := pick.choice(files), (root / path).unlink)
+    else:
+        turn.edit(pick.choice([*files, f"{name}.md", f"docs/{name}/a.md"]), name)
+
+
+@pytest.mark.parametrize("killed", [False, True])
 @pytest.mark.parametrize("since", [False, True])
-def test_nothing_of_the_user_gets_lost_in_an_undo(tmp_path, since):
-    """since: the user has gone on working before it."""
-    for seed in range(int(os.environ.get("UNDO_ORDERS", 40)) // 2):
-        pick, root = random.Random(f"{since} {seed}"), tmp_path / str(seed)
+def test_nothing_of_the_user_gets_lost_in_an_undo(tmp_path, since, killed):
+    """since: the user has gone on working before it. killed: koda was, in the middle of the turn, and another one takes it back from what the edit tools had told the disk."""
+    for seed in range(int(os.environ.get("UNDO_ORDERS", 40)) // 4):
+        pick, root = random.Random(f"{since} {seed}" + " killed" * killed), tmp_path / str(seed)
         root.mkdir()
         _repo(root, {**FILES, ".gitignore": pick.choice(RULES)})
         time.sleep(0.02)
         before, turn = _tree(root), Turn(root)
         for n in range(pick.randint(1, 4)):
-            if act := step(pick, root, f"turn {seed}-{n}"):
+            if killed and pick.random() < 0.6:
+                by_tool(pick, root, turn, f"turn {seed}-{n}")
+            elif act := step(pick, root, f"turn {seed}-{n}"):
                 turn.run(act, getattr(act, "command", "make"))
+        if killed:
+            turn.log = ToolLog.rescued(root, turn.before, ME, turn.log.id, turn.log.began)
         after, record = _tree(turn.end().root), turn.record()
         if since:
             time.sleep(0.1)
@@ -64,7 +80,7 @@ def test_nothing_of_the_user_gets_lost_in_an_undo(tmp_path, since):
         later = _tree(root)
         promised, left = turn.store.plan(record)
         restored = turn.store.undo(record)[0]
-        now, where = _tree(root), f"since={since} seed={seed}"
+        now, where = _tree(root), f"since={since} killed={killed} seed={seed}"
         assert {path for _, path in promised} <= set(restored), where
         gone = Counter(later.values()).keys() - now.values()
         assert not gone & set(before.values()), where               # what was there before and until the undo

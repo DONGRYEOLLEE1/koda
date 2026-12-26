@@ -1058,3 +1058,14 @@ def test_secrets_in_the_diff_are_masked(tmp_path, monkeypatch):
     monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
     changed, diff = Turn(tmp_path).writes({"a.txt": "one\ntoken ghp_" + "a1" * 12 + "\n"}).end().evidence()
     assert changed == ["M a.txt"] and "ghp_" not in diff and "[REDACTED]" in diff
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs an access list")
+def test_a_file_that_only_seems_to_be_readable_stops_no_snapshot(tmp_path):
+    _write(tmp_path, {"a.py": "1\n", "closed.py": "2\n"})
+    subprocess.run(["chmod", "+a", "everyone deny read", str(tmp_path / "closed.py")], check=True)
+    try:
+        turn = Turn(tmp_path).edit("a.py", "3\n").end()
+        assert isinstance(turn.before, str) and turn.undo() == (["a.py"], []) and (tmp_path / "a.py").read_text() == "1\n"
+    finally:
+        subprocess.run(["chmod", "-N", str(tmp_path / "closed.py")], check=True)

@@ -69,7 +69,7 @@ from .discards import discards
 from .recall import about_foreign, has_foreign, has_slips, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
 from .namesake import files_named, names_in, names_something, taken_for
-from .toollog import ToolLog
+from .toollog import ME, ToolLog
 from .verify import lacks_grounds, verify_edit
 
 MAX_CALLS = 400             # stops a run that got lost, it does not plan the work
@@ -383,6 +383,8 @@ class Agent:
                 self.log.checkpoint = await in_thread(self.checkpoints.take, None, not any(t.get("undo") for t in self._turns()))
                 if self.log.checkpoint == TOO_SLOW:
                     self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
+                elif isinstance(self.log.checkpoint, str):
+                    self.loop.transcript.add("snapshot", checkpoint=self.log.checkpoint, by=ME, turn=self.log.id, began=self.log.began)         # for the next koda, should this one be killed
 
     def _seen(self) -> str:
         """What the agent has looked at in this session, for the judge of an answer without tools."""
@@ -439,7 +441,7 @@ class Agent:
         now, listed, shown = self.loop.turn.start, [], []
         begun = self.loop.transcript.begun(now)
         for turn in self._turns():
-            if begun <= (turn.get("request") or 0) < now and not turn.get("undone") and (record := (turn.get("undo") or {}).get("record")):
+            if begun <= turn.get("request", turn.get("cut_off", -1)) < now and not turn.get("undone") and (record := (turn.get("undo") or {}).get("record")):
                 with suppress(OSError, ValueError):         # the record may be gone
                     lines, diff = self.checkpoints.shown(record, min(MAX_TOTAL_CHARS, self.window) // 4)
                     listed += [f"{line} (중단된 앞선 요청에서)" for line in lines]

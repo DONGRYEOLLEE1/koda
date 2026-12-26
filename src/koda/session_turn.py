@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 from .agent.toollog import ToolLog
 from .checkpoint import Checkpoints
@@ -12,6 +13,15 @@ from .session import Session
 
 
 _SEEN = 3000        # characters of a reply that was stopped halfway which the next request gets
+
+
+def rescue(root: Path, way: dict) -> None:
+    """Gives a turn whose koda was killed the record that undo needs. way: its entry, with what is known of it under "lost". What a command had changed, or somebody has since, stays as it is and is named."""
+    lost = way.pop("lost", None)
+    with suppress(Exception):           # a session that cannot be opened would be worse than one turn that cannot be taken back
+        checkpoints, log = Checkpoints(root), ToolLog.rescued(root, **lost)
+        if record := checkpoints.record(log.checkpoint, checkpoints.take(like=log.checkpoint), log):
+            way["record"] = record
 
 
 class SessionTurn:
@@ -141,6 +151,8 @@ class Undo:
         """OSError when this turn has no way back."""
         entry = self.turn["undo"]
         entry = entry if isinstance(entry, dict) else {}
+        if "lost" in entry:
+            rescue(self.session.root, entry)
         if "record" not in entry:
             raise OSError(entry.get("why") or "이전 버전의 koda 가 남긴 기록이라 읽을 수 없다")
         return entry["record"]

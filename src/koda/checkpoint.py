@@ -46,6 +46,7 @@ _FEW = 5                                # changed files of an ignored folder tha
 _MAX_STORE_KB = 1024 * 1024
 _MAX_LISTED = 60                        # changed files named to the verifier
 _KEPT_UNDONE, _KEEP_UNDONE_S = 10, 60 * 86400        # folders with the files that undos took away: the newest ones always, any other for two months
+_USER = os.getuid()
 _CLOCK_SLACK_S = 0.05                   # between our clock and the time stamps of a local disk
 _TICK_S = 0.01 if sys.platform.startswith("linux") else 0.0        # Linux stamps a file with the last tick of its clock, so far back at most
 _NOISE = (".pyc", ".DS_Store")
@@ -273,12 +274,12 @@ class Checkpoints:
             numbers[name] = [st.st_ino, st.st_mtime_ns]
             if name.endswith("/"):
                 continue
-            if st.st_size <= _MAX_IGNORED_BYTES and self._can_hold(name, st):
+            if st.st_size <= _MAX_IGNORED_BYTES and self._can_hold(name, st, not borrow):
                 small[name] = st
             elif stat.S_ISREG(st.st_mode) and not name.endswith(".log"):
                 beside[name] = st
         small = small if len(small) <= _MAX_IGNORED else {}
-        files = {n: st for n, st in listing.files.items() if self._can_hold(n, st)}
+        files = {n: st for n, st in listing.files.items() if self._can_hold(n, st, not borrow)}
         unheld = {n: [st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode)] for n, st in (listing.files | beside).items() if n not in files and stat.S_ISREG(st.st_mode) and not n.endswith(_NOISE)}
         left_out = sorted((listing.left_out | set(listing.files)) - set(files) - set(small))
         numbers |= {n: [st.st_ino, st.st_mtime_ns] for n, st in listing.files.items() if n not in files}
@@ -301,11 +302,11 @@ class Checkpoints:
         tree = self._git("write-tree", borrow=borrow).decode().strip()
         return self._git("mktree", stdin=f"100644 blob {self._store(about)}\tabout\n040000 tree {tree}\tfiles\n".encode(), borrow=borrow).decode().strip()
 
-    def _can_hold(self, name: str, st: os.stat_result) -> bool:
-        """Credentials are never copied: neither into .koda nor, through the diff, to a model. A link to them says no more than where they are."""
+    def _can_hold(self, name: str, st: os.stat_result, ask: bool) -> bool:
+        """Credentials are never copied: neither into .koda nor, through the diff, to a model. A link to them says no more than where they are. ask: the system about each file, which for 60,000 takes a second. The mode of the user's own says nearly always the same, and when git could not read one after all, the second try asks."""
         if stat.S_ISLNK(st.st_mode):
             return True
-        return stat.S_ISREG(st.st_mode) and st.st_size <= LARGE_BYTES and not name.endswith(_NOISE) and not names_secret(name) and os.access(self.root / name, os.R_OK)
+        return stat.S_ISREG(st.st_mode) and st.st_size <= LARGE_BYTES and not name.endswith(_NOISE) and not names_secret(name) and (not ask and st.st_uid == _USER and bool(st.st_mode & stat.S_IRUSR) or os.access(self.root / name, os.R_OK))
 
     def _store(self, data: dict) -> str:
         return self._git("hash-object", "-w", "--stdin", stdin=json.dumps(data).encode(), borrow=False).decode().strip()
@@ -494,11 +495,11 @@ class Checkpoints:
                 out[path] = "A" if not found else "M" if there else "D"
         for path in was["left_out"] - now["left_out"]:
             # A command may delete single files that git ignores on the way.
-            if (path.startswith(tuple(emptied)) or commands and (path.endswith("/") or path in was["unheld"])) and not _comes_back(path):
+            if (path.startswith(tuple(emptied)) or (commands or log.blind) and (path.endswith("/") or path in was["unheld"])) and (log.blind or not _comes_back(path)):
                 if not (there := self._at(path)) or path.endswith("/") and there != "folder":
                     out[path] = "D"
         for path in was["unheld"].keys() | now["unheld"].keys():        # known by size, time and mode
-            if path not in out and was["unheld"].get(path) != now["unheld"].get(path) and not renamed(path) and ours(path):
+            if path not in out and was["unheld"].get(path) != now["unheld"].get(path) and not renamed(path) and (log.blind or ours(path)):
                 out[path] = "M" if path in held or _covers(was["left_out"], path) else "A"
         return sorted((mark, path) for path, mark in out.items() if fold(path) not in known)
 

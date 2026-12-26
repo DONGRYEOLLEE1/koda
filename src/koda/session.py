@@ -279,9 +279,18 @@ class Session:
             said = [log.answered_before(refused.n), log.answer_in(start, refused.n + 1).strip()] if refused else [log.answered]
             when = "그 뒤의 일을 하던 도중에" if any(said) else f"도구를 {len(steps)}번 쓴 뒤 답이 나오기 전에" if steps else "답이 나오기 전에"
             answer, verdict = "\n\n".join(filter(None, [*said, f"({when} koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"])), "fail" if refused else None
-        self.turns.append({"task": log.asked, "answer": answer, "verdict": verdict, "record": "", "cut_off": start,
-                           "undo": {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"} if changed else None})
+        self.turns.append({"task": log.asked, "answer": answer, "verdict": verdict, "record": "", "cut_off": start, "undo": self._way_back(start) if changed else None})
         self.updated_at = log.entries[-1].at or self.updated_at
+
+    def _way_back(self, start: int) -> dict:
+        """What /undo needs for a turn that koda did not survive. Whoever goes on with the session makes the record at once, before anything else changes the files. Who only looks makes it when it is asked for."""
+        way = {"why": "도중에 koda 가 꺼진 턴이라 되돌릴 기록이 없다"}
+        if snapshot := next((e.data for e in self.transcript.entries[start:] if e.kind == "snapshot"), None):
+            way["lost"] = snapshot
+            if self._held:
+                from .session_turn import rescue        # which builds on this module
+                rescue(self.root, way)
+        return way
 
     def _from_history(self, history: list[dict]) -> None:
         """A session of an older koda, which kept only questions and answers. Nothing is written until it goes on."""

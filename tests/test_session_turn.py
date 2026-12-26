@@ -1051,3 +1051,39 @@ def test_turn_that_did_nothing_is_not_kept(session):
 def test_read_turn_has_nothing_to_undo(session):
     play(session, "읽어줘", [calls(("read_file", {"path": "a.py"})), says("1")], work=False)
     assert session.turns[0]["undo"] is None
+
+
+def killed(root, steps, task="고쳐줘"):
+    """A turn whose koda is gone without a word, as after kill -9: what it had in memory is lost."""
+    session = Session(root)
+    turn = SessionTurn(session, task)
+    run = Run(root, [*steps, lambda messages: (_ for _ in ()).throw(KeyboardInterrupt)], task=task, transcript=session.transcript, log=turn.log)
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    return Session.load(root, session.id)
+
+
+def test_a_turn_koda_did_not_survive_can_be_taken_back(tmp_path):
+    for name, text in {"a.py": "x = 1\n", "b.py": "y = 1\n", "gone.py": "z = 1\n", "made.txt": "1\n"}.items():
+        (tmp_path / name).write_text(text)
+    session = killed(tmp_path, [calls(edit("x = 1", "x = 2"), ("edit_file", {"path": "b.py", "old": "y = 1", "new": "y = 2"}), ("write_file", {"path": "new/c.py", "content": "c\n"}), ("delete_path", {"path": "gone.py"})),
+                                calls(("run_command", {"command": "echo 2 > made.txt"})), calls(edit("x = 2", "x = 3"))])
+    (tmp_path / "b.py").write_text("y = 2\nmine\n")        # the user has gone on in it since
+    undo = Undo(session)
+    promised, left = undo.plan()
+    assert {path for _, path in promised} == {"a.py", "new/c.py", "gone.py"} and {"b.py", "made.txt"} <= set(left)
+    assert set(undo.run()[0]) == {"a.py", "new/c.py", "gone.py"}
+    assert (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "gone.py").read_text() == "z = 1\n" and not (tmp_path / "new").exists()
+    assert (tmp_path / "b.py").read_text() == "y = 2\nmine\n" and (tmp_path / "made.txt").read_text() == "2\n"
+
+
+def test_going_on_after_a_crash_keeps_the_two_halves_apart(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    (tmp_path / "b.py").write_text("y = 1\n")
+    session = killed(tmp_path, [calls(edit("x = 1", "x = 2"))])
+    with session.working():
+        said = play(session, "계속해", [calls(("edit_file", {"path": "b.py", "old": "y = 1", "new": "y = 2"})), says("했다")], turns=lambda: session.turns).model.judged[0]
+    assert "M a.py (중단된 앞선 요청에서)\nM b.py\n" in said and "+x = 2" in said           # the judge sees both
+    again = Session.load(tmp_path, session.id)
+    assert Undo(again).run()[0] == ["b.py"] and (tmp_path / "a.py").read_text() == "x = 2\n"
+    assert Undo(again).run()[0] == ["a.py"] and (tmp_path / "a.py").read_text() == "x = 1\n"
