@@ -129,6 +129,10 @@ class Server:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 for e in out:
+                    if e == "drop":
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return self.connection.close()
                     data = f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode()
                     self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
                 self.wfile.write(b"0\r\n\r\n")
@@ -198,6 +202,12 @@ def test_a_service_that_is_overloaded_is_asked_again(play):
     late = [*reply(("text", "만들"))[:4], event("error", error={"type": "overloaded_error", "message": "Overloaded"})]
     server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), late, (529, "overloaded_error", "Overloaded"), reply(("text", "만들었습니다.")))
     assert out["answer"] == "만들었습니다." and len(server.bodies) == 4 and sum(p.startswith("retry:") for p in out["phases"]) == 2
+
+
+def test_a_connection_that_breaks_repeats_that_reply_alone(play):
+    server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), [*reply(("text", "거의 다"))[:5], "drop"], reply(("text", "만들었습니다.")))
+    assert out["answer"] == "만들었습니다." and len(server.bodies) == 3 and server.bodies[1]["messages"] == server.bodies[2]["messages"]
+    assert sum(e.kind == "tool" for e in out["entries"]) == 1
 
 
 def test_a_model_of_before_is_asked_without_thinking(play):

@@ -200,7 +200,7 @@ class Agent:
             AT_WORK.set(agent_key(question))        # for this call alone: a tool runs in a context of its own
             tools = [*make_readonly_tools(self.ws), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else [])]
             loop = self._loop(self.explore_model, system_prompt("explore", project=self.project), Transcript(), tools, EXPLORE_CALLS, lambda t: None, lambda p: None, remark=self._remark)
-            loop.local = self.loop.local
+            loop.local, loop.answered = self.loop.local, True
             # Only the summary joins the conversation; the files the explorer has read stay in its own.
             stop = await loop.run(Turn(question), [Check("empty", _answered)])
             return stop.answer or "오류: 탐색 실패(빈 응답). 직접 도구로 확인하라."
@@ -227,7 +227,7 @@ class Agent:
                 tools = [*make_all_tools(self.ws, self.jobs, Seen()), *self.extra_tools, *(make_artifact_tools(self.store) if self.store else [])]
                 loop = self._loop(self.loop.model, system_prompt("worker", project=self.project), Transcript(), tools, WORK_CALLS, lambda t: None, lambda p: self.on_phase(p) if p.startswith("tool:") else None,
                                   before_change=self._snapshot, remark=self._remark)
-                loop.local = self.loop.local
+                loop.local, loop.answered = self.loop.local, True
                 stop = await loop.run(Turn(f"[사용자의 요청 원문. 배경으로만 읽는다]\n{self._said()}\n\n[맡은 일: {title}]\n{task}"), [Check("empty", _answered)])
             self.on_phase(f"agent:하위 에이전트 · {title} · 끝남 · 도구 {loop.calls.limits.used}번 · {time.monotonic() - began:.0f}초")
             return stop.answer or "오류: 하위 에이전트가 보고 없이 끝났다. 무엇이 바뀌었는지 직접 확인하라."

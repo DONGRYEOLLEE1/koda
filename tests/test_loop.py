@@ -377,6 +377,26 @@ def test_server_that_stays_down_raises(ws, no_wait):
     assert "수정한 파일: a.py" in run.log.digest()          # the caller can still record what happened
 
 
+class APIConnectionError(Exception):
+    """What the packages of the services raise when they reach nobody."""
+
+
+def test_an_hour_of_work_outlives_minutes_without_a_network(ws, no_wait, monkeypatch):
+    monkeypatch.setattr(loop, "_LOOK_AGAIN_S", 0.01)
+    monkeypatch.setattr(loop, "_OUTAGE_S", 0.2)
+    run = Run(ws, [calls(EDIT), *[APIConnectionError("no route")] * 15, says("고쳤다")])
+    r = run()
+    assert (r["answer"], r["verdict"]) == ("고쳤다", "pass") and len(run.log.calls) == 1
+    assert run.phases.count("retry:APIConnectionError") == 4 and run.phases.count("context:모델 서버를 기다리는 중") == 1          # the rest is waiting, and says nothing new
+    away = Run(ws, [calls(READ), APIConnectionError("no route")])
+    with pytest.raises(APIConnectionError):
+        away()
+    never = Run(ws, [APIConnectionError("no route")])           # an address that is wrong is said at once
+    with pytest.raises(APIConnectionError):
+        never()
+    assert len(never.model.requests) == 5
+
+
 def test_failed_continuation_keeps_the_first_answer(ws, no_wait):
     run = Run(ws, [calls(EDIT), says("고쳤다"), Dropped("down")], verdicts=["fail"])
     r = run()

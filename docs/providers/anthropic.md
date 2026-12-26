@@ -47,4 +47,4 @@ koda
 | `Claude 를 쓰려면 anthropic 패키지가 필요합니다` | `claude` extra 없이 설치했다 → 위 설치 명령을 다시 실행한다 |
 | `401 invalid x-api-key` | 키가 틀렸거나 지워졌다 → `ANTHROPIC_API_KEY` 를 확인한다 |
 | `400 Your credit balance is too low` | API 크레딧이 없다 → 콘솔의 Billing 에서 채운다 |
-| `529 Overloaded` | 서비스가 붐빈다 → koda 가 네 번 다시 묻는다. 그래도 안 되면 잠시 뒤 이어서 한다 |
+| `529 Overloaded` | 서비스가 붐빈다 → koda 가 다시 묻는다. 일하던 중이면 최대 30분, 첫 물음이면 30초까지다. 그래도 안 되면 잠시 뒤 이어서 한다 |

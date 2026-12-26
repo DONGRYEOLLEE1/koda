@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from itertools import chain, repeat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, SystemMessage
 
-from ..llm import asked_to_wait, is_overflow, is_transient, learns, named_window, output_limit, remember_output_limit, remember_window
+from ..llm import asked_to_wait, is_overflow, is_transient, learns, named_window, out_of_reach, output_limit, remember_output_limit, remember_window
 from ..notes import ASIDE, MEMOS, note
 from ..prompts import load_prompt
 from ..transcript import ADDED, MESSAGES, Transcript, text_of
@@ -22,6 +23,7 @@ from .replies import GO_ON, MAYBE_CHARS, WANTED_CHARS, believes_again, broken_of
 
 _WAITS_S = (2, 4, 8, 16)        # half a minute in all
 _LOCAL_WAITS_S = (*_WAITS_S, 30, 60, 60, 60)    # a local server that restarts has to load its model first
+_OUTAGE_S, _LOOK_AGAIN_S = 1800, 15             # a server that has answered in this request is waited for much longer: a laptop leaves its network for some minutes, and hours of work must not end with that
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _JOT_TOKENS, _JOT_FROM = 4000, 3        # length of what the agent writes down before a cut; results since the last time that make it worth a call
 _GO_ON_WORKING = "(koda: 적어 두었다. 도구를 부르지 말라는 것은 메모를 적는 동안뿐이었다. 이제 도구를 전과 똑같이 쓸 수 있으니, 다음 도구를 바로 호출해 하던 일을 이어서 하라.)"
@@ -94,6 +96,7 @@ class Loop:
         self.local = False          # the model runs on the user's own server, which is worth waiting for
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
+        self.answered = False           # whether the server has, in this turn
         self._ends_well = any(e.kind == "ai" and says_its_end(e.data.get("meta")) for e in transcript.entries[-50:])
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
@@ -292,7 +295,8 @@ class Loop:
             self.transcript.writing += text
             self.on_token(text)
 
-        for wait in (*(_LOCAL_WAITS_S if self.local else _WAITS_S), None):
+        waits, away = _LOCAL_WAITS_S if self.local else _WAITS_S, 0.0
+        for wait in chain(waits, repeat(None)):
             if on_token is None:
                 self.transcript.writing = ""
             try:
@@ -302,10 +306,19 @@ class Loop:
                     raise ConnectionError("the server broke off in the middle of a reply")
                 if (said := says_its_end(reply.response_metadata)) is not None:
                     self._ends_well = said
+                self.answered = True
                 return reply
             except Exception as e:
-                if wait is None or not is_transient(e):
+                if not is_transient(e):
                     raise
+                if wait is None:
+                    if not (self.answered and out_of_reach(e) and away < _OUTAGE_S):
+                        raise
+                    if not away:
+                        self.on_phase("context:모델 서버를 기다리는 중")
+                    away += _LOOK_AGAIN_S
+                    await asyncio.sleep(_LOOK_AGAIN_S)
+                    continue
                 # The text streamed so far belongs to the failed attempt. A call beside the conversation has streamed none, and what stands on the screen then counts.
                 self.on_phase(f"retry:{type(e).__name__}" if config is None else "context:모델 서버를 기다리는 중")
                 await asyncio.sleep(max(wait, asked_to_wait(e)))

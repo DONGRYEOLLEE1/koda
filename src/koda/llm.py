@@ -332,8 +332,14 @@ def is_transient(exc: BaseException) -> bool:
         return False        # it would be refused for ever
     if status is not None:
         return status in (408, 409, 425, 429) or status >= 500
-    return (isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError, ConnectionError))
-            or bool(_kinds(exc) & {"APIConnectionError", "ModelAPIError"}) or _in_stream(exc))
+    return (isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError))
+            or bool(_kinds(exc) & {"APIConnectionError", "ModelAPIError", "TransportError"}) or _in_stream(exc))       # by name: the package of Anthropic comes with an httpx of its own, whose errors are other classes
+
+
+def out_of_reach(exc: BaseException) -> bool:
+    """Whether the server could not be asked at all: no network, or a service that is down. It has written nothing then, so asking again later costs nothing."""
+    kinds = _kinds(exc)
+    return "APIConnectionError" in kinds and "APITimeoutError" not in kinds or "ConnectError" in kinds or (_status(exc) or 0) >= 500
 
 
 _LONGEST_WAIT_S = 90
