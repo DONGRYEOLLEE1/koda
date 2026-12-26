@@ -58,12 +58,37 @@ class Entry:
         return self._message
 
 
-def text_of(content) -> str:
-    """The words of a message. The Responses API and MCP tools give a list of blocks; reasoning and call blocks are not words."""
+def _words(block) -> str:
+    if isinstance(block, str):
+        return block
+    kind = block.get("type", "text") if isinstance(block, dict) else ""
+    return (block.get("text") or block.get("refusal") or "") if kind in ("text", "refusal") else (block.get("thinking") or "") if kind == "thinking" else ""        # Claude reports on its work in a thought with text in it, see claude.py
+
+
+def _on_the_way(block) -> bool:
+    """Whether a part of a reply reports on the work and is not the answer: GPT marks it, Claude says it in a thought."""
+    return isinstance(block, dict) and (block.get("phase") == "commentary" or block.get("type") == "thinking")
+
+
+def text_of(content, answer: bool = False, before: str = "", part=None) -> str:
+    """The words of a message. The Responses API and MCP tools give a list of blocks; reasoning and call blocks are not words. Parts of a reply, which are numbered, stand apart. answer: without what was said on the way, when an answer follows it. before, part: the text this one goes on from, and the number of its last part."""
     if isinstance(content, str):
         return content
-    return "".join(b if isinstance(b, str) else b.get("text") or b.get("refusal") or "" for b in content or []
-                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") in ("text", "refusal")))
+    blocks = [b for b in content or [] if _words(b)]
+    if answer and (last := [b for b in blocks if not _on_the_way(b)]):
+        blocks = last
+    out = ""
+    for b in blocks:
+        at = b.get("index") if isinstance(b, dict) else None
+        if (before or out) and None not in (at, part) and at != part and not (out or before).endswith("\n"):
+            out += "\n\n"
+        out, part = out + _words(b), at
+    return out
+
+
+def part_of(content):
+    """The number of the last part with words in it, if they are numbered."""
+    return next((b.get("index") for b in reversed(content) if isinstance(b, dict) and _words(b)), None) if isinstance(content, list) else None
 
 
 def _sendable(value):
@@ -236,7 +261,7 @@ class Transcript:
         while cut():        # it ended on a reply that was dropped
             entries.pop()
         while entries and entries[-1].kind == "ai" and not entries[-1].data["calls"]:
-            pieces.insert(0, text_of(entries.pop().data["content"]))
+            pieces.insert(0, text_of(entries.pop().data["content"], answer=True))
             if not cut():
                 break
             while cut():

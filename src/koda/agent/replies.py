@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.messages.ai import add_ai_message_chunks
 from langchain_core.messages.utils import message_chunk_to_message
 
-from ..transcript import own_content, text_of
+from ..transcript import own_content, part_of, text_of
 from .calls import tool_error
 
 _CUT_CALL = ("오류: 응답이 출력 한도에서 잘려 이 도구 호출은 실행하지 않았다. 파일은 바뀌지 않았다. "
@@ -59,6 +59,7 @@ async def receive(stream, on_token, on_phase, most: int = 0, circles: int = 0, s
         return AIMessage("", response_metadata={"finish_reason": why})
 
     chunks: list = []
+    part = None
     thinking, told, written, look_at, called, thought, args, unread = 0, 0.0, "", _ROUND_CHARS, False, "", "", 0
     async for chunk in stream:
         chunks.append(chunk)
@@ -72,7 +73,8 @@ async def receive(stream, on_token, on_phase, most: int = 0, circles: int = 0, s
                     unread = 0
                     if _in_circles(args, max(circles, MAYBE_CHARS)):
                         return await leave(_ARGS_IN_CIRCLES)
-        if text := text_of(chunk.content):
+        if text := text_of(chunk.content, before=written, part=part):
+            part = part_of(chunk.content)
             on_token(text)
             written += text
             if len(written) >= look_at and not called and not getattr(chunk, "tool_calls", None):
@@ -196,8 +198,9 @@ def sort_out(reply: AIMessage, tools=(), circled: bool = False, stands: bool = F
         why = _reason(reply)
         return Sorted(None, note={_IN_CIRCLES: _SAME_AGAIN, _ARGS_IN_CIRCLES: _SAME_ARGS}.get(why, _TOO_MUCH_TEXT), bad=True, circles=why != _ENDLESS)
     reply = _names(reply, tools)
-    if (said := text_of(reply.content)) != reply.text:      # a refusal. Its block comes without the id the Responses API expects back, and other servers do not know it, so it stays as plain words
-        reply = reply.model_copy(update={"content": said})
+    if isinstance(reply.content, list) and any(isinstance(b, dict) and b.get("type") == "refusal" for b in reply.content):      # its block comes without the id the Responses API expects back, and other servers do not know it, so it stays as plain words
+        reply = reply.model_copy(update={"content": text_of(reply.content)})
+    said = text_of(reply.content)
     cut, broken = was_cut(reply), list(reply.invalid_tool_calls or [])
     cut_ids = set(reply.additional_kwargs.get("cut_calls") or [])       # not every server says that it cut a reply
     refused = [c for c in reply.tool_calls if cut or c["id"] in cut_ids]
@@ -205,11 +208,11 @@ def sort_out(reply: AIMessage, tools=(), circled: bool = False, stands: bool = F
         calls = _own_ids(reply.tool_calls)
         if calls != reply.tool_calls:
             reply = reply.model_copy(update={"tool_calls": calls})
-        return Sorted(reply if calls or reply.text.strip() else None, calls=calls)
+        return Sorted(reply if calls or said.strip() else None, calls=calls)
     if not reply.tool_calls and not broken:
-        if _in_circles(_BLOCK.sub("", reply.text)) or not circled and _in_circles(reply.text):      # to go on where it was cut would be to go round once more. Equal rows in a block can be meant, and then they come again
+        if _in_circles(_BLOCK.sub("", said)) or not circled and _in_circles(said):      # to go on where it was cut would be to go round once more. Equal rows in a block can be meant, and then they come again
             return Sorted(reply) if stands else Sorted(None, note=_SAME_AGAIN, bad=True, circles=True)
-        return Sorted(reply, note=GO_ON, bad=True) if reply.text.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
+        return Sorted(reply, note=GO_ON, bad=True) if said.strip() else Sorted(None, note=_THOUGHT_TOO_LONG, bad=True)
     names = _own_ids([*reply.tool_calls, *broken])
     whole, broken = names[:len(reply.tool_calls)], names[len(reply.tool_calls):]
     refused_at = {i for i, c in enumerate(reply.tool_calls) if c in refused}

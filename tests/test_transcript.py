@@ -216,3 +216,13 @@ def test_an_answer_that_was_refuted_is_none():
     assert t.answered == "이제 추가했습니다."
     t.note("no_work", "도구를 하나도 호출하지 않았다")
     assert t.answered == ""
+
+
+def test_parts_of_a_reply_stand_apart():
+    from koda.transcript import part_of, text_of
+    first, second = {"type": "text", "text": "먼저", "index": 0}, {"type": "text", "text": "나중", "index": 2}
+    assert text_of([first, {"type": "reasoning", "index": 1}, second]) == "먼저\n\n나중" and part_of([first, second]) == 2
+    assert text_of([{"type": "text", "text": "한"}, {"type": "text", "text": "글"}]) == "한글"          # pieces without a number are pieces of one text
+    assert text_of([second], before="먼저", part=0) == "\n\n나중" and text_of([second], before="먼저", part=2) == "나중" and text_of([second]) == "나중"
+    assert text_of([{"type": "thinking", "thinking": "고치는 중", "signature": "s", "index": 0}, second], answer=True) == "나중"
+    assert text_of([{"type": "thinking", "thinking": "", "signature": "s", "index": 0}, second]) == "나중"

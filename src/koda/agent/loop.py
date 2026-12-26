@@ -187,7 +187,7 @@ class Loop:
                 self.transcript.note("limit", f"(koda: {limits.over}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.)")
             reply = await self.reply(answer_only=report or bool(limits.over))
             got = sort_out(reply, self.calls.tools, self._circled, self._last_round)
-            if endless(reply) or got.bad and got.keep is None and reply.text.strip():       # what was dropped goes from the screen too
+            if endless(reply) or got.bad and got.keep is None and text_of(reply.content).strip():       # what was dropped goes from the screen too
                 self.on_phase("retry:endless")
             self._circled = got.circles
             self._half = got.note == GO_ON or self._half and got.bad and got.keep is None       # the first part of an answer stands and waits for its end
@@ -246,7 +246,7 @@ class Loop:
                 if not alone or not believes_again(reply):
                     return reply
                 misled += 1
-                if misled <= _MISLED and (reply.text or reply.tool_calls):      # it came in one piece, and what it says is on the screen
+                if misled <= _MISLED and (text_of(reply.content) or reply.tool_calls):      # it came in one piece, and what it says is on the screen
                     self.on_phase("retry:endless")
                 if misled > _MISLED:        # it can not be talked out of it, but the next step need not read it
                     return reply.model_copy(update={"additional_kwargs": {k: v for k, v in reply.additional_kwargs.items() if k != "reasoning_content"}})
