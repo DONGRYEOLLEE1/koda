@@ -388,7 +388,7 @@ def _left_out(tool, args: dict) -> str:
 
 
 class Calls:
-    """before_change is awaited once, ahead of the first call that can change files. remark(call): what koda has to say behind the result of a call that went well."""
+    """before_change is awaited once, ahead of the first call that can change files. remark(call, result): what koda has to say behind the result of a call that went well."""
 
     def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None, remark=None):
         self.tools = {t.name: t for t in tools}
@@ -458,5 +458,5 @@ class Calls:
         result = self.output.fit(result)
         result.content += _left_out(tool, call["args"])
         if self._remark and not is_error(result.content):
-            result.content += self._remark(call)
+            result.content += self._remark(call, result.content)
         return result
