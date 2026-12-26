@@ -21,7 +21,9 @@ from ..transcript import text_of
 
 _TITLE_LIMIT = 15
 _ANSWER_CHARS, _REVIEW_CHARS = 600, 24_000
-_MAX_KEPT = 3
+_MAX_KEPT = 8
+_LABEL = re.compile(r"^\s*\[사용자\]\s*")        # how a line of the user begins in what the review reads. A model that copies its proof letter by letter copies this too
+_QUOTES = str.maketrans("‘’“”", "''\"\"")
 
 
 def _clean_title(text: str) -> str:
@@ -46,7 +48,7 @@ async def make_title(task: str, answer: str = "", settings=None, model=None) -> 
 class _Found(BaseModel):
     text: str = Field(description="기억할 한 문장. 200자 이내")
     scope: Literal["user", "project"] = Field(description="user: 어느 프로젝트에서나 통하는 사용자의 선호, project: 이 프로젝트의 사실이나 규칙")
-    evidence: str = Field(description="근거. [사용자] 줄에서 그대로 옮긴 말, 또는 [성공한 명령] 줄에서 그대로 옮긴 명령")
+    evidence: str = Field(description="근거가 된 사용자의 말. [사용자] 줄에서 그대로 옮긴다")
     replaces: str = Field(default="", json_schema_extra=no_default, description="이미 기억한 것 중 이것으로 바뀌어야 하는 항목에 들어 있는 글자. 없으면 빈 문자열")
 
 
@@ -54,25 +56,30 @@ class _Review(BaseModel):
     found: list[_Found] = Field(default_factory=list, description="기억할 것. 대부분의 세션에는 없다")
 
 
+_STANDING = re.compile(r"앞으로|이제부터|지금부터|항상|언제나|매번|때마다|절대|계속 ?(?:지[켜킬키]|유지)|기억해|[가-힣]지 ?(?:마(?![가-힣])|마[라세십]|말아)|나는 [^.\n]{1,20}(?:써|쓴다|씁니다)|(?<![a-z])(?:from now on|always|never|remember)(?![a-z])", re.I)
+
+
+def says_a_rule(task: str) -> bool:
+    """Whether a request may hold something that is meant for later ones too. Then a review should not wait for a quiet moment that may never come."""
+    return bool(_STANDING.search(task))
+
+
 def _flat(text: str) -> str:
-    return " ".join(text.split())
+    return " ".join(text.translate(_QUOTES).split())
 
 
 async def review_session(session: Session, memory: Memory, settings=None) -> list[tuple[str, str]]:
-    """What the turns since the last review said that later sessions should know: [(scope, text)] as saved. Only what can be traced to the user's own words or to a command that worked is kept, because a wrong memory misleads every session after it."""
+    """What the turns since the last review said that later sessions should know: [(scope, text)] as saved. Only what can be traced to the user's own words is kept, because a wrong memory misleads every session after it. How the project is tested koda learns by itself, see ways.py."""
     turns = session.turns[session.reviewed:]
     if not turns:
         return []
-    told, commands, lines = [], [], []
+    told, lines = [], []
     for t in turns:
         told.append(t["task"])
         lines.append(f"[사용자] {t['task']}")
         if t.get("verdict") in ("fail", "unverified"):
             continue
         lines.append(f"[koda] {(t.get('answer') or '')[:_ANSWER_CHARS]}")
-        worked = [c for c in t.get("worked") or []]
-        commands += worked
-        lines += [f"[성공한 명령] {c}" for c in worked[-5:]]
     text = f"[이미 기억한 것]\n{memory.read() or '(없음)'}\n\n" + "\n".join(lines)[-_REVIEW_CHARS:]
     try:
         review = await astructured(_fast_model(settings), _Review, [SystemMessage(load_prompt("memory_review")), HumanMessage(text)])
@@ -83,8 +90,8 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
     session.reviewed = len(session.turns)
     words, saved = _flat("\n".join(told)), []
     for f in review.found[:_MAX_KEPT]:
-        proof = _flat(f.evidence)
-        if len(proof) < 4 or not (proof in words or f.scope == "project" and proof in map(_flat, commands)):
+        proof = _flat(_LABEL.sub("", f.evidence))
+        if len(proof) < 4 or proof not in words:
             continue
         more = len(memory.holding(f.replaces, f.scope)) > 2 * len(f.text) + 20          # it holds more than this, and nobody would see that go. Both stand then, and their days tell which is newer
         try:

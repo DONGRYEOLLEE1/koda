@@ -26,6 +26,7 @@ from ..proc import still_up
 from ..llm import EFFORTS, asks_local_server, coder_thinks, effort_of, match_local_server, select_provider, window_of
 from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, set_enabled, write_config)
+from ..agent import says_a_rule
 from ..memory import SCOPES, Memory, parse_remember
 from ..session import Session, SessionBusy
 from ..session_turn import UNDO_MARKS, Undo
@@ -1262,7 +1263,7 @@ class KodaTui(App):
                 return
             self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{run.session.id}")
 
-        run.review_timer = self.set_timer(_REVIEW_AFTER_S, start)
+        run.review_timer = self.set_timer(2.0 if any(says_a_rule(t["task"]) for t in run.session.turns[run.session.reviewed:]) else _REVIEW_AFTER_S, start)
 
     async def _cmd_theme(self, arg: str) -> None:
         # 내장 테마 + koda-dark 중 선택 (opencode/codex /theme 관례).

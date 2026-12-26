@@ -390,6 +390,19 @@ def test_chat_looks_for_things_to_remember_when_it_ends(cli, monkeypatch, tmp_pa
     assert all(Session.load(tmp_path, i).turns for i in Session.list_ids(tmp_path))
 
 
+@pytest.mark.parametrize("task, asked", [("고쳐줘. 앞으로 커밋 메시지는 'relay: ' 로 시작해줘", True), ("이 함수 고쳐줘", False)])
+def test_a_single_run_looks_for_a_rule_where_one_may_have_been_given(cli, monkeypatch, capsys, task, asked):
+    async def review(session, memory, settings=None):
+        return [("project", "커밋 메시지는 'relay: ' 로 시작한다")]
+
+    def step(kw):
+        monkeypatch.setattr(C, "review_session", review)
+        return _result("고쳤다")
+
+    assert cli(["run", task], [step]) == 0
+    assert ("기억(project): 커밋 메시지는" in capsys.readouterr().err) == asked
+
+
 def test_run_keeps_a_session_that_can_go_on(cli, tmp_path, capsys):
     assert cli(["run", "하나"], [_result("첫 답")]) == 0
     [name] = Session.list_ids(tmp_path)

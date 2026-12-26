@@ -73,19 +73,21 @@ def test_the_review_does_not_put_one_rule_in_the_place_of_four(review, tmp_path)
     assert review(s, (whole.replace("relay: ", "[relay] "), "project", "이제부터 '[relay] ' 로 하자", "'relay: ' 로 시작")) and review.memory.items("project") == [whole.replace("relay: ", "[relay] ")]
 
 
-def test_only_what_the_user_said_or_a_check_that_worked_is_kept(review, tmp_path):
-    s = told(tmp_path, ("앞으로 커밋 메시지는   영어로 써줘", "알겠습니다"), ("고쳐줘", "고쳤습니다", {"verdict": "pass", "worked": ["uv run pytest -q"]}))
-    saved = review(s, ("커밋 메시지는 영어로 쓴다", "project", "커밋 메시지는 영어로 써줘"), ("테스트는 uv run pytest -q", "project", "uv run pytest -q"), ("항상 한국어로 답한다", "user", "한국어로 답해줘"))
-    assert not review(told(tmp_path, ("고쳐줘", "고쳤습니다", {"verdict": "pass", "worked": ["make x"]})), ("어디서나 make x 를 쓴다", "user", "make x"))       # a command proves nothing about the person
-    review.asked.pop()
-    assert saved == [("project", "커밋 메시지는 영어로 쓴다"), ("project", "테스트는 uv run pytest -q")]       # nobody asked for Korean
-    assert "[성공한 명령] uv run pytest -q" in review.asked[0] and s.reviewed == 2
+def test_only_what_the_user_said_is_kept(review, tmp_path):
+    s = told(tmp_path, ("앞으로 커밋 메시지는   ‘영어’로 써줘. 그리고 표로 답해", "알겠습니다"), ("고쳐줘", "테스트는 make x 로 돌립니다"))
+    saved = review(s, ("커밋 메시지는 영어로 쓴다", "project", "커밋 메시지는 '영어'로 써줘"), ("표로 답한다", "user", "[사용자] 그리고 표로 답해"), ("항상 한국어로 답한다", "user", "한국어로 답해줘"), ("테스트는 make x", "project", "[koda] 테스트는 make x 로 돌립니다"))
+    assert saved == [("project", "커밋 메시지는 영어로 쓴다"), ("user", "표로 답한다")] and s.reviewed == 2          # nobody asked for Korean, and koda's own words prove nothing
     assert review(s, ("x", "project", "고쳐줘")) == [] and len(review.asked) == 1                          # every turn is looked at once
 
 
-def test_failed_turn_proves_nothing(review, tmp_path):
-    s = told(tmp_path, ("고쳐줘", "테스트는 make x 로 돌립니다", {"verdict": "fail", "worked": ["make x"]}))
-    assert review(s, ("테스트는 make x", "project", "make x")) == [] and "make x" not in review.asked[0]
+def test_all_rules_of_one_request_are_kept(review, tmp_path):
+    rules = ["커밋은 'relay: ' 로 시작", "오류 문구는 한국어", "gen 은 고치지 말고", "기능을 바꾸면 CHANGELOG 에 한 줄"]
+    assert len(review(told(tmp_path, ("앞으로 지킬 것: " + ", ".join(rules), "네")), *((r, "project", r) for r in rules))) == 4
+
+
+def test_the_answer_of_a_failed_turn_is_not_shown(review, tmp_path):
+    review(told(tmp_path, ("고쳐줘", "테스트는 make x 로 돌립니다", {"verdict": "fail"})))
+    assert "make x" not in review.asked[0]
 
 
 def test_review_that_can_not_run_is_tried_again_later(review, tmp_path):

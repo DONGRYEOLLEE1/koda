@@ -18,7 +18,7 @@ warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 from langchain_core.callbacks import BaseCallbackHandler
 
 from . import __version__, proc, trust
-from .agent import compact, review_session, run_task
+from .agent import compact, review_session, run_task, says_a_rule
 from .approvals import SessionApprover, preview
 from . import claude
 from .config import PROVIDER_PROFILES, clear_out, follow, load_model_settings, origin
@@ -546,7 +546,8 @@ def _cmd_run(args) -> int:
     ask = TerminalAsk()
     approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
     mcps_dir = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
-    result, stopped, _ = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir, settings=load_model_settings())
+    settings = load_model_settings()
+    result, stopped, _ = _run_turn(SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패", mcps_dir=mcps_dir, settings=settings)
     if result is None:
         if session.turns:
             _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
@@ -561,8 +562,20 @@ def _cmd_run(args) -> int:
             print(f"langfuse trace: {result['trace_url']}")
     if result.get("empty_final"):
         _err(f"실행 실패: empty_final ({result.get('empty_reason') or 'unknown'})")
+    if says_a_rule(args.task) and len(session.turns) > session.reviewed:
+        _review(session, Memory(ws.root), settings)
     farewell()
     return _exit_code(result)
+
+
+def _review(session: Session, memory: Memory, settings) -> None:
+    _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
+    try:
+        for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory, settings), 30)):
+            _err(f"  + 기억({scope}): {note}")
+        session.save()
+    except (Exception, KeyboardInterrupt):
+        _err("  건너뜀")
 
 
 def farewell() -> None:
@@ -789,13 +802,7 @@ def _cmd_chat(args) -> int:
     if code in (2, 130) and (rest := _never_read()):
         _err(f"실행하지 않은 요청 {len(rest)}건:\n" + "\n".join(f"  {line[:200]}" for line in rest[:50]) + (f"\n  외 {len(rest) - 50}건" if len(rest) > 50 else ""))
     if interactive and len(session.turns) > max(opened_with, session.reviewed):
-        _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
-        try:
-            for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory, settings), 30)):
-                _err(f"  + 기억({scope}): {note}")
-            session.save()
-        except (Exception, KeyboardInterrupt):
-            _err("  건너뜀")
+        _review(session, memory, settings)
     if unsaved:             # everything else was saved after its turn
         try:
             session.save()
