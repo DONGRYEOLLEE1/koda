@@ -740,6 +740,18 @@ def test_a_request_that_goes_on_is_judged_by_all_of_its_work(session):
     assert "앞선 요청에서)" not in play(session, "4 로", [calls(edit("x = 2", "x = 4")), says("했다")], turns=lambda: session.turns).model.judged[0]         # that one is finished
 
 
+def test_the_judge_reads_the_file_a_request_points_to(session):
+    root = session.root
+    (root / "docs").mkdir()
+    for name, text in {"BUGS.md": "- x 가 1 이다\n- y 가 없다\n", "docs/rules.md": "들여쓰기는 네 칸\n", ".env": "KEY=1\n", "b.py": "b = 1\n"}.items():
+        (root / name).write_text(text)
+    look = calls(("read_file", {"path": "docs/rules.md"}), ("read_file", {"path": "b.py"}))
+    said = play(session, "BUGS.md 대로 a.py 를 고쳐줘. rules.md 를 지키고 .env 는 그대로 둬 (../secret.md 말고)", [look, calls(edit("x = 1", "x = 2")), says("했다")]).model.judged[0]
+    asked = said.partition("실행 에이전트의 최종 답변")[0]
+    assert "--- BUGS.md\n- x 가 1 이다\n- y 가 없다\n\n--- docs/rules.md\n들여쓰기는" in asked and "KEY" not in asked and "a.py\n" not in asked and "b = 1" not in asked         # a.py stands in the diff
+    assert "요청이 이름을 댄 파일" not in play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")]).model.judged[0].partition("실행 에이전트")[0]
+
+
 @pytest.mark.parametrize("dropped", [False, True])
 def test_what_was_read_of_a_stopped_answer_is_known_to_the_next_request(session, monkeypatch, dropped):
     turn, tries = SessionTurn(session, "저장하는 방법 알려줘"), []

@@ -18,6 +18,7 @@ from ..shellwords import read_line
 _FOLDER = re.compile(r"[\"'`“”‘’「」]?\s?(?:폴더|디렉터리|디렉토리)(?!들)|\s(?:folder|directory)\b", re.I)
 _PATH = re.compile(r"(?<![\w가-힣./~-])([\w가-힣.~-]+(?:/[\w가-힣.-]+)*)/(?![\w가-힣/])")
 _FILE = re.compile(r"[\w가-힣.()-]*[\w가-힣)]\.[A-Za-z][A-Za-z0-9]{0,4}(?![A-Za-z0-9])")
+_FILE_AT = re.compile(rf"(?:[\w가-힣.~()-]+/)*{_FILE.pattern}")
 _NO_NAME = set("작업 현재 프로젝트 상위 하위 루트 최상위 새로운 모든 다른 해당 같은 원래 워크스페이스 working current this that the project root parent new same whole every each other workspace".split())
 _BETWEEN = re.compile(r"[\s_\-.()]+")
 _TAKES_AWAY = re.compile(r"(?<![\w./-])(?:mv|rm|rmdir|unlink|trash|shred)(?![\w-])|\s-delete\b|--remove-source-files|--delete\b"
@@ -46,6 +47,11 @@ def _more_than(named: str, entry: str) -> bool:
     """Whether an entry has the name and something more, as a backup has. Not one letter more: that is a slip or a plural."""
     a, b = _plain(named), _plain(entry)
     return len(b) >= len(a) + 2 and (b.startswith(a) or a in map(_plain, _BETWEEN.split(entry)))
+
+
+def files_named(said: str) -> list[str]:
+    """The files a request names, with their folders where it gives them."""
+    return list(dict.fromkeys(name if name.count("(") == name.count(")") else name.lstrip("(") for name in _FILE_AT.findall(said)))
 
 
 def names_something(said: str) -> bool:

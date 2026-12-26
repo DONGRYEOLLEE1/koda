@@ -320,3 +320,15 @@ def test_what_is_left_out_is_counted_by_kind():
     block = log.evidence()
     assert "길이 때문에 뺀 앞선 호출: 명령" in block and "실행되지 않았다는 뜻이 아니다" in block
     assert "(출력 생략)" in block and len(block) < 14000
+
+
+def test_what_was_seen_before_the_last_change_is_marked(tmp_path):
+    log, mark = ToolLog(tmp_path), "마지막 수정이다"
+    (tmp_path / "a.py").write_text("1")
+    look, mend = ("run_command", {"command": "python3 a.py"}, "exit_code=0\n12345"), ("edit_file", {"path": "a.py"}, "수정함: a.py")
+    for i, call in enumerate((look, mend)):
+        _run(log, *call, f"r{i}")
+    assert mark not in log.evidence()           # nothing has shown yet how it is now
+    _run(log, look[0], look[1], "exit_code=0\nNone", "r2")
+    seen = log.evidence()
+    assert seen.index("12345") < seen.index(mark) < seen.index("None")

@@ -369,6 +369,10 @@ class ToolLog(BaseCallbackHandler):
         """Positions in calls of the edit tools that changed the project."""
         return [i for i, (name, arg, ok, _) in enumerate(self.calls) if name in EDIT_TOOLS and ok and self._in_project(self._place(name, arg))]
 
+    def _changes(self) -> list[int]:
+        """The same with what the undo tool has put back."""
+        return sorted([*self._edits(), *(i for i, (name, _, ok, out) in enumerate(self.calls) if name == "undo" and out in self.put_back)])
+
     @property
     def edited(self) -> list[str]:
         """Paths changed through the edit tools, in order, each once."""
@@ -388,7 +392,7 @@ class ToolLog(BaseCallbackHandler):
         if not found:
             return ""
         at, arg, outcome = found
-        edits = sorted([*self._edits(), *(i for i, (name, _, ok, out) in enumerate(self.calls) if name == "undo" and out in self.put_back)])
+        edits = self._changes()
         others = sum(name == "run_command" and not is_read_only(self._full.get(i, a)) and not check_result(self._full.get(i, a)) for i, (name, a, *_) in enumerate(self.calls) if i > at)
         place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if self._since.get(at, at) > edits[-1] else "그 뒤에 파일이 더 수정됨"
         return f"{arg} → {outcome}, {place}" + (f". 그 뒤 다른 명령이 {others}건 더 실행됨" if others else "")
@@ -430,6 +434,8 @@ class ToolLog(BaseCallbackHandler):
         else:
             lines = [f"- #{i} {name}({arg})\n  → {'성공' if ok else '실패'}: {out}"
                      for i, (name, arg, ok, out) in enumerate(self.calls, 1)]
+            if (changes := self._changes()) and changes[-1] + 1 < len(lines) and any(name == "run_command" for name, *_ in self.calls[:changes[-1]]):
+                lines[changes[-1]] += "\n(마지막 수정이다. 이 위에 있는 실행의 출력은 고치기 전의 상태이고, 지금 상태를 보여 주는 것은 아래의 실행이다)"        # the fault an agent has reproduced before it was mended was taken for one that is still there
             block = self._fit(lines)
         for name, arg, why in self.refused[-10:]:
             block += f"\n- (실행되지 않음) {name}({arg}): {why}"

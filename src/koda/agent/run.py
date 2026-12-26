@@ -16,7 +16,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
 from ..approvals import EDIT_TOOLS, WHY, is_read_only
-from ..artifacts import ArtifactStore
+from ..artifacts import ArtifactStore, redact
 from ..checkpoint import TOO_SLOW, Checkpoints
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_OUTPUT_TOKENS, load_model_settings
 from ..llm import (
@@ -36,7 +36,8 @@ from ..llm import (
     thought_limit,
     window_of,
 )
-from ..diffscan import MAX_TOTAL_CHARS
+from ..denygate import names_secret
+from ..diffscan import KEEP_TEXT_BYTES, MAX_TOTAL_CHARS
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
 from ..notes import ASIDE, AT_WORK, agent_key
@@ -47,6 +48,7 @@ from ..seen import Seen
 from ..session import Session
 from ..proc import Jobs, servers_in
 from ..skills import load_skills
+from ..textfile import decode, printable
 from ..tools import make_all_tools, make_readonly_tools, with_own_names
 from ..tools.artifact import make_artifact_tools
 from ..tools.memory import make_memory_tool
@@ -60,13 +62,13 @@ from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import ADDED, Transcript, text_of
-from ..workspace import Workspace
+from ..workspace import SandboxError, Workspace
 from .calls import HELD_BACK, Calls, Gate, Limits, Output, in_thread
 from .context import Context
 from .discards import discards
 from .recall import about_foreign, has_foreign, has_slips, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
-from .namesake import names_in, names_something, taken_for
+from .namesake import files_named, names_in, names_something, taken_for
 from .toollog import ToolLog
 from .verify import lacks_grounds, verify_edit
 
@@ -78,6 +80,7 @@ JOB_WAIT_S = 600            # how long an answer waits for a command that still 
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 JOB_NOTES = 3               # how often in a request
 _EARLIER, _WHOLE, _OTHERS = 9000, 6000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other
+_NAMED = 6000       # ... and of the files a request names, together
 _SAID = 800         # ... and of the answer before this request, which "yes, that one" replies to
 _CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
 _LEFT = re.compile(r"(?:완료|작성|생성|진행|처리|반영|마무리)(?:하|되)?지(?:는)? ?(?:않|못)|(?:만들|고치|바꾸|끝내|마치|적|넣)지(?:는)? ?못|아직 (?:없|끝나지|남|하지|만들|작성)|미완료|(?:만들|고칠|작성할|완료할|진행할|이어갈|끝낼) 수(?:는|가)? ?없")     # the work was not done, and the answer says so
@@ -442,6 +445,21 @@ class Agent:
                     shown.append(diff)
         return listed, "\n".join(shown)
 
+    def _named(self, changed: list[str]) -> str:
+        """What stands in the files the request names and this turn has left as they were. "Fix what is in BUGS.md" asks for what that file says, and the judge has no tools to look."""
+        t, touched, out, room = self.loop.transcript, {part for line in changed for part in re.split(r" → | \(", line[2:])}, {}, _NAMED
+        said = "\n".join(e.data["text"] for e in t.entries[t.begun(self.loop.turn.start):] if e.kind == "user")
+        read = [arg for name, arg, ok, _ in self.log.calls if name == "read_file" and ok]
+        for name in files_named(said):
+            for path in (name, *(p for p in read if Path(p).name == name)):         # its folder is often left out
+                with suppress(OSError, ValueError, SandboxError):
+                    place = self.ws.resolve(path)
+                    rel = str(place.relative_to(self.ws.root))
+                    if room > 200 and rel not in touched and rel not in out and not names_secret(rel) and place.stat().st_size <= KEEP_TEXT_BYTES:
+                        out[rel] = _both_ends(redact(printable(decode(place.read_bytes())[0].strip()))[0], min(room, _NAMED * 2 // 3))
+                        room -= len(out[rel])
+        return "\n\n".join(f"--- {rel}\n{text}" for rel, text in out.items())
+
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
         if not has_foreign(stop.answer) or is_korean(stop.answer) or not self._in_korean():
@@ -490,7 +508,7 @@ class Agent:
         if log.calls or changed:        # else this turn has done nothing, whatever those before it did
             changed, diff = listed + changed, f"{done}\n{diff}".strip("\n")
         turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
-                                                             context=self._earlier(), rules=self.project.rules if self.project else "")
+                                                             context=self._earlier(), rules=self.project.rules if self.project else "", named=self._named(changed))
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
 

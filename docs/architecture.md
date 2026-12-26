@@ -54,7 +54,8 @@ koda takes a snapshot of the workspace before the first call of a turn that can 
 - the difference between the two snapshots,
 - the tool calls as koda has recorded them, with their output,
 - the last test, lint or build, with its exit code and whether a file was edited after it,
-- the earlier requests of the session in short, and as a whole the one that was broken off, so that it knows what "that function" or "go on" means,
+- the earlier requests of the session in short, and as a whole the one that was broken off, with what it had changed until then, so that it knows what "that function" or "go on" means,
+- the files the request names and the turn has left as they were: "fix what is in BUGS.md" asks for what that file says,
 - the project rules,
 - the agent's answer, as a claim and not as evidence.
 
