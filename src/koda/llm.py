@@ -18,15 +18,9 @@ from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.utils._merge import merge_lists
 from langchain_openai import ChatOpenAI
 
+from . import claude
+from .claude import ClaudeChat, is_json
 from .config import ModelSettings, host_of
-
-
-def _is_json(text: str) -> bool:
-    try:
-        json.loads(text or "{}", strict=False)      # the rule LangChain reads calls by: a raw line break inside a string is a slip, not a cut
-        return True
-    except ValueError:
-        return False
 
 
 def _thinking_of(piece) -> str:
@@ -83,7 +77,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
             if pieces := getattr(generation.message, "tool_call_chunks", None):
                 raw = merge_lists(raw, [dict(c) for c in pieces])       # LangChain's own merge, which also keeps calls apart that share an index
             yield generation
-        if cut := [c["id"] for c in raw if not _is_json(c.get("args") or "")]:
+        if cut := [c["id"] for c in raw if not is_json(c.get("args") or "")]:
             yield ChatGenerationChunk(message=AIMessageChunk(content="", additional_kwargs={"cut_calls": cut}))
 
     async def _agenerate(self, *args, **kwargs):
@@ -201,6 +195,7 @@ class Endpoint:
 _LOCAL = Endpoint(None, True, True, False, 900.0)
 _DEEPSEEK = Endpoint(0, True, False, True, 600.0)
 _OPENAI = Endpoint(0, False, True, False, 600.0)        # over the Responses API, which gives a model its thoughts back after a tool call. Over chat completions OpenAI refuses to let it think beside tools
+_ANTHROPIC = Endpoint(None, False, True, False, 600.0)      # its thoughts are parts of the content and go back with it, see claude.py
 _CLOUD = Endpoint(0, False, False, False, 600.0)
 _HUNG_S = 3600.0        # a local server that has not said a byte in this time never will
 _QUEUE_S = 900.0        # nor will a cloud service that only sends comments. DeepSeek keeps a request that long in its queue, and ten minutes are the most it promises
@@ -209,6 +204,8 @@ _QUEUE_S = 900.0        # nor will a cloud service that only sends comments. Dee
 def endpoint_for(settings: ModelSettings, provider: str) -> Endpoint:
     if provider == "local":
         return _LOCAL
+    if settings.cloud == "anthropic":
+        return _ANTHROPIC
     if settings.provider_name == "deepseek":
         return _DEEPSEEK
     return _OPENAI if settings.use_responses_api else _CLOUD
@@ -421,6 +418,7 @@ def _client() -> httpx.AsyncClient | None:
 
 async def close_connections() -> None:
     """At the end of the work that had this event loop."""
+    await claude.close_connections()
     if client := _clients.pop(asyncio.get_running_loop(), None):
         await client.aclose()
 
@@ -535,7 +533,7 @@ def asks_local_server(settings: ModelSettings) -> bool:
 
 
 def build_model(settings: ModelSettings, found: Probe | None = None):
-    """(chat_model, provider, reason). 로컬/OpenAI 모두 OpenAI 호환 → base_url/api_key/model 만 교체. found: what the local server has said just now."""
+    """(chat_model, provider, reason). Claude 만 자기 API 로 말하고, 나머지는 모두 OpenAI 호환이라 base_url/api_key/model 만 바꾼다. found: what the local server has said just now."""
     provider, reason = select_provider(settings, (lambda *_: found.healthy) if found else _health)
     if provider == "local":
         settings, _, _ = match_local_server(settings, found)
@@ -544,6 +542,8 @@ def build_model(settings: ModelSettings, found: Probe | None = None):
     else:
         base, key, model = settings.local_base_url, settings.local_api_key, settings.local_model
     needs = endpoint_for(settings, provider)
+    if needs is _ANTHROPIC:
+        return ClaudeChat(model_name=model, openai_api_base=base, openai_api_key=key, max_tokens=reply_limit(settings, model), request_timeout=needs.silence_s), provider, reason
     chat = _chat(
         model, base, key,
         temperature=0,
@@ -581,8 +581,11 @@ def build_vision_model(settings: ModelSettings, fallback, provider: str = ""):
         base, key = settings.openai_base_url, settings.cloud_key
     if host_of(settings.vision_base_url or base) != host_of(base):
         key = ""
+    base, key = settings.vision_base_url or base, settings.vision_api_key or key
+    if host_of(base) == claude.HOST:
+        return ClaudeChat(model_name=settings.vision_model, openai_api_base=base, openai_api_key=key, max_tokens=_room_for(settings, VISION_MAX_OUTPUT_TOKENS), reasoning_effort="low")
     return _chat(
-        settings.vision_model, settings.vision_base_url or base, settings.vision_api_key or key,
+        settings.vision_model, base, key,
         temperature=0, max_tokens=_room_for(settings, VISION_MAX_OUTPUT_TOKENS), use_responses_api=False,
         request_timeout=(30.0, silence := _HUNG_S if (provider or settings.primary) == "local" else _QUEUE_S, silence, None),
     )
@@ -614,6 +617,8 @@ _SAME = object()
 
 def _derive(model, settings: ModelSettings, enabled: bool, budget: int = 0, engine: str = "", temperature=_SAME, **changes):
     """reasoning·샘플링 설정만 바꾼 새 인스턴스. bind() 가 아니라 재생성인 이유는 extra_body 가 bind_tools() 를 통과할 때 소실되기 때문이다."""
+    if isinstance(model, ClaudeChat):
+        return model.with_effort(settings.reasoning_effort if enabled else "", **changes)
     params = reasoning_params(settings, enabled, budget, engine)
     if not params and temperature is _SAME:
         changes = {k: v for k, v in changes.items() if getattr(model, k, v) != v}

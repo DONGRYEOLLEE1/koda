@@ -10,9 +10,10 @@ Settings come from shell variables, then `.env` in the current directory, then `
 |---|---|---|---|
 | **DeepSeek** (default) | `deepseek-*` (default `deepseek-v4-flash`) | `DEEPSEEK_API_KEY` | Chat Completions, function-calling structured output. `deepseek-v4-flash` is a retired name DeepSeek still accepts and serves with DeepSeek-V4.1-Flash; its docs, the demo and the benchmarks use `deepseek-flash`. |
 | **OpenAI** | `gpt-*`, `o1`/`o3`/`o4`, `chatgpt-*` | `OPENAI_API_KEY` | Sent through the Responses API, because Chat Completions rejects tools combined with reasoning. What a model does not take, such as a temperature or an effort of thinking, koda learns from its refusal and leaves out. |
+| **Anthropic** | `claude-*` | `ANTHROPIC_API_KEY` | Anthropic's own API with prompt caching. Needs the `claude` extra: `uv tool install --python 3.13 "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda"`. |
 | **llama.cpp** (local) | any, via `LOCAL_MODEL_NAME` | `LOCAL_API_KEY` if the server wants one | `PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1 REASONING_STYLE=qwen STRUCTURED_METHOD=json_schema` |
 
-Any other OpenAI-compatible server (vLLM, a proxy) works with `MODEL`, `OPENAI_BASE_URL` and `OPENAI_API_KEY`. A key goes only to the host it was given for: `OPENAI_API_KEY` belongs to `OPENAI_BASE_URL`, or to OpenAI where that is not set, and is not sent to DeepSeek or anywhere else. Anthropic's API is not OpenAI-compatible and isn't supported.
+Any other OpenAI-compatible server (vLLM, a proxy) works with `MODEL`, `OPENAI_BASE_URL` and `OPENAI_API_KEY`. A key goes only to the host it was given for: `OPENAI_API_KEY` belongs to `OPENAI_BASE_URL`, or to OpenAI where that is not set, and is not sent to DeepSeek or anywhere else. Claude behind such a gateway is reached the same way and needs no extra.
 
 How the profile is picked, local fallback with `PRIMARY=local`, and switching providers mid-session: [features.md → Providers](features.md#providers).
 

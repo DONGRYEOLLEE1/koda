@@ -20,7 +20,8 @@ from langchain_core.callbacks import BaseCallbackHandler
 from . import __version__, proc, trust
 from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
-from .config import clear_out, follow, load_model_settings, origin
+from . import claude
+from .config import PROVIDER_PROFILES, clear_out, follow, load_model_settings, origin
 from .llm import explain
 from .memory import Memory, parse_remember, project_of
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
@@ -584,15 +585,18 @@ def _preflight_config(need_server: bool = False) -> int | None:
         return 2
     provider, _reason = select_provider(settings)
     if provider == "openai" and not settings.cloud_key:
-        key_env = "DEEPSEEK_API_KEY" if settings.cloud == "deepseek" else "OPENAI_API_KEY"
+        key_env = f"{settings.cloud.upper()}_API_KEY" if settings.cloud in PROVIDER_PROFILES else "OPENAI_API_KEY"
         _err(f"API 키가 없습니다. 모델 '{settings.openai_model}' 을(를) {settings.openai_base_url} 에서 쓰려면 그곳의 키를 넘기세요:")
         _err(f"  export {key_env}=...    # 이 터미널에서만. 계속 쓰려면 ~/.koda/.env 에 {key_env}=... 한 줄로 적어 두세요")
         if settings.openai_api_key:
             _err(f"  # 지금 있는 OPENAI_API_KEY 는 {settings.openai_key_host} 의 키라서 다른 곳으로 보내지 않습니다")
         if where := origin("openai_model"):
             _err(f"  # 모델 이름은 여기서 읽었습니다: {where}")
-        _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=deepseek-v4-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
+        _err("  # 모델 전환은 MODEL=gpt-5 / MODEL=claude-sonnet-5-6 / MODEL=deepseek-v4-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
         _err(f"  # 로컬 llama.cpp 를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=... (현재 {settings.local_base_url} 미응답)")
+        return 2
+    if provider == "openai" and settings.cloud == "anthropic" and (said := claude.missing()):
+        _err(said)
         return 2
     if provider == "local" and not probe(settings.local_base_url, settings.local_api_key).up:
         _err(f"로컬 모델 서버가 응답하지 않습니다: {settings.local_base_url}")

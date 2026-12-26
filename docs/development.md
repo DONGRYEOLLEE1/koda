@@ -4,7 +4,7 @@
 
 ```sh
 git clone https://github.com/DONGRYEOLLEE1/koda && cd koda
-uv sync --extra tui --extra visual                           # without the extras, TUI tests fail and render tests skip
+uv sync --extra tui --extra visual --extra claude            # without the extras, TUI tests fail, render tests and those of Claude skip
 .venv/bin/python -m playwright install chromium               # render tests (tests/test_screen_render.py) skip without it
 uv run python -m pytest --ignore=tests/test_live_llm.py -q   # python -m: `uv run pytest` may not find the script
 ```

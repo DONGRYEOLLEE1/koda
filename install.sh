@@ -151,7 +151,8 @@ do_install() {
 
     # uv makes the environment anew from this line, so an extra the user has added has to stand in it again.
     extras=tui
-    if grep -qs '"visual"' "$(uv tool dir 2>/dev/null)/koda/uv-receipt.toml" || ls -d "$(uv tool dir 2>/dev/null)"/koda/lib/python*/site-packages/playwright >/dev/null 2>&1; then extras=tui,visual; fi
+    if grep -qs '"visual"' "$(uv tool dir 2>/dev/null)/koda/uv-receipt.toml" || ls -d "$(uv tool dir 2>/dev/null)"/koda/lib/python*/site-packages/playwright >/dev/null 2>&1; then extras=$extras,visual; fi
+    if grep -qs '"claude"' "$(uv tool dir 2>/dev/null)/koda/uv-receipt.toml"; then extras=$extras,claude; fi
     spec="koda[$extras] @ ${SOURCE}@${REF}"
     previous=$(installed_version)
     if [ -n "$previous" ]; then

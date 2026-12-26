@@ -18,6 +18,7 @@ from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from ..cli import _err, farewell, open_session, retry_text, server_lost
+from .. import claude
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
 from ..gitinfo import git_ref
 from ..proc import still_up
@@ -650,7 +651,7 @@ class KodaTui(App):
 
     async def _cmd_model(self, arg: str) -> None:
         # 인자 없음: provider 선택 → 모델명·base_url·키 입력 창. 인자 있음: 한 줄 단축 문법.
-        usage = f"사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort={'|'.join(EFFORTS)}|off"
+        usage = f"사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|anthropic|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort={'|'.join(EFFORTS)}|off"
         if self._settings is None:
             self.notify("설정을 읽지 못해 전환할 수 없습니다(.env 확인).", severity="warning", timeout=5)
             return
@@ -680,6 +681,9 @@ class KodaTui(App):
             return
         if new.primary == "openai" and new.cloud != "custom" and not new.cloud_key:
             self.notify(f"{new.openai_base_url} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다.", severity="warning", timeout=10)
+            return
+        if new.primary == "openai" and new.cloud == "anthropic" and (said := claude.missing()):
+            self.notify(said, severity="warning", timeout=10)
             return
         self._settings = new
         self._model_name, self._window = new.local_model if new.primary == "local" else new.openai_model, 0

@@ -33,11 +33,11 @@ git clone https://github.com/DONGRYEOLLEE1/koda && cd koda
 uv tool install --python 3.13 -e ".[tui]"
 ```
 
-Drop the `[tui]` extra for a headless install (`koda run`, `koda chat`). On Linux add `visual` for the screen tools (`koda[tui,visual]`) and run `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium`: [visual.md](visual.md#install). Remove koda with `uv tool uninstall koda`.
+Drop the `[tui]` extra for a headless install (`koda run`, `koda chat`). Add `claude` for the models of Anthropic (`koda[tui,claude]`). On Linux add `visual` for the screen tools (`koda[tui,visual]`) and run `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium`: [visual.md](visual.md#install). Remove koda with `uv tool uninstall koda`.
 
 ## Upgrading
 
-Run the installer again. An installed `visual` extra stays. `koda --version` names the version.
+Run the installer again. The extras you have added stay. `koda --version` names the version.
 
 - Sessions, memory and `/undo` now lie in `~/.koda/projects/` and no longer in the project. At the first start in a project koda offers to go on with what the older version left in its `.koda/`.
 - The `.env` and the `mcps/` of a project count once you have agreed to them: [safety.md](safety.md#what-a-folder-brings). In scripts run `koda trust --yes` first, or start koda with `--trust`.

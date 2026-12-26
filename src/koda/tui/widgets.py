@@ -640,6 +640,7 @@ class McpAddScreen(ModalScreen[str | None]):
 
 _PROVIDER_ROWS = (("local", "사내 vLLM · llama.cpp 등 자체 호스팅 (LOCAL_*)"),
                   ("openai", "OpenAI API (OPENAI_*)"),
+                  ("anthropic", "Claude API (ANTHROPIC_API_KEY)"),
                   ("deepseek", "DeepSeek API (DEEPSEEK_API_KEY)"))
 
 
@@ -667,7 +668,7 @@ class ModelScreen(ModalScreen[dict | None]):
             yield Static("모델 전환  (Enter 선택 · ESC 닫기)", id="model_title", markup=False)
             rows = []
             for name, desc in _PROVIDER_ROWS:
-                t = Text(); t.append(f"{name:<9}", style="bold"); t.append(desc, style="dim")
+                t = Text(); t.append(f"{name:<11}", style="bold"); t.append(desc, style="dim")
                 if cur := self._current(name):
                     t.append(f"   현재: {cur}", style="dim")
                 rows.append(Option(t, id=name))

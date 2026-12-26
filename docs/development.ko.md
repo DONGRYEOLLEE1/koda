@@ -4,7 +4,7 @@
 
 ```sh
 git clone https://github.com/DONGRYEOLLEE1/koda && cd koda
-uv sync --extra tui --extra visual                           # extra 를 빼면 TUI 테스트가 깨지고 렌더 테스트는 건너뛴다
+uv sync --extra tui --extra visual --extra claude            # extra 를 빼면 TUI 테스트가 깨지고 렌더와 Claude 테스트는 건너뛴다
 .venv/bin/python -m playwright install chromium               # 없으면 렌더 테스트(tests/test_screen_render.py)가 건너뛴다
 uv run python -m pytest --ignore=tests/test_live_llm.py -q   # `uv run pytest` 는 스크립트를 못 찾을 때가 있다
 ```

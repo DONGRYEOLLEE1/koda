@@ -107,6 +107,7 @@ koda 는 모델명으로 provider 를 유추해 base_url·reasoning 방식·구�
 |---|---|---|
 | `deepseek-*` (기본 `deepseek-v4-flash`) | DeepSeek | `DEEPSEEK_API_KEY` |
 | `gpt-*` · `o1` · `o3` · `o4` · `chatgpt-*` | OpenAI | `OPENAI_API_KEY` |
+| `claude-*` | Anthropic (`claude` extra 필요) | `ANTHROPIC_API_KEY` |
 | 그 밖의 이름 | 자체 호스팅 | `OPENAI_BASE_URL` 을 직접 준다 |
 
 로컬 llama.cpp 를 주로 쓰려면 `PRIMARY=local` 로 바꾼다. 로컬 서버가 꺼져 있으면 koda 가 시작할 때 알리고, `FALLBACK_ENABLED=true` 를 준 경우에만 API 로 넘어간다. provider 별 환경변수 블록과 문제 해결은 [providers/](providers/README.md) 에 있다.

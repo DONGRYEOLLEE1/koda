@@ -25,6 +25,10 @@ dependencies = [
 tui = [
     "textual>=8.2,<9",
 ]
+# Claude speaks an API of its own; nobody else needs its package.
+claude = [
+    "anthropic>=2.14,<3",
+]
 # Headless rendering for the screen tools, optional like `tui`.
 visual = [
     "playwright>=1.64,<2",

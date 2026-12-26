@@ -10,9 +10,10 @@
 |---|---|---|---|
 | **DeepSeek** (기본) | `deepseek-*` (기본 `deepseek-v4-flash`) | `DEEPSEEK_API_KEY` | Chat Completions, 구조화 출력은 function calling. `deepseek-v4-flash` 는 DeepSeek 가 아직 받아 주는 퇴역한 이름이고, 요청은 DeepSeek-V4.1-Flash 가 처리한다. DeepSeek 문서와 데모·벤치마크는 `deepseek-flash` 를 쓴다. |
 | **OpenAI** | `gpt-*`, `o1`·`o3`·`o4`, `chatgpt-*` | `OPENAI_API_KEY` | Chat Completions 가 도구와 reasoning 을 함께 받지 않아 Responses API 로 보낸다. temperature 나 추론 강도처럼 모델이 받지 않는 값은 koda 가 거절을 보고 배워 빼고 보낸다. |
+| **Anthropic** | `claude-*` | `ANTHROPIC_API_KEY` | Anthropic 의 자체 API 로 보내고 프롬프트 캐시를 쓴다. `claude` extra 가 필요하다: `uv tool install --python 3.13 "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda"`. |
 | **llama.cpp** (로컬) | 임의, `LOCAL_MODEL_NAME` 으로 | 서버가 요구하면 `LOCAL_API_KEY` | `PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1 REASONING_STYLE=qwen STRUCTURED_METHOD=json_schema` |
 
-그 밖의 OpenAI 호환 서버(vLLM, 프록시)는 `MODEL`·`OPENAI_BASE_URL`·`OPENAI_API_KEY` 로 붙는다. 키는 받은 곳으로만 보낸다. `OPENAI_API_KEY` 는 `OPENAI_BASE_URL` 의 키이고 주소가 없으면 OpenAI 의 키라서, DeepSeek 이나 다른 곳으로는 가지 않는다. Anthropic API 는 OpenAI 호환이 아니라 지원하지 않는다.
+그 밖의 OpenAI 호환 서버(vLLM, 프록시)는 `MODEL`·`OPENAI_BASE_URL`·`OPENAI_API_KEY` 로 붙는다. 키는 받은 곳으로만 보낸다. `OPENAI_API_KEY` 는 `OPENAI_BASE_URL` 의 키이고 주소가 없으면 OpenAI 의 키라서, DeepSeek 이나 다른 곳으로는 가지 않는다. 그런 게이트웨이 뒤의 Claude 도 같은 방법으로 붙고 extra 가 필요 없다.
 
 프로필을 고르는 방식, `PRIMARY=local` 폴백, 세션 중 provider 바꾸기는 [features.ko.md 의 provider](features.ko.md#provider).
 
