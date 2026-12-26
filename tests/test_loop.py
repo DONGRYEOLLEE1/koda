@@ -60,6 +60,14 @@ def test_failed_verdict_continues_the_same_conversation(ws):
     assert "빠진 요구" in third[-1] and run.notes(2) == ["verify"]
 
 
+def test_the_verifier_knows_what_a_yes_replies_to(ws):
+    asked = Run(ws, [calls(("list_files", {"path": "."})), says("b.py 는 없습니다. 이름이 비슷한 a.py 를 고칠까요?")], work=False, task="b.py 의 x 를 2 로 바꿔줘")
+    asked()
+    run = Run(ws, [calls(EDIT), says("바꿨다")], task="응 그거 맞아", transcript=asked.transcript)
+    run()
+    assert "1번째: b.py 의 x 를 2 로 바꿔줘" in run.model.judged[0] and "[직전 답변]\nb.py 는 없습니다. 이름이 비슷한 a.py 를 고칠까요?" in run.model.judged[0]
+
+
 def test_second_failed_verdict_ends_the_turn(ws):
     run = Run(ws, [calls(EDIT), says("끝")], verdicts=["fail"])
     r = run()

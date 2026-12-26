@@ -73,6 +73,7 @@ JOB_WAIT_S = 600            # how long an answer waits for a command that still 
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 JOB_NOTES = 3               # how often in a request
 _EARLIER, _WHOLE, _OTHERS = 9000, 6000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other
+_SAID = 800         # ... and of the answer before this request, which "yes, that one" replies to
 _CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
 _told: set[str] = set()     # notices about the model that this process has shown; they hold for every turn
 
@@ -302,7 +303,8 @@ class Agent:
             if room < len(text):
                 break
             out[i], room = f"{i + 1}번째{' (중단됨)' if note else ''}: {text}" + (f"\n{note}" if note and i >= broken else ""), room - len(text)
-        return "\n".join(out[i] for i in sorted(out)) + f"\n(지금 요청은 {len(asked) + 1}번째다)"
+        said = next((text_of(e.data["content"]).strip() for e in reversed(self.loop.transcript.entries[:self.loop.turn.start]) if e.kind == "ai" and not e.data["calls"]), "")
+        return "\n".join(out[i] for i in sorted(out)) + f"\n(지금 요청은 {len(asked) + 1}번째다)" + (f"\n\n[직전 답변]\n{_both_ends(said, _SAID)}" if said else "")
 
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
