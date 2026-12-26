@@ -63,6 +63,15 @@ def told(tmp_path, *turns):
     return s
 
 
+def test_the_review_does_not_put_one_rule_in_the_place_of_four(review, tmp_path):
+    whole = "커밋 메시지는 'relay: ' 로 시작하고, 오류 문구는 한국어로 쓰고, gen/ 은 직접 고치지 않고, 기능을 바꾸면 CHANGELOG.md 에 한 줄을 더한다"
+    review.memory.remember(whole)
+    s = told(tmp_path, ("커밋 앞머리는 이제부터 '[relay] ' 로 하자", "알겠습니다"))
+    assert review(s, ("커밋 메시지는 '[relay] ' 로 시작한다", "project", "이제부터 '[relay] ' 로 하자", "'relay: ' 로 시작")) == [] and review.memory.items("project") == [whole]
+    s.reviewed = 0
+    assert review(s, (whole.replace("relay: ", "[relay] "), "project", "이제부터 '[relay] ' 로 하자", "'relay: ' 로 시작")) and review.memory.items("project") == [whole.replace("relay: ", "[relay] ")]
+
+
 def test_only_what_the_user_said_or_a_check_that_worked_is_kept(review, tmp_path):
     s = told(tmp_path, ("앞으로 커밋 메시지는   영어로 써줘", "알겠습니다"), ("고쳐줘", "고쳤습니다", {"verdict": "pass", "worked": ["uv run pytest -q"]}))
     saved = review(s, ("커밋 메시지는 영어로 쓴다", "project", "커밋 메시지는 영어로 써줘"), ("테스트는 uv run pytest -q", "project", "uv run pytest -q"), ("항상 한국어로 답한다", "user", "한국어로 답해줘"))
@@ -92,6 +101,16 @@ def test_newer_word_of_the_user_takes_the_place_of_the_older(review, tmp_path):
 
 
 # --- tools ---
+
+def test_a_rule_that_changes_does_not_take_its_neighbours_with_it(tmp_path):
+    memory = Memory(tmp_path)
+    [tool] = make_memory_tool(memory)
+    whole = "커밋 메시지는 'relay: ' 로 시작하고, 오류 문구는 한국어로 쓰고, gen/ 은 직접 고치지 않고, 기능을 바꾸면 CHANGELOG.md 에 한 줄을 더한다"
+    assert tool.invoke({"text": whole}) == "기억했다. 하던 일을 계속하라."
+    said = tool.invoke({"text": "커밋 메시지는 '[relay] ' 로 시작한다", "replaces": "'relay: ' 로 시작"})
+    assert whole in said and "아직 맞는 다른 내용" in said and memory.items("project") == ["커밋 메시지는 '[relay] ' 로 시작한다"]
+    assert whole not in tool.invoke({"text": "", "replaces": "[relay]"})        # to forget is to forget
+
 
 def test_remember_tool_tells_the_model_what_went_wrong(tmp_path):
     seen = []

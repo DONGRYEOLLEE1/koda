@@ -113,6 +113,11 @@ class Memory:
         parts = [f"### {_TITLES[s]}\n" + "\n".join(f"- {text}{_age(day)}" for day, text in entries) for s in SCOPES if (entries := self.entries(s))]
         return "\n\n".join(parts)
 
+    def holding(self, part: str, scope: str) -> str:
+        """The one entry with these words in it, which `replaces` would take away as a whole. "" when there is none, or more than one."""
+        hits = [t for t in self.items(scope) if part.strip() and " ".join(part.split()) in t]
+        return hits[0] if len(hits) == 1 else ""
+
     @contextmanager
     def _changing(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
