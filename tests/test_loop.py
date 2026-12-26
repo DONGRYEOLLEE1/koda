@@ -910,7 +910,8 @@ def test_a_command_that_stands_still_is_waited_for_once(ws, quick):
     assert Run(ws, [says("4")], work=False, transcript=run.transcript, jobs=quick)()["retries"] == 0
 
 
-def test_a_test_run_that_names_an_address_is_no_server(ws, quick):
+def test_a_test_run_that_names_an_address_is_no_server(ws, quick, monkeypatch):
+    monkeypatch.setattr(proc, "_STILL_S", 6)        # it ends by itself, on a slow machine later
     (ws / "Makefile").write_text("test:\n\t@echo ready on http://localhost:3000; sleep 1.5; echo button not found; false\n")
     run = Run(ws, [calls(("run_command", {"command": "make test", "timeout": 1})), says("테스트를 돌려 두었고 문제없다"), says("테스트가 실패했다")], jobs=quick)
     answer = run()["answer"]

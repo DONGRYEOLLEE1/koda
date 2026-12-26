@@ -106,7 +106,7 @@ def _bwrap_prefix(ws: Workspace, writable: bool = True) -> list[str]:
             *(root if ws.root.is_relative_to("/tmp") else []),      # the new /tmp hides what was mounted there before
             *(("--ro-bind-try", agent, agent) if writable and agent.startswith("/tmp/") else ()),        # of a connection with ssh -A. Below a /tmp that is read-only no folder can be made for it
             *(arg for p in stores for arg in ("--bind", p, p)),
-            *(() if writable else _without_private(ws)),
+            *(() if writable else _without([p for p in _private_places(ws) if p.is_relative_to(ws.root) or not p.is_relative_to("/tmp")])),        # what lies below /tmp is hidden already, and nothing can be made there
             *(arg for name in ("TMPDIR", "TMP", "TEMP") if name in os.environ for arg in ("--setenv", name, "/tmp")),
             "--die-with-parent", "--"]         # no --new-session: koda has started one, and what a command leaves running has to stay in its group
 
@@ -215,7 +215,7 @@ def _readonly_bwrap_prefix(ws: Workspace) -> list[str] | None:
     for d in ("/etc/ld.so.conf.d", "/etc/alternatives"):        # awk and others are links into the second on Debian
         if os.path.isdir(d):
             prefix += ["--ro-bind", d, d]
-    return [*prefix, *_without_private(ws), "--chdir", str(ws.root), "--"]
+    return [*prefix, *_without(_private_places(ws)), "--chdir", str(ws.root), "--"]
 
 
 _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -246,12 +246,13 @@ _PRIVATE = (".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".pgpass", "
 
 def _private_places(ws: Workspace) -> list[Path]:
     home = _home()
-    return [p for name in _PRIVATE if (p := home / name).exists() and not ws.root.is_relative_to(p.resolve())] if home else []
+    places = [(home / name).resolve() for name in _PRIVATE if os.path.exists(home / name)] if home else []
+    return [p for p in places if not ws.root.is_relative_to(p) and not p.is_relative_to("/dev")]        # who wants no history makes it a link to /dev/null, which every command needs
 
 
-def _without_private(ws: Workspace) -> list[str]:
+def _without(places: list[Path]) -> list[str]:
     """For bubblewrap: an empty folder or file in the place of each."""
-    return [arg for p in _private_places(ws) for arg in (("--tmpfs", str(p.resolve())) if p.is_dir() else ("--ro-bind", "/dev/null", str(p.resolve())))]
+    return [arg for p in places for arg in (("--tmpfs", str(p)) if p.is_dir() else ("--ro-bind", "/dev/null", str(p)))]
 
 
 def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
@@ -265,7 +266,7 @@ def _seatbelt_prefix(ws: Workspace) -> list[str] | None:
                f'(deny file-write* (subpath "{root}"))'    # last rule wins, also for a workspace under a temp directory
                # ps and top are setuid programs, which a sandbox does not start. They cannot write.
                '(allow process-exec* (literal "/bin/ps") (literal "/usr/bin/top") (with no-sandbox))')
-    private = "".join(f'(deny file-read* (subpath "{str(p.resolve())}"))' for p in _private_places(ws) if '"' not in str(p) and "\\" not in str(p))
+    private = "".join(f'(deny file-read* (subpath "{p}"))' for p in _private_places(ws) if '"' not in str(p) and "\\" not in str(p))
     return [_SANDBOX_EXEC, "-p", profile + _SEALED + private]
 
 

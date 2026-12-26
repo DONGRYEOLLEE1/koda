@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,6 +220,37 @@ def test_what_nobody_was_asked_about_does_not_reach_keys_and_histories(make_work
     assert ".netrc" not in " ".join(sandbox._bwrap_prefix(ws))         # somebody has agreed to these
 
 
+def test_what_is_private_is_covered_only_where_that_is_possible(make_workspace, with_bwrap, home, monkeypatch):
+    (home / ".bash_history").symlink_to("/dev/null")        # no secret, and every command needs what it leads to
+    ws = make_workspace()
+    assert not sandbox._private_places(ws)
+    # koda's own /tmp is read-only for these commands. It hides a home folder below /tmp, as many a container has one, and takes no mount for it.
+    monkeypatch.setattr(sandbox, "_private_places", lambda ws: [Path("/tmp/home/.koda")])
+    assert "/tmp/home/.koda" not in sandbox._bwrap_prefix(ws, writable=False) and "/tmp/home/.koda" in sandbox.sealed_prefix(ws)
+
+
+@pytest.mark.skipif(not sandbox._has_bwrap(), reason="needs a Linux that lets bubblewrap work")
+@pytest.mark.parametrize("home_at", ["/tmp", "/var/tmp"])
+@pytest.mark.parametrize("work_at", ["/tmp", "/var/tmp", "home"])
+def test_commands_in_the_real_bubblewrap(monkeypatch, home_at, work_at):
+    with tempfile.TemporaryDirectory(dir=home_at) as home, tempfile.TemporaryDirectory(dir=home if work_at == "home" else work_at) as work:
+        monkeypatch.setenv("HOME", home)
+        for name in (".ssh", ".koda", ".npm"):
+            (Path(home) / name).mkdir()
+        (Path(home) / ".ssh/id").write_text("the key\n")
+        (Path(home) / ".bash_history").symlink_to("/dev/null")
+        (Path(work) / "a.txt").write_text("one\n")
+        ws = Workspace(work)
+        shell = make_shell_tools(ws)[0]
+        assert shell.invoke({"command": "cat a.txt 2>/dev/null"}) == "exit_code=0\none"        # it only looks, so nobody is asked and nothing can be written
+        assert shell.invoke({"command": "echo two > a.txt && echo kept > /tmp/run.log && touch ~/.npm/x"}).startswith("exit_code=0")
+        assert shell.invoke({"command": "cat a.txt /tmp/run.log"}) == "exit_code=0\ntwo\nkept" and (Path(home) / ".npm/x").exists()
+        assert "Read-only file system" in shell.invoke({"command": "touch /usr/koda-was-here"})
+        for prefix in (sandbox.readonly_prefix(ws), sandbox.sealed_prefix(ws)):
+            told = lambda command: subprocess.run([*prefix, "bash", "-c", command], capture_output=True, text=True, cwd=work, stdin=subprocess.DEVNULL)
+            assert told("cat a.txt").stdout == "two\n" and told("touch b.txt").returncode and "the key" not in told(f"cat {home}/.ssh/id").stdout
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="seatbelt is macOS only")
 def test_keys_and_histories_are_closed_on_macos_too(make_workspace, home):
     if not _seatbelt_works():
@@ -252,7 +284,7 @@ def test_an_explorer_s_command_reaches_nothing_but_files(make_workspace):
     try:
         with socket.create_server(("127.0.0.1", 0)) as server:
             port = server.getsockname()[1]
-            connect = f"python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 2); print('connected')\""
+            connect = f"python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 2); print('connec' + 'ted')\""
             assert "connected" not in (out := run.invoke({"command": connect})) and "네트워크" in out.splitlines()[-1]
             assert "not permitted" in run.invoke({"command": f"kill -CONT {other.pid}"})
     finally:
@@ -277,7 +309,7 @@ def test_a_program_in_a_group_of_its_own_is_stopped_too(tmp_path):
 def test_output_that_is_dropped_is_mentioned(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "MAX_OUTPUT_BYTES", 1024 * 1024)
     result = asyncio.run(proc.run(["bash", "-c", "head -c 3000000 /dev/zero | tr '\\0' x"], tmp_path, dict(os.environ), 20))
-    assert "버렸다" in result.output or result.reason == "output"
+    assert "앞부분은 빼고" in result.output or result.reason == "output"
 
 
 _KODA = """
