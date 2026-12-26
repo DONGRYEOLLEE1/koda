@@ -5,6 +5,7 @@ import asyncio
 import os
 import re
 import time
+from contextlib import suppress
 from functools import partial
 from datetime import datetime
 from pathlib import Path
@@ -185,12 +186,12 @@ class Agent:
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
                  head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, ways_back=lambda: False, jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, turns=list, jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
         self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
-        self.callbacks, self._about, self._ways_back = [*callbacks, *([] if self.log in callbacks else [self.log])], about, ways_back       # whether a turn of the session can still be taken back
+        self.callbacks, self._about, self._turns = [*callbacks, *([] if self.log in callbacks else [self.log])], about, turns       # turns: Session.turns, those before this one
         self.aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
@@ -375,7 +376,7 @@ class Agent:
         """The workspace before the first change of the turn: the verifier's evidence and the way back for /undo."""
         async with self._first_change:          # another agent may be at it, and what it changes next would be in the second picture
             if self.log.checkpoint is None:
-                self.log.checkpoint = await in_thread(self.checkpoints.take, None, not self._ways_back())
+                self.log.checkpoint = await in_thread(self.checkpoints.take, None, not any(t.get("undo") for t in self._turns()))
                 if self.log.checkpoint == TOO_SLOW:
                     self.on_phase("context:폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없다")
 
@@ -429,6 +430,18 @@ class Agent:
         said = next((text_of(e.data["content"]).strip() for e in reversed(self.loop.transcript.entries[:self.loop.turn.start]) if e.kind == "ai" and not e.data["calls"]), "")
         return "\n".join(out[i] for i in sorted(out)) + f"\n(지금 요청은 {len(asked) + 1}번째다)" + (f"\n\n[직전 답변]\n{_both_ends(said, _SAID)}" if said else "")
 
+    def _done_before(self) -> tuple[list[str], str]:
+        """(changed files, diff) of the requests this one goes on with, until they were broken off. The turn's own diff begins behind it, and a judge that sees half of the work cannot say that it is done."""
+        now, listed, shown = self.loop.turn.start, [], []
+        begun = self.loop.transcript.begun(now)
+        for turn in self._turns():
+            if begun <= (turn.get("request") or 0) < now and not turn.get("undone") and (record := (turn.get("undo") or {}).get("record")):
+                with suppress(OSError, ValueError):         # the record may be gone
+                    lines, diff = self.checkpoints.shown(record, min(MAX_TOTAL_CHARS, self.window) // 4)
+                    listed += [f"{line} (중단된 앞선 요청에서)" for line in lines]
+                    shown.append(diff)
+        return listed, "\n".join(shown)
+
     async def _readable(self, stop: Stop) -> str:
         """Qwen models sometimes report in Chinese on work they were asked for in Korean."""
         if not has_foreign(stop.answer) or is_korean(stop.answer) or not self._in_korean():
@@ -469,10 +482,13 @@ class Agent:
             return ""           # nothing was changed or run, and nobody asked for it
         self.on_phase("verify")
         try:
+            listed, done = await asyncio.to_thread(self._done_before)
             changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log, min(MAX_TOTAL_CHARS, self.window)))
         except Exception as e:          # nor must a fault of koda's own cost the answer
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e if isinstance(e, OSError) else type(e).__name__}"
             return ""
+        if log.calls or changed:        # else this turn has done nothing, whatever those before it did
+            changed, diff = listed + changed, f"{done}\n{diff}".strip("\n")
         turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
                                                              context=self._earlier(), rules=self.project.rules if self.project else "")
         # A person's no is an answer, so the agent is not sent back to ask again.
@@ -575,7 +591,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        about={"undo": undo.about, "delete_path": _what_goes(ws)}, ways_back=lambda: any(t.get("undo") for t in session.turns), jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
+        about={"undo": undo.about, "delete_path": _what_goes(ws)}, turns=lambda: session.turns, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
     agent.loop.local = provider == "local"
     agent.loop.calls.at_once = frozenset() if agent.loop.local else frozenset({"delegate"})      # a server at home gives two requests half its speed each, and none of its cache
     return agent, {"model": model_name, "provider": provider}

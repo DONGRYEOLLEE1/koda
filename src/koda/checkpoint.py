@@ -33,7 +33,7 @@ from .config import store_of
 from .diffscan import diff_report, fair_share, snapshot
 from .files import LARGE_BYTES, above, behind_link, content_id, fold, inner, is_ignored_dir, list_project, readable, stat_of, trail
 from .moves import Found, Move, find, possible, take_back
-from .textfile import decode_lines, printable, write_atomic
+from .textfile import NotTextError, decode, decode_lines, printable, write_atomic
 
 TOO_SLOW = ()                           # in place of a snapshot: this folder cannot be looked through in time
 _TIMEOUT_S = 30
@@ -596,6 +596,19 @@ class Checkpoints:
     def files(self, record: str) -> list[Change]:
         """What a turn has changed itself."""
         return [Change(*c) for c in self._kept(record)["files"]]
+
+    def shown(self, record: str, room: int = 0) -> tuple[list[str], str]:
+        """(changed files, diff) of a turn, from what its record keeps for undo()."""
+        before, after = {}, {}
+        for c in [c for c in self.files(record) if not c.unshown and not names_secret(c.path) and "folder" not in (c.old, c.new)][:_MAX_LISTED]:
+            for side, content in ((before, c.old), (after, c.new)):
+                if content:
+                    data, text = self._git("cat-file", "blob", content), None
+                    with suppress(NotTextError):
+                        text = decode(data)[0]
+                    side[c.path] = {"sha": content, "size": len(data), "text": text}
+        lines, diff = diff_report(before, after, limit=room)
+        return list(map(readable, lines)), redact(printable(diff))[0]
 
     def _kept(self, record: str) -> dict:
         try:

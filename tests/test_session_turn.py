@@ -68,7 +68,7 @@ def undoing(session, *numbers, task="방금 거 되돌려줘", then=(), **kw):
     turn = SessionTurn(session, task)
     tool = UndoTool(session, turn.log)
     run = Run(session.root, [calls(("undo", {})), *(calls(("undo", {"request": n})) for n in numbers), *then, says("되돌렸다")], task=task, transcript=session.transcript, log=turn.log, own_tools=tool.tools(), about={"undo": tool.about},
-              ways_back=lambda: any(t.get("undo") for t in session.turns), **kw)
+              turns=lambda: session.turns, **kw)
     out = run()
     turn.finish({"task": task, "final": out["answer"], "verdict": out["verdict"], "verify_detail": "", "empty_final": False, "tool_calls": len(turn.log.calls), "title": ""})
     return run
@@ -717,6 +717,27 @@ def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
     assert "수정한 파일: a.py" in turn.interrupted("사용자가 중단함")
     assert "중단함" in session.history[-1]["content"] and "a.py" in session.transcript.view()[-1].text
     assert Undo(session).run() == (["a.py"], []) and (session.root / "a.py").read_text() == "x = 1\n"
+
+
+def test_a_request_that_goes_on_is_judged_by_all_of_its_work(session):
+    (session.root / "b.py").write_text("y = 1\n")
+    (session.root / ".env").write_text("KEY=1\n")
+    turn = SessionTurn(session, "a 는 2 로, b 는 3 으로")
+    run = Run(session.root, [calls(edit("x = 1", "x = 2"), ("write_file", {"path": "c.py", "content": "z = 1\n"})), calls(("run_command", {"command": "echo KEY=2 > .env; sleep 30"}))], transcript=session.transcript, log=turn.log, task=turn.task)
+
+    async def main():
+        task = asyncio.create_task(run.go())
+        while "KEY=2" not in (session.root / ".env").read_text():
+            await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    turn.interrupted("사용자가 중단함")
+    said = play(session, "계속해", [calls(("edit_file", {"path": "b.py", "old": "y = 1", "new": "y = 3"})), says("다 했다")], turns=lambda: session.turns).model.judged[0]
+    assert "M a.py (중단된 앞선 요청에서)\nA c.py (중단된 앞선 요청에서)\nM b.py\n" in said and all(line in said for line in ("+x = 2", "+z = 1", "+y = 3")) and "KEY=1" not in said
+    assert "앞선 요청에서)" not in play(session, "4 로", [calls(edit("x = 2", "x = 4")), says("했다")], turns=lambda: session.turns).model.judged[0]         # that one is finished
 
 
 @pytest.mark.parametrize("dropped", [False, True])
