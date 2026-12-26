@@ -190,6 +190,7 @@ class KodaTui(App):
         ("ctrl+b", "toggle_panel", "세션 패널"),
         # Ctrl+C 는 단계형: 답변 중이면 중단, 2초 안에 한 번 더 누르면 종료. 입력창(TextArea) focus 시 기본은 copy 라 priority 로 이긴다.
         Binding("ctrl+c", "ctrl_c", "중단/종료", priority=True, show=False),
+        Binding("escape", "esc", "중단", show=False),
     ]
     CSS = """
     #body { height: 1fr; }
@@ -274,7 +275,7 @@ class KodaTui(App):
         self._new_run(session)
         self._model_name = model_name
         self._mode = "yolo" if auto_yes else "manual"   # 승인 모드 뱃지(statusline) — --yolo 자동 승인
-        self._ctrl_c_at = 0.0                          # 마지막 Ctrl+C 시각(연타 판정)
+        self._ctrl_c_at = self._esc_at = 0.0           # 마지막 Ctrl+C·Esc 시각(연타 판정)
         self._last_key: Key | None = None
         self.last_key_at = 0.0         # when the last key was pressed, wherever it went. Every key is told the time of the one before it: letters of a text are no answer to a question that comes up meanwhile
         # MCP 는 화면이 뜬 뒤 백그라운드로 붙는다(None 이면 --no-mcp). 결과는 /mcp 화면과 상태줄에 보인다.
@@ -1790,17 +1791,34 @@ class KodaTui(App):
         if again:
             self._leave()
             return
-        run = self._active
-        if run.busy:
-            self._put_back(run, *run.runner.take())     # now, because the turn may have its answer already and would start what waits
-            if run.runner.cancel_turn():
-                if isinstance(self.screen, ApprovalModal):
-                    self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
-                    self.screen.dismiss(None)
-                run.label = _STOPPING
-                self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
-                return
-        self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=2)
+        if self._stop(self._active):
+            self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
+        else:
+            self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=2)
+
+    def action_esc(self) -> None:
+        # Other tools of this kind stop an answer with Esc, so people press it here as well. It takes two, because the first can be meant for a window that has just closed.
+        run, now = self._active, time.monotonic()
+        if not run.busy or run.label == _STOPPING:
+            return
+        again, self._esc_at = now - self._esc_at < _CTRL_C_WINDOW_S, now
+        if again and self._stop(run):
+            self.notify("답변을 중단합니다.", timeout=3)
+        else:
+            self.notify("한 번 더 Esc 를 누르면 답변을 중단합니다.", timeout=2)
+
+    def _stop(self, run: SessionRun) -> bool:
+        """Stops the answer that is being written. False when there is none."""
+        if not run.busy:
+            return False
+        self._put_back(run, *run.runner.take())     # now, because the turn may have its answer already and would start what waits
+        if not run.runner.cancel_turn():
+            return False
+        if isinstance(self.screen, ApprovalModal):
+            self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
+            self.screen.dismiss(None)
+        run.label = _STOPPING
+        return True
 
     def _leave(self) -> None:
         """Closes koda. on_unmount stops what is still running, and a turn that is stopped writes itself down."""

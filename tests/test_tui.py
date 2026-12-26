@@ -811,6 +811,26 @@ def test_ctrl_c_once_cancels_turn_twice_exits(tmp_path):
     asyncio.run(go())
 
 
+def test_esc_pressed_twice_stops_the_answer_and_never_koda(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("긴 답변")
+        await asyncio.sleep(60)
+
+    async def go():
+        app = _make_app(tmp_path, fake, session=Session(tmp_path))
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _submit(pilot, "긴 질문")
+            assert await _wait(pilot, lambda: app._active.busy and app.runner._turn_task is not None and "긴 답변" in app._active.draft)
+            await pilot.press("escape")
+            assert await _wait(pilot, lambda: _said(app, "한 번 더 Esc")) and app._active.busy
+            await pilot.press("escape")
+            assert await _wait(pilot, lambda: not app._active.busy) and any("중단됨" in f for f in _footers(app))
+            for _ in range(3):          # with nothing to stop it does nothing
+                await pilot.press("escape")
+            assert not app._exit and app.return_value is None and [n.message for n in app._notifications].count("한 번 더 Esc 를 누르면 답변을 중단합니다.") <= 1
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("how", ["/exit", "/clear", "ctrl+c"])
 def test_session_that_was_only_opened_is_not_written_back(tmp_path, how):
     saved = Session(tmp_path)
