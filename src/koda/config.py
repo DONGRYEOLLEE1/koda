@@ -274,7 +274,8 @@ class ModelSettings(_Settings):
     # No key is ever printed with the settings: a crash report shows them. Requests take cloud_key, not these.
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY", repr=False)
     deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY", repr=False)
-    anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY", repr=False)
+    anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY", repr=False)       # of ANTHROPIC_BASE_URL where that is set, a gateway that speaks as the service does
+    anthropic_base_url: str = Field(default="", alias="ANTHROPIC_BASE_URL")
     openai_base_url: str = Field(default="", alias="OPENAI_BASE_URL")  # 비면 프로필, 미유추 모델은 DeepSeek
     openai_key_host: str = ""       # whose key OPENAI_API_KEY is: of the address it was given with, else OpenAI's own
     # OpenAI Responses API 사용 여부. 비면 프로필(OpenAI 만 True). 응답 content 가 블록 리스트로 온다.
@@ -331,7 +332,7 @@ class ModelSettings(_Settings):
     def mcp_auto_approve_set(self) -> frozenset[str]:
         return frozenset(x.strip() for x in self.mcp_auto_approve.split(",") if x.strip())
 
-    @field_validator("local_base_url", "openai_base_url", "vision_base_url")
+    @field_validator("local_base_url", "openai_base_url", "vision_base_url", "anthropic_base_url")
     @classmethod
     def _must_be_http(cls, v: str) -> str:
         if v and not v.startswith(("http://", "https://")):  # 빈 값은 프로필에서 채운다
@@ -369,7 +370,7 @@ class ModelSettings(_Settings):
                     setattr(self, field, empty)
             prof = PROVIDER_PROFILES.get(provider or "", {})
         if not self.openai_base_url:
-            self.openai_base_url = prof.get("base_url", PROVIDER_PROFILES["deepseek"]["base_url"])
+            self.openai_base_url = provider == "anthropic" and self.anthropic_base_url or prof.get("base_url", PROVIDER_PROFILES["deepseek"]["base_url"])
         if not self.reasoning_style:
             self.reasoning_style = prof.get("reasoning_style", "effort")
         if not self.structured_method:
@@ -384,7 +385,8 @@ class ModelSettings(_Settings):
     @property
     def cloud(self) -> str:
         """Who is at openai_base_url: openai, deepseek, anthropic or custom."""
-        return _HOSTS.get(host_of(self.openai_base_url), "custom")
+        host = host_of(self.openai_base_url)
+        return "anthropic" if host and host == host_of(self.anthropic_base_url) else _HOSTS.get(host, "custom")
 
     @property
     def cloud_key(self) -> str:
@@ -393,7 +395,7 @@ class ModelSettings(_Settings):
         if host == _DEEPSEEK:
             own = self.openai_key_host == host or self.openai_key_host == _OPENAI and _DEEPSEEK_KEY.fullmatch(self.openai_api_key)         # as an older koda had it: without an address, and it looks like one of theirs
             return self.deepseek_api_key or (self.openai_api_key if own else "")
-        if host == _ANTHROPIC and self.anthropic_api_key:
+        if host == (host_of(self.anthropic_base_url) or _ANTHROPIC) and self.anthropic_api_key:
             return self.anthropic_api_key
         if self.openai_key_host != host:
             return ""
@@ -458,7 +460,7 @@ def switch_model(settings: ModelSettings, model: str, provider: str = "", base_u
     if target != settings.cloud or base_url and host_of(base_url) != host_of(settings.openai_base_url):       # 주소가 바뀌면 reasoning·구조화 방식은 새 프로필을 따른다
         if target == "custom" and not base_url:
             raise ValueError("provider=custom 에는 base_url 이 필요합니다")
-        values.update(_PROFILE_FIELDS, openai_base_url=base_url or PROVIDER_PROFILES[target]["base_url"])
+        values.update(_PROFILE_FIELDS, openai_base_url=base_url or target == "anthropic" and settings.anthropic_base_url or PROVIDER_PROFILES[target]["base_url"])
     elif base_url:
         values["openai_base_url"] = base_url
     if api_key and (own := {_DEEPSEEK: "deepseek_api_key", _ANTHROPIC: "anthropic_api_key"}.get(host_of(values["openai_base_url"]))):

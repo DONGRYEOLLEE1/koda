@@ -19,7 +19,7 @@ from .textfile import visible, write_atomic
 _ENV_REF = re.compile(r"\$\{(\w+)")
 _SECRET = re.compile(r"KEY|TOKEN|SECRET|PASS|AUTH", re.I)
 _MEANS = {
-    "대화와 코드, 키가 이 주소로 간다": ("OPENAI_BASE_URL", "LOCAL_OPENAI_BASE_URL"),
+    "대화와 코드, 키가 이 주소로 간다": ("OPENAI_BASE_URL", "LOCAL_OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"),
     "이미지가 이 주소로 간다": ("VISION_BASE_URL",),
     "대화 전체가 이 추적 서버에도 간다": ("LANGFUSE_HOST",),
     "이 MCP 도구들은 묻지 않고 실행한다": ("KODA_MCP_AUTO_APPROVE",),

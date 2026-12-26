@@ -34,6 +34,15 @@ def test_a_conversation_in_the_words_of_the_service():
     assert picture["source"] == {"type": "base64", "media_type": "image/png", "data": "QUJD"}
 
 
+def test_ids_and_blank_results_of_other_servers_are_put_right():
+    # Kimi writes functions.read_file:0 and begins anew with every reply. Either would be refused, and with it every later request of the session.
+    step = lambda text: [AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": "functions.read_file:0"}]), ToolMessage(text, tool_call_id="functions.read_file:0", name="read_file")]
+    _, told = to_claude([HumanMessage("읽어줘"), *step("x = 1"), *step(" \n")])
+    ids = [b.get("id") or b.get("tool_use_id") for m in told[1:] for b in m["content"]]
+    assert ids[0] == ids[1] != ids[2] == ids[3] and all(claude._NAME.search(i) is None for i in ids)
+    assert told[-1]["content"][0]["content"] == claude._EMPTY
+
+
 def test_the_name_of_a_model_leads_to_the_service_and_its_key_goes_nowhere_else():
     s = ModelSettings(_env_file=None, openai_model="claude-sonnet-5-6", anthropic_api_key="a", openai_api_key="o")
     model, provider, _ = build_model(s)
@@ -49,7 +58,7 @@ def test_the_name_of_a_model_leads_to_the_service_and_its_key_goes_nowhere_else(
 
 def test_what_is_missing_is_said_at_the_start(monkeypatch):
     monkeypatch.setattr(claude, "find_spec", lambda name: None)
-    assert "[claude]" in claude.missing()
+    assert "koda[tui,claude]" in claude.missing()
 
 
 # --- through the package of the service, against a server that streams what the service streams ---
@@ -148,11 +157,12 @@ def play(tmp_path, monkeypatch):
     servers = []
     monkeypatch.setattr(loop, "_WAITS_S", (0, 0, 0))
     monkeypatch.setitem(config._HOSTS, "127.0.0.1", "anthropic")
-    monkeypatch.setattr(claude, "_older", set())
+    monkeypatch.setattr(claude, "_lacks", {})
+    monkeypatch.setattr("koda.llm._efforts", {})
 
-    def go(*replies, refuses=lambda body: "", task="고쳐줘", transcript=None):
+    def go(*replies, refuses=lambda body: "", task="고쳐줘", transcript=None, **given):
         servers.append(server := Server(replies, refuses))
-        settings = ModelSettings(_env_file=None, openai_model="claude-sonnet-5-6", openai_base_url=server.url, openai_api_key="k", structured_method="json_schema")
+        settings = ModelSettings(_env_file=None, **{**dict(openai_model="claude-sonnet-5-6", openai_base_url=server.url, openai_api_key="k", structured_method="json_schema"), **given})
         model, provider, _ = build_model(settings)
         tokens, phases = [], []
         agent = Agent(agent_model(model, settings, provider, True), _no_think(model, settings), Workspace(tmp_path), lambda n, a: True, tokens.append, phases.append, transcript, log=ToolLog())
@@ -179,7 +189,7 @@ def test_a_turn_from_the_request_to_the_verdict(play, tmp_path):
     first, second = server.bodies
     assert (tmp_path / "a.py").read_text() == "LIMIT = 1000\n" and out["verdict"] == "pass" and not [a for a in server.asked if isinstance(a, str)]
     assert out["answer"] == "만들었습니다." and out["said"] == "파일을 만들겠습니다.다 됐는지 봤습니다.\n\n만들었습니다."          # the screen begins a new paragraph at a call by itself
-    assert first["thinking"]["display"] == "updates" and first["output_config"] == {"effort": "medium"} and all(b in server.betas[0] for b in claude._BETAS)
+    assert first["thinking"]["display"] == "updates" and first["output_config"] == {"effort": "medium"} and all(b in server.betas[0] for b in claude._BETAS.values())
     assert first["cache_control"] and first["system"][-1]["cache_control"] and [bool(t.get("cache_control")) for t in first["tools"]].index(True) == len(first["tools"]) - 1 and all(t["eager_input_streaming"] and t["input_schema"]["type"] == "object" for t in first["tools"])
     assert second["messages"][:1] == first["messages"] and second["system"] == first["system"] and second["tools"] == first["tools"]        # or the thoughts would not fit any more, and the cache neither
     thought, said, call = second["messages"][1]["content"]
@@ -198,6 +208,21 @@ def test_half_a_call_is_never_run(play, tmp_path, stop):
     assert "잘려" in server.bodies[1]["messages"][-1]["content"][0]["content"][0]["text"]
 
 
+def test_a_line_of_the_service_is_nobodys_word(play):
+    from koda.transcript import BROKEN_OFF
+    server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), reply(("say", BROKEN_OFF), stop="max_tokens"), reply(("say", "This part is done."), ("text", "만들었습니다.")))
+    assert out["answer"] == "만들었습니다." and BROKEN_OFF not in out["said"] and "This part is done." in out["said"]
+
+
+def test_a_gateway_that_speaks_as_the_service_does_gets_its_own_key():
+    s = ModelSettings(_env_file=None, openai_model="claude-sonnet-5-6", anthropic_api_key="g", anthropic_base_url="https://claude.corp.example", openai_api_key="o")
+    model, *_ = build_model(s)
+    assert (s.cloud, s.cloud_key, model.openai_api_base) == ("anthropic", "g", "https://claude.corp.example")
+    straight = switch_model(s, "claude-sonnet-5-6", base_url="https://api.anthropic.com")
+    assert straight.cloud == "anthropic" and straight.cloud_key == ""          # it was given for the gateway
+    assert switch_model(switch_model(s, "gpt-6-luna"), "claude-opus-5-6").openai_base_url == "https://claude.corp.example"
+
+
 def test_a_service_that_is_overloaded_is_asked_again(play):
     late = [*reply(("text", "만들"))[:4], event("error", error={"type": "overloaded_error", "message": "Overloaded"})]
     server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), late, (529, "overloaded_error", "Overloaded"), reply(("text", "만들었습니다.")))
@@ -211,9 +236,43 @@ def test_a_connection_that_breaks_repeats_that_reply_alone(play):
 
 
 def test_a_model_of_before_is_asked_without_thinking(play):
-    refuses = lambda body: "adaptive thinking is not supported on this model" if "thinking" in body else ""
+    def refuses(body):
+        if "thinking" in body:
+            return "adaptive thinking is not supported on this model"
+        return "output_config.effort: this model does not support the effort parameter" if (body.get("output_config") or {}).get("effort") else ""
+
     server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), reply(("text", "만들었습니다.")), refuses=refuses)
-    assert out["answer"] == "만들었습니다." and out["verdict"] == "pass" and "output_config" not in server.bodies[0] and sum(isinstance(a, str) for a in server.asked) == 1
+    assert out["answer"] == "만들었습니다." and out["verdict"] == "pass" and "output_config" not in server.bodies[0]
+    assert sum(isinstance(a, str) for a in server.asked) == 3          # once for the thinking, and for the effort of the agent and that of the judge
+    assert '"thinking"' not in json.dumps(server.bodies[1]["messages"])
+
+
+def test_only_what_a_model_does_not_know_is_left_out(play):
+    # A current one that lost the binding of its thoughts over the name of an effort would refuse every request after the first cut.
+    refuses = lambda body: "output_config.effort: Input should be 'low', 'medium', 'high' or 'max'" if body["output_config"].get("effort") == "xhigh" else "thinking.display: Extra inputs are not permitted" if "display" in body["thinking"] else ""
+    server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), reply(("text", "만들었습니다.")), refuses=refuses, reasoning_effort="xhigh")
+    assert out["answer"] == "만들었습니다." and server.bodies[1]["output_config"]["effort"] == "max"
+    assert server.bodies[1]["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}} and server.betas[1] == claude._BETAS["block_binding"]
+    server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), reply(("text", "만들었습니다.")), reasoning_effort="ultra")
+    assert server.bodies[0]["output_config"]["effort"] == "medium"
+
+
+def test_two_requests_at_once_learn_the_same(play, tmp_path):
+    from langchain_core.messages import HumanMessage as Said
+    refuses, model = (lambda body: "adaptive thinking is not supported" if "thinking" in body else ""), ClaudeChat(model_name="claude-haiku-4-5", openai_api_base="", openai_api_key="k", max_retries=0)
+    both = Server([reply(("text", "하나")), reply(("text", "둘"))], refuses)
+    model.openai_api_base = f"{both.url}/v1"         # the form koda's settings have for every other service
+
+    async def ask():
+        try:
+            return await asyncio.gather(*(model.ainvoke([Said("뭐가 보여?")]) for _ in range(2)))
+        finally:
+            await claude.close_connections()
+    try:
+        assert sorted(r.text for r in asyncio.run(ask())) == ["둘", "하나"]
+    finally:
+        both.http.shutdown()
+        both.http.server_close()
 
 
 def test_a_reply_the_service_declines_says_so(play):

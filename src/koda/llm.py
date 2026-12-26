@@ -326,7 +326,7 @@ def effort_of(model_name: str, effort: str) -> str:
 def is_transient(exc: BaseException) -> bool:
     """Nothing is wrong with the request: a dropped or stalled connection, an overloaded or restarting server."""
     status = _status(exc)
-    if is_overflow(exc) or status == 402 or re.search(r"insufficient_quota|insufficient balance|spend_limit_exceeded|credit_balance_exhausted", str(exc), re.I):
+    if is_overflow(exc) or status == 402 or re.search(r"insufficient_quota|insufficient balance|spend_limit|credit_balance_exhausted", str(exc), re.I):
         return False        # waiting does not fill an account. An ordinary rate limit may link to the billing page or speak of a quota too
     if _ROLES.search(str(exc)) or re.search(r"invalid_prompt|content_policy", str(exc)):
         return False        # it would be refused for ever
@@ -589,6 +589,7 @@ def build_vision_model(settings: ModelSettings, fallback, provider: str = ""):
         key = ""
     base, key = settings.vision_base_url or base, settings.vision_api_key or key
     if host_of(base) == claude.HOST:
+        key = key or settings.anthropic_api_key
         return ClaudeChat(model_name=settings.vision_model, openai_api_base=base, openai_api_key=key, max_tokens=_room_for(settings, VISION_MAX_OUTPUT_TOKENS), reasoning_effort="low")
     return _chat(
         settings.vision_model, base, key,
