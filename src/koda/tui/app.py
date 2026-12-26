@@ -1501,8 +1501,10 @@ class KodaTui(App):
             run.detail = tool_title(name, {})       # it is still being written. What it is for stands at its end
             run.called = True
             return
-        if phase.startswith(("agent:", "todo:")):
-            return              # its line in the conversation says it, or the list
+        if phase.startswith(("agent:", "todo:")):       # its line in the conversation says it, or the list
+            if phase.endswith(" · 시작") and (step := next((s for s in run.agents.values() if s.waits and f" · {s.given} · " in phase), None)):
+                step.start()
+            return
         if phase.startswith("mcp:"):
             self.notify(phase[4:], timeout=3)
             return
@@ -1719,7 +1721,7 @@ class KodaTui(App):
         """A sub-agent has a line of its own in the conversation, which stays when the steps around it fold."""
         await self._close_prose(run)
         self._group_ends(run)
-        step = run.tool_steps[msg.run_id] = run.agents[msg.starts] = AgentStep("탐색 에이전트" if msg.name == "explore" else "하위 에이전트", msg.title)
+        step = run.tool_steps[msg.run_id] = run.agents[msg.starts] = AgentStep("탐색 에이전트", msg.title) if msg.name == "explore" else AgentStep("하위 에이전트", msg.title, waits=True)
         await run.conv.mount(step)
         run.turn_widgets.append(step)
         self._answer_starts(run)

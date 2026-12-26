@@ -34,6 +34,9 @@ def _about(args: dict) -> str:
     return " ".join(str(args.get("description") or "").split())[:80]
 
 
+_NAMES = {todo.NAME: "할 일 목록", "remember": "기억해 두기", "recall": "앞 대화 찾아보기", "job": "뒤에서 도는 명령 확인", "skill": "스킬 읽기", "read_artifact": "긴 출력 다시 읽기", "analyze_image": "이미지 보기"}
+
+
 def tool_title(name: str, args: dict) -> str:
     """도구 + 완성된 args → 표시용 제목. 결정론으로 만들며, 예상 키가 없으면 도구 이름으로 폴백한다."""
     args = args if isinstance(args, dict) else {}
@@ -73,7 +76,7 @@ def tool_title(name: str, args: dict) -> str:
     if name == "screen_diff":
         before, after = args.get("before"), args.get("after")
         return f"화면 비교 · {before} vs {after}" if before and after else "화면 비교"
-    return short  # MCP·기타 도구는 이름 그대로
+    return _NAMES.get(name, short)      # MCP·기타 도구는 이름 그대로
 
 
 # 연속으로 오면 한 줄로 병합하는 탐색성 도구. 편집·실행 도구가 오면 병합이 끊긴다.

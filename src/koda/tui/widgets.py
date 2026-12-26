@@ -252,17 +252,27 @@ class DiffBlock(Static):
 class AgentStep(StepLine):
     """A sub-agent: one line with what it was given to do, what it does at the moment and how long it has been at it. Behind the line stand its steps and its report."""
 
-    def __init__(self, kind: str, task: str) -> None:
+    def __init__(self, kind: str, task: str, waits: bool = False) -> None:
+        """waits: only so many work at a time, and its turn is yet to come. See start()."""
         self._what, self._given = kind, " ".join(task.split())
-        self._t0, self._secs, self._used, self._doing = time.monotonic(), 0, 0, "시작하는 중"
+        self._t0, self._secs, self._used, self._doing, self.waits = time.monotonic(), 0, 0, "", waits
         self._ended = ""
         self._explore: ExploreStep | None = None
         super().__init__(task, glyph="◆")
         self._body.update("일하는 중…")
 
+    @property
+    def given(self) -> str:
+        return self._given
+
+    def start(self) -> None:
+        self.waits, self._t0 = False, time.monotonic()
+        self._refresh_title()
+
     def _refresh_title(self) -> None:
         self._secs = self._secs if self._ended else int(time.monotonic() - self._t0)
-        parts = [f"{self._glyph} {self._what}", _cut(self._given, _TASK_LIMIT), self._ended or "일하는 중", f"도구 {self._used}번" if self._used else "", elapsed_text(self._secs), "" if self._ended else _cut(self._doing, _NOW_LIMIT)]
+        state = self._ended or ("차례를 기다리는 중" if self.waits else "일하는 중")
+        parts = [f"{self._glyph} {self._what}", _cut(self._given, _TASK_LIMIT), state, f"도구 {self._used}번" if self._used else "", "" if self.waits else elapsed_text(self._secs), "" if self._ended else _cut(self._doing, _NOW_LIMIT)]
         self.title = Content(" · ".join(filter(None, parts)))
 
     def tick(self) -> None:
@@ -272,6 +282,8 @@ class AgentStep(StepLine):
 
     async def begin(self, run_id: str, name: str, title: str, target: tuple[str, str] | None, command: str = "") -> StepLine:
         """The line for a call of the sub-agent."""
+        if self.waits:
+            self.start()
         self._used, self._doing = self._used + 1, title
         self._refresh_title()
         fresh = target is None or self._explore is None or self._explore.full
