@@ -153,6 +153,19 @@ def test_odd_arguments_end_one_call_and_not_the_turn():
     assert "없다" in said[0] and "인자가 맞지 않아" in said[1] and said[2] == "got it"
 
 
+@pytest.mark.parametrize("schema, note", [({"type": "object"}, False), ({"type": "object", "properties": None}, False), ({"type": "object", "properties": {}}, True), ({"type": "object", "properties": {"id": {"type": "string"}}}, True)])
+def test_only_a_tool_that_names_its_arguments_can_miss_one(schema, note):
+    class Newer(StructuredTool):
+        @property
+        def args(self) -> dict:         # as langchain-core 1.9.7 has it
+            return (self.args_schema or {}).get("properties") or {}
+
+    tool = Newer(name="search", description="x", args_schema=schema, func=lambda **kw: "got it", coroutine=None)
+    said = []
+    asyncio.run(Calls([tool], Gate(lambda n, a: True), Limits(9), Output()).run([call("search", q="x")], lambda m: said.append(m.content)))
+    assert said[0].startswith("got it") and ("없는 인자라 무시했다: q" in said[0]) == note
+
+
 def test_half_a_character_is_not_run_but_explained(tmp_path):
     # {"query": "[\\ud800-\\udbff]"} with one backslash each. No request could carry it back, and in place of it nothing would be found, or something else written.
     from koda.tools import make_all_tools

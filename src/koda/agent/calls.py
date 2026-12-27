@@ -369,11 +369,10 @@ _HARMLESS = {"description", "explanation", "reason", "justification"}      # oth
 
 
 def _unknown(tool, args: dict) -> list[str]:
-    try:
-        known = tool.args
-    except KeyError:        # the tool of a server that says nothing about its arguments
+    schema = tool.args_schema
+    if isinstance(schema, dict) and not isinstance(schema.get("properties"), dict):        # the tool of a server that says nothing about its arguments. langchain-core calls that none since 1.9.7
         return []
-    return [a for a in args if a not in known and a not in _HARMLESS]
+    return [a for a in args if a not in tool.args and a not in _HARMLESS]
 
 
 def _what_is_wrong(tool, args: dict, error: ValidationError) -> str:
