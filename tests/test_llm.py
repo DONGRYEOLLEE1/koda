@@ -624,3 +624,15 @@ def test_a_refusal_teaches_what_was_refused_and_no_more(effort, said, then):
 ])
 def test_other_refusals_teach_nothing(status, said):
     assert not L.learns(L._chat("big", "http://x/v1", "k", temperature=0, reasoning_effort="medium"), _refusal(status, said, temperature=0, reasoning_effort="medium", max_completion_tokens=32768)) and not L._refused.get("big")
+
+
+def test_the_judge_thinks_a_little_where_that_costs_little():
+    base = init_chat_model("m", model_provider="openai", base_url="http://h:1/v1", api_key="k", max_tokens=32_000)
+    openai = _cfg(primary="openai", reasoning_effort="high")
+    judge = L.judge_model(base, openai, "openai")
+    assert judge.reasoning_effort == "low" and judge.max_tokens > _no_think(base, openai).max_tokens and openai.reasoning_effort == "high"
+    deepseek = _cfg(primary="openai", openai_model="deepseek-flash", openai_base_url="https://api.deepseek.com")
+    assert deepseek.provider_name == "deepseek"
+    for settings, provider in ((deepseek, "openai"), (_cfg(primary="openai", openai_base_url="https://other.example/v1"), "openai"), (_cfg(reasoning_style="effort"), "local"),
+                               (_cfg(primary="openai", reasoning_effort="none"), "openai"), (_cfg(primary="openai", reasoning_coder="off"), "openai")):
+        assert L.judge_model(base, settings, provider).reasoning_effort == "none"

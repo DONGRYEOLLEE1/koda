@@ -86,8 +86,13 @@ class ReasoningChatOpenAI(ChatOpenAI):
             try:
                 return await super()._agenerate(*args, **kwargs)
             except Exception as e:
-                if not learns(self, e):
+                if learns(self, e):
+                    continue
+                asked = kwargs.get("max_completion_tokens") or self.max_tokens or 0
+                limit = SHORT_OUTPUT_TOKENS if is_overflow(e) else output_limit(e, asked)
+                if not 0 < limit < asked:
                     raise
+                kwargs["max_completion_tokens"] = limit         # for this call alone: a service can allow the agent more, because its replies are streamed
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):
         if self.reasoning_effort:
@@ -193,11 +198,12 @@ class Endpoint:
     coder_thinks: bool
     replay_empty: bool
     silence_s: float                # longest gap between two pieces of a reply. A local server reading a long prompt stays silent for minutes
+    judge_effort: str = ""          # how hard the verifier thinks; "": not at all, because the service takes no given form of an answer together with thinking, or takes minutes for it
 
 
 _LOCAL = Endpoint(None, True, True, False, 900.0)
 _DEEPSEEK = Endpoint(0, True, True, True, 600.0)         # it thinks unless it is told not to, and its maker has coding agents think as hard as they can
-_OPENAI = Endpoint(0, False, True, False, 600.0)        # over the Responses API, which gives a model its thoughts back after a tool call. Over chat completions OpenAI refuses to let it think beside tools
+_OPENAI = Endpoint(0, False, True, False, 600.0, "low")        # over the Responses API, which gives a model its thoughts back after a tool call. Over chat completions OpenAI refuses to let it think beside tools
 _ANTHROPIC = Endpoint(None, False, True, False, 600.0)      # its thoughts are parts of the content and go back with it, see claude.py
 _CLOUD = Endpoint(0, False, False, False, 600.0)
 _HUNG_S = 3600.0        # a local server that has not said a byte in this time never will
@@ -572,6 +578,7 @@ def build_model(settings: ModelSettings, found: Probe | None = None):
 VISION_MAX_OUTPUT_TOKENS = 16384
 # Verdicts, titles and the review for the memory.
 SHORT_OUTPUT_TOKENS = 4096
+JUDGE_OUTPUT_TOKENS = 12_000        # its thoughts count too
 
 
 def _room_for(settings: ModelSettings, tokens: int) -> int:
@@ -708,6 +715,14 @@ async def astructured(model, schema, messages, config=None, methods=None, rememb
 def _no_think(model, settings: ModelSettings):
     """reasoning 비활성 인스턴스. 판정·제목처럼 짧고 형식이 정해진 호출에 쓴다."""
     return _derive(model, settings, enabled=False, max_tokens=min(model.max_tokens or SHORT_OUTPUT_TOKENS, _room_for(settings, SHORT_OUTPUT_TOKENS)))
+
+
+def judge_model(model, settings: ModelSettings, provider: str):
+    """The model of the verifier. With a little thought GPT-6 Luna let right work pass 118 times of 120 instead of 96 and found a missing part 48 times of 48 instead of 36."""
+    effort = endpoint_for(settings, provider).judge_effort
+    if not effort or settings.reasoning_style != "effort" or settings.reasoning_effort == "none" or not coder_thinks(settings, provider):
+        return _no_think(model, settings)
+    return _derive(model, settings.model_copy(update={"reasoning_effort": effort}), enabled=True, max_tokens=min(model.max_tokens or JUDGE_OUTPUT_TOKENS, _room_for(settings, JUDGE_OUTPUT_TOKENS)))
 
 
 def agent_model(model, settings: ModelSettings, provider: str, think: bool, budget: int = 0, engine: str = ""):

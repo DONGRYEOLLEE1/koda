@@ -17,8 +17,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 import koda.agent.loop as loop
 from koda.agent.run import Agent, compact, run_task, tools_of
 from koda.agent.toollog import ToolLog
+from koda.agent.verify import _judge
 from koda.config import ModelSettings
-from koda.llm import _no_think, agent_model, build_model
+from koda.llm import _chat, _no_think, agent_model, build_model, reply_limit
 from koda.session import Session
 from koda.workspace import Workspace
 
@@ -164,6 +165,23 @@ def test_a_memo_the_server_refuses_for_its_effort_is_asked_for_again(tmp_path):
         server.http.shutdown()
         server.http.server_close()
     assert [b["reasoning_effort"] for b in server.bodies] == ["low", "high"] and any("412번째 줄" in m.text for m in session.transcript.view())
+
+
+def test_a_judge_asks_for_no_more_than_the_model_can_write():
+    asked = []
+
+    def refuses(body):
+        asked.append(body.get("max_completion_tokens") or body.get("max_tokens"))
+        return "max_tokens is too large: 12000. This model supports at most 4096 completion tokens, whereas you provided 12000." if asked[-1] > 4096 else ""
+
+    server = Server([], refuses)
+    try:
+        verdict = asyncio.run(asyncio.wait_for(_judge(_chat("writes-little", server.url, "k", max_tokens=12_000), "판정해라"), 20))
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+    assert verdict == ("pass", "ok") and asked == [12_000, 4096]
+    assert reply_limit(ModelSettings(_env_file=None), "writes-little") > 4096         # a service can allow the agent more, whose replies are streamed
 
 
 @pytest.mark.parametrize("finish", ["tool_calls", "stop", None])
