@@ -54,6 +54,7 @@ def run(monkeypatch, tmp_path):
     monkeypatch.setattr(R, "make_title", title)
     monkeypatch.setattr(R, "_no_think", lambda m, s: m)
     monkeypatch.setattr(R, "agent_model", lambda m, *a, **k: m)
+    monkeypatch.setattr(R, "judge_model", lambda m, *a: m)
 
     def script(*steps, work=False, provider="openai"):
         go.model = ScriptedModel(steps=list(steps), work=work)

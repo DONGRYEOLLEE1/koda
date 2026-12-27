@@ -109,12 +109,15 @@ class Memory:
                 left += 1
         return len(lines) - left, left
 
+    def notes(self, among=None) -> str:
+        """The entries. among: only those with one of these texts."""
+        there = {s: [f"- {text}{_age(day)}" for day, text in self.entries(s) if among is None or text in among] for s in SCOPES}
+        return "\n\n".join(f"### {_TITLES[s]}\n" + "\n".join(lines) for s, lines in there.items() if lines)
+
     def read(self, runs=()) -> str:
         """The text for the system prompt. runs: see Ways.read()."""
-        parts = [f"### {_TITLES[s]}\n" + "\n".join(f"- {text}{_age(day)}" for day, text in entries) for s in SCOPES if (entries := self.entries(s))]
-        if ways := self.ways.read(runs):
-            parts.append(f"### 이 프로젝트에서 통한 테스트·빌드 명령 (koda 가 실행 결과로 적었다)\n{ways}")
-        return "\n\n".join(parts)
+        ways = self.ways.read(runs)
+        return "\n\n".join(filter(None, (self.notes(), ways and f"### 이 프로젝트에서 통한 테스트·빌드 명령 (koda 가 실행 결과로 적었다)\n{ways}")))
 
     def holding(self, part: str, scope: str) -> str:
         """The one entry with these words in it, which `replaces` would take away as a whole. "" when there is none, or more than one."""

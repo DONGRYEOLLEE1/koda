@@ -308,7 +308,7 @@ def test_exit_code_is_only_given_to_the_check_it_belongs_to():
 
 def test_reading_after_a_check_does_not_count_as_a_change():
     assert _log(_EDIT, _sh("pytest"), _sh("awk '$3 > 5' data.csv | head"), _sh("grep '-> int' a.py")).last_check().count("다른 명령이 1건") == 1      # awk can write, grep cannot
-    assert "그 뒤에 파일이 더 수정됨" in _log(_sh("pytest"), _EDIT).last_check()
+    assert _log(_sh("pytest"), _EDIT, _EDIT).last_check().endswith("그 뒤에 파일이 더 수정됨: a.py")
 
 
 def test_long_command_is_judged_whole():
@@ -332,3 +332,13 @@ def test_what_was_seen_before_the_last_change_is_marked(tmp_path):
     _run(log, look[0], look[1], "exit_code=0\nNone", "r2")
     seen = log.evidence()
     assert seen.index("12345") < seen.index(mark) < seen.index("None")
+
+
+def test_the_check_behind_a_long_script_is_named():
+    log = ToolLog()
+    script = "python - <<'PY'\n" + "assert run('item', 'list')\n" * 60 + "PY\npython -m compileall -q depot"
+    _run(log, "run_command", {"command": script}, "exit_code=0\nPASS\n", "1")
+    line = next(ln for ln in log.evidence().splitlines() if ln.startswith("- #1"))
+    assert line.startswith("- #1 run_command(python - <<'PY' assert run(") and line.endswith("PY python -m compileall -q depot)") and " … " in line and len(line) < 360
+    _run(log, "run_command", {"command": "pytest -q " + "a" * 300}, "exit_code=0\n", "2")
+    assert "a" * 300 + ")" in log.evidence()

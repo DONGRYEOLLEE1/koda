@@ -224,7 +224,8 @@ class Transcript:
         start = self.unfinished
         return ADDED.join(e.data["text"] for e in self.entries[start:] if e.kind == "user") if start >= 0 else ""
 
-    def _asked(self, before: int) -> list[tuple[int, str, str]]:
+    def requests(self, before: int) -> list[tuple[int, str, str]]:
+        """What the user has asked for in front of entry `before`, one item per request: (its entry, its words with what was added during the work, koda's note when it was broken off or "")."""
         out, over, last = [], True, None
         for e in self.entries[:before]:
             if e.kind == "user":
@@ -242,13 +243,9 @@ class Transcript:
             last = e if e.kind in MESSAGES else last
         return out
 
-    def requests(self, before: int) -> list[tuple[str, str]]:
-        """What the user has asked for in front of entry `before`, one item per request: (its words with what was added during the work, koda's note when it was broken off or "")."""
-        return [(text, note) for _, text, note in self._asked(before)]
-
     def begun(self, request: int) -> int:
         """Entry of the request where the work of the one at `request` began: of the first of those in front of it that were broken off, one after the other. A request that was broken off is not done, and "go on" belongs to it."""
-        for n, _, note in reversed(self._asked(request)):
+        for n, _, note in reversed(self.requests(request)):
             if not note:
                 break
             request = n

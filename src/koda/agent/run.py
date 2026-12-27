@@ -29,6 +29,7 @@ from ..llm import (
     build_vision_model,
     close_connections,
     coder_thinks,
+    judge_model,
     match_local_server,
     probe,
     reply_limit,
@@ -66,6 +67,7 @@ from ..workspace import SandboxError, Workspace
 from .calls import HELD_BACK, Calls, Gate, Limits, Output, in_thread
 from .context import Context
 from .discards import discards
+from .passages import passages_about
 from .recall import about_foreign, has_foreign, has_slips, in_korean, is_korean, make_title, own_words, quotable, remark, strays
 from .loop import Check, Loop, Stop, Turn
 from .namesake import files_named, names_in, names_something, taken_for
@@ -79,7 +81,8 @@ EXPLORES = 6                # explorers per request
 JOB_WAIT_S = 600            # how long an answer waits for a command that still runs
 LOOK_WAIT_S = 20            # ... when it only reads: `tail -f` never ends
 JOB_NOTES = 3               # how often in a request
-_EARLIER, _WHOLE, _OTHERS = 9000, 6000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other
+_EARLIER, _WHOLE, _OTHERS, _SHORT = 12000, 6000, 3000, 300       # characters of the earlier requests the verifier reads: together, of one that was broken off, of any other, and of any other that is longer or finds no more room
+_ABOUT_IT, _LABEL, _HEAD = 3000, 80, 30         # ... of the passages in such a one that speak of what is judged, of the words around them, and of the number in front of each request
 _NAMED = 6000       # ... and of the files a request names, together
 _SAID = 800         # ... and of the answer before this request, which "yes, that one" replies to
 _CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
@@ -184,18 +187,18 @@ class _Ears:
 
 
 class Agent:
-    """Everything one turn needs, put together. model thinks as the settings say, fast_model does not. extra_tools go to explorers too, own_tools do not."""
+    """Everything one turn needs, put together. model thinks as the settings say, fast_model does not, judge a little where that costs little. extra_tools go to explorers too, own_tools do not."""
 
     def __init__(self, model, fast_model, ws: Workspace, approver, on_token, on_phase, transcript: Transcript | None = None, *,
-                 head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
+                 judge=None, head: Head | None = None, extra_tools=(), store=None, explore_model=None, skills=(), window=DEFAULT_CONTEXT_BUDGET,
                  mcp_auto_approve=(), log: ToolLog | None = None, brief_model=None, short_model=None, thinks: int = 0, project: Project | None = None, max_output: int = MAX_OUTPUT_TOKENS,
-                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, turns=list, remembered=lambda runs: "", jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
-        self.fast, self.ws, self.approver, self.on_phase = fast_model, ws, approver, on_phase
+                 callbacks=(), inbox=list, max_calls: int = MAX_CALLS, own_tools=(), about=None, turns=list, remembered=lambda runs: "", noted=lambda among: "", jobs: Jobs | None = None, seen: Seen | None = None, sessions=list, session_id: str = ""):
+        self.fast, self.judge, self.ws, self.approver, self.on_phase = fast_model, judge or fast_model, ws, approver, on_phase
         self.explore_model, self.extra_tools = explore_model or model, list(extra_tools)
         self.log, self.store, self.window = log if log is not None else ToolLog(ws.root), store, window
         self.mcp_auto_approve, self.project, self.max_output = mcp_auto_approve, project, max_output
         self.callbacks, self._about, self._turns = [*callbacks, *([] if self.log in callbacks else [self.log])], about, turns       # turns: Session.turns, those before this one
-        self._remembered = remembered       # Memory.read
+        self._remembered, self._noted = remembered, noted       # Memory.read, Memory.notes
         self.aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self.checkpoints = Checkpoints(ws.root)
         self.jobs = self.log.jobs = jobs if jobs is not None else Jobs()
@@ -418,23 +421,52 @@ class Agent:
             return load_prompt("claims_retry") if self._work_wanted else ""
         return load_prompt("no_tool_retry") if grounds is None or grounds.work or grounds.unseen else ""      # nobody could judge it: asking once more costs one reply
 
-    def _earlier(self) -> str:
-        """The requests before this one, so that the verifier knows what "that function" and "go on" mean. One that was broken off as a whole, the first one and the others in short, the newest first."""
-        asked = self.loop.transcript.requests(self.loop.turn.start)
+    def _earlier(self, answer: str = "") -> str:
+        """The requests before this one: "that function" and "go on" point to them, and what was laid down there still holds. The first of all has its place before the others, because the rules of a project mostly stand there. Then there is room for a short form of each, so that a rule does not stand there without its later change, and what is left goes to those that were broken off and to the newest. Of a long one, the minutes of a meeting for instance, both ends and the passages the answer is about."""
+        asked, gone = self._asked()
         if not asked:
             return ""
         broken = len(asked)
-        while broken and asked[broken - 1][1]:
+        while broken and asked[broken - 1][2]:
             broken -= 1
-        out, room = {}, _EARLIER
-        for i in range(len(asked) - 1, -1, -1):
-            text, note = asked[i]
-            text = _both_ends(text, _WHOLE if i >= broken else _OTHERS)
-            if room < len(text):
+        order = list(dict.fromkeys((*range(len(asked) - 1, broken - 1, -1), 0, *range(broken - 1, 0, -1))))
+        least = {i: len(_both_ends(asked[i][1], _SHORT)) + _HEAD for i in order}
+        out, room = {}, min(_EARLIER, self.window // 3)
+        for at, i in enumerate(order, 1):
+            entry, text, note = asked[i]
+            if room < least[i]:
                 break
-            out[i], room = f"{i + 1}번째{' (중단됨)' if note else ''}: {text}" + (f"\n{note}" if note and i >= broken else ""), room - len(text)
+            owed = 0 if i == 0 else sum(least[j] for j in order[at:] if i < broken or j >= broken or j == 0)       # what goes on now counts more than the old ones
+            free = max(room - owed, least[i]) - _HEAD
+            if i >= broken:
+                text = _both_ends(text, min(_WHOLE, free - _HEAD))
+            elif len(text) > min(_OTHERS, free):
+                short = _both_ends(text, _SHORT)
+                about = passages_about(text, f"{self.loop.turn.task}\n{answer}", min(_ABOUT_IT, free - len(short) - _LABEL))
+                text = short + (f"\n(이 요청에서 이번 일을 말하는 대목만 골랐다. 빠진 곳에서 달리 정했을 수 있다)\n{about}\n(여기까지 {i + 1}번째)" if about else "")
+            marks = " (중단됨)" * bool(note) + " (되돌림)" * (entry in gone)
+            out[i] = f"{i + 1}번째{marks}: {text}" + (f"\n{note}" if note and i >= broken else "")
+            room -= len(text) + _HEAD
+        lines = [out.get(i, "") for i in range(len(asked))]
+        if missing := lines.count(""):
+            lines[lines.index("")] = f"(그 뒤의 요청 {missing}개는 길이 때문에 뺐다)"
         said = next((text_of(e.data["content"]).strip() for e in reversed(self.loop.transcript.entries[:self.loop.turn.start]) if e.kind == "ai" and not e.data["calls"]), "")
-        return "\n".join(out[i] for i in sorted(out)) + f"\n(지금 요청은 {len(asked) + 1}번째다)" + (f"\n\n[직전 답변]\n{_both_ends(said, _SAID)}" if said else "")
+        return "\n".join(filter(None, lines)) + (f"\n\n[직전 답변]\n{_both_ends(said, _SAID)}" if said else "")
+
+    def _remembered_before(self) -> list[str]:
+        """What the memory held when this conversation began. What was written since comes from the requests, which the verifier reads themselves: beside them the same rule looked like a mere note."""
+        head = next((e for e in self.loop.transcript.entries if e.kind == "head"), None)
+        return head.data.get("memory") or [] if head else []
+
+    def _asked(self) -> tuple[list[tuple[int, str, str]], set]:
+        """(the requests before this one, the entries of those the user has taken back with /undo)"""
+        return self.loop.transcript.requests(self.loop.turn.start), {t.get("request", t.get("cut_off")) for t in self._turns() if t.get("undone")}
+
+    def _number(self) -> str:
+        """Which request of the session this is. When some were broken off or taken back, people count in two ways."""
+        asked, gone = self._asked()
+        whole = sum(not note and entry not in gone for entry, _, note in asked)
+        return f"이 세션의 {len(asked) + 1}번째 요청" + (f". 중단하거나 되돌린 것을 빼고 세면 {whole + 1}번째" if whole < len(asked) else "") if asked else ""
 
     def _done_before(self) -> tuple[list[str], str]:
         """(changed files, diff) of the requests this one goes on with, until they were broken off. The turn's own diff begins behind it, and a judge that sees half of the work cannot say that it is done."""
@@ -510,8 +542,8 @@ class Agent:
             return ""
         if log.calls or changed:        # else this turn has done nothing, whatever those before it did
             changed, diff = listed + changed, f"{done}\n{diff}".strip("\n")
-        turn.verdict, turn.verify_detail = await verify_edit(self.fast, turn.task, stop.answer, log, changed, diff, self.aside,
-                                                             context=self._earlier(), rules=self.project.rules if self.project else "", named=self._named(changed))
+        turn.verdict, turn.verify_detail = await verify_edit(self.judge, turn.task, stop.answer, log, changed, diff, self.aside, number=self._number(), context=self._earlier(stop.answer),
+                                                             rules=self.project.rules if self.project else "", noted=self._noted(self._remembered_before()), named=self._named(changed))
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
 
@@ -608,11 +640,11 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
     more = _more_tools(session, ws, memory, undo, mcp_tools, vision, props_url, _vision_methods(settings), on_phase)
     agent = Agent(
         thinking(coder_thinks(settings, provider), settings.thinking_budget_coder), fast, ws, approver, on_token, on_phase, session.transcript,
-        head=Head(session, more["skills"], project, memory), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
+        judge=judge_model(model, settings, provider), head=Head(session, more["skills"], project, memory), explore_model=thinking(True, settings.thinking_budget_explore), brief_model=thinking(coder_thinks(settings, provider), _BRIEF),
         short_model=thinking(coder_thinks(settings, provider), settings.thinking_budget_coder // 4), thinks=thought_limit(settings, provider, served.engine),
         window=window_of(settings, model_name), mcp_auto_approve=settings.mcp_auto_approve_set, log=log,
         project=project, max_output=reply_limit(settings, model_name), callbacks=callbacks, inbox=inbox,
-        about={"undo": undo.about, "delete_path": _what_goes(ws)}, turns=lambda: session.turns, remembered=memory.read, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
+        about={"undo": undo.about, "delete_path": _what_goes(ws)}, turns=lambda: session.turns, remembered=memory.read, noted=memory.notes, jobs=session.jobs, seen=session.seen, sessions=lambda: Session.files(ws.root), session_id=session.id, **more)
     agent.loop.local = provider == "local"
     agent.loop.calls.at_once = frozenset() if agent.loop.local else frozenset({"delegate"})      # a server at home gives two requests half its speed each, and none of its cache
     return agent, {"model": model_name, "provider": provider}

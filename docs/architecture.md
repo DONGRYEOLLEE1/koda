@@ -51,12 +51,12 @@ flowchart TD
 
 koda takes a snapshot of the workspace before the first call of a turn that can change files, and another one when the agent stops. The verifier is a model call without tools that reads:
 
-- the difference between the two snapshots,
+- the difference between the two snapshots, with twenty lines around each change as long as it is short enough,
 - the tool calls as koda has recorded them, with their output,
 - the last test, lint or build, with its exit code and whether a file was edited after it,
-- the earlier requests of the session in short, and as a whole the one that was broken off, with what it had changed until then, so that it knows what "that function" or "go on" means,
+- the earlier requests of the session, because the rules laid down there still hold and "that function" or "go on" points to them. The first one has priority. Of a long text it gets the passages that speak of the work, and a request that was broken off comes with what it had changed until then,
 - the files the request names and the turn has left as they were: "fix what is in BUGS.md" asks for what that file says,
-- the project rules,
+- the project rules and what koda remembers of earlier conversations,
 - the agent's answer, as a claim and not as evidence.
 
 Only the turn's own work counts. The edit tools note what they found in a file and what they left there, and for commands koda counts what changed while they ran. A file that only you or another session has changed is left out, one that both have touched is marked as such. New files count, and so do empty folders, changed file modes and files git ignores when an edit tool changed them. Credential files, files over 10 MB and whatever lies in an ignored folder are named without their content, and secrets in the diff are masked. The snapshots lie in a git store of koda's own, so the project's repository is not touched.

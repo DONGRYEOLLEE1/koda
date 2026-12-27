@@ -337,7 +337,7 @@ def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path
 
     monkeypatch.setattr(G, "make_title", slow_title)
     monkeypatch.setattr(G, "build_model", lambda s, found: (ScriptedModel(steps=[says("완료")], work=False), "openai", None))
-    for name in ("_no_think", "agent_model", "build_vision_model"):
+    for name in ("_no_think", "agent_model", "build_vision_model", "judge_model"):
         monkeypatch.setattr(G, name, lambda m, *a, **k: m)
 
     async def go():

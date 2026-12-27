@@ -67,8 +67,8 @@ def _as_it_stands(task: str) -> str:
             "그 일이 되어 있지 않은 것과 그 때문에 남은 실패는 누락이 아니라 맞는 결과다. 그것을 했으면 금지를 어긴 것이다]\n" + "\n".join(f"- {text}" for text in later))
 
 
-async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, config=None, context: str = "", rules: str = "", named: str = "") -> tuple[str, str]:
-    """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim. named: what stands in the files the request names."""
+async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, config=None, context: str = "", rules: str = "", noted: str = "", named: str = "", number: str = "") -> tuple[str, str]:
+    """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim. noted: what koda remembers of earlier conversations. named: what stands in the files the request names. number: which request of the session it is."""
     if not log.calls and not changed:
         if log.refused:
             return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
@@ -76,11 +76,13 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
             return "unverified", "실행된 것도 바뀐 것도 없다. 답변이 무엇을 했다고 적었다면 사실이 아니다."
         return "fail", "이 턴에서 실행된 도구가 없고 워크스페이스 변경도 없다. 답변의 수행 주장은 근거가 없다."
     vtask = load_prompt("verifier_task").format(
-        task=_as_it_stands(task) + (f"\n\n[요청이 이름을 댄 파일]\n{named}" if named else ""), answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
+        number=f" ({number})" if number else "", task=_as_it_stands(task) + (f"\n\n[요청이 이름을 댄 파일]\n{named}" if named else ""), answer=answer, observed=log.evidence(), changed="\n".join(changed) or "(변경 없음)", diff=diff or "(없음)")
     if context:
         vtask = f"[앞선 요청]\n{context}\n\n{vtask}"
     if rules:
         vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
+    if noted:
+        vtask += f"\n\n[지난 대화에서 기억해 둔 것 (지금 요청과 파일이 우선이다)]\n{noted}"
     return await (_judge(model, vtask, config, LaterVerdict) if ADDED in task else _judge(model, vtask, config))
 
 

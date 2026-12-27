@@ -155,3 +155,12 @@ def test_projects_in_a_home_folder_that_is_a_repository_are_kept_apart(tmp_path)
     for name in ("shop", "bank"):
         (tmp_path / "work" / name).mkdir(parents=True)
     assert M.project_of(tmp_path / "work/shop") == tmp_path / "work/shop" != M.project_of(tmp_path / "work/bank")
+
+
+def test_notes_of_earlier_conversations_alone(tmp_path):
+    memory = Memory(tmp_path)
+    memory.remember("테스트는 ./dev test 로 돌린다", "project")
+    before = memory.items("project")
+    memory.remember("답은 짧게 한다", "user")
+    assert "./dev test" in memory.notes(before) and "짧게" not in memory.notes(before) and "### 사용자" not in memory.notes(before)
+    assert "./dev test" in memory.notes() and "짧게" in memory.notes() and memory.notes([]) == ""

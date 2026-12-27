@@ -23,7 +23,8 @@ from ..transcript import text_of
 from ..ways import why
 from ..workspace import Workspace
 
-_ARG_LIMIT = 200      # 명령 한 줄이 잘리면 검증자가 '확인 명령이 없다'고 오판한다
+_ARG_LIMIT = 200
+_CMD_HEAD, _CMD_TAIL = 200, 120      # of a longer command both ends: the check behind a long script was taken for one that nobody had run
 _OUT_LIMIT = 160      # 도구 출력 요약 한 건
 _SHELL_OUT_LIMIT = 280
 _BLOCK_LIMIT = 9000   # evidence block, newest calls first
@@ -53,12 +54,16 @@ def _cut(text: str, limit: int) -> str:
     return text[:limit] + "…" if len(text) > limit else text
 
 
+def _command(cmd) -> str:
+    text = " ".join(str(cmd).split())
+    return text if len(text) <= _CMD_HEAD + _CMD_TAIL else f"{text[:_CMD_HEAD]} … {text[-_CMD_TAIL:]}"
+
+
 def _brief(name: str, args) -> str:
     """One-line argument summary. It is verification evidence, so the target must survive uncut."""
     args = args if isinstance(args, dict) else {}
     if name in ("run_command", "run_readonly_command"):
-        cmd = args.get("command") or ""
-        return _cut(" ".join(str(cmd).split()), _ARG_LIMIT)
+        return _command(args.get("command") or "")
     target = ""
     for key in ("path", "target", "query", "question", "request", "title"):
         if args.get(key):
@@ -345,7 +350,7 @@ class ToolLog(BaseCallbackHandler):
             return False
         command, text = json.loads(m.group(3)), m.group(1) + report[m.end():]
         self._full[len(self.calls)], self._since[len(self.calls)] = command, self._started.get(int(m.group(2)), -1)
-        self._record(("run_command", _cut(" ".join(command.split()), _ARG_LIMIT)), not is_error(text), _outcome(text, "run_command"), text)
+        self._record(("run_command", _command(command)), not is_error(text), _outcome(text, "run_command"), text)
         return True
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
@@ -414,7 +419,8 @@ class ToolLog(BaseCallbackHandler):
         at, arg, outcome = found
         edits = self._changes()
         others = sum(name == "run_command" and not is_read_only(self._full.get(i, a)) and not check_result(self._full.get(i, a)) for i, (name, a, *_) in enumerate(self.calls) if i > at)
-        place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if self._since.get(at, at) > edits[-1] else "그 뒤에 파일이 더 수정됨"
+        later = list(dict.fromkeys(self.calls[i][1] if self.calls[i][0] in EDIT_TOOLS else "undo 가 되돌린 파일" for i in edits if i > self._since.get(at, at)))
+        place = "수정 도구 호출이 없었음" if not edits else "마지막 수정 이후에 실행됨" if not later else f"그 뒤에 파일이 더 수정됨: {', '.join(later[:5])}" + (f" 외 {len(later) - 5}개" if len(later) > 5 else "")
         return f"{arg} → {outcome}, {place}" + (f". 그 뒤 다른 명령이 {others}건 더 실행됨" if others else "")
 
     def digest(self) -> str:

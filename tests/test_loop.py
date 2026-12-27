@@ -16,6 +16,7 @@ from koda import proc
 from koda.agent.context import count_tokens
 from koda.agent.record import compose
 from koda.config import store_of
+from koda.project import Project
 from koda.seen import Seen
 from koda.tools.recall import make_recall_tool
 from koda.transcript import Transcript
@@ -1111,7 +1112,7 @@ def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):
     assert asked.index("둘 다 고쳐줘") < asked.index("[일하는 도중에 사용자가 덧붙인 말") < asked.index("- b.py 는 다른 사람이") and "요청에서 빠졌다" in asked
     failed = Run(ws, [calls(("edit_file", {"path": "a.py", "old": "x = 2", "new": "x = 3"})), says("고쳤습니다."), says("그대로 두었습니다.")], verdicts=["fail", "pass"])
     failed()
-    assert "하지 말라고 한 것이 이 의견보다 앞선다" in failed.texts(2)[-1]
+    assert "이 의견보다 앞선다" in failed.texts(2)[-1] and "사용자의 말과 맞는가" in failed.texts(2)[-1]
 
 
 def test_leave_that_is_asked_in_words_is_not_waited_for(ws):
@@ -1160,7 +1161,108 @@ def test_verifier_knows_what_was_asked_before(ws):
         run()
         t.end()
     seen = run.model.judged[0].split("원 사용자 요청")[0]
-    assert "1번째: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and "2번째: 규칙" in seen and "자 생략" in seen and "지금 요청은 3번째다" in seen and len(seen) < 1000
+    assert "1번째: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and "2번째: 규칙" in seen and "자 생략" in seen and len(seen) < 1000
+    assert "원 사용자 요청 (이 세션의 3번째 요청):" in run.model.judged[0]
+
+
+def _earlier(ws, asked: list[str], task: str, answer: str, **kw) -> str:
+    """What the verifier reads of the requests before this one."""
+    t = Transcript()
+    for text in asked:
+        t.user(text)
+        t.ai(says("했다"))
+        t.end()
+    (ws / "a.py").write_text("x = 1\n")
+    run = Run(ws, [calls(EDIT), says(answer)], transcript=t, task=task, **kw)
+    run()
+    return run.model.judged[0].split("원 사용자 요청")[0]
+
+
+def test_verifier_reads_the_rules_of_the_first_request(ws):
+    rules = "공통 규칙이야. " + "그 밖의 규칙도 많아. " * 60 + "화면에서 수량은 12개, 1,200개로 써. " + "더 있어. " * 60
+    many = [rules, *(f"{i}번째로 만들 것은 이렇다. " * 60 for i in range(2, 40))]
+    seen = _earlier(ws, many, "출고를 만들어 줘. 나간 로트를 '기한|수량' 으로 보여줘", "만들었습니다")
+    assert "화면에서 수량은 12개, 1,200개로 써." in seen and "39번째: 39번째로 만들 것은" in seen and len(seen) < 14_000
+
+
+def test_a_rule_never_stands_there_without_its_change(ws):
+    log = "[09:01] pc1$ python -m depot stock --wh SE => 57개 / " * 30
+    seen = _earlier(ws, ["날짜는 2026-01-02 처럼 써", "화면을 만들어 줘", "날짜는 이제 1월 2일처럼 써", *[f"{log} 이 오류를 봐줘"] * 25], "출고일을 보여줘", "만들었습니다")
+    assert "2026-01-02 처럼" in seen and "이제 1월 2일처럼" in seen and "뺐다" not in seen and len(seen) < 13_000
+    seen = _earlier(ws, ["규칙이야. 탭 대신 빈칸", *[f"{i}번 화면. {log}" for i in range(80)]], "다음 화면도", "만들었습니다")
+    assert "탭 대신 빈칸" in seen and "79번 화면" in seen and "개는 길이 때문에 뺐다)" in seen and len(seen) < 13_000
+    assert len(_earlier(ws, ["규칙이야. 탭 대신 빈칸", *[f"{i}번 화면. {log}" for i in range(80)]], "다음 화면도", "만들었습니다", window=16_000)) < 6500
+
+
+def test_verifier_reads_what_a_long_request_says_of_the_work(ws):
+    talk = " / ".join(f"{who}: 점심 먹고 이어서 하죠. 라벨 프린터는 {i}대 더 주문했습니다." for i in range(150) for who in ("유나", "도현"))
+    memo = f"회의록을 붙일게. {talk} / 서아: 보고 이름은 low 예요. 칸은 품목, 수량, 최소예요 / {talk}\n지금은 이동만 만들어 줘."
+    seen = _earlier(ws, [memo, "잠금도 만들어 줘"], "회의록에서 정한 보고를 만들어 줘", "보고 명령 `report low` 를 만들었습니다")
+    assert "보고 이름은 low 예요. 칸은 품목, 수량, 최소예요" in seen and "라벨 프린터는 70대" not in seen and len(seen) < 6000
+    assert "보고 이름은 low" not in _earlier(ws, [memo], "README 의 오타를 고쳐 줘", "오타 두 곳을 고쳤습니다")
+
+
+def test_a_revised_specification_is_shown_beside_the_first(ws):
+    rest = "\n".join(f"- 창고 {i} 의 담당자 전화번호는 총무팀 문서에서 찾는다. 바뀌면 총무팀이 따로 알려 준다." for i in range(60))
+    spec = lambda coupons, points: f"명세야.\n- 쿠폰은 {coupons}만 쓴다.\n- 적립금은 {points}부터 쓴다.\n" + "\n".join(f"- 쿠폰 {i}번 화면의 글꼴은 디자인이 나오면 맞춘다. 적립금 화면도 같다." for i in range(40)) + f"\n{rest}\n우선 뼈대만."
+    seen = _earlier(ws, [spec("한 장", "천원"), "화면을 만들어 줘", "기획이 바뀌었어. 앞으로는 이걸로 해 줘\n" + spec("두 장", "오천원")], "쿠폰과 적립금을 만들어 줘", "쿠폰은 두 장, 적립금은 오천원부터 쓰게 했습니다")
+    assert "쿠폰은 한 장만 쓴다" in seen and "쿠폰은 두 장만 쓴다" in seen and "적립금은 오천원부터" in seen and len(seen) < 13_000
+
+
+@pytest.mark.parametrize("before", [3, 30, 60])
+def test_what_goes_on_is_shown_whole_however_long_the_session_is(ws, before):
+    t = Transcript()
+    for text in ("규칙이야. 탭 대신 빈칸", *(f"{i}번 화면. " + "버튼을 누르면 목록이 바뀐다. " * 20 for i in range(before))):
+        t.user(text)
+        t.ai(says("했다"))
+        t.end()
+    demands = "요구 사항\n" + "\n".join(f"REQ-{i:02d}: 모듈 {i} 를 새 클라이언트로 옮기고 확인한다" for i in range(80))
+    for _ in range(2):
+        t.user(demands)
+        t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다.)")
+        t.end()
+    run = Run(ws, [calls(EDIT), says("끝냈다")], transcript=t, task="계속해줘")
+    run()
+    seen = run.model.judged[0].split("원 사용자 요청")[0]
+    assert seen.count("REQ-00") == 2 == seen.count("REQ-40") == seen.count("REQ-79") and "탭 대신 빈칸" in seen and len(seen) < 13_500
+
+
+def test_the_number_of_a_request_counts_both_ways(ws):
+    t = Transcript()
+    for text, how in (("규칙: 요청마다 CHANGES.txt 에 번호와 함께 적어. 입고를 만들어 줘", ""), ("출고를 만들어 즇", "stopped")):
+        t.user(text)
+        t.note(how, "(koda: 앞 요청은 답이 나오기 전에 멈췄다. 실행된 것은 없다.)") if how else t.ai(says("했다"))
+        t.end()
+    run = Run(ws, [calls(EDIT), says("고쳤다")], transcript=t, task="출고를 만들어 줘")
+    run()
+    assert "원 사용자 요청 (이 세션의 3번째 요청. 중단하거나 되돌린 것을 빼고 세면 2번째):" in run.model.judged[0]
+    run = Run(ws, [calls(("write_file", {"path": "b.py", "content": "1"})), says("고쳤다")], task="첫 요청")
+    run()
+    assert run.model.judged[0].startswith("원 사용자 요청:\n첫 요청")
+
+
+def test_a_request_that_was_taken_back_is_marked(ws):
+    t = Transcript()
+    for text in ("head() 를 고쳐 줘", "앞으로 날짜는 1월 2일처럼 써"):
+        t.user(text)
+        t.ai(says("했다"))
+        t.end()
+    run = Run(ws, [calls(EDIT), says("고쳤다")], transcript=t, task="출고일을 보여줘", turns=lambda: [{"request": 0}, {"request": 3, "undone": True}])
+    run()
+    assert "2번째 (되돌림): 앞으로 날짜는" in run.model.judged[0] and "1번째: head()" in run.model.judged[0] and "빼고 세면 2번째" in run.model.judged[0]
+
+
+def test_verifier_knows_the_rules_that_hold_for_every_request(ws):
+    t = Transcript()
+    t.add("head", system="s", memory=["고친 것은 docs/history.md 에 적는다"])
+    run = Run(ws, [calls(EDIT), says("고쳤다")], transcript=t, project=Project(rules="탭 대신 빈칸"), noted=lambda among: "\n".join(f"- {text}" for text in among))
+    run()
+    rules, noted = run.model.judged[0].split("[프로젝트 규칙")[1].split("[지난 대화에서 기억해 둔 것")
+    assert "탭 대신 빈칸" in rules and "지금 요청과 파일이 우선이다" in noted and "docs/history.md 에 적는다" in noted
+    (ws / "a.py").write_text("x = 1\n")
+    run = Run(ws, [calls(EDIT), says("고쳤다")])
+    run()
+    assert "[프로젝트 규칙" not in run.model.judged[0] and "기억해 둔 것" not in run.model.judged[0]
 
 
 def test_verifier_knows_the_request_that_was_broken_off(ws):
