@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
 
-from .artifacts import redact
+from .artifacts import redact_diff
 from .denygate import names_secret
 from .config import store_of
 from .diffscan import diff_report, fair_share, snapshot
@@ -45,6 +45,7 @@ _ONLY_TOOLS = {".next", ".nuxt", ".output", ".svelte-kit", ".astro", ".turbo", "
 _FEW = 5                                # changed files of an ignored folder that are named one by one
 _MAX_STORE_KB = 1024 * 1024
 _MAX_LISTED = 60                        # changed files named to the verifier
+_WIDE, _WIDE_CHARS = 20, 16_000         # lines around a change the verifier sees, as long as the diff stays this short. It takes what stands between two changes for missing when it cannot see it
 _KEPT_UNDONE, _KEEP_UNDONE_S = 10, 60 * 86400        # folders with the files that undos took away: the newest ones always, any other for two months
 _USER = os.getuid()
 _CLOCK_SLACK_S = 0.05                   # between our clock and the time stamps of a local disk
@@ -551,7 +552,10 @@ class Checkpoints:
             lines, lost = self._listed(work), [(mark, path) for mark, path in work.lost if path not in work.beside or names_secret(path)]
             lines += [f"M {c.path}{_NOT_KEPT if c.unshown else _ALL_OF_IT}" for c in work.came]
             if paths := [c.path for c in work.own + work.shared + work.came if not c.unshown]:
-                text = decode_lines(self._git("diff-tree", "-r", "-p", "-M", "-l200", "--no-color", "--no-ext-diff", "-U3", f"{before}:files", f"{after}:files", "--", *paths[:200]))
+                changes = lambda around: decode_lines(self._git("diff-tree", "-r", "-p", "-M", "-l200", "--no-color", "--no-ext-diff", f"-U{around}", f"{before}:files", f"{after}:files", "--", *paths[:200]))
+                text = changes(3)
+                if len(text) <= _WIDE_CHARS // 2 and len(wide := changes(_WIDE)) <= min(_WIDE_CHARS, room or _WIDE_CHARS) and "PRIVATE KEY-----" not in wide:        # one that has to be cut shows less than the plain one, and half a key is hard to tell
+                    text = wide
             diff = fair_share([c for c in re.split(r"(?m)^(?=diff --git )", text) if c.strip()], room)
         else:
             sights, (ours, _) = set(map(fold, log.sights)), self._clock(log)
@@ -560,7 +564,7 @@ class Checkpoints:
         lines += [f"{mark} {path}{_NOT_KEPT}" for mark, path in lost]
         if len(lines) > _MAX_LISTED:
             lines = [*lines[:_MAX_LISTED], f"(외 {len(lines) - _MAX_LISTED}개)"]
-        return list(map(readable, lines)), redact(printable(diff))[0]
+        return list(map(readable, lines)), redact_diff(printable(diff))
 
     # --- undo ---
 
@@ -609,7 +613,7 @@ class Checkpoints:
                         text = decode(data)[0]
                     side[c.path] = {"sha": content, "size": len(data), "text": text}
         lines, diff = diff_report(before, after, limit=room)
-        return list(map(readable, lines)), redact(printable(diff))[0]
+        return list(map(readable, lines)), redact_diff(printable(diff))
 
     def _kept(self, record: str) -> dict:
         try:

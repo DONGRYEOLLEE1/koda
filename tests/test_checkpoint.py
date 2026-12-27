@@ -1069,3 +1069,25 @@ def test_a_file_that_only_seems_to_be_readable_stops_no_snapshot(tmp_path):
         assert isinstance(turn.before, str) and turn.undo() == (["a.py"], []) and (tmp_path / "a.py").read_text() == "1\n"
     finally:
         subprocess.run(["chmod", "-N", str(tmp_path / "closed.py")], check=True)
+
+
+def test_the_verifier_sees_what_stands_around_a_change(tmp_path):
+    between = "".join(f"    step_{i}()\n" for i in range(14)) + "    if missing:\n        raise E30\n" + "".join(f"    step_{i}()\n" for i in range(14, 28))
+    _write(tmp_path, {"a.py": f"def out():\n{between}    return 1\n"})
+    changed = f"def plan():\n{between}    return 2\n"
+    turn = Turn(tmp_path).edit("a.py", changed).end()
+    assert "raise E30" in turn.evidence()[1]
+    small = turn.store.evidence(turn.before, turn.after, turn.log, 500)[1]
+    assert "생략" not in small and "return 2" in small        # for a small window the plain diff, which fits
+    long = "".join(f"value_{i} = {i}\n" for i in range(3000))
+    _write(tmp_path, {"b.py": long})
+    diff = Turn(tmp_path).edit("b.py", long.replace("0 = ", "0 =  ")).end().evidence()[1]       # every tenth line: with twenty lines around each it would be the whole file
+    assert " value_5 = 5\n" not in diff and " value_9 = 9\n" in diff
+
+
+def test_half_a_key_is_not_shown_for_the_sake_of_what_stands_around_a_change(tmp_path):
+    body = [f"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8{i:02d}" for i in range(26)]
+    for name, mark in (("deploy.yaml", "  # "), ("key.h", "// ")):
+        _write(tmp_path, {name: "retries: 3\n" + "\n".join(mark + line for line in ("-----BEGIN PRIVATE KEY-----", *body, "-----END PRIVATE KEY-----")) + "\nlast: 1\n"})
+        diff = Turn(tmp_path).edit(name, (tmp_path / name).read_text().replace("retries: 3", "retries: 5")).end().evidence()[1]
+        assert "+retries: 5" in diff and sum(line in diff for line in body) <= 2

@@ -100,6 +100,14 @@ def redact(text: str) -> tuple[str, int]:
     return text, total
 
 
+_CHANGE, _BESIDE = re.compile(r"(?m)^(?=diff --git |--- .*\n\+\+\+ |@@ -)"), re.compile(r"(?m)^(@@ -\S+ \+\S+ @@).+")
+
+
+def redact_diff(diff: str) -> str:
+    """The same for a diff, each change by itself: a key that is cut off in one place would hide all that comes before the end of a key in another. What git repeats behind the place of a change goes: it can be a line out of the middle of a key, and it is the function that stood there before, which made the verifier read moved code as another function."""
+    return "".join(redact(part)[0] for part in _CHANGE.split(_BESIDE.sub(r"\1", diff)))
+
+
 class ArtifactStore:
     """세션(또는 run) 단위 artifact 저장소. 저장 전 redaction·size cap 을 집행한다."""
 

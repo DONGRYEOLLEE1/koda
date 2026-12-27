@@ -5,7 +5,7 @@ import time
 import pytest
 
 from koda import artifacts
-from koda.artifacts import MASK, ArtifactStore, excerpt, redact
+from koda.artifacts import MASK, ArtifactStore, excerpt, redact, redact_diff
 from koda.config import store_of
 
 
@@ -185,3 +185,17 @@ def test_what_only_speaks_of_a_key_is_shown_and_no_text_takes_long():
         began = time.perf_counter()
         redact(line * (1_000_000 // len(line)))
         assert time.perf_counter() - began < 5
+
+
+def test_a_key_in_one_file_of_a_diff_hides_nothing_of_another():
+    head = "diff --git a/auth.py b/auth.py\n--- a/auth.py\n+++ b/auth.py\n@@ -1,9 +1,9 @@\n KEY = \"\"\"-----BEGIN PRIVATE KEY-----\n " + BODY.replace("\n", "\n ")
+    change = "\n@@ -40,3 +40,3 @@ def sign(user, key):\n-def sign(user, key, ttl=3600):\n+def sign(user, key, ttl=900):\n"
+    other = f"diff --git a/test_auth.py b/test_auth.py\n--- a/test_auth.py\n+++ b/test_auth.py\n@@ -13,9 +13,9 @@ {BODY[:64]}\n " + BODY.replace("\n", "\n ") + "\n -----END PRIVATE KEY-----\n-limit = 5\n+limit = 6\n"
+    shown = redact_diff(head + change + other)
+    assert "+def sign(user, key, ttl=900):" in shown and "+++ b/test_auth.py" in shown and "+limit = 6" in shown
+    assert MASK in shown and "MIIEvQIBADAN" not in shown and BODY[70:110] not in shown
+    assert redact_diff("@@ -1,2 +1,2 @@ def before_it_was_moved():\n x\n") == "@@ -1,2 +1,2 @@\n x\n"
+    gone = "diff --git a/k.lua b/k.lua\n--- a/k.lua\n+++ b/k.lua\n@@ -1,22 +1 @@\n--- -----BEGIN PRIVATE KEY-----\n--- " + BODY.replace("\n", "\n--- ") + "\n--- -----END PRIVATE KEY-----\n x = 1\n"
+    assert BODY[70:110] not in redact_diff(gone) and " x = 1" in redact_diff(gone)          # a removed line of a comment looks like the head of a file
+    plain = "diff --git a/a.py b/a.py\nindex 1..2 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    assert redact_diff(plain) == plain and redact_diff("") == ""
