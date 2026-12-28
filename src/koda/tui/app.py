@@ -36,6 +36,7 @@ from ..textfile import tame
 from ..tools.sandbox import guard
 from ..tools.undo import OTHERS, Undo, few, listed, places
 from ..workspace import Workspace
+from .keys import driver
 from .paths import index_paths, match_paths
 from .model import (
     DIFF_TOOLS,
@@ -219,7 +220,7 @@ class SessionRun:
 class KodaTui(App):
     TITLE = "koda"
     BINDINGS = [
-        ("ctrl+q", "graceful_quit", "종료"),
+        Binding("ctrl+q", "graceful_quit", "종료", priority=True),      # also while a dialog is open
         ("ctrl+b", "toggle_panel", "세션 패널"),
         Binding("ctrl+c", "ctrl_c", "중단/종료", priority=True, show=False),        # the prompt would take it for a copy
         Binding("escape", "esc", "중단", show=False),
@@ -320,8 +321,7 @@ class KodaTui(App):
         self._active_id = session.id
         self._new_run(session)
 
-        self._ctrl_c_at = 0.0
-        self._esc_at = 0.0
+        self._pressed: dict[str, float] = {}  # when a key that wants a second press was last pressed, see _again()
         self._last_key_at = 0.0               # wherever it went
         self._gauged = -1                     # what the server had counted when the gauge was drawn
         self._baseline: list | None = None    # tokens of what stands in front of every conversation, see _static_rows()
@@ -396,6 +396,9 @@ class KodaTui(App):
 
     def get_default_screen(self) -> Screen:
         return KodaScreen(id="_default")
+
+    def get_driver_class(self):
+        return driver(super().get_driver_class())
 
     def notify(self, message: str, *, title: str = "", severity="information", timeout=None, markup: bool = False) -> None:
         """Without markup: a message can hold brackets of its own, such as [provider=…], and Rich would end koda over them."""
@@ -1761,10 +1764,15 @@ class KodaTui(App):
 
     # --- stopping and leaving ---
 
+    def _again(self, key: str) -> bool:
+        """Whether this press belongs to one right before it."""
+        now = time.monotonic()
+        before, self._pressed[key] = self._pressed.get(key, 0.0), now
+        return now - before < _AGAIN_S
+
     def action_graceful_quit(self) -> None:
-        busy = [r.session.id for r in self._runs.values() if r.busy]
-        if busy:
-            self.notify(f"턴 실행 중입니다. 끝난 뒤에 종료할 수 있습니다 ({', '.join(busy)})", severity="warning")
+        if self._at_work and not self._again("ctrl+q"):
+            self.notify("작업 중입니다. 바로 Ctrl+Q 를 한 번 더 누르면 멈추고 종료합니다. 한 일은 남고, 다음에 이어서 할 수 있습니다.", severity="warning", timeout=_AGAIN_S)
             return
         self._leave()
 
@@ -1773,10 +1781,7 @@ class KodaTui(App):
         if self._copy_selection():
             self.screen.clear_selection()
             return
-        now = time.monotonic()
-        again = now - self._ctrl_c_at < _AGAIN_S
-        self._ctrl_c_at = now
-        if again:
+        if self._again("ctrl+c"):
             self._leave()
             return
         if self._stop(self._active):
@@ -1786,14 +1791,19 @@ class KodaTui(App):
 
     def action_esc(self) -> None:
         """Stops an answer, as in other tools of this kind. It takes two, because the first can be meant for a window that has just closed."""
-        run, now = self._active, time.monotonic()
+        run = self._active
         if not run.busy or run.turn.stopping:
             return
-        again, self._esc_at = now - self._esc_at < _AGAIN_S, now
-        if again and self._stop(run):
+        if self._again("escape") and self._stop(run):
             self.notify("답변을 중단합니다.")
         else:
             self.notify("한 번 더 Esc 를 누르면 답변을 중단합니다.", timeout=_AGAIN_S)
+
+    def on_key(self, event: Key) -> None:
+        """A key that nobody has taken. In silence somebody whose keyboard writes other letters would take koda for dead."""
+        held, _, letter = event.key.rpartition("+")
+        if not letter.isascii() and (held or any(len(key) == 1 for key in self.screen.active_bindings)):       # a letter alone is a shortcut only where there are such
+            self.notify(f"단축키는 영문 글자입니다. 지금 누른 키는 {event.key.capitalize()} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요.", severity="warning")
 
     def _stop(self, run: SessionRun) -> bool:
         """Stops the answer that is being written. False when there is none."""

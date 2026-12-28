@@ -3414,6 +3414,67 @@ def test_every_part_of_a_question_can_be_seen(tmp_path, size, tool, args):
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("typed, answer", [("y", True), ("1", True), ("n", False), ("4", False), ("ㅛ", None), ("5", None), ("11", None)])
+def test_a_question_takes_a_letter_or_its_number(tmp_path, typed, answer):
+    # With a Korean keyboard y is ㅛ, and the number is the same with every one.
+    async def go():
+        app, said = _make_app(tmp_path, None), []
+        async with app.run_test(size=(100, 30)) as pilot:
+            args = {"command": "npm install left-pad"}
+            app.push_screen(ApprovalModal(ApprovalRequest("run_command", args, lambda a: None, app.runner.approver.grants.offers("run_command", args))), said.append)
+            await _asked(pilot)
+            assert [str(b.label) for b in app.screen.query("Button")] == ["1·y 승인", "2·a 세션 허용", "3·s 세션 허용", "4·n 거부"]
+            await pilot.press(*typed, "enter")
+            await pilot.pause()
+            if answer is None:
+                assert not said and "답이 아닙니다" in _static_text(app.screen.query_one("#question_keys"))
+                await pilot.press("2", "enter")
+                await pilot.pause()
+                assert [scope.label for scope in said] == [app.runner.approver.grants.offers("run_command", args)[0].label]
+            else:
+                assert said == [answer]
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("asks", [False, True])
+def test_ctrl_q_leaves_in_the_middle_of_work_when_pressed_twice(tmp_path, asks):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        if asks:
+            await in_thread(lambda: approver("run_command", {"command": "npm install left-pad"}))
+        await asyncio.sleep(60)
+
+    async def go():
+        session = Session(tmp_path)
+        app = _make_app(tmp_path, fake, session=session)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _submit(pilot, "오래 걸리는 일")
+            assert await _wait(pilot, lambda: app._active.busy and app.runner._turn is not None and (not asks or len(app.screen_stack) == 2))
+            await pilot.press("ctrl+q")
+            assert await _wait(pilot, lambda: _said(app, "한 번 더 누르면")) and not app._exit and app._active.busy
+            await pilot.press("ctrl+q")
+            assert await _wait(pilot, lambda: app.return_value is not None)
+        assert session.path.exists()        # to go on with
+    asyncio.run(go())
+
+
+def test_a_shortcut_in_other_letters_is_not_passed_over_in_silence(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 30)) as pilot:
+            told = lambda: [n.message for n in app._notifications if "영문" in n.message]
+            await pilot.press("ㅊ")                     # into the prompt
+            assert app.query_one("#prompt", PromptArea).text == "ㅊ" and not told()
+            await pilot.press("ctrl+ㅊ")                # a terminal that does not say which key that is
+            assert len(told()) == 1 and "Ctrl+ㅊ" in told()[0]
+            app.query_one("#sp_list").focus()           # n and d are shortcuts here
+            await pilot.press("ㅜ")
+            assert len(told()) == 2 and " ㅜ " in told()[1]
+            app._active.conv.focus()                    # and here no letter is one
+            await pilot.press("ㅜ")
+            assert len(told()) == 2
+    asyncio.run(go())
+
+
 def test_long_undo_question_keeps_its_buttons(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
