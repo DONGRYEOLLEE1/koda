@@ -1000,7 +1000,7 @@ def test_resume_command_replays_history_and_switches_session(tmp_path):
             assert app.runner.session.id == "old1"
             # 이어서 대화하면 재개한 세션에 턴이 쌓인다
             await _submit(pilot, "이어서")
-            assert await _wait(pilot, lambda: len(app.runner.session.turns) == 2)
+            assert await _wait(pilot, lambda: len(app.runner.session.turns) == 2 and not app._active.busy)         # a turn is on record from its start
             assert app.runner.session.history[-1]["content"] == "새 답"
 
     asyncio.run(run())
@@ -2646,7 +2646,8 @@ def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         def play(step):
             def reply(messages):
-                while not state.get("sent"):            # the second request is there before the first reply is
+                state["asked"] = until = time.monotonic() + 20
+                while not state.get("sent") and time.monotonic() < until:            # the second request is there before the first reply is
                     time.sleep(0.01)
                 if step == "wait":
                     state["waiting"] = True
@@ -2668,7 +2669,7 @@ def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "하나")
-            assert await _wait(pilot, lambda: app.runner._turn is not None)
+            assert await _wait(pilot, lambda: state.get("asked"))           # before that the agent would take the second request along
             if left != "하나":
                 await _submit(pilot, "둘")
                 assert await _wait(pilot, lambda: app._active.queue == ["둘"])
@@ -2752,7 +2753,7 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
             assert any("수정한 파일: a.py" in f for f in _footers(app))
             assert app.query_one("#prompt").text == "하나"
             await _submit(pilot, "둘")
-            assert await _wait(pilot, lambda: len(app._active.session.turns) == 2)
+            assert await _wait(pilot, lambda: len(app._active.session.turns) == 2 and not app._active.busy)
             assert given[0] == [] and "수정한 파일: a.py" in given[1][-1]
     asyncio.run(go())
 
