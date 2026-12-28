@@ -140,7 +140,7 @@ class Context:
                 return True
         return False
 
-    def _unread(self) -> list[Entry]:
+    def unread(self) -> list[Entry]:
         """The results of the newest step, while the agent has not answered to them."""
         last = self.transcript.last("ai")
         return [e for e in self.transcript.entries[last.n:] if e.kind == "tool"] if last else []
@@ -148,7 +148,7 @@ class Context:
     def burst(self) -> int:
         """Makes room among the results that have just come, when there is little else. To forget that little would win nothing, and it can be what
         nobody can look up again."""
-        return self.squeeze(self._unread(), enough=True) if self.old(self.recent()) * self._ratio < self.space // 4 else 0
+        return self.squeeze(self.unread(), enough=True) if self.old(self.recent()) * self._ratio < self.space // 4 else 0
 
     def squeeze(self, among: list[Entry] | None = None, enough: bool = False) -> int:
         """Files read at once can be more than the window on their own. The small results stay whole, and of the large ones as many as there is room for,
@@ -178,7 +178,7 @@ class Context:
     def room_for_a_memo(self):
         """Results that have just come wait by their ends while the agent writes down what it knew before them, when they leave it no room for that."""
         limits, new = self.transcript.limits, []
-        if self.window - self.size() < (self.window - self.limit) // 2 and (new := self._unread()):
+        if self.window - self.size() < (self.window - self.limit) // 2 and (new := self.unread()):
             self.transcript.add("short", limits=limits | {e.n: ENDS for e in new})
         try:
             yield

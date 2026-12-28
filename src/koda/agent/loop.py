@@ -261,7 +261,8 @@ class Loop:
         if cut := cut or context.squeeze():
             self.calls.limits.forget()
             self.on_phase("note:cut")
-            self.transcript.note("portions", note_text("portions", cut=cut))
+            if context.unread():        # of others the agent has seen the whole
+                self.transcript.note("portions", note_text("portions", cut=cut))
 
     async def jot(self, first: int) -> None:
         """The agent writes down what it still needs of what goes out of sight, which is all in front of entry `first`. What a file has told it, it has

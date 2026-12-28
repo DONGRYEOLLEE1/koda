@@ -682,6 +682,16 @@ def test_many_files_at_once_push_out_nothing_that_came_before(ws):
     assert f"{16 - len(whole)}개는 앞뒤만 실었다" in run.model.requests[-1][-1].text         # or it takes them for read
 
 
+def test_the_note_on_what_was_not_seen_breaks_no_answer_in_two(ws):
+    for i in range(16):
+        (ws / f"n{i}.md").write_text(f"{i}번 회의 이야기\n" * 400)
+    steps = [calls(*(("read_file", {"path": f"n{i}.md"}) for i in range(16))), says("1장. " + words(6000), finish="length"), says("2장. 끝.")]
+    run = Run(ws, steps, work=False, window=60_000)
+    answer = run()["answer"]
+    assert answer.startswith("1장. ") and answer.endswith("2장. 끝.") and run.phases.count("note:cut") > 1
+    assert sum(e.kind == "note" and e.data["note"] == "portions" for e in run.transcript.entries) == 1         # the second time the agent had seen them
+
+
 def test_the_question_for_a_memo_names_the_files_that_go(ws):
     # Asked for "what is still needed", Haiku kept 37 of 240 findings about notes it had just read whole, and read them all again. By name it was 159.
     for i in range(0, 60, 2):
