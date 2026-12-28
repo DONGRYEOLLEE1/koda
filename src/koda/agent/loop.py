@@ -246,9 +246,10 @@ class Loop:
         enough, a summary in the place of all but the newest steps. When it is the newest results that are too much, only they become shorter.
         memo: not when the server has just refused the prompt."""
         context = self.context
-        cut, first = context.burst(), context.recent()
-        if not cut and context.old(first):
+        cut = context.burst()
+        if not cut and context.old(context.recent()):
             if memo:
+                first = context.recent(0)           # only the newest step stays for certain: the memo takes room from the others
                 with context.room_for_a_memo():
                     await self.jot(first)
             self.calls.limits.forget()

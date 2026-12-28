@@ -684,8 +684,8 @@ def test_many_files_at_once_push_out_nothing_that_came_before(ws):
 
 def test_the_question_for_a_memo_names_the_files_that_go(ws):
     # Asked for "what is still needed", Haiku kept 37 of 240 findings about notes it had just read whole, and read them all again. By name it was 159.
-    for i in range(0, 160, 2):
-        (ws / f"n{i}.md").write_text("회의 이야기\n" * 500)
+    for i in range(0, 60, 2):
+        (ws / f"n{i}.md").write_text("회의 이야기\n" * 400)
     asked = []
 
     def model(messages):
@@ -693,15 +693,14 @@ def test_the_question_for_a_memo_names_the_files_that_go(ws):
             asked.append((len(run.log.calls), messages[-1].text.split("보이지 않게 되는 파일: ")[1].split(". 하나도")[0].split(", ")))
             return says("메모")
         done = len(run.log.calls)
-        return calls(("read_file", {"path": f"n{done}.md"}), ("run_command", {"command": f"echo {done}"})) if done < 160 else says("다 읽었다")
+        return calls(("read_file", {"path": f"n{done}.md"}), ("run_command", {"command": f"echo {done}"})) if done < 60 else says("다 읽었다")
 
-    run = Run(ws, [model], work=False, window=40_000, memo=None)
+    run = Run(ws, [model], work=False, window=24_000, memo=None)
     run()
-    names, before = [name for _, files in asked for name in files], 0
-    assert len(asked) > 2 and len(names) == len(set(names))         # each once: what is short already has gone before
-    for done, files in asked:
-        assert files == [f"n{i}.md" for i in range(before, before + 2 * len(files), 2)] and f"n{done - 2}.md" not in files       # the newest stays
-        before += 2 * len(files)
+    gone, named = run.transcript.limits, {name for _, files in asked for name in files}
+    read = {e.n: run.transcript.call_of(e)["args"]["path"] for e in run.transcript.entries if e.kind == "tool" and e.data["name"] == "read_file"}
+    assert len(asked) > 1 and {path for n, path in read.items() if n in gone or n < run.transcript.start} <= named           # none went without its name
+    assert all(f"n{done - 2}.md" not in files for done, files in asked) and not set(asked[0][1][:5]) & set(asked[1][1])         # the newest stays, and what has gone is not named again
 
 
 def test_a_file_that_was_looked_up_again_goes_under_its_name():

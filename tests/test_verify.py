@@ -7,7 +7,6 @@ import pytest
 from langchain_core.runnables import RunnableLambda
 
 import koda.agent.verify as V
-import koda.llm as L
 from koda.agent.context import text_tokens
 from koda.textfile import both_ends
 
@@ -41,7 +40,7 @@ def test_a_judge_that_cannot_say_what_is_wrong_has_found_no_fault(answer, verdic
 
 
 @pytest.mark.parametrize("breaks, verdict, tries", [([True, True], "pass", 3), ([True] * 9, "unverified", 5), ([False], "unverified", 1)])
-def test_a_dropped_line_costs_no_verdict(monkeypatch, breaks, verdict, tries):
+def test_a_dropped_line_costs_no_verdict(breaks, verdict, tries):
     # The call of a judge was made once, and a network that is away for ten seconds took the verdict on ten minutes of work with it.
     asked = []
 
@@ -54,7 +53,6 @@ def test_a_dropped_line_costs_no_verdict(monkeypatch, breaks, verdict, tries):
                 return schema(reasoning="됐다", verdict="pass")
             return RunnableLambda(ask)
 
-    monkeypatch.setattr(L, "_TRY_AGAIN_S", (0, 0, 0, 0))
     assert asyncio.run(V.judge(Judge(), "x"))[0] == verdict and len(asked) == tries
 
 
