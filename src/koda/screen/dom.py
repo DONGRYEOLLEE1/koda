@@ -26,6 +26,8 @@ TAG_TYPES: dict[str, str] = {
     "textarea": "INPUT",
     "img": "IMAGE",
     "svg": "IMAGE",
+    "canvas": "IMAGE",
+    "video": "IMAGE",
     "nav": "NAV",
     "li": "LIST_ITEM",
 }
@@ -51,7 +53,7 @@ _JS_TEMPLATE = r"""() => {
   const INPUT_TYPES = __INPUT_TYPES__;
   const LIMIT = __LIMIT__;
   const SKIP = new Set(["script", "style", "noscript", "template", "head", "meta", "link", "title", "br", "wbr"]);
-  const SPECIAL = new Set(["button", "a", "input", "select", "textarea", "img", "svg"]);
+  const SPECIAL = new Set(["button", "a", "input", "select", "textarea", "img", "svg", "canvas", "video", "iframe"]);
   const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
   const sx = window.scrollX || 0;
   const sy = window.scrollY || 0;
@@ -70,7 +72,7 @@ _JS_TEMPLATE = r"""() => {
   const visible = (el) => {
     const cs = getComputedStyle(el);
     if (cs.display === "none" || cs.visibility === "hidden") return false;
-    for (let a = el; a; a = a.parentElement) {
+    for (let a = el; a; a = a.parentElement || (a.getRootNode().host || null)) {
       if (parseFloat(getComputedStyle(a).opacity) <= 0) return false;
     }
     if (!el.getClientRects().length) return false;
@@ -88,8 +90,13 @@ _JS_TEMPLATE = r"""() => {
     return norm(el.innerText !== undefined ? el.innerText : el.textContent);
   };
   const out = [];
-  const root = document.body || document.documentElement;
-  for (const el of root.querySelectorAll("*")) {
+  const all = function* (root) {
+    for (const el of root.querySelectorAll("*")) {
+      yield el;
+      if (el.shadowRoot) yield* all(el.shadowRoot);
+    }
+  };
+  for (const el of all(document.body || document.documentElement)) {
     if (out.length >= LIMIT) break;
     const tag = el.tagName.toLowerCase();
     if (SKIP.has(tag)) continue;
@@ -145,9 +152,19 @@ def normalize_box(bbox_px: list[int], size: tuple[int, int]) -> list[int]:
     return out
 
 
+def whole(value: Any) -> Any:
+    """What a page has said without halves of characters, as a text has that is typed letter by letter through an emoji. No file could hold them."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, dict):
+        return {k: whole(v) for k, v in value.items()}
+    return [whole(v) for v in value] if isinstance(value, list) else value
+
+
 def boxes_from_raw(raw: Any, size: tuple[int, int]) -> list[DomBox]:
     """Turn the evaluate() result into DomBox records, dropping malformed entries."""
     boxes: list[DomBox] = []
+    raw = whole(raw)
     if not isinstance(raw, list):
         return boxes
     for item in raw:
@@ -177,23 +194,22 @@ def boxes_from_raw(raw: Any, size: tuple[int, int]) -> list[DomBox]:
     return boxes
 
 
-def evaluate_isolated(page, expression: str, timeout_ms: int = EVALUATE_TIMEOUT_MS) -> Any:
+def evaluate_isolated(page, expression: str, timeout_ms: int = EVALUATE_TIMEOUT_MS, own_world: bool = False) -> Any:
     """Evaluate a JS expression in a fresh isolated world of the page's main frame over CDP.
 
     The page's own scripts cannot reach that world's prototypes, so a page that patches
     getBoundingClientRect or innerText in its main world does not forge the result, and the
     timeout terminates the evaluation instead of hanging the caller. Works with page JavaScript
-    disabled as well. Raises RuntimeError on a JS exception; protocol errors propagate as the
+    disabled as well. own_world: in the world of the page's own scripts instead, waiting for a promise. Raises RuntimeError on a JS exception; protocol errors propagate as the
     Playwright error type.
     """
     cdp = page.context.new_cdp_session(page)
     try:
-        frame_id = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
-        world = cdp.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": ISOLATED_WORLD})
-        res = cdp.send("Runtime.evaluate", {
-            "expression": expression, "contextId": world["executionContextId"],
-            "returnByValue": True, "timeout": timeout_ms,
-        })
+        where = {"awaitPromise": True, "userGesture": True}
+        if not own_world:
+            frame_id = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+            where = {"contextId": cdp.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": ISOLATED_WORLD})["executionContextId"]}
+        res = cdp.send("Runtime.evaluate", {"expression": expression, "returnByValue": True, "timeout": timeout_ms, **where})
     finally:
         cdp.detach()
     if "exceptionDetails" in res:

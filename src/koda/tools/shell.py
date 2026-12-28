@@ -1,156 +1,144 @@
 from __future__ import annotations
 
-import atexit
+import json
 import os
 import shutil
-import signal
 import subprocess
-import tempfile
-from pathlib import Path
+from functools import lru_cache
+from typing import Literal
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
+from .. import proc
+from ..approvals import check_result, is_read_only
 from ..workspace import Workspace
+from .sandbox import _bwrap_prefix, readonly_prefix
 
 # 실행 전 승인이 필요한 도구 이름 (Permission middleware 가 참조)
 DANGEROUS_TOOLS = {"run_command"}
 
-# background 로 띄운 프로세스 그룹들 — koda 정상 종료 시 정리한다. bwrap 이 있으면 --die-with-parent
-# 가 정리하지만, bwrap 미설치 환경에선 start_new_session 으로 분리된 프로세스가 남으므로 여기서 죽인다.
-_bg_pgids: set[int] = set()
+# Nobody can answer a prompt or save an editor buffer behind a tool call.
+NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
+                   "PYTHONUNBUFFERED": "1"}     # output goes to a file, where Python would hold it back until the end: a script that still runs looks stuck then
+_BASH = shutil.which("bash") or shutil.which("sh") or "sh"      # found once in koda's own PATH, not in a project's .venv/bin. Alpine has no bash
 
 
-def _reap_background() -> None:
-    for pgid in _bg_pgids:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+@lru_cache(maxsize=1)
+def _knows_pipefail() -> bool:
+    """bash and the ash of BusyBox do, dash does not."""
+    return _BASH.endswith("bash") or subprocess.run([_BASH, "-o", "pipefail", "-c", ":"], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
 
 
-atexit.register(_reap_background)
-
-_no_sandbox_warned = False
-
-
-def _warn_no_sandbox_once():
-    global _no_sandbox_warned
-    if not _no_sandbox_warned:
-        _no_sandbox_warned = True
-        import sys
-        sys.stderr.write("  · OS 샌드박스(bubblewrap) 비활성 — 워크스페이스 밖 쓰기는 denygate 패턴 방어만 적용됨\n")
-
-
-def _bwrap_prefix(ws: Workspace) -> list[str]:
-    """bubblewrap 가용 시 OS 격리 argv 접두. 루트는 read-only·워크스페이스만 쓰기·~/.cache 는 쓰기 허용. 미설치/BH_SANDBOX=off 면 빈 접두."""
-    if os.environ.get("BH_SANDBOX") == "off" or not shutil.which("bwrap"):
-        _warn_no_sandbox_once()  # 결정론 보장의 실제 경계가 bwrap 설치 여부임을 알린다
-        return []
-    prefix = [
-        "bwrap",
-        "--ro-bind", "/", "/",
-        "--bind", str(ws.root), str(ws.root),
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--die-with-parent",
-        "--new-session",
-    ]
-    cache = Path.home() / ".cache"
-    if cache.is_dir():
-        prefix += ["--bind", str(cache), str(cache)]
-    return prefix + ["--"]
+def only_real_repositories(env: dict) -> dict:
+    """The environment of a command nobody was asked about. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start; an unpacked archive can bring a real one with a monitor. Commands somebody agreed to do without this, because the tests of a project may work with bare repositories."""
+    n = int(count) if (count := env.get("GIT_CONFIG_COUNT", "")).isdecimal() else 0       # the user's own pairs stay
+    pairs = {"safe.bareRepository": "explicit", "core.fsmonitor": "false", "core.hooksPath": os.devnull, "log.showSignature": "false"}
+    return {**env, "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_COUNT": str(n + len(pairs)), **{f"GIT_CONFIG_{part}_{i}": text for i, pair in enumerate(pairs.items(), n) for part, text in zip(("KEY", "VALUE"), pair)}}
 
 
 def _workspace_env(ws: Workspace) -> dict:
-    """워크스페이스에 자체 .venv 가 있으면 그 환경을 우선한다 — 없으면 python 이 부모(koda) venv 로 해석돼 거짓 성공 증거가 된다."""
-    env = os.environ.copy()
+    """워크스페이스에 자체 .venv 가 있으면 그 환경을 우선한다. 없으면 python 이 부모(koda) venv 로 해석돼 거짓 성공 증거가 된다."""
+    env = {**os.environ, **NON_INTERACTIVE}
     venv_bin = ws.root / ".venv" / "bin"
     if venv_bin.is_dir():
-        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH') or os.defpath}"
         env["VIRTUAL_ENV"] = str(ws.root / ".venv")
     return env
 
 
-def _fmt_output(returncode: int, stdout: str, stderr: str,
-                head: int = 40, tail: int = 40, err: int = 20) -> str:
-    """긴 출력을 head+tail 로 발췌하고 생략 줄수를 명시한다 — tail-only 절단의 불투명성을 방지한다."""
-    def cut(text: str, h: int, t: int) -> str:
-        lines = text.splitlines()
-        if len(lines) <= h + t:
-            return text
-        return "\n".join(lines[:h] + [f"…({len(lines) - h - t}줄 생략)…"] + lines[-t:])
-    return (
-        f"exit_code={returncode}\n"
-        f"stdout:\n{cut(stdout, head, tail)}\n"
-        f"stderr:\n{cut(stderr, err, err)}"
-    )
+def for_unasked(env: dict, ws: Workspace) -> dict:
+    """The environment of a command nobody was asked about: nothing of the repository decides what it starts. `npm --version` looks for its node in PATH, too."""
+    own = f"{ws.root / '.venv' / 'bin'}{os.pathsep}"
+    return only_real_repositories({name: value.removeprefix(own) if name == "PATH" else value for name, value in env.items()})
 
 
-def _run_background(ws: Workspace, command: str) -> str:
-    """장수명 프로세스(서버·watch)를 detach 실행하고 즉시 반환한다. 출력 파이프를 잡지 않아야
-    블록되지 않으므로 stdin 은 끊고 stdout/stderr 는 로그파일로 보낸다. start_new_session 으로
-    koda 프로세스 그룹에서 분리하고, pgid 를 기록해 koda 종료 시 정리한다(atexit)."""
-    log_dir = ws.root / ".koda" / "run"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    fd, log_path = tempfile.mkstemp(prefix="cmd-", suffix=".log", dir=str(log_dir))
-    os.chmod(log_path, 0o600)  # 로그엔 redaction 전 원문(잠재 시크릿)이 남을 수 있어 소유자 전용으로 제한
-    logf = os.fdopen(fd, "wb")
-    try:
-        proc = subprocess.Popen(
-            _bwrap_prefix(ws) + ["bash", "-o", "pipefail", "-c", command], cwd=str(ws.root),
-            stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
-            start_new_session=True, env=_workspace_env(ws),
-        )
-    finally:
-        logf.close()  # 부모 fd 는 닫는다 — 자식이 dup 복제본을 물고 있어 로그는 계속 쓰인다
-    _bg_pgids.add(proc.pid)  # start_new_session 이라 pid == pgid (세션 리더)
-    rel = os.path.relpath(log_path, ws.root)
-    return (
-        f"백그라운드 실행 시작: PID={proc.pid}, 로그={rel}\n"
-        f"반환을 기다리지 않는다(koda 종료 시 함께 정리된다). 기동 확인은 포트를 직접 두드려라"
-        f"(예: `ss -tlnp | grep :PORT`, `curl -s -o /dev/null -w '%{{http_code}}' URL`). "
-        f"실패로 의심되면 `cat {rel}` 로 로그를 확인하라."
-    )
+_ENDS_WITH_ANSWER = "koda 는 이번 답을 내면 바로 끝나고 뒤에서 도는 것도 그때 함께 꺼진다. 사용자가 이어서 쓸 서버면 켜 두었다고 하지 말고 직접 띄울 명령을 알려 줘라."
 
 
-def make_shell_tools(ws: Workspace) -> list:
-    """워크스페이스에 바인딩된 셸 도구 목록 (위험)."""
+def shell_argv(command: str, reads: bool = False) -> list[str]:
+    """With pipefail, or the exit code of `pytest … | tail` would be the 0 of tail. Not for a line that only reads: there `grep … | head -3 && …` would end at the head, which stops the grep once it has its three lines."""
+    return [_BASH, *(() if reads or not _knows_pipefail() else ("-o", "pipefail")), "-c", command]
+
+
+def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) -> list:
+    """워크스페이스에 바인딩된 셸 도구 목록 (위험). jobs: commands of the session that go on after their call. seen: where it is noted what the agent has read."""
+    jobs = jobs if jobs is not None else proc.Jobs()
 
     @tool
-    def run_command(command: str, timeout: int = 60, background: bool = False) -> str:
+    async def run_command(command: str, timeout: int = 60, background: bool = False, description: str = "") -> str:
         """워크스페이스에서 셸 명령을 실행한다(`bash -c`, 파이프·리다이렉트 사용 가능).
 
-        테스트·린트·타입체크·빌드·진단 실행과 파일 구조 파악(`ls`·`find`·`tree -L 2`)에 쓴다.
-        **질의에 맞춘 최소 출력** 명령을 짜라 — 큰 덤프 대신 파이프·플래그로 좁혀라(예:
+        테스트·린트·타입체크·빌드·진단 실행과 파일 구조 파악(`ls`·`find`)에 쓴다.
+        **질의에 맞춘 최소 출력** 명령을 짜라. 큰 덤프 대신 파이프·플래그로 좁혀라(예:
         `pytest -q 2>&1 | tail -40`, `grep -rn X src | head -50`, `ls -al | head`,
-        `find . -maxdepth 2 -name '*.py'`). 위험 작업이므로 실행 전 사용자 승인이 필요하다.
+        `find . -maxdepth 2 -name '*.py'`). 승인이 필요한 명령이면 koda 가 사용자에게 묻는다.
+        입력을 기다리는 명령은 쓰지 마라(stdin 이 닫혀 있다).
 
-        **끝나지 않는 장수명 프로세스(개발 서버 `uvicorn`·`npm run dev`, `--watch`, 데몬)는 반드시
-        `background=True` 로 실행하라.** foreground(기본)로 서버를 띄우면 프로세스가 종료되지 않아
-        timeout 까지 블록되고 실패로 오인된다. background 는 즉시 PID·로그경로를 돌려주며, 기동
-        여부는 포트를 직접 확인하라(`ss -tlnp`, `curl`). 명령이 끝나는 작업은 background 를 쓰지 마라.
+        timeout 초 안에 끝나지 않으면 명령은 멈추지 않고 뒤에서 계속 돌며 작업 번호를 돌려준다. `job` 으로
+        기다리거나 멈춘다. 개발 서버·`--watch` 처럼 **끝나지 않는 프로세스는 `background=True`** 로 띄워라.
+        바로 작업 번호를 돌려주니, 기동 여부는 포트를 두드리거나 `job(action="read")` 로 확인한다.
+
+        description 에는 이 명령이 하는 일을 사용자가 알아볼 한 구절로 적는다(예: "전체 테스트 실행", "수량 계산 재현"). 화면에 명령 대신 보인다.
         """
+        if not command.strip():         # it would end with exit code 0 and look like a check that passed
+            return "오류: command 가 비어 있다. 실행할 명령을 적어라."
+        reads = is_read_only(command, ws.root)
+        argv, env = shell_argv(command, reads), _workspace_env(ws)
+        ends = _ENDS_WITH_ANSWER if jobs.until_answer else proc.ENDS_WITH_KODA
         try:
             if background:
-                return _run_background(ws, command)
-            # pipefail: 프롬프트가 권하는 `pytest … | tail` 꼴에서 exit_code 가 tail 의 0 으로 덮여 실패가 성공으로 보고되는 것을 막는다.
-            proc = subprocess.run(
-                _bwrap_prefix(ws) + ["bash", "-o", "pipefail", "-c", command], cwd=str(ws.root),
-                capture_output=True, text=True, timeout=timeout, env=_workspace_env(ws),
-            )
-        except FileNotFoundError:  # bash/bwrap 자체 부재 — 실행 전체를 죽이지 않게 오류 문자열로
+                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env)
+                return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). {ends} 기동은 포트로 확인하라"
+                        f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
+            prefix = None
+            if reads:       # nobody was asked, so it runs where it could not write either
+                prefix, env = readonly_prefix(ws), for_unasked(env, ws)
+            ended = seen.watch(command, ws.root) if seen else None
+            result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
+            said = proc.report(result, command, timeout, ends)
+            if ended and result.reason != "job":
+                ended(said)
+        except FileNotFoundError:  # bash/bwrap 자체 부재
             return (
                 "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "
                 "시도하거나 해당 단계를 생략하고 보고하라."
             )
-        except subprocess.TimeoutExpired:
-            return (
-                f"오류: 시간 초과({timeout}s): {command}. 끝나지 않는 서버·watch 라면 "
-                f"background=True 로 다시 실행하라. 아니면 더 작은 범위로 좁혀라."
-            )
-        except Exception as e:  # 예외를 그래프로 흘리지 않는다 — ToolNode re-raise 크래시 방지
-            return f"오류: 명령 실행 실패({type(e).__name__})."
-        return _fmt_output(proc.returncode, proc.stdout, proc.stderr)
+        except (OSError, ValueError) as e:
+            return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
+        return said
 
-    return [run_command]
+    @tool
+    async def job(action: Literal["list", "read", "wait", "stop"], id: int = 0, seconds: int = 120) -> str:
+        """뒤에서 도는 명령(작업)을 다룬다.
+
+        Args:
+            action: list(작업 목록), read(지금까지의 출력), wait(끝날 때까지 기다려 종료코드와 출력을 받는다), stop(멈춘다)
+            id: run_command 가 알려 준 작업 번호. 작업이 하나뿐이면 생략할 수 있다
+            seconds: wait 가 기다릴 최대 시간(초, 600 까지). 다른 할 일이 없으면 sleep 을 되풀이하지 말고 wait 를 쓴다
+        """
+        if action == "list":
+            return "\n".join(map(str, jobs.all())) or "(뒤에서 도는 작업이 없다)"
+        found = jobs.get(id) if id else jobs.all()[0] if len(jobs.all()) == 1 else None
+        if found is None:
+            return f"오류: 작업 {id or '번호'} 을(를) 찾지 못했다. 지금 작업: {'; '.join(map(str, jobs.all())) or '없음'}"
+        if action == "wait":
+            await found.command.wait(max(1, min(seconds, 600)), bounded=False)
+        elif action == "stop":
+            await jobs.stop(found)
+            said = f"멈췄다: {found}\n마지막 출력:\n{found.command.output() or '(출력 없음)'}"
+            jobs.forget(found)
+            return said
+        return job_report(jobs, found)
+
+    run_command.func = proc.sync_version(run_command.coroutine)
+    return [run_command, job]
+
+
+def job_report(jobs: proc.Jobs, job: proc.Job) -> str:
+    """A finished job reads like the command itself would have, exit code first, and is done with. The command stands next to it, because the call that started it can be long ago."""
+    c = job.command
+    if c.running:
+        return f"{job}\n지금까지의 출력:\n{c.output() or '(출력 없음)'}"
+    text = f"exit_code={c.code}\n[작업 {job.id}: {json.dumps(job.text, ensure_ascii=False)}] {c.seconds}초\n{c.output() or '(출력 없음)'}{proc.cut_by_head(c.code)}"
+    jobs.forget(job)
+    return text

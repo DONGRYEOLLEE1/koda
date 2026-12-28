@@ -6,6 +6,7 @@ import importlib
 import json
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from koda.screen.render import (
     RenderError,
     check_target,
     derive_name,
+    noon_ms,
     parse_viewport,
     render,
     sanitize_name,
@@ -123,7 +125,8 @@ def test_console_errors_collected_and_blocked_resources_excluded(rendered):
 
 def test_dates_and_random_are_pinned(rendered):
     texts = {b.text for b in rendered.boxes}
-    assert any(t.startswith("1767225600000 2026-01-01T00:00:00.000Z") for t in texts)
+    noon = noon_ms()
+    assert any(t.startswith(f"{noon} {datetime.fromtimestamp(noon / 1000, timezone.utc):%Y-%m-%dT%H:%M:%S}.000Z") for t in texts)
     assert any(t.startswith("0.2523451747838408") for t in texts)
 
 
@@ -139,7 +142,7 @@ def test_workspace_file_iframe_allowed_and_outside_one_blocked(site):
 
     # .koda/ is koda's own state: a page may not pull sessions or memory into a frame the parser would read.
     r = render(site, "site/koda.html", viewport="400x300")
-    assert r.blocked == 1 and [b.text for b in r.boxes] == ["본문"]
+    assert r.blocked == 1 and [(b.tag, b.text) for b in r.boxes] == [("iframe", ""), ("p", "본문")]
     renders_png = (site.root / ".koda" / "renders" / "before.png").as_uri()
     assert render_module._file_allowed(site, renders_png)
     assert not render_module._file_allowed(site, (site.root / ".koda" / "sessions" / "s.txt").as_uri())
@@ -210,10 +213,11 @@ def test_render_inside_a_running_event_loop_moves_to_a_thread(site):
 
 def test_missing_playwright_gives_the_install_hint(site, monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    monkeypatch.setattr("koda.screen.webkit.available", lambda: False)
     with pytest.raises(RenderError) as exc:
         render(site, "site/clean.html", name="nope")
     assert str(exc.value) == PLAYWRIGHT_MISSING
-    assert "uv sync --extra tui --extra visual" in PLAYWRIGHT_MISSING and "playwright install chromium" in PLAYWRIGHT_MISSING
+    assert "설치하지 말고" in PLAYWRIGHT_MISSING and "docs/visual.md" in PLAYWRIGHT_MISSING        # what a tool says last is what a small model does next
 
     tool = {t.name: t for t in make_screen_tools(site, None, "http://x/props")}["render_page"]
     assert tool.invoke({"target": "site/clean.html"}) == f"오류: {PLAYWRIGHT_MISSING}"
@@ -273,8 +277,9 @@ def test_render_page_tool_output_format(site):
     assert lines[0].startswith("렌더 완료 · .koda/renders/tool.png · 1280x800 · 콘솔 에러 2건 · 외부 차단 3건 · DOM 요소 ")
     assert lines[1] == f"파일: {(site.root / '.koda' / 'renders' / 'tool.png').as_uri()}"
     assert lines[2].startswith("DOM 요소 ") and lines[2].endswith(" · .koda/renders/tool.dom.json")
-    assert lines[3] == "콘솔: boom" and lines[4].endswith("late")
-    assert len(lines) == 5
+    assert lines[3].startswith("차단한 주소: https://example.com/x.css, https://example.com/x.png, file://")
+    assert lines[4] == "콘솔: boom" and lines[5].endswith("late")
+    assert len(lines) == 6
 
     capped = tool.invoke({"target": "site/tall.html", "full_page": True, "viewport": "600x400"})
     assert capped.splitlines()[0].startswith(f"렌더 완료 · .koda/renders/site_tall.png · 600x{MAX_FULL_PAGE_HEIGHT} · 콘솔 에러 0건 · 외부 차단 0건 · DOM 요소 ")
@@ -344,7 +349,8 @@ def test_localhost_url_allows_same_origin_only(site, served):
     r = render(site, f"http://127.0.0.1:{served}/served.html")
 
     assert r.name == f"127.0.0.1_{served}_served.html"
-    assert r.blocked == 1 and r.console_errors == []
+    # Nobody listens at port 1, so nothing was kept from the page: that is a server which is down, and a fault to be told.
+    assert r.blocked == 0 and [e.partition(" (")[0] for e in r.console_errors] == ["불러오지 못함: http://127.0.0.1:1/x.js"]
     assert any(b.text == "served" for b in r.boxes)
     assert store.load_meta(r.meta).source_digest == source_digest(site)      # a URL target has the tree digest too
 
@@ -379,7 +385,7 @@ def test_popup_service_worker_websocket_and_redirect_cannot_reach_another_origin
         render(site, f"http://127.0.0.1:{served}/redirect-out", name="redir")
     assert hits == []
     r = render(site, f"http://127.0.0.1:{served}/redirect-in", name="redir")       # same-origin redirects still work
-    assert any(b.text == "served" for b in r.boxes) and r.blocked == 1                # served.html's off-origin script only
+    assert any(b.text == "served" for b in r.boxes) and r.blocked == 0
 
 
 def test_unreachable_localhost_is_an_error(site):

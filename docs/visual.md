@@ -2,32 +2,33 @@
 
 **English** · [한국어](visual.ko.md) · back to the [README](../README.md)
 
-koda can use the screen as evidence while it codes. The coder renders a page headless, parses a capture or a render with a vision model, and compares two screens in code; the verifier reads those results before the coder's own claims. There is no GUI-driving agent: the three tools only read the workspace and write under `.koda/renders/`.
+koda can use the screen as evidence while it codes. The agent renders a page headless, parses a capture or a render with a vision model, and compares two screens in code; the verifier reads those results before the agent's own claims. There is no GUI-driving agent: the three tools only read the workspace and write under `.koda/renders/`.
 
 [Scenarios](#scenarios) · [Tools](#tools) · [Files](#files) · [Install](#install) · [Settings](#settings) · [Limits](#limits)
 
 ## Scenarios
 
-Requests go through the TUI or `koda chat` as usual. The router sends them down the edit path because they change code; an analysis-only question such as "what is broken in this capture?" goes to the read path, where `parse_screen` is available too.
+Requests go through the TUI, `koda chat` or `koda run` as usual. An analysis-only question such as "what is broken in this capture?" works too, and changes nothing. After an ordinary change to a page the agent renders it once to look for console errors and an empty page. Without a browser it checks what it can, says that it has not seen the screen, and leaves your own browser alone. Three kinds of request need more:
 
-| | Request | What the coder does |
+| | Request | What the agent does |
 |---|---|---|
-| Screenshot bug fix | "The title overlaps the menu like in bug.png. Find the cause, fix it and render again to check." | `parse_screen(bug.png)` lists the elements and the overlap issue. The coder finds the source by the element's text, edits it, then `render_page` and `parse_screen` on the render confirm the issue is gone. |
+| Screenshot bug fix | "The title overlaps the menu like in bug.png. Find the cause, fix it and render again to check." | `parse_screen(bug.png)` lists the elements and the overlap issue. The agent finds the source by the element's text, edits it, then `render_page` and `parse_screen` on the render confirm the issue is gone. |
 | Refactor that must not change the screen | "The four cards are copy-pasted. Pull them into a data array and one template function. The screen must stay exactly the same." | `render_page(..., name="before")` before any edit, `render_page(..., name="after")` after it, then `screen_diff` must say `동등` (equal). A baseline taken after the first edit does not count. |
-| Design gap | "Match design.png. Add the missing section and fix the text that differs." | `parse_screen(design.png)` gives the design's size, the coder renders the page at that viewport, and `screen_diff(design.png, render)` lists missing elements and text mismatches. What remains is reported, not hidden. |
+| Design gap | "Match design.png. Add the missing section and fix the text that differs." | `parse_screen(design.png)` gives the design's size, the agent renders the page at that viewport, and `screen_diff(design.png, render)` lists missing elements and text mismatches. What remains is reported, not hidden. |
 
-How the verifier reads this evidence: [architecture.md](architecture.md#how-an-edit-is-judged).
+How the verifier reads this evidence: [architecture.md](architecture.md#how-a-change-is-judged).
 
 ## Tools
 
-All three are read-only tools with no approval gate, given to every agent like `analyze_image`; the planner gets `parse_screen` only. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
+All three run without approval, like `analyze_image`, and the explorer has them too. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
 
-### `render_page(target, viewport="1280x800", name="", full_page=False)`
+### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 
 - `target` is an HTML file inside the workspace (opened as `file://`) or a URL starting with `http://localhost` or `http://127.0.0.1`. Anything else is refused.
-- Headless chromium, device scale factor 1, animations disabled, caret hidden, `Date` and `Math.random` pinned, so two renders of the same source are byte-identical. `viewport` is `WxH` with each side 200 to 2000 and at most 2.4 megapixels; `full_page=True` captures the document up to 4000px high. A PNG over 5MB is discarded with an error.
-- Network: for a file target only `file:` requests under the workspace (minus `.koda/`, except `.koda/renders/`) and `data:` URLs load; for a localhost target only the same origin, with redirects checked against the same rule. Everything else is aborted and counted as blocked; popups are closed, and service workers and WebSockets never connect.
+- Headless chromium (without it the WebKit of macOS), device scale factor 1, animations disabled, caret hidden, `Math.random` pinned and a clock that begins at noon of the day and goes on only with the frames and timers of the page, so two renders of the same source on one day are byte-identical. With a `script` the real clock runs. `viewport` is `WxH` with each side 200 to 2000 and at most 2.4 megapixels; `full_page=True` captures the document up to 4000px high. A PNG over 5MB is discarded with an error.
+- Network: for a file target only `file:` requests under the workspace (minus `.koda/`, except `.koda/renders/`) and `data:` URLs load; for a localhost target only the same origin, WebSockets included, with redirects checked against the same rule. A page may also ask the other servers that koda has started in this session or that run in the project folder, whoever started them, so that a front end is seen together with its back end; a page opened as a file only when no `script` runs in it. Everything else is aborted and counted as blocked, except an address on this machine at which no server listens: that is an error of the page; popups are closed, and workers get no further either.
 - Output: `<name>.png`, `<name>.dom.json` (visible DOM boxes with type, text and pixel bbox) and `<name>.meta.json`. `name` defaults to the target path with `/` replaced by `_` (`site_index`), or `host_port` for a URL. Rendering over the same name replaces the files and drops the old parse.
+- `script` is JavaScript that runs in the page before the picture is taken: the agent presses buttons, types, and gets back what it returns, so an app is tried and not only looked at. `await` works, a script has ten seconds, `confirm` is answered with yes, and what dialogs and the hints at form fields said is reported. When the page shown is not the one that was asked for, as behind a login, its address is reported, too, and so is that of a file the server sends to be saved. Each render begins with an empty storage. A script on a localhost URL can change what that server keeps, so it needs approval.
 - First line: `렌더 완료 · .koda/renders/<name>.png · 1280x800 · 콘솔 에러 N건 · 외부 차단 M건 · DOM 요소 K개`, then the file URL, the DOM file path and up to ten console errors.
 
 ### `parse_screen(path, focus="")`
@@ -47,18 +48,18 @@ All three are read-only tools with no approval gate, given to every agent like `
 
 ## Files
 
-Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json` (a workspace image is saved as `src__<path>.parse.json`) and `<before>__<after>.diff.json`. `.koda` is excluded from the workspace diff the verifier reads, and `read_file` cannot open these files; agents pass the paths from one tool to the next.
+Everything lives in `<workspace>/.koda/renders/`: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json` (a workspace image is saved as `src__<path>.parse.json`) and `<before>__<after>.diff.json`. koda puts a `.gitignore` next to that folder, so git doesn't show it. `.koda` is excluded from the workspace diff the verifier reads, and `read_file` cannot open these files; the agent passes the paths from one tool to the next.
 
 ## Install
 
-The tools need the `visual` extra (Playwright) and a chromium build:
+On macOS `render_page` works without installing anything: it draws the page with the WebKit that comes with the system, in about a second, without a window and without your own browser. For renders in Chromium, which are used when they are there, and on Linux the tools need the `visual` extra (Playwright) and a chromium build:
 
 ```sh
 uv sync --extra tui --extra visual
 .venv/bin/python -m playwright install chromium
 ```
 
-Without them `render_page` returns an error naming those two commands; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `python -m playwright install chromium` with the interpreter that has Playwright.
+Without either, `render_page` returns an error that tells the agent to go on without seeing the screen; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium`.
 
 ## Settings
 
@@ -77,10 +78,12 @@ Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280
 
 - Colors and fonts are not compared. The diff sees element types, text and positions only.
 - An `overlap` issue is raised when two leaf elements collide: IoU 0.2 or more, or 30% of the smaller box covered. For leaf pairs full containment counts too, since a heading that swallows a menu link whole is exactly the fault being looked for. The 90% nesting exception applies only where nesting is legitimate: a leaf inside a NAV or DIALOG, an ICON or INPUT holding another leaf, or the same label reported twice.
-- A localhost server that sends the page without an HTML content type (none, `text/plain`, `application/octet-stream`) still gets rendered as HTML; the original type is printed as a warning line. Opening the file path directly avoids the problem.
+- A localhost server that sends the page without an HTML content type (none, `text/plain`, `application/octet-stream`) still gets rendered as HTML by Chromium, while WebKit treats it as a browser does; either way the type is named. Opening the file path directly avoids the problem.
 - Vision model coordinates carry error. A VLM diff reports `moved` and type changes, but the verifier trusts only missing elements and text changes from it; DOM diffs between two renders are exact.
 - If the model answers in pixels, any coordinate above 1000 makes koda read the box as pixels; a small box that stays under 1000 in pixels is read as normalized and lands in the wrong place.
 - The render blocks every external network request. A page that loads CSS, fonts or scripts from a CDN renders without them; vendor those files into the workspace.
+- A page opened as a file is treated as a browser treats it: `import` of a module and `fetch` of a file next to it fail. The console line says so. Render the page from a local server instead.
+- WebKit draws as Safari does, so fonts and form controls look a little different from Chromium. It draws into a window that is never shown, with sound and speech off, and without your clipboard, camera or keyboard. A link that belongs to another app, such as `mailto:`, opens nothing and is named instead.
 - Pixel-identical renders prove equality, but a pixel difference is not evidence of a layout difference. Compare with `screen_diff`.
 - A design taller than the viewport is rendered with the viewport height set to the design height, not with `full_page`, so that the two sizes match.
 - The TUI shows the tool lines (`렌더 · ...`, `화면 분석 · ...`, `화면 비교 · ...`) but does not display images.

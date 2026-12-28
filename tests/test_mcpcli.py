@@ -76,6 +76,12 @@ def test_add_stdio_after_double_dash(tmp_path, monkeypatch):
     assert saved["mcpServers"]["github"]["command"] == "npx -y @modelcontextprotocol/server-github"
 
 
+def test_options_may_stand_in_front_of_mcp(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    assert _run(monkeypatch, home, ["--yolo", "--workspace", str(tmp_path), "mcp", "add", "fs", "--no-probe", "--", "npx", "-y", "pkg"]) == 0
+    assert json.loads((home / ".koda" / "mcps" / "fs.json").read_text(encoding="utf-8"))["mcpServers"]["fs"]["command"] == "npx -y pkg"
+
+
 def test_disable_scope_global_vs_here(tmp_path, monkeypatch):
     from koda.mcp import mcp_dirs, mcp_servers
 
@@ -97,3 +103,20 @@ def test_disable_scope_global_vs_here(tmp_path, monkeypatch):
     assert override == {"mcpServers": {"pw": {"enabled": False}}}  # 정의를 복사하지 않는다
 
     assert _run(monkeypatch, home, ["mcp", "disable", "없는서버", "--workspace", str(ws1)]) == 1
+
+
+def test_a_server_from_a_yaml_file_can_be_switched_and_removed_and_one_that_is_only_off_here_goes_as_a_whole(tmp_path, home, capsys):
+    pytest.importorskip("yaml")
+    from koda.cli import main
+    from koda.mcp import mcp_dirs, mcp_servers
+    folder, ws = home / ".koda" / "mcps", tmp_path / "ws"
+    folder.mkdir(parents=True)
+    ws.mkdir()
+    text = "# of the user\nmcpServers:\n  docs:\n    url: https://docs.example/mcp\n  more:\n    command: true-server\n"
+    (folder / "docs.yaml").write_text(text)
+    on = lambda: {s.name: s.enabled for s in mcp_servers(mcp_dirs(ws))}
+    assert main(["mcp", "disable", "docs", "--workspace", str(ws)]) == 0 and on() == {"docs": False, "more": True} and (folder / "docs.yaml").read_text() == text
+    assert main(["mcp", "remove", "more", "--workspace", str(ws)]) == 1 and "직접 지워라" in capsys.readouterr().err
+    (folder / "exa.json").write_text('{"mcpServers": {"exa": {"url": "https://exa.example"}}}')
+    assert main(["mcp", "disable", "exa", "--here", "--workspace", str(ws)]) == 0 and on()["exa"] is False
+    assert main(["mcp", "remove", "exa", "--workspace", str(ws)]) == 0 and "exa" not in on() and not (folder / "exa.json").exists()

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
-from koda.tools.readonly_shell import _readonly_env, _ro_binds, make_readonly_shell_tools
+from koda.tools.readonly_shell import _readonly_env, make_readonly_shell_tools
+from koda.tools.sandbox import _ro_binds
 
 
 def _run(ws, command):
@@ -34,6 +36,15 @@ def test_no_exception_leaks(make_workspace):
     ws = make_workspace({"a.txt": "x"})
     for c in ("", "rm -rf .", "ls", "nonexistcmd-xyz", "cat a.txt | wc -l", "cat /tmp/\x00t"):
         assert isinstance(_run(ws, c), str), repr(c)
+
+
+def test_an_empty_command_is_no_check_that_passed(make_workspace):
+    from koda.tools.shell import make_shell_tools
+    ws = make_workspace({"a.txt": "x"})
+    run = next(t for t in make_shell_tools(ws) if t.name == "run_command")
+    for c in ("", " \n"):
+        for out in (_run(ws, c), asyncio.run(run.ainvoke({"command": c}))):
+            assert out.startswith("오류:") and "exit_code" not in out
 
 
 def test_env_inherits_path_and_home(make_workspace, monkeypatch):

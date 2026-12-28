@@ -33,7 +33,17 @@ git clone https://github.com/DONGRYEOLLEE1/koda && cd koda
 uv tool install --python 3.13 -e ".[tui]"
 ```
 
-TUI 없이 `koda run`·`koda chat` 만 쓸 거라면 `[tui]` 를 뺀다. 화면 도구를 쓰려면 `visual` 을 더하고(`koda[tui,visual]`) 그 인터프리터로 `python -m playwright install chromium` 을 실행한다: [visual.ko.md](visual.ko.md#설치). 제거는 `uv tool uninstall koda`.
+TUI 없이 `koda run`·`koda chat` 만 쓸 거라면 `[tui]` 를 뺀다. Anthropic 의 모델을 쓰려면 `claude` 를 더한다(`koda[tui,claude]`). Linux 에서 화면 도구를 쓰려면 `visual` 을 더하고(`koda[tui,visual]`) `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium` 을 실행한다: [visual.ko.md](visual.ko.md#설치). 제거는 `uv tool uninstall koda`.
+
+## 업그레이드
+
+설치 스크립트를 다시 실행한다. 더해 둔 extra 는 그대로 남는다. 버전은 `koda --version` 으로 본다.
+
+- 세션과 기억, `/undo` 기록은 이제 프로젝트가 아니라 `~/.koda/projects/` 에 있다. 프로젝트에서 처음 시작할 때 예전 버전이 `.koda/` 에 남긴 것을 이어서 쓸지 묻는다.
+- 프로젝트의 `.env` 와 `mcps/` 는 허용한 뒤에만 쓴다: [safety.ko.md](safety.ko.md#폴더가-가져온-설정). 스크립트에서는 먼저 `koda trust --yes` 를 실행하거나 koda 를 `--trust` 로 시작한다.
+- `OPENAI_API_KEY` 를 DeepSeek 으로 보내지 않는다. `DEEPSEEK_API_KEY` 를 넣는다.
+- `THINKING_BUDGET_READER` 는 없어졌고 `THINKING_BUDGET_CODER` 가 대신한다. `PRIMARY=local` 은 `FALLBACK_ENABLED=true` 일 때만 클라우드 모델로 넘어간다.
+- 컨테이너에서는 `~/.koda` 를 볼륨으로 두어야 다시 만들어도 세션이 남는다. 끝난 프로세스가 정리되도록 `--init` 으로 띄운다.
 
 ## 다음 단계
 

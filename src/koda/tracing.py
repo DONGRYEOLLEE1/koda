@@ -4,11 +4,23 @@ import base64
 import json
 import os
 import urllib.request
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from .artifacts import redact
 from .config import load_langfuse_settings
+
+
+def _masked(data, **_):
+    """The tracer sees what a tool returns before koda has masked it for the model."""
+    if isinstance(data, str):
+        return redact(data)[0]
+    if isinstance(data, dict):
+        return {k: _masked(v) for k, v in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [_masked(v) for v in data]
+    return _masked(data.content) if isinstance(getattr(data, "content", None), (str, list)) else data
 
 
 class Turn:
@@ -43,23 +55,30 @@ class Tracer:
     @contextmanager
     def turn(self, name: str, task: str, session_id: str = ""):
         """한 턴을 trace 하나로 감싼다. 이름은 세션 제목(턴 끝에 확정되면 done 이 새 이름을 준다), 입력은 질의 원문, session_id 는 langfuse Sessions 묶음 키다."""
+        turn = Turn()
         if not self._client:
-            yield Turn()
+            yield turn
             return
-        started = datetime.now(timezone.utc)
-        with self._propagate(session_id):
-            with self._client.start_as_current_observation(name=name, as_type="span", input=task, end_on_exit=False) as span:
+        started, trace_id, around = datetime.now(timezone.utc), "", ExitStack()
+        with suppress(Exception):       # a turn goes on without its trace, also when another version of langfuse works in another way
+            around.enter_context(self._propagate(session_id))
+            span = around.enter_context(self._client.start_as_current_observation(name=name, as_type="span", input=task, end_on_exit=False))
+            if hasattr(span, "set_trace_io"):       # not since langfuse 5. _upsert_trace() says the same at the end
                 span.set_trace_io(input=task)
-                # root 를 자식보다 먼저 서버에 보낸다. 자식이 먼저 닿으면 langfuse 워커가 이름 없는 임시 trace 레코드를
-                # 만들고, 그 병합이 root 의 병합보다 늦게 끝나면 이름·입출력이 빈 값으로 덮인다.
-                span.end()
-                self._client.flush()
-                trace_id = self._client.get_current_trace_id()
-                self._url = self._client.get_trace_url(trace_id=trace_id)
-                turn = Turn()
-                yield turn
-        self._client.flush()
-        self._upsert_trace(trace_id, started, turn.name or name, task, turn.answer, session_id)
+            # root 를 자식보다 먼저 서버에 보낸다. 자식이 먼저 닿으면 langfuse 워커가 이름 없는 임시 trace 레코드를
+            # 만들고, 그 병합이 root 의 병합보다 늦게 끝나면 이름·입출력이 빈 값으로 덮인다.
+            span.end()
+            self._client.flush()
+            trace_id = self._client.get_current_trace_id()
+            self._url = self._client.get_trace_url(trace_id=trace_id)
+        try:
+            yield turn
+        finally:
+            with suppress(Exception):
+                around.close()
+        self.flush()
+        if trace_id:
+            self._upsert_trace(trace_id, started, turn.name or name, task, turn.answer, session_id)
 
     @staticmethod
     def _propagate(session_id: str):
@@ -74,7 +93,7 @@ class Tracer:
 
     def _upsert_trace(self, trace_id: str, started: datetime, name: str, task: str, answer: str, session_id: str = "") -> None:
         """trace 의 이름·입력·출력을 ingestion API 로 확정한다. 처리 순서와 무관하도록 값을 전부 싣는다."""
-        body = {"id": trace_id, "timestamp": started.isoformat(), "name": name, "input": task, "output": answer}
+        body = {"id": trace_id, "timestamp": started.isoformat(), "name": name, "input": _masked(task), "output": _masked(answer)}
         if session_id:
             body["sessionId"] = session_id
         event = {"id": uuid4().hex, "type": "trace-create", "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -108,10 +127,10 @@ def get_tracer(env_file: str | None = None) -> Tracer:
     os.environ["LANGFUSE_PUBLIC_KEY"] = settings.public_key
     os.environ["LANGFUSE_SECRET_KEY"] = settings.secret_key
     try:
-        from langfuse import get_client
+        from langfuse import Langfuse
         from langfuse.langchain import CallbackHandler
 
-        client = get_client()
+        client = Langfuse(host=settings.host, public_key=settings.public_key, secret_key=settings.secret_key, mask=_masked)
         if not client.auth_check():
             return Tracer()
         return Tracer(CallbackHandler(), client, host=settings.host, auth=(settings.public_key, settings.secret_key))

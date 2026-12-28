@@ -1,48 +1,35 @@
 %%{init: {"flowchart": {"wrappingWidth": 300}}}%%
-%% koda architecture: one turn = one LangGraph run (src/koda/agents/graph.py). Reflects koda @ 6d242f2.
+%% koda architecture: one agent, one conversation per session (src/koda/agent/loop.py, run.py).
 %% Polished SVG versions: docs/assets/architecture-light.svg / architecture-dark.svg
 flowchart TD
-    IN["koda · koda chat · koda run<br/>task + session history"]
-    R{{"<b>route</b><br/>1 structured LLM call<br/>unparseable → inspect"}}
-    IN --> R
+    IN["koda · koda chat · koda run<br/>a request joins the conversation"]
 
-    A["<b>answer</b><br/>no file tools<br/>MCP · vision · ≤ 5 steps"]
-    RD["<b>reader</b><br/>read-only files + shell<br/>explore · ≤ 20 steps"]
-    INV["<b>investigator</b><br/>same read-only tools<br/>shell-first · ≤ 25 steps"]
-
-    subgraph EDIT["edit path: the only one with write tools, the only one verified"]
-        PN{"plan_needed?"}
-        P["<b>plan</b> (optional)<br/>read-only · ≤ 5-item<br/>checklist · ≤ 15 steps"]
-        C["<b>coder</b> · read + write<br/>run_command, 6 edit tools<br/>snapshots workspace first"]
-        V["<b>verify</b> · no tools<br/>hash-snapshot diff<br/>+ observed tool log<br/>→ one structured verdict"]
-        PN -- yes --> P
-        PN -- no --> C
-        P --> C
-        C --> V
-        V -. "fail, once · plan_needed" .-> P
-        V -. "fail, once · otherwise" .-> C
+    subgraph LOOP["agent loop: one model, one system prompt, one conversation"]
+        M["<b>model</b><br/>system prompt + tool schemas<br/>+ the conversation"]
+        G["<b>every call</b><br/>names and limits<br/>① deny gate · ② approval"]
+        T["<b>tool runs</b><br/>③ workspace, bwrap or sandbox-exec<br/>④ credentials masked, output cut"]
+        K["<b>checks on the result</b>, in order<br/>1 empty? · 2 another language? · 3 a command still runs?<br/>4 stopped short? · 5 no work done? · 6 does the evidence agree?"]
+        M -- calls --> G --> T -- results --> M
+        M -- "no call" --> K
+        K -. "a note into the same conversation" .-> M
     end
 
-    R -- answer --> A
-    R -- read --> RD
-    R -- inspect --> INV
-    R -- edit --> EDIT
+    V["<b>verifier</b> · one model call<br/>diff of two snapshots + koda's tool log<br/>+ the earlier requests<br/>→ pass, fail or unverified"]
+    E(["<b>answer</b>"])
+    X["<b>explore</b> and <b>delegate</b> · sub-agents<br/>each with a conversation of its own, only a report back"]
 
-    E(["<b>END</b><br/>Langfuse trace per turn, if configured"])
-    A -- no verify --> E
-    RD -- no verify --> E
-    INV -- no verify --> E
-    V -- "pass, or retry used" --> E
+    IN --> M
+    K -- "6, when something was changed or run" --> V --> K
+    K -- "no objection left" --> E
+    T -. "a question, or a piece of the work" .-> X
 
-    subgraph MW["inside every agent node · middleware, outermost first"]
+    subgraph CTX["when the window is nearly full"]
         direction LR
-        SB["StepBudget<br/>per-agent tool cap"] --> PM["Permission<br/>① deny gate<br/>② approval, default deny"]
-        PM --> TR["tool runs<br/>③ workspace confine<br/>bwrap on Linux, if installed"]
-        TR --> OT["ToolOutputTrim<br/>④ redact secrets<br/>cap → artifact"]
+        C1["1 the agent writes<br/>a memo"] --> C2["2 old results shortened,<br/>the older the more"] --> C3["3 a record in place<br/>of the oldest part"]
     end
-    E ~~~ MW
+    E ~~~ CTX
 
-    classDef edit stroke:#7c74f4,stroke-width:2px
+    classDef loop stroke:#7c74f4,stroke-width:2px
     classDef verify stroke:#2ea043,stroke-width:2px
-    class P,C edit
+    class M,G,T,K loop
     class V verify

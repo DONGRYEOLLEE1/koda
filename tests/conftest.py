@@ -4,12 +4,13 @@ import os
 
 import pytest
 
+from koda import llm, trust
 from koda.workspace import Workspace
 
 # koda 설정 계열 환경변수. 개발자 셸에 export 되어 있으면 ModelSettings 가 그 값을 읽어 테스트
 # 결과가 사람마다 갈린다(koda 로 koda 를 개발하면 이 변수들이 셸에 상주한다). 값이 필요한 테스트는
 # monkeypatch.setenv 로 직접 세운다.
-_SETTINGS_ENV_PREFIXES = ("OPENAI_", "LOCAL_", "DEEPSEEK_", "LANGFUSE_", "KODA_",
+_SETTINGS_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "LOCAL_", "DEEPSEEK_", "LANGFUSE_", "KODA_",
                           "THINKING_BUDGET_", "REASONING_", "VISION_")
 _SETTINGS_ENV_NAMES = ("MODEL", "PRIMARY", "FALLBACK_ENABLED", "STRUCTURED_METHOD",
                        "CONTEXT_BUDGET_TOKENS")
@@ -21,6 +22,24 @@ def _isolate_settings_env(monkeypatch):
     for key in list(os.environ):
         if key in _SETTINGS_ENV_NAMES or key.startswith(_SETTINGS_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _forget_servers():
+    """What koda learns about a model or a server holds for the whole process, and a test must not find what an earlier one left."""
+    yield
+    llm.set_structured_method("")
+    for learnt in (llm._UNSUPPORTED_METHODS, llm._output_limits, llm._windows, llm._probed, llm._efforts, llm._efforts_refused, llm._refused, trust._settled):
+        learnt.clear()
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path_factory):
+    """Sessions, snapshots and what koda remembers lie in the home folder. Tests neither read nor change the developer's. A patch of its own, because a test may undo the shared one half way."""
+    folder = tmp_path_factory.mktemp("home")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HOME", str(folder))
+        yield folder
 
 
 @pytest.fixture

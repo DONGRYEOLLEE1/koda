@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import shlex
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -15,6 +17,7 @@ from .mcp import (
     mcp_dirs,
     mcp_servers,
     remove_config,
+    set_enabled,
     write_config,
 )
 
@@ -121,25 +124,18 @@ def _spec_from_args(args) -> tuple[str, dict] | None:
 
 def _probe(name: str, spec: dict, workspace: str, timeout: float) -> tuple[bool, str]:
     """저장 전에 실제로 붙여 본다. (성공 여부, 설명)."""
-    tmp = Path(workspace) / ".koda" / "mcp-probe"
-    tmp.mkdir(parents=True, exist_ok=True)
-    probe = tmp / f"{name}.json"
-    probe.write_text(json.dumps({"mcpServers": {name: spec}}, ensure_ascii=False), encoding="utf-8")
     try:
-        server = mcp_servers([tmp], cwd=workspace)[0]
-        if server.error:
-            return False, server.error
-        asyncio.run(connect_server(server, timeout))
-        return (not server.error), (server.error or f"도구 {len(server.tools)}개")
+        with tempfile.TemporaryDirectory(prefix="koda-mcp-") as folder:
+            (Path(folder) / "probe.json").write_text(json.dumps({"mcpServers": {name: spec}}, ensure_ascii=False), encoding="utf-8")
+            server = mcp_servers([Path(folder)], cwd=workspace)[0]
+            if server.error:
+                return False, server.error
+            asyncio.run(connect_server(server, timeout))
+            return (not server.error), (server.error or f"도구 {len(server.tools)}개")
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
     finally:
         close_mcp()
-        probe.unlink(missing_ok=True)
-        try:
-            tmp.rmdir()
-        except OSError:
-            pass
 
 
 def cmd_add(args) -> int:
@@ -172,7 +168,11 @@ def cmd_list(args) -> int:
 
 
 def cmd_remove(args) -> int:
-    path = remove_config(args.name, args.workspace, args.mcps_dir)
+    try:
+        path = remove_config(args.name, args.workspace, args.mcps_dir)
+    except ValueError as e:
+        _err(str(e))
+        return 1
     if path is None:
         _err(f"등록되지 않은 서버입니다: {args.name}")
         return 1
@@ -189,11 +189,7 @@ def _set_enabled(args, enabled: bool) -> int:
         path = config_path(args.name, "project", args.workspace, args.mcps_dir)
         write_config(path, args.name, {"enabled": enabled})
     else:           # 정의된 파일을 고친다(전역 정의면 모든 워크스페이스에 적용)
-        path = find_config(args.name, args.workspace, args.mcps_dir)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        spec = dict(data["mcpServers"][args.name])
-        spec["enabled"] = enabled
-        write_config(path, args.name, spec)
+        path = set_enabled(find_config(args.name, args.workspace, args.mcps_dir), args.name, enabled)
     print(f"{'켬' if enabled else '끔'}: {args.name} ({path})")
     return 0
 
@@ -212,8 +208,8 @@ def register(sub) -> None:
     ops = p.add_subparsers(dest="mcp_cmd", required=True)
 
     def common(sp):
-        sp.add_argument("--workspace", default=".")
-        sp.add_argument("--mcps-dir", default=None)
+        sp.add_argument("--workspace", default=argparse.SUPPRESS)        # as given in front of `mcp`, see cli.main
+        sp.add_argument("--mcps-dir", default=argparse.SUPPRESS)
         return sp
 
     a = common(ops.add_parser("add", help="서버 추가 (--url / --json / `-- <명령>`)"))

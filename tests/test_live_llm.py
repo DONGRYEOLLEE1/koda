@@ -27,7 +27,7 @@ def test_live_branching_run_streams(tmp_path):
 
     import asyncio
 
-    from koda.agents import run_task
+    from koda.agent import run_task
     from koda.workspace import Workspace
 
     tokens: list[str] = []
@@ -38,9 +38,5 @@ def test_live_branching_run_streams(tmp_path):
     ))
     assert result["final"].strip()              # 최종 답변 존재
     assert "".join(tokens).strip()              # 토큰이 스트리밍됨
-    assert result["route"] in ("read", "edit")  # 라우팅됨
-    if result["route"] == "edit":               # 검증은 부수효과(edit) 경로에만
-        assert result["verdict"] in ("pass", "fail")
-    else:
-        assert result["verdict"] is None
-    print(f"\nroute={result['route']} verdict={result['verdict']} answer={result['final'][:100]}")
+    assert result["verdict"] is None and result["tool_calls"]       # it looked, and nothing was changed
+    assert "world" in result["final"]

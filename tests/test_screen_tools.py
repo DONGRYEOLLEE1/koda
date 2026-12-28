@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import struct
 import zlib
@@ -22,7 +23,6 @@ from koda.tools.screen import (
     OUTSIDE_WORKSPACE,
     SERVER_ERROR,
     STALE_NOTE,
-    _image_rejected,
     make_screen_tools,
 )
 from koda.workspace import Workspace
@@ -62,7 +62,7 @@ class _FakeVision:
         outer.methods.append(method)
 
         class _Runnable:
-            def invoke(self, messages, config=None):
+            async def ainvoke(self, messages, config=None):
                 outer.calls += 1
                 outer.messages.append(messages)
                 if outer.exc is not None:
@@ -74,13 +74,11 @@ class _FakeVision:
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch):
-    # No HTTP probe: behave like a non-llama.cpp gateway. Registry and method cache start empty.
+    # No HTTP probe: behave like a non-llama.cpp gateway. The registry starts empty.
     monkeypatch.setitem(vision._VISION_SUPPORT_CACHE, PROPS, None)
     store.clear_registry()
-    _UNSUPPORTED_METHODS.clear()
     yield
     store.clear_registry()
-    _UNSUPPORTED_METHODS.clear()
 
 
 @pytest.fixture
@@ -92,7 +90,17 @@ def ws(tmp_path) -> Workspace:
 
 
 def _tools(ws, model=None, methods=None):
-    return {t.name: t for t in make_screen_tools(ws, model or _FakeVision(_out(*_TWO)), PROPS, methods)}
+    return {t.name: _Called(t) for t in make_screen_tools(ws, model or _FakeVision(_out(*_TWO)), PROPS, methods)}
+
+
+class _Called:
+    """A tool as the agent calls it, without a loop in every test."""
+
+    def __init__(self, tool):
+        self._tool = tool
+
+    def invoke(self, args):
+        return asyncio.run(self._tool.ainvoke(args))
 
 
 def _render(ws, name: str, boxes: list[DomBox], source_digest: str = "src", salt: bytes = b"") -> None:
@@ -204,18 +212,6 @@ def test_parse_screen_refuses_a_tampered_cached_parse_and_notes_an_old_one(ws):
     assert out.splitlines()[1] == "참고: type 변경 0 · 컨테이너 차이 0 · 이전 실행 산출물"
 
 
-def test_image_rejected_only_on_a_real_http_400_or_image_input_refusal():
-    for text in ("Error code: 400 - {'error': 'image input is not supported'}", "HTTP 400 Bad Request",
-                 "status 400", "Invalid image_url", "this model has no image input"):
-        assert _image_rejected(Exception(text)), text
-    coded = Exception("rejected")
-    coded.status_code = 400
-    assert _image_rejected(coded)
-    for text in ("Request timed out after 400ms", "model qwen-400b not found", "connection reset",
-                 "Error code: 500 - image service down"):
-        assert not _image_rejected(Exception(text)), text
-
-
 def test_parse_screen_render_input_keeps_the_stem_and_marks_the_source(ws):
     store.save_png(ws, "after", png_bytes(640, 480))
     out = _tools(ws)["parse_screen"].invoke({"path": ".koda/renders/after.png"})
@@ -231,7 +227,8 @@ def test_parse_screen_structured_none_and_image_rejection(ws):
     assert _tools(ws, _FakeVision(exc=rejected))["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
     assert not _UNSUPPORTED_METHODS                      # remember=False: the text calls keep their method
 
-    assert _tools(ws, _FakeVision(exc=RuntimeError("Invalid image_url")))["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
+    out = _tools(ws, _FakeVision(exc=RuntimeError("Error code: 400 - Failed to load image or audio file")))["parse_screen"].invoke({"path": "shots/bug.png"})
+    assert out.startswith("오류: 서버가 이 이미지를 거절했다(Error code: 400 - Failed to load image")
 
     out = _tools(ws, _FakeVision(exc=RuntimeError("connection reset")))["parse_screen"].invoke({"path": "shots/bug.png"})
     assert out.startswith("오류: 화면 파싱 실패(RuntimeError)")
@@ -239,10 +236,10 @@ def test_parse_screen_structured_none_and_image_rejection(ws):
 
 
 def test_parse_screen_raising_structured_is_handled(ws, monkeypatch):
-    def boom(*a, **kw):
+    async def boom(*a, **kw):
         raise RuntimeError("HTTP 400 Bad Request")
-    monkeypatch.setattr(screen_tools, "structured", boom)
-    assert _tools(ws)["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
+    monkeypatch.setattr(screen_tools, "astructured", boom)
+    assert _tools(ws)["parse_screen"].invoke({"path": "shots/bug.png"}).startswith("오류: 서버가 이 이미지를 거절했다(HTTP 400 Bad Request)")
 
 
 def test_parse_screen_server_error_marker_and_mmproj(ws, monkeypatch):
@@ -301,6 +298,12 @@ def test_screen_diff_pixel_identical_needs_no_model(ws):
     saved = ws.root / ".koda" / "renders" / "src__a__src__b.diff.json"
     data = json.loads(saved.read_text(encoding="utf-8"))
     assert data["method"] == "pixel" and data["pixel_identical"] is True and data["equal"] is True
+
+
+def test_screen_diff_refuses_a_render_that_has_replaced_the_one_before(ws):
+    _render(ws, "index", [_box(1, "HEADING", "제목", [40, 120, 420, 180])], "s1")
+    out = _tools(ws, _FakeVision())["screen_diff"].invoke({"before": ".koda/renders/index.png", "after": ".koda/renders/index.png"})
+    assert out.startswith("오류: before 와 after 가 같은 파일이다") and "서로 다른 name" in out
 
 
 def test_screen_diff_dom_path_for_two_renders(ws):
