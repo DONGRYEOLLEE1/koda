@@ -329,6 +329,22 @@ class Checkpoints:
         except (OSError, ValueError):
             return None
 
+    def had(self, snap, word: str) -> bool:
+        """Whether the project used a word at the time of a snapshot, in a text or in the name of a file. True when nobody can say."""
+        if isinstance(snap, dict):
+            return any(re.search(rf"(?i)(?<![a-z]){re.escape(word)}(?![a-z])", f"{path}\n{f['text'] or ''}") for path, f in snap.items())
+        if snap == TOO_SLOW:
+            return True
+        try:
+            if re.search(rf"(?i)(?<![a-z]){re.escape(word)}(?![a-z])", self._git("ls-tree", "-r", "--name-only", f"{snap}:files").decode("utf-8", "replace")):
+                return True
+            self._git("grep", "-q", "-I", "-i", "-E", "-e", f"(^|[^a-z]){re.escape(word)}([^a-z]|$)", f"{snap}:files")
+        except TimeoutError:
+            return True
+        except OSError:         # nothing found
+            return False
+        return True
+
     # --- what changed, and whose work it is ---
 
     def _diff(self, before: str, after: str) -> tuple[list[Change], dict[str, str]]:

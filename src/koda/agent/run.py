@@ -557,7 +557,8 @@ class Agent:
             return ""
         if log.calls or changed:        # else this turn has done nothing, whatever those before it did
             changed, diff = listed + changed, f"{done}\n{diff}".strip("\n")
-        turn.verdict, turn.verify_detail = await verify_edit(self.judge, turn.task, stop.answer, log, changed, diff, self.aside, number=self._number(), context=self._earlier(stop.answer),
+        words = "\n".join([*(e.data["text"] for e in self.loop.transcript.entries if e.kind == "user"), *(t.get("answer") or "" for t in self._turns())])
+        turn.verdict, turn.verify_detail = await verify_edit(self.judge, turn.task, stop.answer, log, changed, diff, self.aside, number=self._number(), context=self._earlier(stop.answer), words=words, had=lambda word: before is None or self.checkpoints.had(before, word),
                                                              rules=self.project.rules if self.project else "", noted=self._noted(self._remembered_before()), named=self._named(changed))
         # A person's no is an answer, so the agent is not sent back to ask again.
         return load_prompt("coder_retry").format(detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""

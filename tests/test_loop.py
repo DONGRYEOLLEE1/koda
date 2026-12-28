@@ -1129,6 +1129,16 @@ def test_the_tests_that_have_lost_most_are_named_first(ws):
     assert run.agent.loop.turn.old_tests == "tests/test_5.py 5줄, tests/test_4.py 4줄, tests/test_3.py 3줄 외 2개 파일"
 
 
+def test_a_name_the_user_never_gave_goes_back_once(ws):
+    built, repaired = (("edit_file", {"path": "a.py", "old": old, "new": new}) for old, new in (("x = 1", "names = ['report low']"), ("report low", "low")))
+    run = Run(ws, [calls(built), says("report low 를 만들었습니다."), calls(repaired), says("low 를 만들었습니다.")], task="첫째 low 를 만들어줘", verdicts=[("pass", [("low", "report low")]), "pass"])
+    r = run()
+    assert r["answer"] == "low 를 만들었습니다." and r["verdict"] == "pass" and run.notes() == ["verify"] and "`report low` 에서 앞의 `report` 는" in "".join(run.texts())
+    (ws / "b.py").write_text("report = 1\n")         # the project knows the word, so it is a way things are called here
+    had = Run(ws, [calls(("edit_file", {"path": "a.py", "old": "'low'", "new": "'report low'"})), says("만들었습니다.")], task="low 를 만들어줘", verdicts=[("pass", [("low", "report low")])])
+    assert had()["verdict"] == "pass" and not had.notes()
+
+
 def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):
     # "fix them all", then "leave b.py alone". The judge called it a failure that b.py was left alone, and the agent changed it after all.
     said = ["b.py 는 다른 사람이 고치고 있으니 건드리지 마"]
