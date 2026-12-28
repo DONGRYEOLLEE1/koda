@@ -300,6 +300,11 @@ class Transcript:
         done = {e.data["call"] for e in self.entries[last.n + 1:] if e.kind == "tool"}
         return [c for c in last.data.get("calls") or [] if c["id"] not in done]
 
+    def call_of(self, result: Entry) -> dict:
+        """The call a result has come from. Of the reply before it, because some servers number the calls of every reply from 0."""
+        reply = next((e for e in reversed(self.entries[:result.n]) if e.kind == "ai"), None)
+        return next((c for c in reply.data["calls"] if c["id"] == result.data["call"]), {}) if reply else {}
+
     def last(self, *kinds: str) -> Entry | None:
         return next((e for e in reversed(self.entries) if e.kind in kinds), None)
 

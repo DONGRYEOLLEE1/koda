@@ -282,15 +282,16 @@ class Loop:
     def _leaving(self, first: int) -> str:
         """The files the agent has in sight in front of entry `first`, by their names. Asked only for what it needs, a small model wrote down how it
         would judge them and not one of its findings, and read them all again."""
-        calls, files, limits = {}, {}, self.transcript.limits
-        for e in self.transcript.steps():
-            if e.n >= first:
-                break
-            if e.kind == "ai":
-                calls = {c["id"]: c for c in e.data["calls"]}
-            elif e.kind == "tool" and e.n not in limits and (call := calls.get(e.data["call"])) and call["name"] == "read_file":
-                files[str(call["args"].get("path"))] = True
+        t, limits = self.transcript, self.transcript.limits
+        seen = [self._file(t.call_of(e)) for e in t.steps() if e.kind == "tool" and e.n < first and e.n not in limits]
+        files = dict.fromkeys(filter(None, seen))
         return note_text("leaving", files=", ".join(files)) if files else ""
+
+    def _file(self, call: dict) -> str:
+        """The file whose text a call has brought into sight, "" for any other call. One that was shortened can be looked up by its step."""
+        if call.get("name") == "recall":
+            call = next((self.transcript.call_of(e) for e in self.transcript.entries if e.kind == "tool" and e.n == call["args"].get("step")), {})
+        return str(call["args"].get("path")) if call.get("name") == "read_file" else ""
 
     def _again(self) -> str:
         """What the agent has to know when the request goes round, "" when it does not. A job that needs more than the window holds is read, cut away
@@ -302,9 +303,8 @@ class Loop:
                 now = []
             elif e.kind == "ai":
                 now += e.data["calls"]
-        read = [str(c["args"].get("path")) for c in now if c["name"] == "read_file"]
-        before = {str(c["args"].get("path")) for part in parts for c in part if c["name"] == "read_file"}
-        twice = [path for path in dict.fromkeys(read) if path in before]
+        before = {self._file(c) for part in parts for c in part}
+        twice = [path for path in dict.fromkeys(map(self._file, now)) if path and path in before]
         if not twice or any(c["name"] in EDIT_TOOLS for c in now):
             return ""
         said = [note_text("again", times=len(parts) + 1, files=", ".join(twice[:_NAMED]))]

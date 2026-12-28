@@ -4,11 +4,12 @@ import asyncio
 import os
 import re
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from harness import Run, calls, says
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.loop as loop
 from koda import proc
@@ -701,6 +702,22 @@ def test_the_question_for_a_memo_names_the_files_that_go(ws):
     for done, files in asked:
         assert files == [f"n{i}.md" for i in range(before, before + 2 * len(files), 2)] and f"n{done - 2}.md" not in files       # the newest stays
         before += 2 * len(files)
+
+
+def test_a_file_that_was_looked_up_again_goes_under_its_name():
+    t = Transcript()
+    t.user("읽어줘")
+    for name, args in (("read_file", {"path": "a.md"}), ("recall", {"step": 2}), ("recall", {"query": "회의"}), ("read_file", {"path": "b.md"})):
+        t.ai(AIMessage("", tool_calls=[{"name": name, "args": args, "id": "call-0"}]))         # some servers number the calls of every reply from 0
+        t.tool(ToolMessage("회의", tool_call_id="call-0", name=name))
+    half = SimpleNamespace(transcript=t)
+    half._file = lambda call: loop.Loop._file(half, call)
+    leaving = lambda first: loop.Loop._leaving(half, first)
+    assert "파일: a.md, b.md." in leaving(9) and "파일: a.md." in leaving(8)
+    t.add("short", limits={2: 100})
+    assert "파일: a.md, b.md." in leaving(9)
+    t.add("short", limits={2: 100, 4: 100})
+    assert "파일: b.md." in leaving(9) and not leaving(8)
 
 
 @pytest.mark.parametrize("edits, goes_round", [(False, True), (True, False)])
