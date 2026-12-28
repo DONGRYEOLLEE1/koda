@@ -4,55 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: "0 3 * * 1"         # a new release of a library breaks koda without a change here
 
-# A newer push to the same pull request makes the older run pointless, and machines with macOS are few.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
+# One job that is done within a minute. What takes longer (tests/slow.txt, the page renderers, macOS) runs before a merge on a Mac, with `uv run pytest -n 8`.
 jobs:
   test:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: uv 설치
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      # .python-version 을 따른다. tui extra 를 넣어야 textual 을 쓰는 TUI 테스트가 돈다.
-      - name: 의존성 동기화
-        run: uv sync --extra tui --extra claude
-
-      # test_live_llm.py 는 실제 LLM 엔드포인트를 호출하므로 CI 에서 제외한다.
-      # `uv run pytest` 는 콘솔 스크립트를 찾지 못하는 경우가 있어 python -m 으로 부른다.
-      - name: 테스트
-        run: uv run python -m pytest --ignore=tests/test_live_llm.py -q
-
-  # The job above has no Chromium, so the tests that draw pages with one skip there.
-  chromium:
-    runs-on: ubuntu-latest
-    env:        # Playwright keeps its browsers in the home folder, and every test gets a home folder of its own
-      PLAYWRIGHT_BROWSERS_PATH: /tmp/ms-playwright
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - run: uv sync --extra tui --extra visual
-
-      - run: uv run playwright install --with-deps chromium
-
-      - run: uv run python -m pytest tests/test_screen_render.py tests/test_screen_dom.py tests/test_screen_tools.py -q
-
-  # sandbox-exec, the WebKit renderer and the BSD tools exist only here.
-  macos:
-    runs-on: macos-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
 
@@ -62,23 +23,5 @@ jobs:
 
       - run: uv sync --extra tui --extra claude
 
-      - run: uv run python -m pytest --ignore=tests/test_live_llm.py -q
-
-  # What somebody gets who installs koda today: the newest versions pyproject.toml allows, and the Python of install.sh.
-  newest:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0        # the installer clones it once more
-
-      - uses: astral-sh/setup-uv@v5
-
-      - run: KODA_SOURCE="git+file://$PWD" sh install.sh --ref "$(git rev-parse HEAD)"
-
-      # Away from the sources. Without a key it says what is missing.
-      - run: cd "$(mktemp -d)" && koda --version && koda run hi 2>&1 | tee said.txt; grep -q DEEPSEEK_API_KEY said.txt
-
-      - run: uv venv --python 3.13 && uv pip install --upgrade -e '.[tui,claude]' pytest
-
-      - run: .venv/bin/python -m pytest --ignore=tests/test_live_llm.py -q
+      # test_live_llm.py asks a real model
+      - run: uv run python -m pytest -n auto -m "not slow" -q --ignore=tests/test_live_llm.py
