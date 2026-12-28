@@ -6,12 +6,13 @@ nearly full, and then so much goes at once that it lasts for many steps.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from ..config import MAX_OUTPUT_TOKENS
-from ..transcript import ENDS, Transcript, shown, text_of
+from ..transcript import ENDS, Entry, Transcript, ends, shown, text_of
 
 RESERVE = 26_000        # tokens kept free for a reply and what its calls bring, at most a third of the window
 KEEP = 24_000           # tokens of the newest steps that a cut leaves word for word, at most a quarter of the space
@@ -42,6 +43,14 @@ def count_tokens(messages) -> int:
 def schema_tokens(tools) -> int:
     """What the tool schemas take of every prompt. Measured, because a few MCP servers can add tens of thousands."""
     return count_tokens([HumanMessage(json.dumps([convert_to_openai_tool(t) for t in tools], ensure_ascii=False))]) if tools else 0
+
+
+def share(sizes: list[int], room: int) -> int:
+    """The most each of them may have, so that all of them fit: the small ones stay whole, and the large ones are cut to one size."""
+    left = sorted(sizes)
+    while left and left[0] <= room // len(left):
+        room -= left.pop(0)
+    return room // len(left) if left else max(sizes, default=0)
 
 
 def full_from(window: int) -> int:
@@ -131,18 +140,51 @@ class Context:
                 return True
         return False
 
-    def squeeze(self) -> bool:
-        """Files read at once can be more than the window on their own. Each result then has its share of the room, and the small ones stay whole."""
+    def _unread(self) -> list[Entry]:
+        """The results of the newest step, while the agent has not answered to them."""
+        last = self.transcript.last("ai")
+        return [e for e in self.transcript.entries[last.n:] if e.kind == "tool"] if last else []
+
+    def burst(self) -> int:
+        """Makes room among the results that have just come, when there is little else. To forget that little would win nothing, and it can be what
+        nobody can look up again."""
+        return self.squeeze(self._unread(), enough=True) if self.old(self.recent()) * self._ratio < self.space // 4 else 0
+
+    def squeeze(self, among: list[Entry] | None = None, enough: bool = False) -> int:
+        """Files read at once can be more than the window on their own. The small results stay whole, and of the large ones as many as there is room for,
+        because half a file is soon taken for all of it. The others keep their ends, and the agent looks at them again when it is done with these.
+        among: these results, all when it is None. enough: nothing is cut when that would not bring the prompt under the limit. Returns how many it has
+        cut."""
         if (over := self.size() - self.limit) <= 0:
-            return False
+            return 0
         limits = self.transcript.limits
-        texts = {e.n: text_of(shown(e, limits).content) for e in self.transcript.steps() if e.kind == "tool"}
-        sizes = {n: text_tokens(text) for n, text in texts.items()}
-        share = max(0, sum(sizes.values()) - over / self._ratio) / max(1, len(sizes))
-        cut = {n: int(len(texts[n]) * share / size) for n, size in sizes.items() if size > share}
+        texts = {e.n: text_of(shown(e, limits).content) for e in (self.transcript.steps() if among is None else among) if e.kind == "tool"}
+        sizes, least = {n: text_tokens(text) for n, text in texts.items()}, {n: text_tokens(ends(text, n)) for n, text in texts.items()}
+        room = max(0, sum(sizes.values()) - int(over / self._ratio))
+        if enough and sum(least.values()) > room:
+            return 0
+        most = share(list(sizes.values()), room)
+        cut = [n for n, size in sizes.items() if size > most]
+        room -= sum(size for n, size in sizes.items() if size <= most)
+        for n in list(cut):
+            if sizes[n] + sum(least[other] for other in cut if other != n) <= room:
+                room -= sizes[n]
+                cut.remove(n)
         if cut:
-            self.transcript.add("short", limits=limits | cut)
-        return bool(cut)
+            self.transcript.add("short", limits=limits | {n: int(len(texts[n]) * room / len(cut) / sizes[n]) for n in cut})
+        return len(cut)
+
+    @contextmanager
+    def room_for_a_memo(self):
+        """Results that have just come wait by their ends while the agent writes down what it knew before them, when they leave it no room for that."""
+        limits, new = self.transcript.limits, []
+        if self.window - self.size() < (self.window - self.limit) // 2 and (new := self._unread()):
+            self.transcript.add("short", limits=limits | {e.n: ENDS for e in new})
+        try:
+            yield
+        finally:
+            if new:
+                self.transcript.add("short", limits=limits)
 
     # --- the reply ---
 

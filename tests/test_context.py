@@ -136,17 +136,60 @@ def test_first_request_alone_can_not_be_cut():
     assert not c.shorten() and not c.squeeze() and c.recent() == 0
 
 
-def test_results_of_a_step_that_is_too_large_share_the_room():
+def read_at_once(*sizes, before=0) -> Transcript:
+    """Files of so many characters read in one step, behind another step that took `before` characters."""
     t = Transcript()
     t.user("다 읽어줘")
-    sizes = [30_000] * 6 + [400]
-    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": str(i)} for i in range(7)]))
+    if before:
+        t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "./once"}, "id": "first"}]))
+        t.tool(ToolMessage("한" * before, tool_call_id="first", name="run_command"))
+    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": str(i)} for i in range(len(sizes))]))
     for i, n in enumerate(sizes):
         t.tool(ToolMessage("가나다 " * (n // 4), tool_call_id=str(i), name="read_file"))
+    return t
+
+
+def lengths(t: Transcript) -> list[int]:
+    return [len(m.content) for m in t.view() if m.type == "tool"]
+
+
+@pytest.mark.parametrize("sizes, whole", [
+    ([30_000] * 6 + [400], [6]),                    # not one of the large ones fits, so they share the room
+    ([6_000] * 8 + [400], [0, 1, 2, 3, 4, 8]),      # as many as there is room for, in their order
+    ([90_000, 6_000, 6_000, 400], [1, 2, 3]),       # one that fits nowhere takes nothing from the others, and has what they leave
+])
+def test_files_read_at_once_stay_whole_as_far_as_there_is_room(sizes, whole):
+    # Of 24 notes read in one step each kept 40 %, the agent took the halves for the whole, and a table made from them was wrong in every fourth field.
+    t = read_at_once(*sizes)
     c = Context(t, "system", [], 32_000)
     assert c.squeeze() and c.size() < c.limit * 1.02
-    shown = [len(m.content) for m in t.view() if m.type == "tool"]
-    assert len(set(shown[:6])) == 1 and shown[0] > 4500 and shown[6] == 400
+    seen = lengths(t)
+    assert [i for i, n in enumerate(seen) if n == sizes[i]] == whole
+    cut = [n for i, n in enumerate(seen) if i not in whole]
+    assert max(cut) - min(cut) <= 4 and min(cut) > 900 and (len(cut) != 1 or cut[0] > 6_000)
+
+
+def test_what_came_before_a_burst_of_results_stays_word_for_word():
+    # The one thing that could be read only once stood in front of 24 files, and its 1,400 characters went for a summary while they stayed.
+    t = read_at_once(*[6_000] * 12, before=1_400)
+    c = Context(t, "system", [], 32_000)
+    assert c.full and c.burst() and not c.full and lengths(t)[0] == 1_400 and t.last(SUMMARY) is None
+    for more in (read_at_once(*[6_000] * 12, before=12_000), filled(20)):          # there is something to win in front of them, or they are not what is too much
+        c = Context(more, "system", [], 32_000)
+        assert c.full and not c.burst() and more.last("short") is None
+
+
+def test_unread_results_wait_while_the_agent_writes_its_memo():
+    t = read_at_once(*[6_000] * 12, before=12_000)
+    c = Context(t, "system", [], 32_000)
+    assert c.reply_limit() < 2000
+    with c.room_for_a_memo():
+        assert c.reply_limit() > 2 * c.memo_room and max(lengths(t)[1:]) <= 1_000 and lengths(t)[0] == 12_000
+        t.note("memo", "적어 둔 것")
+    assert lengths(t) == [12_000] + [6_000] * 12
+    small = read_at_once(6_000, before=60_000)
+    with Context(small, "system", [], 80_000).room_for_a_memo():        # there is room for a memo as it is
+        assert small.last("short") is None
 
 
 def test_reply_gets_what_the_prompt_leaves():

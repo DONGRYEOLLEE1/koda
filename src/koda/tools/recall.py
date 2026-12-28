@@ -15,15 +15,16 @@ _HITS = 8
 _AROUND = 160       # characters in front of a hit, and as many from there on
 
 
-def _says(entry) -> tuple[str, str]:
-    """(what the entry is, its text) for a reader."""
+def _says(entry, results: dict[str, int] | None = None) -> tuple[str, str]:
+    """(what the entry is, its text) for a reader. results: {id of a call: the step with its result}, which whoever finds the call is after."""
     d = entry.data
     if entry.kind == "user":
         return "사용자", d["text"]
     if entry.kind == "tool":
         return f"{d.get('name') or '도구'} 결과", text_of(d["content"])
     if entry.kind == "ai":
-        calls = "\n".join(f"{c['name']}({', '.join(f'{k}={_plain(v)}' for k, v in (c['args'] or {}).items())})" for c in d.get("calls") or [])
+        calls = "\n".join(f"{c['name']}({', '.join(f'{k}={_plain(v)}' for k, v in (c['args'] or {}).items())})"
+                          + (f" → 결과 [{results[c['id']]}]" if c["id"] in (results or {}) else "") for c in d.get("calls") or [])
         return "호출" if calls else "답", "\n".join(filter(None, [text_of(d.get("content") or ""), calls]))
     if entry.kind == "note":
         return "koda 의 안내", d["text"]
@@ -64,10 +65,19 @@ def _best(hits: list[tuple[int, str]]) -> list[str]:
 def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") -> list:
     """sessions: gives the files of all sessions of the workspace."""
 
+    def says(e) -> tuple[str, str]:
+        results = {}
+        for later in transcript.entries[e.n + 1:] if e.kind == "ai" else []:
+            if later.kind == "ai":          # some servers number the calls of every reply from 0
+                break
+            if later.kind == "tool":
+                results[later.data["call"]] = later.n
+        return _says(e, results)
+
     def here(words: list[str]) -> list[str]:
         hits = []
         for e in reversed(transcript.entries):
-            what, text = _says(e)
+            what, text = says(e)
             own = e.data.get("name") == "recall" or any(c["name"] == "recall" for c in e.data.get("calls") or [])
             if what and (e.kind != "note" or e.data["note"] in _FINDINGS) and not own and (fit := _find(text, words)):
                 hits.append((fit, f"[{e.n}] {what}: {_snippet(text, words)}"))
@@ -102,7 +112,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
         if step >= 0:
             if step >= len(transcript.entries) or not _says(transcript.entries[step])[0]:
                 raise ToolException(f"단계 {step} 은(는) 없다. query 로 먼저 찾아라.")
-            what, text = _says(transcript.entries[step])
+            what, text = says(transcript.entries[step])
             return f"[{step}] {what}\n{text}"
         words = _folded(query).split()
         if not words:

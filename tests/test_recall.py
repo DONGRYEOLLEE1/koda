@@ -136,7 +136,7 @@ def test_recall_finds_steps_and_shows_them_whole(tmp_path):
     [tool] = make_recall_tool(s.transcript)
     found = tool.invoke({"query": "undefined FROBNICATE"})
     assert found.startswith("[2] run_command 결과:") and "undefined symbol: frobnicate_v2" in found and len(found) < 600
-    assert "make build" in tool.invoke({"query": "make build"})
+    assert tool.invoke({"query": "make build"}) == "[1] 호출: run_command(command=make build) → 결과 [2]"        # what it said does not name the command
     whole = tool.invoke({"step": 2})
     assert whole.startswith("[2] run_command 결과\nexit_code=2") and "undefined symbol" in whole
     assert "없다" in tool.invoke({"query": "없는글자"}) and fails(tool) and "단계 99" in fails(tool, step=99)
@@ -163,7 +163,8 @@ def test_recall_finds_what_is_there(tmp_path):
     t.tool(ToolMessage("없다", tool_call_id="call-0", name="recall"))
     [tool] = make_recall_tool(t)
     assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command 결과")
-    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출")
+    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출") and tool.invoke({"step": 3}).endswith("→ 결과 [4]")
+    assert tool.invoke({"query": "command=ls"}).endswith("→ 결과 [2]")
     assert "나머지 절반" in tool.invoke({"step": n}) and tool.invoke({"query": "나머지 절반"}).startswith(f"[{n}]")
     over = t.note("over", "(koda: 뒤에서 돌던 작업이 그 사이 끝났다. exit_code=2 error TS2339)").n
     assert tool.invoke({"query": "TS2339"}).startswith(f"[{over}]")

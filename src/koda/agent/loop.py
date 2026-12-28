@@ -243,26 +243,32 @@ class Loop:
 
     async def make_room(self, memo: bool = True) -> None:
         """The one way to make room: a memo while the agent still sees everything, then old results by their two ends, and when that does not free
-        enough, a summary in the place of all but the newest steps. memo: not when the server has just refused the prompt."""
-        if self.context.old(self.context.recent()):
+        enough, a summary in the place of all but the newest steps. When it is the newest results that are too much, only they become shorter.
+        memo: not when the server has just refused the prompt."""
+        context = self.context
+        cut, first = context.burst(), context.recent()
+        if not cut and context.old(first):
             if memo:
-                await self.jot()
+                with context.room_for_a_memo():
+                    await self.jot(first)
             self.calls.limits.forget()
-            if self.context.shorten():
+            if context.shorten():
                 self.on_phase("note:shortened")
                 return
             self.on_phase("note:summary")
-            self.start_over(self.context.recent())
-        if self.context.squeeze():
+            self.start_over(context.recent())
+        if cut := cut or context.squeeze():
             self.calls.limits.forget()
             self.on_phase("note:cut")
+            self.transcript.note("portions", note_text("portions", cut=cut))
 
-    async def jot(self) -> None:
-        """The agent writes down what it still needs of what goes out of sight. What a file has told it, it has often only thought, and without a memo
-        it reads the same again. The question stands beside the conversation, which the server has in its cache, and only the memo joins it."""
+    async def jot(self, first: int) -> None:
+        """The agent writes down what it still needs of what goes out of sight, which is all in front of entry `first`. What a file has told it, it has
+        often only thought, and without a memo it reads the same again. The question stands beside the conversation, which the server has in its cache,
+        and only the memo joins it."""
         self.on_phase("wait:memo")
         room, again = self.context.memo_room, self._again()
-        question = note("memo_wanted", "\n".join(filter(None, [note_text("memo_wanted", tokens=room), again])))
+        question = note("memo_wanted", "\n".join(filter(None, [note_text("memo_wanted", tokens=room), self._leaving(first), again])))
         try:
             reply = await self._ask(self._no_calls, self.transcript.view(question), self.context.reply_limit(), aside=True)        # its thoughts count too
         except Exception as e:
@@ -272,6 +278,19 @@ class Loop:
         if text := text_of(reply.content).strip():
             memo = first_tokens(text, room)
             self.transcript.note("memo", "\n".join(filter(None, [note_text("memo", memo=memo), again])), cut=was_cut(reply) or memo != text)
+
+    def _leaving(self, first: int) -> str:
+        """The files the agent has in sight in front of entry `first`, by their names. Asked only for what it needs, a small model wrote down how it
+        would judge them and not one of its findings, and read them all again."""
+        calls, files, limits = {}, {}, self.transcript.limits
+        for e in self.transcript.steps():
+            if e.n >= first:
+                break
+            if e.kind == "ai":
+                calls = {c["id"]: c for c in e.data["calls"]}
+            elif e.kind == "tool" and e.n not in limits and (call := calls.get(e.data["call"])) and call["name"] == "read_file":
+                files[str(call["args"].get("path"))] = True
+        return note_text("leaving", files=", ".join(files)) if files else ""
 
     def _again(self) -> str:
         """What the agent has to know when the request goes round, "" when it does not. A job that needs more than the window holds is read, cut away
@@ -304,5 +323,5 @@ class Loop:
         self.turn.start = self.context.request = len(self.transcript.entries)
         last = self.transcript.last("ai")
         if last and self.context.old(last.n) > self.context.memo_room:
-            await self.jot()
+            await self.jot(last.n)
             self.start_over(last.n)
