@@ -3,77 +3,45 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 
 @dataclass
 class Skill:
-    """스킬 정의. name·description 은 frontmatter 또는 디렉터리명 폴백."""
     name: str
     description: str
-    path: str   # SKILL.md 절대경로
-    dir: str    # 스킬 디렉터리
+    path: str   # of its SKILL.md
 
 
-def _parse_frontmatter(text: str) -> dict[str, str]:
-    """SKILL.md 첫 --- 블록에서 name/description 을 파싱한다. yaml 우선, 없으면 key: value 최소 파서로 폴백."""
-    if not text.startswith("---"):
-        return {}
-    rest = text[3:]
-    end = rest.find("\n---")
-    if end == -1:
-        return {}
-    block = rest[:end]
-    try:  # yaml 우선 — 멀티라인/따옴표 등 정식 frontmatter 를 정확히 파싱
-        import yaml
-        data = yaml.safe_load(block)
+def _split(text: str) -> tuple[str, str]:
+    """The header between the two --- lines at the top, and the rest."""
+    head, end, body = text.removeprefix("---").partition("\n---") if text.startswith("---") else ("", "", "")
+    return (head, body.strip()) if end else ("", text.strip())
+
+
+def _fields(header: str) -> dict[str, str]:
+    try:
+        data = yaml.safe_load(header)
         if isinstance(data, dict):
-            return {k: str(data[k]) for k in ("name", "description") if data.get(k) is not None}
-    except Exception:
-        pass  # yaml 미설치/파싱 실패 → 최소 파서 폴백
-    result: dict[str, str] = {}
-    for line in block.splitlines():
-        line = line.strip()
-        if ":" in line:
-            key, _, val = line.partition(":")
-            key = key.strip()
-            val = val.strip()
-            if key in ("name", "description"):
-                result[key] = val
-    return result
+            return {str(key): str(value) for key, value in data.items() if value is not None}
+    except yaml.YAMLError:          # mostly a description with a colon in it and no quotes around it
+        pass
+    pairs = (line.partition(":") for line in header.splitlines())
+    return {key.strip(): value.strip() for key, _, value in pairs}
 
 
 def load_skills(ws_root: str) -> list[Skill]:
-    """<ws_root>/skills/*/SKILL.md 를 스캔해 Skill 목록을 반환한다. 폴더 없음/개별 파싱 실패는 빈 리스트·skip 으로 무해 처리."""
-    skills_dir = Path(ws_root) / "skills"
-    if not skills_dir.is_dir():
-        return []
-    result: list[Skill] = []
-    for md_path in sorted(skills_dir.glob("*/SKILL.md")):
+    """The skills in <ws_root>/skills/*/SKILL.md. One that cannot be read is left out."""
+    found: list[Skill] = []
+    for path in (Path(ws_root) / "skills").glob("*/SKILL.md"):
         try:
-            if not md_path.is_file() or not md_path.resolve().is_relative_to(Path(ws_root).resolve()):      # a device without an end, or a link to a private file
-                continue
-            text = md_path.read_text(encoding="utf-8")
-            fm = _parse_frontmatter(text)
-            name = fm.get("name") or md_path.parent.name
-            description = fm.get("description", "")
-            result.append(Skill(
-                name=name,
-                description=description,
-                path=str(md_path),
-                dir=str(md_path.parent),
-            ))
-        except Exception:
-            continue  # 개별 스킬 파싱 실패는 건너뛴다
-    result.sort(key=lambda s: s.name)
-    return result
+            if path.is_file() and path.resolve().is_relative_to(Path(ws_root).resolve()):      # no device without an end, and no link to a private file
+                fields = _fields(_split(path.read_text(encoding="utf-8"))[0])
+                found.append(Skill(fields.get("name") or path.parent.name, fields.get("description", ""), str(path)))
+        except (OSError, ValueError):
+            continue
+    return sorted(found, key=lambda s: s.name)
 
 
 def skill_body(skill: Skill) -> str:
-    """SKILL.md 에서 frontmatter(맨 앞 ---...--- 블록)를 제거한 본문 반환."""
-    text = Path(skill.path).read_text(encoding="utf-8")
-    if not text.startswith("---"):
-        return text.strip()
-    rest = text[3:]
-    end = rest.find("\n---")
-    if end == -1:
-        return text.strip()
-    return rest[end + 4:].strip()
+    return _split(Path(skill.path).read_text(encoding="utf-8"))[1]

@@ -39,10 +39,14 @@ TUI 없이 `koda run`·`koda chat` 만 쓸 거라면 `[tui]` 를 뺀다. Anthrop
 
 설치 스크립트를 다시 실행한다. 더해 둔 extra 는 그대로 남는다. 버전은 `koda --version` 으로 본다.
 
-- 세션과 기억, `/undo` 기록은 이제 프로젝트가 아니라 `~/.koda/projects/` 에 있다. 프로젝트에서 처음 시작할 때 예전 버전이 `.koda/` 에 남긴 것을 이어서 쓸지 묻는다.
+- 세션과 기억, `/undo` 기록은 이제 프로젝트가 아니라 `~/.koda/projects/` 에 있다. 프로젝트에서 처음 시작할 때 예전 버전이 `.koda/` 에 남긴 것을 옮겨 이어서 쓸지 묻는다.
 - 프로젝트의 `.env` 와 `mcps/` 는 허용한 뒤에만 쓴다: [safety.ko.md](safety.ko.md#폴더가-가져온-설정). 스크립트에서는 먼저 `koda trust --yes` 를 실행하거나 koda 를 `--trust` 로 시작한다.
-- `OPENAI_API_KEY` 를 DeepSeek 으로 보내지 않는다. `DEEPSEEK_API_KEY` 를 넣는다.
-- `THINKING_BUDGET_READER` 는 없어졌고 `THINKING_BUDGET_CODER` 가 대신한다. `PRIMARY=local` 은 `FALLBACK_ENABLED=true` 일 때만 클라우드 모델로 넘어간다.
+- `DEEPSEEK_API_KEY` 는 DeepSeek 으로만 보내고, `OPENAI_API_KEY` 는 DeepSeek 으로 보내지 않는다. 게이트웨이에는 `OPENAI_BASE_URL` 옆에 적은 `OPENAI_API_KEY` 가 간다.
+- 사고 강도는 `REASONING_EFFORT` 하나로, 길이는 `THINKING_BUDGET` 으로 정하고, 로컬 서버에 더 필요한 것은 `THINKING_OFF` 와 `EXTRA_BODY` 에 적는다: [configuration.ko.md](configuration.ko.md#튜닝). `REASONING_STYLE`, `REASONING_CODER`, `THINKING_BUDGET_CODER`, `STRUCTURED_METHOD=auto` 는 0.4 까지 예전 뜻대로 통한다. `THINKING_BUDGET_EXPLORE` 와 `FALLBACK_ENABLED` 는 없어졌고, 적혀 있으면 koda 가 알린다. koda 가 스스로 로컬 서버와 클라우드 사이를 넘어가는 일은 이제 없다.
+- MCP 도구의 이름은 `mcp__<서버>__<도구>` 이고, 서버 정의는 `.json` 파일에서만 읽는다: [mcp/README.md](mcp/README.md).
+- `BH_SANDBOX` 의 이름은 `KODA_SANDBOX` 다.
+- `LANGFUSE_HOST` 에는 이제 기본값이 없다. `docker compose` 로 띄운 것이면 `http://localhost:28900` 을 적는다.
+- 이름만으로 provider 를 알 수 없는 `MODEL` 에는 `OPENAI_BASE_URL` 이 꼭 필요하다. 다른 provider 를 쓰다 남은 `OPENAI_BASE_URL` 도 이제 그대로 쓴다.
 - 컨테이너에서는 `~/.koda` 를 볼륨으로 두어야 다시 만들어도 세션이 남는다. 끝난 프로세스가 정리되도록 `--init` 으로 띄운다.
 
 ## 다음 단계

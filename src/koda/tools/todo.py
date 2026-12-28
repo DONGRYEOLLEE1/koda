@@ -15,9 +15,9 @@ class Todo(BaseModel):
 
 
 def in_words(todos: list[dict]) -> str:
-    """2/5 · 지금: 화면 고치기"""
+    """2/5:the item that is worked on, for says.py"""
     now = next((t["content"] for t in todos if t["status"] == "in_progress"), "")
-    return f"{sum(t['status'] == 'completed' for t in todos)}/{len(todos)}" + (f" · 지금: {now}" if now else "")
+    return f"{sum(t['status'] == 'completed' for t in todos)}/{len(todos)}" + (f":{now}" if now else "")
 
 
 def as_list(todos: list[dict]) -> str:

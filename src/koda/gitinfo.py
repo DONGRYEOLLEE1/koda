@@ -13,9 +13,6 @@ def _git(root: str | Path, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def git_ref(root: str | Path) -> tuple[str, str]:
-    """(브랜치, HEAD 짧은 sha). git 저장소가 아니면 ("", ""), detached HEAD 면 브랜치가 빈 값이다."""
-    sha = _git(root, "rev-parse", "--short", "HEAD")
-    if not sha:
-        return "", ""
-    return _git(root, "symbolic-ref", "--short", "-q", "HEAD"), sha
+def git_ref(root: str | Path) -> str:
+    """The branch, also before its first commit. "" for a detached HEAD, and where there is no repository."""
+    return _git(root, "symbolic-ref", "--short", "-q", "HEAD")

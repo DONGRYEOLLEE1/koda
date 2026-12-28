@@ -10,7 +10,6 @@ import pytest
 
 from koda.screen import store
 from koda.screen.diff import DiffResult, TextChange
-from koda.tools import vision
 from koda.screen.schema import Element, Issue, Scene, ScreenParse, Size
 from koda.screen.dom import DomBox
 from koda.screen.store import (

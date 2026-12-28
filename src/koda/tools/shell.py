@@ -1,144 +1,151 @@
+"""The shell of the agent, that of an explorer, and the jobs that go on behind a call. The texts stand in prompts/command.md and prompts/tools/."""
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import subprocess
-from functools import lru_cache
-from typing import Literal
+import signal
+import sys
+from typing import Annotated, Literal
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
+from pydantic import Field
 
 from .. import proc
-from ..approvals import check_result, is_read_only
+from ..approvals import is_read_only
+from ..config import load_model_settings
+from ..denygate import check_command
+from ..prompts import load_prompt, note_text, section
 from ..workspace import Workspace
-from .sandbox import _bwrap_prefix, readonly_prefix
+from .sandbox import _bwrap_prefix, readonly_prefix, sealed_prefix
 
-# 실행 전 승인이 필요한 도구 이름 (Permission middleware 가 참조)
-DANGEROUS_TOOLS = {"run_command"}
+_LONGEST_S = 600        # of one call. What takes longer goes on as a job
+Seconds = Annotated[int, Field(ge=1, le=_LONGEST_S)]
+_BASH = shutil.which("bash") or shutil.which("sh") or "sh"      # found once in koda's own PATH, not in one that begins in a project. Alpine has no bash
 
-# Nobody can answer a prompt or save an editor buffer behind a tool call.
-NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
-                   "PYTHONUNBUFFERED": "1"}     # output goes to a file, where Python would hold it back until the end: a script that still runs looks stuck then
-_BASH = shutil.which("bash") or shutil.which("sh") or "sh"      # found once in koda's own PATH, not in a project's .venv/bin. Alpine has no bash
+# Nobody can answer a prompt or save an editor buffer behind a tool call. And Python would hold back until the end what it writes into a file.
+_NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "PYTHONUNBUFFERED": "1"}
 
-
-@lru_cache(maxsize=1)
-def _knows_pipefail() -> bool:
-    """bash and the ash of BusyBox do, dash does not."""
-    return _BASH.endswith("bash") or subprocess.run([_BASH, "-o", "pipefail", "-c", ":"], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
-
-
-def only_real_repositories(env: dict) -> dict:
-    """The environment of a command nobody was asked about. A folder that only looks like a bare repository can come with any clone, and its config would name programs for git to start; an unpacked archive can bring a real one with a monitor. Commands somebody agreed to do without this, because the tests of a project may work with bare repositories."""
-    n = int(count) if (count := env.get("GIT_CONFIG_COUNT", "")).isdecimal() else 0       # the user's own pairs stay
-    pairs = {"safe.bareRepository": "explicit", "core.fsmonitor": "false", "core.hooksPath": os.devnull, "log.showSignature": "false"}
-    return {**env, "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_COUNT": str(n + len(pairs)), **{f"GIT_CONFIG_{part}_{i}": text for i, pair in enumerate(pairs.items(), n) for part, text in zip(("KEY", "VALUE"), pair)}}
+# With these no repository makes git start a program when it only shows something. One that looks like a bare one can come with any clone.
+_GIT_STARTS_NOTHING = {
+    "safe.bareRepository": "explicit",
+    "core.fsmonitor": "false",
+    "core.hooksPath": os.devnull,
+    "log.showSignature": "false",
+}
 
 
-def _workspace_env(ws: Workspace) -> dict:
-    """워크스페이스에 자체 .venv 가 있으면 그 환경을 우선한다. 없으면 python 이 부모(koda) venv 로 해석돼 거짓 성공 증거가 된다."""
-    env = {**os.environ, **NON_INTERACTIVE}
-    venv_bin = ws.root / ".venv" / "bin"
-    if venv_bin.is_dir():
-        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH') or os.defpath}"
-        env["VIRTUAL_ENV"] = str(ws.root / ".venv")
+def command_env() -> dict[str, str]:
+    """For a command somebody has agreed to: what the user has. Not koda's own virtual environment, whose python would be taken for the project's."""
+    env = {**os.environ, **_NON_INTERACTIVE}
+    if env.get("VIRTUAL_ENV") == sys.prefix:
+        del env["VIRTUAL_ENV"]
+        env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if p != os.path.join(sys.prefix, "bin"))
     return env
 
 
-def for_unasked(env: dict, ws: Workspace) -> dict:
-    """The environment of a command nobody was asked about: nothing of the repository decides what it starts. `npm --version` looks for its node in PATH, too."""
-    own = f"{ws.root / '.venv' / 'bin'}{os.pathsep}"
-    return only_real_repositories({name: value.removeprefix(own) if name == "PATH" else value for name, value in env.items()})
+def _shell(reads: bool = False) -> list[str]:
+    """What runs a line. With pipefail, or `pytest | tail` would have gone well whatever pytest says. reads: the line only looks at things, and there
+    `grep … | head -3 && …` would end at the head, which stops the grep."""
+    return [_BASH, *(("-o", "pipefail") if _BASH.endswith("bash") and not reads else ()), "-c"]
 
 
-_ENDS_WITH_ANSWER = "koda 는 이번 답을 내면 바로 끝나고 뒤에서 도는 것도 그때 함께 꺼진다. 사용자가 이어서 쓸 서버면 켜 두었다고 하지 말고 직접 띄울 명령을 알려 줘라."
+def unasked_env(ws: Workspace, sealed: bool = False) -> dict[str, str]:
+    """For a command nobody was asked about: where programs and the home folder are, the user's language and time, and no key of koda's.
+    Nothing of the workspace decides which programs those are, unless they are sealed off."""
+    own = {name: value for name, value in command_env().items() if name in ("PATH", "HOME", "LANG", "TZ") or name.startswith("LC_")}
+    env = {"LANG": "C.UTF-8", **own, **_NON_INTERACTIVE}
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if sealed or not (ws.root / p).resolve().is_relative_to(ws.root))
+    env |= {"GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_COUNT": str(len(_GIT_STARTS_NOTHING))}
+    for i, (name, value) in enumerate(_GIT_STARTS_NOTHING.items()):
+        env |= {f"GIT_CONFIG_KEY_{i}": name, f"GIT_CONFIG_VALUE_{i}": value}
+    return env
 
 
-def shell_argv(command: str, reads: bool = False) -> list[str]:
-    """With pipefail, or the exit code of `pytest … | tail` would be the 0 of tail. Not for a line that only reads: there `grep … | head -3 && …` would end at the head, which stops the grep once it has its three lines."""
-    return [_BASH, *(() if reads or not _knows_pipefail() else ("-o", "pipefail")), "-c", command]
+async def _run(jobs: proc.Jobs, ws: Workspace, command: str, seconds: int, sealed: bool = False) -> tuple[str, int]:
+    """(what the agent reads of a command, the number of its job when it goes on). sealed: nobody was asked about it, and nobody could ask for it later."""
+    if not command.strip():         # it would end with exit code 0 and look like a check that passed
+        raise ToolException(section("command", "empty"))
+    reads = is_read_only(command, ws.root)
+    prefix = readonly_prefix(ws) if reads else sealed_prefix(ws) if sealed else _bwrap_prefix(ws)
+    try:
+        r = await jobs.run(command, [*prefix, *_shell(reads), command], ws.root, unasked_env(ws, sealed and not reads) if reads or sealed else command_env(), seconds, stop=sealed)
+    except (OSError, ValueError) as e:
+        raise ToolException(section("command", "not_started", error=f"{type(e).__name__}: {e}")) from e
+    output = r.output or section("command", "no_output")
+    if r.flooded:
+        raise ToolException(section("command", "flooded", megabytes=proc.Command.LOG_BYTES // 1024 // 1024, command=command, output=output))
+    if r.stopped:
+        raise ToolException(section("command", "stopped", seconds=seconds, command=command, output=output))
+    if r.job:
+        return section("command", "goes_on", job=r.job, seconds=seconds, output=output), r.job
+    notes = [note_text("left_running", group=r.left_running, until=_until(jobs))] if r.left_running else []
+    if r.code == 128 + signal.SIGPIPE:
+        notes.append(section("command", "cut_by_head"))
+    if sealed and not reads and prefix and r.code:
+        notes.append(note_text("ran_sealed"))
+    return "\n".join([section("command", "ended", code=r.code, output=output), *notes]), 0
 
 
-def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, seen=None) -> list:
-    """워크스페이스에 바인딩된 셸 도구 목록 (위험). jobs: commands of the session that go on after their call. seen: where it is noted what the agent has read."""
-    jobs = jobs if jobs is not None else proc.Jobs()
+def _until(jobs: proc.Jobs) -> str:
+    """How long something in the background goes on."""
+    return section("command", "until_answer" if jobs.until_answer else "until_koda_ends")
 
-    @tool
-    async def run_command(command: str, timeout: int = 60, background: bool = False, description: str = "") -> str:
-        """워크스페이스에서 셸 명령을 실행한다(`bash -c`, 파이프·리다이렉트 사용 가능).
 
-        테스트·린트·타입체크·빌드·진단 실행과 파일 구조 파악(`ls`·`find`)에 쓴다.
-        **질의에 맞춘 최소 출력** 명령을 짜라. 큰 덤프 대신 파이프·플래그로 좁혀라(예:
-        `pytest -q 2>&1 | tail -40`, `grep -rn X src | head -50`, `ls -al | head`,
-        `find . -maxdepth 2 -name '*.py'`). 승인이 필요한 명령이면 koda 가 사용자에게 묻는다.
-        입력을 기다리는 명령은 쓰지 마라(stdin 이 닫혀 있다).
+def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
+    """jobs: commands of the session that go on after their call."""
+    jobs, usual = jobs if jobs is not None else proc.Jobs(), load_model_settings().koda_command_timeout
 
-        timeout 초 안에 끝나지 않으면 명령은 멈추지 않고 뒤에서 계속 돌며 작업 번호를 돌려준다. `job` 으로
-        기다리거나 멈춘다. 개발 서버·`--watch` 처럼 **끝나지 않는 프로세스는 `background=True`** 로 띄워라.
-        바로 작업 번호를 돌려주니, 기동 여부는 포트를 두드리거나 `job(action="read")` 로 확인한다.
-
-        description 에는 이 명령이 하는 일을 사용자가 알아볼 한 구절로 적는다(예: "전체 테스트 실행", "수량 계산 재현"). 화면에 명령 대신 보인다.
-        """
-        if not command.strip():         # it would end with exit code 0 and look like a check that passed
-            return "오류: command 가 비어 있다. 실행할 명령을 적어라."
-        reads = is_read_only(command, ws.root)
-        argv, env = shell_argv(command, reads), _workspace_env(ws)
-        ends = _ENDS_WITH_ANSWER if jobs.until_answer else proc.ENDS_WITH_KODA
+    @tool(description=load_prompt("tools/run_command"), response_format="content_and_artifact")
+    async def run_command(command: str, timeout: Seconds = usual, background: bool = False, description: str = "") -> tuple[str, int]:
+        if not background or not command.strip():
+            return await _run(jobs, ws, command, timeout)
         try:
-            if background:
-                job = jobs.start(command, _bwrap_prefix(ws) + argv, ws.root, env)
-                return (f"뒤에서 실행을 시작했다: 작업 {job.id} (PID={job.command.pid}). {ends} 기동은 포트로 확인하라"
-                        f"(예: `curl -s -o /dev/null -w '%{{http_code}}' URL`). 출력은 job(action=\"read\", id={job.id}).")
-            prefix = None
-            if reads:       # nobody was asked, so it runs where it could not write either
-                prefix, env = readonly_prefix(ws), for_unasked(env, ws)
-            ended = seen.watch(command, ws.root) if seen else None
-            result = await jobs.run(command, (prefix or _bwrap_prefix(ws)) + argv, ws.root, env, timeout)
-            said = proc.report(result, command, timeout, ends)
-            if ended and result.reason != "job":
-                ended(said)
-        except FileNotFoundError:  # bash/bwrap 자체 부재
-            return (
-                "오류: 셸(bash)을 실행할 수 없다. 환경 구성 문제일 수 있으니 다른 방법을 "
-                "시도하거나 해당 단계를 생략하고 보고하라."
-            )
+            job = jobs.start(command, [*_bwrap_prefix(ws), *_shell(), command], ws.root, command_env())
         except (OSError, ValueError) as e:
-            return f"오류: 명령 실행 실패({type(e).__name__}: {e})."
-        return said
+            raise ToolException(section("command", "not_started", error=e)) from e
+        return section("command", "started", job=job.id, pid=job.command.pid, until=_until(jobs)), job.id
 
-    @tool
-    async def job(action: Literal["list", "read", "wait", "stop"], id: int = 0, seconds: int = 120) -> str:
-        """뒤에서 도는 명령(작업)을 다룬다.
-
-        Args:
-            action: list(작업 목록), read(지금까지의 출력), wait(끝날 때까지 기다려 종료코드와 출력을 받는다), stop(멈춘다)
-            id: run_command 가 알려 준 작업 번호. 작업이 하나뿐이면 생략할 수 있다
-            seconds: wait 가 기다릴 최대 시간(초, 600 까지). 다른 할 일이 없으면 sleep 을 되풀이하지 말고 wait 를 쓴다
-        """
+    @tool(description=load_prompt("tools/job").format(longest=_LONGEST_S), response_format="content_and_artifact")
+    async def job(action: Literal["list", "read", "wait", "stop"], id: int = 0, seconds: int = 120) -> tuple[str, tuple | None]:
+        listed = "\n".join(map(str, jobs.all())) or section("command", "no_jobs")
         if action == "list":
-            return "\n".join(map(str, jobs.all())) or "(뒤에서 도는 작업이 없다)"
+            return listed, None
         found = jobs.get(id) if id else jobs.all()[0] if len(jobs.all()) == 1 else None
         if found is None:
-            return f"오류: 작업 {id or '번호'} 을(를) 찾지 못했다. 지금 작업: {'; '.join(map(str, jobs.all())) or '없음'}"
+            raise ToolException(section("command", "no_such_job", job=id, jobs=listed))
         if action == "wait":
-            await found.command.wait(max(1, min(seconds, 600)), bounded=False)
+            await found.command.wait(max(1, min(seconds, _LONGEST_S)))
         elif action == "stop":
             await jobs.stop(found)
-            said = f"멈췄다: {found}\n마지막 출력:\n{found.command.output() or '(출력 없음)'}"
+            said = section("command", "job_stopped", job=found, output=found.command.output() or section("command", "no_output"))
             jobs.forget(found)
-            return said
+            return said, None
         return job_report(jobs, found)
 
-    run_command.func = proc.sync_version(run_command.coroutine)
     return [run_command, job]
 
 
-def job_report(jobs: proc.Jobs, job: proc.Job) -> str:
-    """A finished job reads like the command itself would have, exit code first, and is done with. The command stands next to it, because the call that started it can be long ago."""
+def job_report(jobs: proc.Jobs, job: proc.Job) -> tuple[str, tuple[int, str, str] | None]:
+    """(what the model reads, what ToolLog.job_done() takes once the job has ended). A finished one reads like the command itself would have,
+    exit code first, and is done with. The command stands next to it, because the call that started it can be long ago."""
     c = job.command
-    if c.running:
-        return f"{job}\n지금까지의 출력:\n{c.output() or '(출력 없음)'}"
-    text = f"exit_code={c.code}\n[작업 {job.id}: {json.dumps(job.text, ensure_ascii=False)}] {c.seconds}초\n{c.output() or '(출력 없음)'}{proc.cut_by_head(c.code)}"
+    running, output = c.running, c.output() or section("command", "no_output")        # in this order, or its last words could be missing
+    if running:
+        return section("command", "job_output", job=job, output=output), None
     jobs.forget(job)
-    return text
+    return (section("command", "job_result", code=c.code, job=job.id, command=json.dumps(job.text, ensure_ascii=False), seconds=c.seconds, output=output),
+            (job.id, job.text, section("command", "ended", code=c.code, output=output)))
+
+
+def make_readonly_shell_tools(ws: Workspace) -> list:
+    """The shell of an explorer. What does more than read runs sealed off."""
+    jobs, usual = proc.Jobs(), load_model_settings().koda_command_timeout
+
+    @tool(description=load_prompt("tools/run_readonly_command"))
+    async def run_readonly_command(command: str, timeout: Seconds = usual, description: str = "") -> str:
+        if hit := check_command(command, ws.root):
+            raise ToolException(section("command", "refused", reason=hit[1]))
+        return (await _run(jobs, ws, command, timeout, sealed=True))[0]
+
+    return [run_readonly_command]

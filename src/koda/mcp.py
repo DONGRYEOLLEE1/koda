@@ -2,88 +2,60 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import json
+import logging
 import os
-import sys
 import re
 import shlex
 import threading
-import time
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from typing import NamedTuple
+
+from langchain_core.tools import ToolException
+from pydantic import ValidationError
 
 from . import trust
 from .artifacts import redact
 from .config import _env_files, koda_home, read_env, store_of
+from .prompts import load_prompt
 from .textfile import tame
 from .transcript import _sendable
 
-# 설정 값의 ${VAR} 는 .env·환경변수로 치환한다. API 키를 JSON 에 평문으로 두지 않기 위한 것.
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-# 표시용 마스킹: URL 쿼리의 키·토큰 값은 /mcp 화면에 그대로 내보내지 않는다.
-_SECRET_PARAM = re.compile(r"(?i)([?&][\w.\-]*(?:key|token|secret|password|auth)[\w.\-]*=)([^&\s]+)")
-
-
-_CHILD_LOG_MAX = 4 * 1024 * 1024   # 서버가 수다스러우면 로그가 무한히 자란다. 열 때 이 크기를 넘으면 비운다
-_CONNECT_S, _PING_S = 20.0, 3.0
-_ANSWER_S = 15 * 60     # the longest a call may take. An answer can get lost without a sign, and nobody may be there to press Esc
-_AGAIN_S = 60           # how soon a server that could not be opened is tried again
-_patched_stdio = False
+_ADDRESS = re.compile(r"(\w[\w+.-]*://)(?:[^\s/@'\"]*@)?([^\s/?#'\"]+)[^\s'\"]*")
+_HEADER = re.compile(r"\bb'[^']*'|\bb\"[^\"]*\"")         # as httpx repeats one that it refuses
+_LOG_BYTES = 4 * 1024 * 1024        # of the stderr of the servers. A longer log begins anew when the next one starts
+# What a definition says to koda. The adapter ends at a key that it does not know.
+_FOR_KODA = {"enabled", "startup_timeout", "tool_timeout"}
+_STARTUP_S = 30
+_TOOL_S = 15 * 60       # a build or another agent behind a server takes its time, and an answer can get lost without a sign
+_SESSION_UNKNOWN = 32600        # the code of the SDK, and of nobody else, where an HTTP server no longer knows the session
+_NAME_CHARS = 64        # of a tool. OpenAI and Gemini refuse the whole request when one is longer
+logging.getLogger("mcp").addHandler(logging.NullHandler())      # or the SDK writes whole answers and addresses with keys on the terminal
 
 
 def child_log_path(cwd: str | Path | None) -> Path:
-    """stdio MCP 서버의 stderr 를 모을 파일. 서버의 작업 디렉터리(=워크스페이스)마다 하나다."""
+    """Where the stderr of the stdio servers goes, one file for each folder they work in."""
     return store_of(cwd or Path.home()) / "logs" / "mcp.log"
 
 
-def _patch_stdio_errlog() -> None:
-    """stdio 서버의 stderr 를 로그 파일로 돌린다.
-
-    어댑터가 `stdio_client(server_params)` 를 errlog 없이 부르는 탓에 자식이 koda 의 stderr 를 그대로
-    물려받는다. Textual 은 바로 그 stderr 에 화면을 그리므로(linux_driver 의 sys.__stderr__) 서버 로그가
-    화면을 덮어 렌더링이 깨진다. fd 2 자체를 돌리면 화면이 파일로 새어 나가므로, 자식에게 넘기는
-    errlog 만 바꾼다.
-    """
-    global _patched_stdio
-    if _patched_stdio:
-        return
-    try:
-        from contextlib import asynccontextmanager
-
-        from langchain_mcp_adapters import sessions as _sessions
-
-        original = _sessions.stdio_client
-
-        @asynccontextmanager
-        async def _to_log(server, errlog=None):
-            path = child_log_path(getattr(server, "cwd", None))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.is_file() and path.stat().st_size > _CHILD_LOG_MAX:
-                path.write_text("", encoding="utf-8")
-            with open(path, "a", buffering=1, encoding="utf-8", errors="replace") as log:
-                async with original(server, errlog=log) as ctx:
-                    yield ctx
-
-        _sessions.stdio_client = _to_log
-        _patched_stdio = True
-    except Exception:
-        pass   # 어댑터 구조가 바뀌면 그냥 예전처럼 동작한다(화면이 지저분해질 뿐 기능은 유지)
-
-
-def _env_values() -> dict:
-    """치환에 쓸 값. 계층 .env 파일을 깔고 실제 환경변수가 덮는다(설정 로딩과 같은 우선순위)."""
+def _env_values(project: bool = True) -> dict:
+    """What ${NAME} stands for: the .env files, and the environment on top of them. project: with that of the folder, which has no say in the user's own servers."""
     values: dict = {}
     for f in _env_files():
-        values.update({name: value for name, value in read_env(f).items() if value})
-    values.update(os.environ)
-    return values
+        if project or f != ".env":
+            values.update({name: value for name, value in read_env(f).items() if value})
+    return values | os.environ
 
 
 def _expand(spec, values: dict):
-    """문자열 값의 ${VAR} 를 치환한다. 없는 변수는 그대로 두어 미설정을 드러낸다."""
+    """A variable that is not set stays as it is, so that it can be named."""
     if isinstance(spec, str):
-        return _ENV_REF.sub(lambda m: values.get(m.group(1), m.group(0)), spec)
+        return _ENV_REF.sub(lambda m: values.get(m[1], m[0]), spec)
     if isinstance(spec, dict):
         return {k: _expand(v, values) for k, v in spec.items()}
     if isinstance(spec, list):
@@ -91,134 +63,95 @@ def _expand(spec, values: dict):
     return spec
 
 
-# 연결로 해소되지 않는 설정 단계 오류. 연결을 시도하지 않고 그대로 보여 준다 — 시도하면
-# connect_server 가 성공 처리로 error 를 지워, 도구 0개인 정상 서버처럼 보인다.
-_CONFIG_ERRORS = ("환경변수 미설정", "형식 오류", "허용 필요")
+_HTTP = {"http", "streamable-http", "streamable_http"}      # the names programs have for one way to a server
 
 
-def is_config_error(error: str) -> bool:
-    return error.startswith(_CONFIG_ERRORS)
-
-
-def _unresolved(conn: dict) -> list[str]:
-    return sorted(set(_ENV_REF.findall(json.dumps(conn, ensure_ascii=False))))
-
-
-def _normalize(spec: dict) -> dict:
-    """설정 축약형을 어댑터가 받는 형태로 채운다. url→streamable_http, command→stdio 이며, 널리 쓰이는 `"command": "npx -y pkg url"` 한 줄 표기는 command 와 args 로 쪼갠다(어댑터가 stdio 에 args 를 요구한다)."""
-    spec = dict(spec)
-    if "transport" not in spec:
-        if "url" in spec:
-            spec["transport"] = "streamable_http"
-        elif "command" in spec:
-            spec["transport"] = "stdio"
+def filled(spec, values: dict | None = None) -> dict:
+    """A definition with its variables, the transport its address or command stands for, and `npx -y pkg` in one line taken apart.
+    Other programs say `type` for the transport and `disabled` for what koda calls enabled."""
+    if not isinstance(spec, dict):
+        raise ValueError("{…} 꼴이 아니다")
+    spec = _expand(spec, _env_values() if values is None else values)
+    kind = spec.pop("type", "") or ("http" if "url" in spec else "stdio" if "command" in spec else "")
+    if kind := spec.get("transport", kind):
+        spec["transport"] = "streamable_http" if kind in _HTTP else kind
+    if "disabled" in spec:
+        off = spec.pop("disabled")
+        spec.setdefault("enabled", not off)
     if spec.get("transport") == "stdio" and isinstance(spec.get("command"), str) and not spec.get("args"):
-        parts = shlex.split(spec["command"])
-        if len(parts) > 1:
-            spec["command"], spec["args"] = parts[0], parts[1:]
-        spec.setdefault("args", [])
+        spec["command"], *spec["args"] = shlex.split(spec["command"]) or [""]
     return spec
 
 
-def _global_dir() -> Path | None:
-    """전역 MCP 폴더 ~/.koda/mcps. .env 탐색과 같은 위치를 쓴다."""
-    home = koda_home()
-    return home / "mcps" if home else None
+def merged(old: dict, new: dict) -> dict:
+    """A definition on top of an older one of the same server. A new address must not get the headers and keys of the old one."""
+    return new if new.get("url") or new.get("command") else {**old, **new}
+
+
+def _user_dir() -> Path | None:
+    return home / "mcps" if (home := koda_home()) else None
 
 
 def mcp_dirs(workspace: str | Path, mcps_dir: str | None = None) -> list[Path]:
-    """로드 순서: 전역(~/.koda/mcps) → 프로젝트(<workspace>/mcps 또는 --mcps-dir). 같은 서버명은 뒤(프로젝트)가 이긴다."""
-    project = Path(mcps_dir).resolve() if mcps_dir else Path(workspace).resolve() / "mcps"        # its own name even where it is a link: who has to agree to it depends on where it stands
-    g = _global_dir()
-    return [g, project] if g and g.resolve() != project.resolve() else [project]
+    """The folders with definitions: the user's own, then that of the project, which is read last and wins."""
+    # Not resolved itself: where it stands decides who has to agree to it, and it can be a link.
+    project = Path(mcps_dir).resolve() if mcps_dir else Path(workspace).resolve() / "mcps"
+    user = _user_dir()
+    return [user, project] if user and user.resolve() != project.resolve() else [project]
 
 
-def load_mcp_configs(dirs) -> dict:
-    """폴더들의 *.json|*.yaml 을 순서대로 읽어 {서버명: connection} 으로 병합한다. 단일 경로도 받는다."""
-    if isinstance(dirs, (str, Path)):
-        dirs = [dirs]
-    conns: dict = {}
-    for d in dirs:
-        for name, spec in _read_dir(Path(d))[0].items():
-            conns[name] = _normalize({**conns.get(name, {}), **spec})
-    return conns
-
-
-def _config_files(d: Path) -> list[Path]:
-    return [f for kind in ("*.json", "*.yaml", "*.yml") for f in sorted(d.glob(kind))]
+def _data(path: Path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))         # some editors on Windows put a mark in front
 
 
 def read_servers(path: Path) -> dict:
-    """{name: definition} as the file has them. An exception with the reason when it has none."""
-    if path.suffix not in (".json", ".yaml", ".yml"):
-        return {}
+    """{name: definition} as the file has them. ValueError with the reason when it has none."""
     if not path.is_file():
         raise ValueError("파일이 아니다")         # whoever opens a pipe waits without end
-    text = path.read_text(encoding="utf-8")
-    if path.suffix == ".json":
-        data = json.loads(text)
-    else:
-        import yaml  # yaml 파일을 쓸 때만 필요(선택적)
-        data = yaml.safe_load(text)
-    if not isinstance(data, dict) or not (data.get("mcpServers") or {}):
+    data = _data(path)
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not servers:
         raise ValueError("mcpServers 항목이 없다")
-    if not isinstance(data["mcpServers"], dict):
+    if not isinstance(servers, dict):
         raise ValueError('mcpServers 는 {"서버 이름": {…}} 꼴이어야 한다')
-    return data["mcpServers"]
+    return servers
 
 
-def definitions_in(d: Path) -> dict[str, dict]:
-    """{name: definition} of all files in a folder, as they stand there."""
+def definitions_in(folder: Path, values: dict | None = None) -> tuple[dict[str, dict], dict[str, str]]:
+    """({server: definition}, {file or server that cannot be used: why}). values: what ${NAME} stands for."""
+    if values is None:          # and not when it is empty: _env_values() asks trust.py, and that asks here
+        values = _env_values()
     found: dict[str, dict] = {}
-    for f in _config_files(d):
-        try:
-            found |= {str(name): {**found.get(str(name), {}), **spec} for name, spec in read_servers(f).items() if isinstance(spec, dict)}
-        except Exception:
-            continue
-    return found
-
-
-def _read_dir(d: Path) -> tuple[dict, dict]:
-    """(서버 설정, 읽지 못한 파일이나 서버와 그 이유). 깨진 파일을 조용히 버리면 쉼표 하나에 서버가 사라져도 아무 표시가 없다(#78). One odd entry leaves the others alone."""
-    if not d.is_dir():
-        return {}, {}
-    values = _env_values()
-    conns: dict = {}
-    broken: dict[str, str] = {}
-    for f in _config_files(d):
+    wrong = {f.name: "형식 오류: .json 파일만 읽는다" for f in folder.glob("*.y*ml")}         # koda 0.2 read them too. This goes with 0.4
+    for f in sorted(folder.glob("*.json")):
         try:
             servers = read_servers(f)
         except Exception as e:
-            broken[f.name] = f"형식 오류: {e if type(e) is ValueError else f'{type(e).__name__}: {e}'}"[:160]
+            wrong[f.name] = f"형식 오류: {e}"
             continue
         for name, spec in servers.items():
-            if tame(str(name)) != name:
-                broken[tame(str(name))] = f"형식 오류: {f.name} 의 이 서버 이름에 쓸 수 없는 문자가 있다"
+            if tame(name) != name:
+                wrong[tame(name)] = f"형식 오류: {f.name} 의 이 서버 이름에 쓸 수 없는 문자가 있다"
                 continue
-            broken.pop(name, None)
+            wrong.pop(name, None)
             try:
-                # 같은 이름이면 뒤(프로젝트)가 키 단위로 덮는다. enabled 한 줄만 둔 오버라이드가 url·command 를 잃지 않게 한다.
-                conns[name] = _normalize({**conns.get(name, {}), **_expand(spec, values)})
-            except (TypeError, ValueError) as e:        # not an object, or a command with a quote that is not closed
-                broken[name] = f"형식 오류: {f.name} 의 이 서버 설정을 읽지 못했다({e})"
-    return conns, broken
+                found[name] = merged(found.get(name, {}), filled(spec, values))
+            except ValueError as e:         # also a command with a quote that is not closed
+                wrong[name] = f"형식 오류: {f.name} 의 이 서버 설정을 읽지 못했다({e})"
+    return found, wrong
 
 
 def config_path(name: str, scope: str = "user", workspace: str | Path = ".", mcps_dir: str | None = None) -> Path:
-    """서버 설정 파일 경로. 파일명은 서버명으로 고정해 목록과 파일이 어긋나지 않게 한다. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
+    """The file for a new server. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
     dirs = mcp_dirs(workspace, mcps_dir)
-    base = dirs[0] if scope == "user" and len(dirs) > 1 else dirs[-1]
-    return base / f"{_file_name(name)}.json"
-
-
-def _file_name(name: str) -> str:
-    return re.sub(r"[^\w.@-]+", "-", name)
+    folder = dirs[0] if scope == "user" and len(dirs) > 1 else dirs[-1]
+    return folder / f"{re.sub(r'[^\w.@-]+', '-', name)}.json"
 
 
 def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
-    """이 서버를 정의한 파일. 프로젝트가 전역을 덮으므로 뒤에서부터 찾는다."""
-    for d in reversed(mcp_dirs(workspace, mcps_dir)):
-        for f in _config_files(Path(d)):
+    """The file that defines a server, that of the project first."""
+    for folder in reversed(mcp_dirs(workspace, mcps_dir)):
+        for f in sorted(folder.glob("*.json")):
             try:
                 if name in read_servers(f):
                     return f
@@ -227,67 +160,77 @@ def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = N
     return None
 
 
-def write_config(path: Path, name: str, spec: dict) -> Path:
-    """서버 하나를 파일에 기록한다. 기존 파일이 있으면 그 서버 항목만 갈아 끼운다."""
-    data = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8")) or {}
-        except ValueError:
-            data = {}
-    servers = data.get("mcpServers") or {}
-    servers[name] = spec
-    data["mcpServers"] = servers
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _save(path: Path, data: dict) -> None:
+    """Writes a file with definitions, or takes it away when no server is left in it."""
     with trust.by_the_user(path.parent.parent):
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        path.chmod(0o600)       # headers and variables with keys
+        if data["mcpServers"]:
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            path.chmod(0o600)       # headers and variables with keys
+        else:
+            path.unlink()
+
+
+def write_config(path: Path, name: str, spec: dict) -> Path:
+    """Puts a server beside those that the file has. ValueError when it cannot be read, or the others would be gone."""
+    data = _data(path) if path.is_file() else {}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _save(path, {**data, "mcpServers": {**(data.get("mcpServers") or {}), name: spec}})
     return path
 
 
 def set_enabled(path: Path, name: str, on: bool) -> Path:
     """Switches a server on or off for good, in the file that defines it."""
-    if path.suffix == ".json":
-        return write_config(path, name, {**read_servers(path)[name], "enabled": on})
-    return write_config(path.with_name(f"{_file_name(name)}.json"), name, {"enabled": on})          # beside a YAML file, whose comments koda would lose
+    return write_config(path, name, {**read_servers(path)[name], "enabled": on})
 
 
 def remove_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
-    """서버 항목을 지운다. 파일에 남는 서버가 없으면 파일도 지운다. 정의를 못 찾으면 None."""
+    """Takes a server out of the file that defines it. None when no file does."""
     path = find_config(name, workspace, mcps_dir)
     if path is None:
         return None
-    if path.suffix != ".json" and len(read_servers(path)) > 1:
-        raise ValueError(f"YAML 파일은 koda 가 고치지 않는다. 이 파일에서 직접 지워라: {path}")       # its comments would be lost
-    servers = read_servers(path)
-    switch = servers.pop(name).keys() <= {"enabled"}
-    with trust.by_the_user(path.parent.parent):
-        if servers:
-            path.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        else:
-            path.unlink()
-    return remove_config(name, workspace, mcps_dir) or path if switch else path        # a file that only switches the server off here does not hold it
+    data = _data(path)
+    was = data["mcpServers"].pop(name)
+    _save(path, data)
+    if was.keys() <= {"enabled"}:       # this file has only switched it off here
+        return remove_config(name, workspace, mcps_dir) or path
+    return path
+
+
+class _Session(NamedTuple):
+    """What there is while a server is connected."""
+
+    client: object              # mcp.ClientSession
+    calls: dict                 # {name of a tool: how to call it}
+    task: asyncio.Task          # holds the session. Its result is what has ended it
+    stop: asyncio.Event
 
 
 @dataclass(eq=False)       # two servers with the same fields are still two, each with a process of its own
 class McpServer:
-    """설정 파일에서 읽은 서버 하나와 연결 결과. enabled 는 세션 안에서만 유지되는 사용자 토글이다."""
+    """A server of the settings, and what became of it."""
 
     name: str
-    source: str            # "전역" | "프로젝트"
-    conn: dict = field(repr=False)      # can hold keys
+    scope: str                          # "user" or "project": whose folder defines it
+    spec: dict = field(repr=False)      # its definition with everything filled in. It can hold keys
     tools: list = field(default_factory=list)
     error: str = ""
-    enabled: bool = True   # 설정 파일의 enabled(영구) 를 시작값으로 받고, /mcp 토글이 세션 안에서 바꾼다
-    saved: bool = True     # enabled as the settings file has it
-    ended: int = 0         # how often it has ended by itself
-    _stop: asyncio.Event | None = field(default=None, repr=False)   # 세션을 붙든 태스크의 종료 신호
-    _task: asyncio.Task | None = field(default=None, repr=False)
-    _session: object = field(default=None, repr=False)
-    _calls: dict = field(default_factory=dict, repr=False)          # tool name: its coroutine in the session that is open now
-    _reopened: bool = field(default=False, repr=False)              # after it ended by itself, and no call has gone well since
-    _again: float = field(default=0.0, repr=False)                  # when a call may try to open it again
-    _cause: BaseException | None = field(default=None, repr=False)  # why the last session ended
+    broken: bool = False                # the definition cannot be used, so there is nothing to connect to
+    enabled: bool = True                # as the settings have it, until /mcp switches it for this session
+    _session: _Session | None = field(default=None, repr=False)
+
+    @property
+    def conn(self) -> dict:
+        return {k: v for k, v in self.spec.items() if k not in _FOR_KODA}
+
+    @property
+    def startup_timeout(self) -> float:
+        """Seconds until its tools have to be there."""
+        return self.spec.get("startup_timeout", _STARTUP_S)
+
+    @property
+    def tool_timeout(self) -> float:
+        """Seconds a call may take."""
+        return self.spec.get("tool_timeout", _TOOL_S)
 
     @property
     def transport(self) -> str:
@@ -295,72 +238,55 @@ class McpServer:
 
     @property
     def target(self) -> str:
-        """표시용 대상. http 는 URL, stdio 는 명령줄. URL 쿼리에 실린 키 값은 가린다."""
-        if self.conn.get("url"):
-            return tame(_SECRET_PARAM.sub(r"\1***", str(self.conn["url"])))
-        return tame(redact(" ".join([str(self.conn.get("command", "")), *map(str, self.conn.get("args") or [])]).strip())[0])
+        """Its address or its command line, for the user."""
+        words = [self.conn["url"]] if self.conn.get("url") else [self.conn.get("command", ""), *(self.conn.get("args") or [])]
+        return tame(_without_keys(" ".join(map(str, words))))
 
     @property
     def active_tools(self) -> list:
         return self.tools if self.enabled else []
 
 
+def server_of(name: str, spec: dict, cwd: str | Path | None = None, scope: str = "user") -> McpServer:
+    """cwd: where a stdio server runs that does not say, so that its files get into the workspace."""
+    if cwd and spec.get("transport") == "stdio":
+        spec = {"cwd": str(cwd), **spec}
+    missing = sorted(set(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False))))
+    error = f"환경변수 미설정: {', '.join(missing)}" if missing else ""
+    return McpServer(name, scope, spec, error=error, broken=bool(missing), enabled=bool(spec.get("enabled", True)))
+
+
 def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
-    """폴더들을 순서대로 읽어 서버 목록을 만든다. 같은 이름은 뒤(프로젝트)가 키 단위로 덮으므로 enabled 한 줄짜리 오버라이드도 정의를 잃지 않는다. stdio 서버의 작업 디렉터리는 설정에 없으면 cwd(워크스페이스)로 둔다."""
-    if isinstance(dirs, (str, Path)):
-        dirs = [dirs]
-    _patch_stdio_errlog()
-    g = _global_dir()
-    merged: dict[str, dict] = {}
-    sources: dict[str, str] = {}
-    broken: dict[str, tuple[str, str]] = {}
-    for d in dirs:
-        d = Path(d)
-        source = "전역" if g and d.resolve() == g.resolve() else "프로젝트"
-        conns, bad = _read_dir(d)
-        if source == "프로젝트" and d.name == "mcps" and (cwd is None or d.parent == Path(cwd).resolve()) and not trust.answer(d.parent):       # starting a server runs whatever its definition names, and it can have come with the repository. One the user has named with --mcps-dir has not
-            asked = [name for name, spec in conns.items() if spec != {"enabled": False}]
-            bad |= dict.fromkeys(asked, "허용 필요: 이 폴더가 정한 서버라 묻기 전에는 시작하지 않는다. 터미널에서 `koda trust` 로 보고 허용한다")
-            conns = {name: spec for name, spec in conns.items() if name not in asked}
-        for name, spec in conns.items():
-            try:
-                merged[name] = _normalize({**({} if spec.get("url") or spec.get("command") else merged.get(name, {})), **spec})        # a new address must not get the headers and keys of the old one
-            except ValueError as e:
-                bad[name] = f"형식 오류: {source} 설정과 합친 명령을 읽지 못했다({e})"
-            if spec.get("url") or spec.get("command"):
-                sources[name] = source      # 정의(url·command)를 준 곳이 출처다. enabled 만 덮은 파일은 출처가 아니다
-                broken.pop(name, None)
-            sources.setdefault(name, source)
-        # 읽지 못한 파일은 파일명 그대로 항목에 올린다 — 서버명을 알 수 없으니 고칠 파일을 가리킨다.
-        # 서버명과 겹치지 않도록 확장자를 포함한 파일명을 쓴다. A server that cannot be read stands under its own name, in place of one that a folder before has defined: what the user wants of it is unknown.
-        for fname, why in bad.items():
-            broken[fname] = (source, why)
-    servers: dict[str, McpServer] = {}
-    for name, conn in merged.items():
-        if cwd and conn.get("transport") == "stdio" and not conn.get("cwd"):
-            conn = {**conn, "cwd": str(cwd)}   # 서버가 koda 의 CWD 가 아니라 워크스페이스에서 파일을 쓰게 한다
-        # enabled 는 koda 설정이지 어댑터 인자가 아니다. 서버 상태로 옮기고 conn 에서는 뺀다.
-        conn = dict(conn)
-        enabled = bool(conn.pop("enabled", True))
-        missing = _unresolved(conn)
-        error = f"환경변수 미설정: {', '.join(missing)}" if missing else ""
-        servers[name] = McpServer(name, sources[name], conn, error=error, enabled=enabled, saved=enabled)
-    for name, (source, why) in broken.items():
-        servers[name] = McpServer(name, source, {}, error=why)
-    return list(servers.values())
+    """The servers that the folders define, each folder on top of those before it."""
+    user = _user_dir()
+    found: dict[str, tuple[str, dict, str]] = {}        # name: (scope, definition, why it cannot be used)
+    for folder in map(Path, [dirs] if isinstance(dirs, (str, Path)) else dirs):
+        scope = "user" if user and folder.resolve() == user.resolve() else "project"
+        definitions, wrong = definitions_in(folder, _env_values(project=scope == "project"))
+        if scope == "project" and folder.name == "mcps" and (cwd is None or folder.parent == Path(cwd).resolve()) and not trust.answer(folder.parent):
+            # Starting a server runs whatever its definition names, and it can have come with the repository. Not one the user has named with --mcps-dir.
+            asked = [name for name, spec in definitions.items() if spec != {"enabled": False}]
+            wrong |= dict.fromkeys(asked, "허용 필요: 이 폴더가 정한 서버라 묻기 전에는 시작하지 않는다. 터미널에서 `koda trust` 로 보고 허용한다")
+        for name, spec in definitions.items():
+            whose, old, why = found.get(name, (scope, {}, ""))
+            own = spec.get("url") or spec.get("command")
+            found[name] = scope if own else whose, merged(old, spec), "" if own else why
+        found |= {name: (scope, {}, why) for name, why in wrong.items()}        # also in the place of the user's own: which of the two is meant nobody knows
+    return [McpServer(name, scope, spec, error=why, broken=True) if why else server_of(name, spec, cwd, scope)
+            for name, (scope, spec, why) in found.items()]
 
 
 class _Host:
-    """MCP 세션을 붙들어 두는 전용 이벤트 루프 스레드. koda 는 턴마다 asyncio.run 을 새로 돌리므로 세션은 여기서 열어 두고 도구 호출만 넘겨 받는다. Playwright 처럼 서버 프로세스에 상태(열린 페이지)를 두는 서버가 호출 사이에 초기화되지 않게 한다."""
+    """A thread whose loop holds all sessions. A turn has a loop of its own, and a server such as Playwright has to keep its open page between calls."""
 
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.Lock()
-        self.servers: list[McpServer] = []
-        self.sessions: set[asyncio.Task] = set()    # also those that are still being opened or closed
-        self._locks: dict[str, asyncio.Lock] = {}   # 서버별 연결·해제 직렬화 (host 루프에서만 만든다)
+        self.tasks: dict[asyncio.Task, tuple[asyncio.Future, asyncio.Event]] = {}       # of all sessions: (whether it is open, how to end it)
+        self._locks: dict[str, asyncio.Lock] = {}
 
     def lock(self, server: McpServer) -> asyncio.Lock:
+        """By the name, so that a server whose settings have changed has ended before it starts anew."""
         return self._locks.setdefault(server.name, asyncio.Lock())
 
     @property
@@ -373,296 +299,248 @@ class _Host:
         return self._loop
 
     async def run(self, coro):
-        """다른 루프에서 host 루프의 코루틴을 기다린다."""
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self.loop))
 
     def close_all(self) -> None:
-        """Ends all sessions, so that no server process outlives koda. Nobody waits any more for one that is still being opened, and a server that does not answer gets no more than the time to end."""
-        if self._loop is None:
-            return
-
+        """Ends all sessions, so that no server process outlives koda."""
         async def close() -> None:
-            opening = self.sessions - {s._task for s in self.servers}
-            for task in opening:
-                if not task.cancelling():       # a second cancel would interrupt the orderly end of the server process
+            for task, (opened, stop) in self.tasks.items():
+                if opened.done():
+                    stop.set()
+                elif not task.cancelling():       # a second one would interrupt the orderly end of the process
                     task.cancel()
-            await asyncio.gather(*opening, *(_close(s, force=True) for s in self.servers), return_exceptions=True)
+            if self.tasks:
+                await asyncio.wait(self.tasks)
 
-        try:
-            asyncio.run_coroutine_threadsafe(close(), self._loop).result(timeout=5)
-        except Exception:
-            pass
+        if self._loop:
+            with suppress(Exception):       # a server that does not end gets no more time
+                asyncio.run_coroutine_threadsafe(close(), self._loop).result(timeout=5)
 
 
 _host = _Host()
 
 
-class ServerGone(RuntimeError):
-    """The MCP server behind a tool has ended or is switched off."""
+class ServerGone(ToolException):
+    """There is no session behind a tool any more."""
+
+    def __init__(self, server: McpServer, why: str):
+        super().__init__(load_prompt("server_gone").format(name=server.name, why=why))
 
 
-def _hop(server: McpServer, tool):
-    """도구 코루틴을 host 루프로 넘긴다. 세션 스트림이 그 루프에 묶여 있어 턴의 루프에서 직접 기다리면 안 된다. A turn keeps its tools while the server may be opened anew, so the session is looked up at every call."""
-    name = tool.name
+@asynccontextmanager
+async def _connected(server: McpServer, **options):
+    """A client session. koda starts a stdio server itself: the adapter leaves its stderr on the terminal, where Textual draws."""
+    from langchain_mcp_adapters import sessions
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
 
-    async def call(**kw):
-        return await _host.run(_call(server, name, kw))
-
-    tool.coroutine = call
-    return tool
-
-
-async def _finish(coro):
-    """Goes on to the end when the turn is stopped meanwhile. A server that is half open would be of no use to the next one."""
-    task = asyncio.ensure_future(coro)
-    _host.sessions.add(task)
-    task.add_done_callback(_host.sessions.discard)
-    return await asyncio.shield(task)
-
-
-async def _wake(server: McpServer) -> None:
-    """A server that is gone gets another chance with the next call, but not more often than once in a while: a network comes back, and a program that crashes at every start must not be started all the time."""
-    async with _host.lock(server):          # also waits for one that is being opened
-        if server._task is None and server.enabled and not is_config_error(server.error) and time.monotonic() >= server._again:
-            try:
-                await _open_unlocked(server, _CONNECT_S)
-                server.error = ""
-            except Exception as e:
-                server.error, server._again = f"다시 연결하지 못함: {_describe(e)}", time.monotonic() + _AGAIN_S
+    conn = server.conn
+    if conn.get("transport") != "stdio":
+        # Without a time of its own five minutes of silence end the connection.
+        conn = {"sse_read_timeout": server.tool_timeout, **conn, "session_kwargs": options}
+        takes = {"sse": sessions.SSEConnection, "websocket": sessions.WebsocketConnection}.get(conn["transport"], sessions.StreamableHttpConnection)
+        async with sessions.create_session({k: v for k, v in conn.items() if k in takes.__annotations__}) as session:
+            yield session
+        return
+    path = child_log_path(conn.get("cwd"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.stat().st_size > _LOG_BYTES:
+        path.write_text("")
+    with open(path, "a", encoding="utf-8", errors="replace") as log:
+        async with stdio_client(StdioServerParameters(**conn), errlog=log) as (read, write), ClientSession(read, write, **options) as session:
+            yield session
 
 
-async def _call(server: McpServer, name: str, args: dict):
-    """A call in the session that is open now. When the server turns out to have ended, this one call fails and says so, and the server is opened again for the next: what it held is lost and how far the call came is unknown, so only the agent can decide what to repeat."""
-    if server._task is None:
-        await _finish(_wake(server))
-    task, run = server._task, server._calls.get(name)
-    if run is None:
-        why = server.error or ("꺼져 있다" if task is None else "다시 뜬 뒤로 이 도구가 없다")
-        later = "" if not server.enabled or is_config_error(server.error) or task is not None else f" 이 서버는 {_AGAIN_S}초쯤 뒤에 도구를 부르면 다시 연결해 본다."
-        raise ServerGone(f"MCP 서버 '{server.name}' 의 도구를 지금은 쓸 수 없다({why}). 이 서버 없이 이어서 하라.{later}")
-    try:
-        result = await _answer(task, run(**args))
-    except Exception as e:
-        if not _has_ended(e):
-            raise
-        raise ServerGone(await _finish(_open_again(server, task))) from e
-    server._reopened = False
-    return result
-
-
-async def _answer(task: asyncio.Task, request):
-    """What the server answers. An HTTP session that breaks off never tells those who wait for an answer, so its end is watched too."""
-    asked = asyncio.ensure_future(request)
-    try:
-        await asyncio.wait({asked, task}, return_when=asyncio.FIRST_COMPLETED)
-        if not asked.done():
-            raise ConnectionError("Connection closed")
-        return asked.result()
-    finally:
-        asked.cancel()
-
-
-def _has_ended(e: BaseException) -> bool:
-    """Whether an error of a call means that the whole session is over: a process that is gone, a connection that broke, or an HTTP server that was started anew and does not know the session."""
-    return type(e).__name__ in ("ClosedResourceError", "BrokenResourceError", "EndOfStream") or str(e) in ("Connection closed", "Session terminated")
-
-
-async def _open_again(server: McpServer, task: asyncio.Task) -> str:
-    """After a server has ended by itself: what the agent is told. The first of several calls that find out opens it again. One that ends again before any call has gone well stays closed, or a broken server would be started for ever."""
-    refused = ""
-    async with _host.lock(server):
-        if server._task is task:
-            await _close_unlocked(server)           # only then has it said why
-            refused = _http_trouble(server._cause)      # a refusal or a moment without a network. The session is over all the same
-            server.ended += not refused
-            why = "다시 띄운 뒤에도 스스로 끝남"
-            if refused or not server._reopened:
-                server._reopened = not refused
-                try:
-                    await _open_unlocked(server, _CONNECT_S)
-                    server.error = ""
-                    why = ""
-                except Exception as e:
-                    why = f"스스로 끝난 뒤 다시 띄우지 못함: {_describe(e)}"
-            if why:
-                await _close_unlocked(server)
-                server.error, server._again = why, time.monotonic() + _AGAIN_S
-    if refused and server._task:
-        return f"MCP 서버 '{server.name}' 에 보낸 이 호출이 실패했다({refused}). 바로 되풀이하지 말고, 인자를 확인하거나 다른 일을 먼저 한 뒤 다시 하라. 서버에 새로 연결했으니 열어 둔 페이지나 로그인은 없어졌을 수 있다."
-    if server._task is None:
-        return f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다({server.error or '꺼져 있다'}). 지금은 이 서버 없이 이어서 하라."
-    return (f"MCP 서버 '{server.name}' 이(가) 끝나 이 호출은 답을 받지 못했다. 서버를 다시 띄웠으니 도구는 계속 쓸 수 있다. "
-            "서버가 들고 있던 것(열어 둔 페이지, 로그인, 연결)은 없어졌고 이 호출이 어디까지 됐는지는 모른다. 지금 상태부터 확인하고 필요한 것을 다시 하라.")
-
-
-def _root(e: BaseException | None) -> BaseException | None:
-    """anyio's groups hold the error that began it all."""
-    while isinstance(e, BaseExceptionGroup) and e.exceptions:
-        e = e.exceptions[0]
-    return e
-
-
-def _http_trouble(e: BaseException | None) -> str:
-    """What went wrong with one request to a server that may well be there. "" for anything else."""
-    e = _root(e)
-    if type(e).__module__.partition(".")[0] not in ("httpx", "httpcore"):
-        return ""
-    response = getattr(e, "response", None)
-    return f"{response.status_code} {response.reason_phrase}".strip() if getattr(response, "status_code", None) else _describe(e)
-
-
-async def _serve(server: McpServer, ready: asyncio.Future, stop: asyncio.Event, timeout: float) -> None:
-    """세션을 열고 stop 까지 붙든다. anyio cancel scope 는 연 태스크에서 닫아야 하므로 열기와 닫기가 한 태스크에 있다."""
-    from langchain_mcp_adapters.client import MultiServerMCPClient
+async def _serve(server: McpServer, opened: asyncio.Future, stop: asyncio.Event) -> Exception | None:
+    """Holds a session until stop, because an anyio scope has to be left by the task that entered it. Returns what has ended it before that."""
     from langchain_mcp_adapters.tools import load_mcp_tools as adapter_tools
     from mcp.shared.message import SessionMessage
     from mcp.types import JSONRPCMessage
 
-    opened = []
-
     async def unreadable(message) -> None:
-        """The library drops an answer in which a text was cut in the middle of an emoji, as slice() in JavaScript does it, and its call would wait until the time is over. Any other line that is no message, such as a log on stdout, stays dropped."""
-        try:
-            await opened[0]._handle_response(SessionMessage(JSONRPCMessage.model_validate(_sendable(json.loads(message.errors()[0]["input"])))))
-        except Exception:
-            pass
+        # The SDK drops an answer with half an emoji in it, as slice() in JavaScript leaves one, and its call would wait until the time is over.
+        with suppress(Exception):       # any other line that is no message, such as a log on stdout
+            answer = _sendable(json.loads(message.errors()[0]["input"]))
+            await session._handle_response(SessionMessage(JSONRPCMessage.model_validate(answer)))
 
-    limits = {"read_timeout_seconds": _ANSWER_S, "message_handler": unreadable, **(server.conn.get("session_kwargs") or {})}
-    if isinstance(seconds := limits["read_timeout_seconds"], (int, float)):     # all that a settings file can say
-        limits["read_timeout_seconds"] = timedelta(seconds=seconds)
-    server._cause = None
     try:
-        async with MultiServerMCPClient({server.name: {**server.conn, "session_kwargs": limits}}).session(server.name) as session:
-            opened.append(session)
-            ready.set_result((session, await asyncio.wait_for(adapter_tools(session, server_name=server.name), timeout)))
+        async with _connected(server, read_timeout_seconds=timedelta(seconds=server.tool_timeout), message_handler=unreadable) as session:
+            await session.initialize()
+            opened.set_result((session, await adapter_tools(session)))
             await stop.wait()
-    except BaseException as e:
-        server._cause = e
-        if not ready.done():
-            ready.set_exception(e if isinstance(e, Exception) else RuntimeError(type(e).__name__))
-            ready.exception()       # after a timeout nobody asks for it any more, and asyncio would say so on the terminal
+    except BaseException as e:          # also of a cancelled one: nobody would hear an exception of this task
+        return e if isinstance(e, Exception) else None
 
 
-async def _open(server: McpServer, timeout: float) -> None:
-    """세션을 (다시) 열고 server.tools 를 채운다. 같은 서버의 열기·닫기는 락으로 순서를 지킨다."""
-    if is_config_error(server.error):
-        return   # 설정이 완성되지 않은 서버는 연결을 시도하지 않는다
-    async with _host.lock(server):
-        await _open_unlocked(server, timeout)
-
-
-async def _open_unlocked(server: McpServer, timeout: float) -> None:
-    await _close_unlocked(server)
-    loop = asyncio.get_running_loop()
-    ready, stop = loop.create_future(), asyncio.Event()
-    task = loop.create_task(_serve(server, ready, stop, timeout))
-    _host.sessions.add(task)
-    task.add_done_callback(_host.sessions.discard)
+async def _open(server: McpServer) -> None:
+    """Connects a server, under its lock. What goes wrong stands in server.error."""
+    await _shut(server)
+    opened, stop = asyncio.get_running_loop().create_future(), asyncio.Event()
+    task = asyncio.create_task(_serve(server, opened, stop))
+    _host.tasks[task] = opened, stop
+    task.add_done_callback(_host.tasks.pop)
     try:
-        server._session, tools = await asyncio.wait_for(asyncio.shield(ready), timeout)
-    except BaseException:
-        stop.set()
-        task.cancel()
-        raise
-    server._calls = {t.name: t.coroutine for t in tools}
-    server.tools = [_hop(server, t) for t in tools]
-    server._stop, server._task = stop, task
-    if server not in _host.servers:
-        _host.servers.append(server)
+        await asyncio.wait({opened, task}, timeout=server.startup_timeout, return_when=asyncio.FIRST_COMPLETED)
+        if not opened.done():
+            raise task.done() and task.result() or TimeoutError(f"{server.startup_timeout}초 안에 준비되지 않았다. 설정의 startup_timeout 으로 바꿀 수 있다")
+        client, tools = opened.result()
+        named = {name_of(server.name, t.name): t for t in tools}
+        server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop), ""
+        server.tools = [_hop(server, name, t) for name, t in named.items()]
+    except Exception as e:
+        server.error = _describe(e)
+    finally:
+        if not opened.done():
+            task.cancel()
+
+
+async def _shut(server: McpServer) -> None:
+    """Ends the session. The tools stay in the list, or nobody could call the server back."""
+    if session := server._session:
+        server._session = None
+        session.stop.set()
+        await asyncio.wait({session.task}, timeout=5)
 
 
 async def _close(server: McpServer, force: bool = False) -> None:
-    """해제. 락을 기다리는 사이 사용자가 다시 켰으면(enabled) 닫지 않는다. 열기·닫기 워커가 겹쳐 들어와도 마지막 의도가 남는다."""
     async with _host.lock(server):
-        if server.enabled and not force:
-            return
-        await _close_unlocked(server)
-        server.tools = []
+        if force or not server.enabled:         # the user can have switched it on again while this waited
+            await _shut(server)
+            server.tools = []
 
 
-async def _close_unlocked(server: McpServer) -> None:
-    stop, task = server._stop, server._task
-    server._stop = server._task = server._session = None
-    server._calls = {}          # its tools stay in the list: one that has ended by itself is opened again by the next call
-    if stop is not None:
-        stop.set()
-    if task is not None:
+def name_of(server: str, tool: str) -> str:
+    """What the agent calls a tool of a server. Never by a name of koda's own, and in the letters that every service takes."""
+    given = f"mcp__{server}__{tool}"
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", given)
+    if name == given and len(name) <= _NAME_CHARS:
+        return name
+    return f"{name[:_NAME_CHARS - 9]}_{hashlib.sha256(given.encode()).hexdigest()[:8]}"         # or two that had to be changed could become one
+
+
+def _hop(server: McpServer, name: str, tool):
+    """A tool as a turn gets it. The turn keeps it while the server may be connected anew, so the session is looked up at every call."""
+    async def call(**kw):
+        return await _host.run(_call(server, name, kw))
+
+    tool.name, tool.coroutine = name, call
+    return tool
+
+
+async def _call(server: McpServer, name: str, args: dict):
+    """A server that is not connected is connected first. A session that turns out to be over fails the call: only the agent can decide what to repeat."""
+    async with _host.lock(server):          # two calls side by side open it once
+        if server._session is None and server.enabled:
+            await _open(server)
+        session = server._session
+    if session is None or name not in session.calls:
+        raise ServerGone(server, "사용자가 껐다" if not server.enabled else server.error or "이 도구가 없어졌다")
+    try:
+        return await _answer(session, session.calls[name](**args))
+    except Exception as e:
+        if not await _has_ended(server, session, e):
+            raise
+        async with _host.lock(server):
+            if first := server._session is session:
+                await _shut(server)
+            why = _describe(session.task.done() and session.task.result() or e)
+            if first:
+                server.error = why
+        raise ServerGone(server, why) from e
+
+
+async def _answer(session: _Session, request):
+    """What the server answers. An HTTP session that breaks off never tells those who wait for an answer, so its end is watched too."""
+    asked = asyncio.ensure_future(request)
+    try:
+        await asyncio.wait({asked, session.task}, return_when=asyncio.FIRST_COMPLETED)
+        if asked.done():
+            return asked.result()
+        raise ConnectionError("Connection closed")
+    finally:
+        asked.cancel()
+
+
+async def _has_ended(server: McpServer, session: _Session, e: Exception) -> bool:
+    """Whether the error of a call means that the session is over, and not this call alone."""
+    from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+    from mcp import McpError
+    from mcp.types import CONNECTION_CLOSED
+
+    code = e.error.code if isinstance(e, McpError) else 0
+    if code == CONNECTION_CLOSED:       # servers give this code to failures of their own too, and then they still answer
         try:
-            await asyncio.wait_for(task, 5)
-        except Exception:
-            pass
-    if server in _host.servers:
-        _host.servers.remove(server)
+            await asyncio.wait_for(session.client.send_ping(), server.startup_timeout)
+        except Exception as silence:
+            e = silence
+    return session.task.done() or code == _SESSION_UNKNOWN or isinstance(e, (BrokenResourceError, ClosedResourceError, EndOfStream))
+
+
+def _without_keys(text: str) -> str:
+    """Of an address only the host stays: hosted servers hand out some with the key in the path."""
+    return redact(_HEADER.sub("…", _ADDRESS.sub(r"\1\2/…", text)))[0]
 
 
 def _describe(e: BaseException) -> str:
-    """ExceptionGroup(anyio TaskGroup)은 안쪽 원인으로 풀어 보인다. An HTTP error names the URL, and the agent gets to read this too."""
-    e = _root(e)
-    return _SECRET_PARAM.sub(r"\1***", f"{type(e).__name__}: {e}")[:200]
+    """An error for the user and for the agent."""
+    while isinstance(e, BaseExceptionGroup):        # of anyio, around the error that began it all
+        e = e.exceptions[0]
+    if isinstance(e, ValidationError):          # its own text repeats the values
+        return "; ".join(f"{'.'.join(map(str, p['loc']))}: {p['msg']}" for p in e.errors())
+    response = getattr(e, "response", None)     # of httpx
+    if hasattr(response, "status_code"):
+        return f"{response.status_code} {response.reason_phrase}".strip()
+    return _without_keys(f"{type(e).__name__}: {e}").removesuffix(": ")
 
 
-async def connect_server(server: McpServer, timeout: float = _CONNECT_S) -> McpServer:
-    """서버 하나에 붙어 세션을 열어 두고 도구 목록을 받는다. 실패는 error 에 남기고 예외를 내지 않는다."""
-    if is_config_error(server.error):
-        return server   # 연결로 해소되지 않는다. 시도하면 아래 성공 경로가 error 를 지운다.
-    try:
-        import langchain_mcp_adapters  # noqa: F401  선택적 의존성 확인
-    except ImportError as e:
-        raise RuntimeError("MCP 도구를 쓰려면 `uv add langchain-mcp-adapters` 가 필요합니다.") from e
-    try:
-        await _host.run(_open(server, timeout))
-        server.error, server._reopened, server._again = "", False, 0.0
-    except Exception as e:  # 서버 하나가 죽어도 나머지는 계속
-        server.error, server.tools = _describe(e), []
+async def connect_server(server: McpServer) -> McpServer:
+    """Connects a server, anew if it was connected. What goes wrong stands in server.error."""
+    async def connect() -> None:
+        async with _host.lock(server):
+            await _open(server)
+
+    if not server.broken:
+        await _host.run(connect())
+        if server.error:
+            server.tools = []
     return server
 
 
 async def disconnect_server(server: McpServer) -> McpServer:
-    """세션을 닫는다(stdio 면 서버 프로세스도 끝난다). /mcp 에서 끌 때 쓴다."""
+    """Ends the session of a server that is switched off, and with it the process of a stdio server."""
     await _host.run(_close(server))
     return server
 
 
-async def check_server(server: McpServer) -> None:
-    """Asks a connected server whether it is still there. One that has ended is opened again, as after a failed call; one that is busy or does not know the question is there."""
-    if (task := server._task) is None:
-        return
-
-    async def ask() -> None:
-        try:
-            await asyncio.wait_for(_answer(task, server._session.send_ping()), _PING_S)
-        except Exception as e:
-            if _has_ended(e):
-                await _finish(_open_again(server, task))
-
-    await _host.run(ask())
-
-
 def close_mcp() -> None:
-    """열어 둔 MCP 세션을 모두 닫는다. 프로세스가 끝나기 전(실행기 스레드가 살아 있을 때) 부른다."""
+    """Ends all sessions. To be called while the threads of koda still run."""
     _host.close_all()
 
 
-async def connect_mcp(dirs, timeout: float = _CONNECT_S, cwd: str | Path | None = None, before=(), in_use: bool = False) -> list[McpServer]:
-    """Connects every server of the settings, each with its own time limit; one that fails does not touch the others. /mcp and the status line show this list. before: the servers of the last call. Those with the same settings go on as they are, and the others are closed. in_use: not yet, because a turn is at work and may hold their tools; whoever calls closes them later."""
+async def connect_mcp(dirs, cwd: str | Path | None = None, before=(), in_use: bool = False) -> list[McpServer]:
+    """Connects every server of the settings; one that fails does not touch the others.
+
+    before: the servers of the last call. Those with the same settings go on as they are, and the others are closed.
+    in_use: not yet, because a turn is at work and may hold their tools. Whoever calls closes them later.
+    """
     async def connect() -> list[McpServer]:
         have, servers = {s.name: s for s in before}, []
         for new in mcp_servers(dirs, cwd):
             old = have.get(new.name)
-            servers.append(old if old and not new.error and (old.conn, old.saved) == (new.conn, new.saved) else new)
-        await asyncio.gather(*(_close(s, force=True) for s in before if not in_use and (s not in servers or not s.enabled)),
-                             *(connect_server(s, timeout) for s in servers if s.enabled and s._task is None))        # one that is switched off stays out of the prompt too
+            servers.append(old if old and not new.broken and old.spec == new.spec else new)
+        gone = [] if in_use else [s for s in before if s not in servers or not s.enabled]
+        absent = [s for s in servers if s.enabled and s._session is None]       # one that is switched off stays out of the prompt too
+        await asyncio.gather(*(_close(s, force=True) for s in gone), *map(connect_server, absent))
         return servers
 
-    return await _host.run(connect())       # reading the settings imports the adapter, and that second must not stop the loop of a screen
+    return await _host.run(connect())       # connecting imports the adapter, and that second must not stop the loop of a screen
 
 
-async def load_mcp_tools(dirs, timeout: float = _CONNECT_S, on_log=None, cwd: str | Path | None = None) -> list:
-    """MCP 설정 폴더(들)로 외부 도구를 로드한다. 서버별 격리 + 타임아웃 + graceful skip."""
+async def load_mcp_tools(dirs, on_log=None, cwd: str | Path | None = None) -> list:
+    """The tools of all servers that could be connected."""
     tools: list = []
-    for s in await connect_mcp(dirs, timeout, cwd):
+    for s in await connect_mcp(dirs, cwd):
         tools += s.tools
         if on_log:
-            why = s.error if is_config_error(s.error) else s.error.split(":")[0]        # the text of an HTTP error can hold a key
-            on_log(f"MCP '{s.name}': 도구 {len(s.tools)}개" if not s.error else f"MCP '{s.name}' 로드 실패(건너뜀): {why}")
+            on_log(f"MCP '{s.name}' 로드 실패(건너뜀): {s.error}" if s.error else f"MCP '{s.name}': 도구 {len(s.tools)}개")
     return tools

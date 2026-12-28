@@ -3,22 +3,21 @@ from __future__ import annotations
 import pytest
 
 from koda.config import load_model_settings
-from koda.llm import _health, build_model
+from koda.llm import build_model, match_local_server, probe
 
 
 def _live_or_skip():
     settings = load_model_settings()
-    if not _health(settings.local_base_url, settings.local_api_key, timeout=2.0):
+    if settings.primary != "local" or not probe(settings.local_base_url, settings.local_api_key, timeout=2.0).models:
         pytest.skip(f"로컬 엔드포인트 미가용: {settings.local_base_url}")
-    return settings
+    return match_local_server(settings)[0]
 
 
 def test_live_model_invoke():
     settings = _live_or_skip()
-    chat, provider, _ = build_model(settings)
-    resp = chat.invoke("한 단어로만 답해: 대한민국의 수도는?")
+    resp = build_model(settings).invoke("한 단어로만 답해: 대한민국의 수도는?")
     assert isinstance(resp.content, str) and resp.content.strip()
-    print(f"\n[{provider}] LLM: {resp.content}")
+    print(f"\nLLM: {resp.content}")
 
 
 def test_live_branching_run_streams(tmp_path):
@@ -36,7 +35,7 @@ def test_live_branching_run_streams(tmp_path):
         Workspace(tmp_path), approver=lambda n, a: True,
         on_token=tokens.append, settings=settings, mcps_dir=None,
     ))
-    assert result["final"].strip()              # 최종 답변 존재
-    assert "".join(tokens).strip()              # 토큰이 스트리밍됨
+    assert result["final"].strip()
+    assert "".join(tokens).strip()
     assert result["verdict"] is None and result["tool_calls"]       # it looked, and nothing was changed
     assert "world" in result["final"]

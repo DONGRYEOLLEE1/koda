@@ -6,4 +6,4 @@
 - 요소는 큰 것부터 작은 것 순으로 최대 80개까지만 낸다.
 - text 는 보이는 글자를 그대로 적는다. 줄이거나 번역하거나 고치지 않는다. 글자가 없으면 빈 문자열이다.
 - 보이지 않는 것은 추측해서 넣지 않는다. 가려지거나 잘린 요소는 보이는 부분만 적는다.
-- summary 는 화면 전체를 한국어 한 문장으로 쓰고, kind 는 page, dialog, form, list, card_grid, error, other 중 하나다.
+- summary 는 화면 전체를 한 문장으로 쓰고, kind 는 page, dialog, form, list, card_grid, error, other 중 하나다.

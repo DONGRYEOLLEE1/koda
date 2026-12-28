@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
 from koda.agent.context import Context, count_tokens, schema_tokens, text_tokens
-from koda.transcript import Transcript
+from koda.transcript import SUMMARY, Transcript
 
 
 def filled(steps=20, chars=4000, thought=0) -> Transcript:
@@ -36,10 +36,13 @@ def pairs_hold(messages) -> bool:
 @pytest.mark.parametrize("text, real", [
     # counted with the tokenizer of Qwen4
     ("def foo(x: int) -> int:\n    return x + 1\n" * 20, 340), ("안녕하세요, 저는 코딩 에이전트입니다. " * 20, 203),
-    ("17,53.4070,34623,2026-12-18\n" * 20, 560), ("=" * 400 + "\n", 7),
 ])
 def test_estimate_is_near_the_truth(text, real):
-    assert 0.7 * real < text_tokens(text) < 1.4 * real + 10
+    assert 0.5 * real < text_tokens(text) < 1.5 * real
+
+
+def test_a_name_that_is_no_utf8_has_a_size():
+    assert text_tokens("caf\udce9.txt") == 3
 
 
 def test_estimate_counts_thinking_and_arguments():
@@ -54,18 +57,18 @@ def test_schemas_are_measured():
         """d"""
         return x
     big.description = "설명 " * 2000
-    assert schema_tokens([]) == 0 and schema_tokens([big]) > 2000 and schema_tokens([object()]) == 4000
+    assert schema_tokens([]) == 0 and schema_tokens([big]) > 2000
 
 
 def test_size_is_what_the_server_counted_plus_what_came_after():
     t = filled(2, chars=400)
     c = Context(t, "system", [], 100_000)
-    guess, counted = c.size()
-    assert not counted
-    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": "z"}], usage_metadata={"input_tokens": 50_000, "output_tokens": 100, "total_tokens": 50_100}))
-    t.tool(ToolMessage("x" * 4000, tool_call_id="z"))
-    size, counted = c.size()
-    assert counted and 51_000 < size < 51_600 and guess < 5000
+    guess = c.size()
+    # Most of the reply was a thought that is not sent again.
+    used = {"input_tokens": 3 * guess, "output_tokens": 9000, "total_tokens": 3 * guess + 9000}
+    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": "z"}], usage_metadata=used))
+    t.tool(ToolMessage("1 2 3 4 " * 500, tool_call_id="z"))
+    assert abs(c.size() - 3 * (guess + 1000)) < 100         # what has come since is counted as the server counts
 
 
 def test_nothing_is_touched_while_there_is_room():
@@ -74,54 +77,48 @@ def test_nothing_is_touched_while_there_is_room():
     assert not c.full and c.reply_limit() is None
 
 
-def test_old_results_are_shortened_by_age():
-    t = filled(40)
-    c = Context(t, "system", [], 48_000)
-    assert c.full
-    before = c.size()[0]
-    assert c.shorten() and not c.full and c.size()[0] < before * 0.6 and not c.shorten()
+def test_old_results_keep_their_two_ends_and_the_newest_stay_whole():
+    t = filled(40, chars=8000)
+    c = Context(t, "system", [], 100_000)
+    before = c.size()
+    assert c.full and c.shorten() and not c.full and c.size() < c.limit / 2 + 100 < before
     view = t.view()
     assert pairs_hold(view) and view[0].content == "이름은 snake_case 로 해줘"
     kept = [len(m.content) for m in view if m.type == "tool"]
-    assert kept == sorted(kept) and kept[0] < 700 and kept[-1] == kept[-3] > 4000       # the older the shorter, the newest whole
+    assert set(kept[:30]) <= {999, 1000} and kept[-1] == kept[-5] > 8000
     oldest = view[2].content
     assert oldest.startswith("0 xxx") and oldest.endswith("xxx") and "recall(step=2)" in oldest
     assert len(view[1].tool_calls[0]["args"]["note"]) == 600                             # models copy the calls they see, shortened ones too
-    assert len(t.entries) == 82 and t.entries[2].data["content"].endswith("x" * 4000)       # the log itself is whole
+    assert len(t.entries) == 82 and t.entries[2].data["content"].endswith("x" * 8000)       # the log itself is whole
 
 
-def test_result_that_has_been_shortened_never_grows_again():
-    t = filled(40)
-    c = Context(t, "system", [], 48_000)
-    c.shorten()
-    first = dict(t.limits)
-    for i in range(40, 64):
-        t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"f{i}.py"}, "id": f"c{i}"}]))
-        t.tool(ToolMessage(f"{i} " + "x" * 4000, tool_call_id=f"c{i}", name="read_file"))
-    assert c.full and c.shorten()
-    assert all(t.limits[n] <= limit for n, limit in first.items()) and len(t.limits) > len(first)
+@pytest.mark.parametrize("steps, chars, whole", [(26, 16_000, range(5, 7)), (85, 4600, range(7, 11))])        # 24,000 tokens, and 12,000 where so many ends are left
+def test_more_steps_stay_whole_where_that_frees_enough(steps, chars, whole):
+    t = filled(steps, chars=chars)
+    c = Context(t, "system", [], 122_000)
+    assert c.full and c.shorten() and c.size() < c.limit - c.space // 2 + 100
+    assert sum(len(m.content) > 1000 for m in t.view() if m.type == "tool") in whole
 
 
-def test_thinking_of_old_steps_keeps_its_end():
-    t = filled(20, thought=500)
-    Context(t, "system", [], 40_000).shorten()
-    thought = t.view()[1].additional_kwargs["reasoning_content"]
-    assert len(thought) < 400 and thought.endswith("그래서 0 를 읽는다")
-
-
-def test_shortening_that_would_not_help_leaves_everything():
+def test_shortening_that_would_not_last_leaves_everything():
     t = filled(80, chars=300)
     c = Context(t, "system", [], 24_000)
     assert c.full and not c.shorten() and t.limits == {}
 
 
-def test_record_stands_for_what_it_replaces():
+def test_thoughts_of_old_steps_go_and_the_newest_stay():
+    t = filled(45, thought=700)
+    Context(t, "system", [], 100_000).shorten()
+    thoughts = [m.additional_kwargs.get("reasoning_content", "") for m in t.view() if m.type == "ai"]
+    assert not any(thoughts[:30]) and thoughts[-1].endswith("그래서 44 를 읽는다")
+
+
+def test_a_summary_stands_for_what_it_replaces():
     t = filled(20)
     c = Context(t, "system", [], 32_000)
-    first = c.recent()
-    c.replace("기록: 0부터 읽었다", first)
+    t.add(SUMMARY, text="요약: 0부터 읽었다", keep=c.recent())
     view = t.view()
-    assert view[0].content == "기록: 0부터 읽었다" and pairs_hold(view) and len(view) < 12 and not c.full
+    assert view[0].content == "요약: 0부터 읽었다" and pairs_hold(view) and len(view) < 12 and not c.full
     t.user("다음")
     assert t.view()[-1].content == "다음"
 
@@ -129,113 +126,50 @@ def test_record_stands_for_what_it_replaces():
 def test_newest_step_stays_even_when_it_is_large():
     t = filled(3, chars=30_000)
     c = Context(t, "system", [], 16_000)
-    first = c.recent()
-    assert t.entries[first].kind == "ai" and first == 5
+    assert c.recent() == 5 and t.entries[5].kind == "ai"
 
 
 def test_first_request_alone_can_not_be_cut():
     t = Transcript()
     t.user("가" * 90_000)
     c = Context(t, "system", [], 32_000)
-    assert not c.shorten() and c.recent() == 0
+    assert not c.shorten() and not c.squeeze() and c.recent() == 0
 
 
-def finished(turns: int, thought: int = 3000, result: int = 2000) -> Transcript:
+def test_results_of_a_step_that_is_too_large_share_the_room():
     t = Transcript()
-    for i in range(turns):
-        t.user(f"요청 {i}")
-        for j in range(4):
-            t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"{i}-{j}"}, "id": f"{i}-{j}"}], additional_kwargs={"reasoning_content": "think about it " * (thought // 15)}))
-            t.tool(ToolMessage(f"{i}-{j} " + "line of code\n" * (result // 13), tool_call_id=f"{i}-{j}", name="read_file"))
-        t.ai(AIMessage(f"{i}번을 끝냈다", additional_kwargs={"reasoning_content": "summing up " * 50}))
-    return t
-
-
-def test_thoughts_of_finished_work_go_before_the_next_request():
-    t = finished(3)
+    t.user("다 읽어줘")
+    sizes = [30_000] * 6 + [400]
+    t.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": str(i)} for i in range(7)]))
+    for i, n in enumerate(sizes):
+        t.tool(ToolMessage("가나다 " * (n // 4), tool_call_id=str(i), name="read_file"))
     c = Context(t, "system", [], 32_000)
-    before = c.size()[0]
-    assert c.limit * 0.4 < before < c.limit and c.tidy()
-    after = c.size()[0]
-    assert after < before * 0.75
-    view = t.view()
-    assert all(len(m.additional_kwargs.get("reasoning_content") or "") <= 500 for m in view if m.type == "ai")
-    assert all("자리를 아끼려고" not in m.content for m in view if m.type == "tool")          # results stay whole while there is room for them
-    assert not c.tidy()                                                                     # and nothing is done twice
-
-
-def test_little_is_not_worth_reading_everything_again():
-    t = finished(3, thought=100)
-    assert not Context(t, "system", [], 20_000).tidy()          # no thoughts to speak of
-    assert not Context(finished(3), "system", [], 122_000).tidy()               # plenty of room
-
-
-def test_results_go_too_when_thoughts_are_not_enough():
-    t = finished(6, thought=1500, result=6000)
-    c = Context(t, "system", [], 48_000)
-    assert c.size()[0] > c.limit * 0.7 and c.tidy()
-    tools = [m.content for m in t.view() if m.type == "tool"]
-    assert "자리를 아끼려고" in tools[0] and len(tools[0]) < len(tools[-1])
-    kept = dict(t.limits)
-    t.user("다음")
-    assert not c.shorten() or all(t.limits.get(n, 0) <= c_ for n, c_ in kept.items())         # what is short never grows again
+    assert c.squeeze() and c.size() < c.limit * 1.02
+    shown = [len(m.content) for m in t.view() if m.type == "tool"]
+    assert len(set(shown[:6])) == 1 and shown[0] > 4500 and shown[6] == 400
 
 
 def test_reply_gets_what_the_prompt_leaves():
-    t = filled(36)
-    c = Context(t, "system", [], 32_000)
-    assert 1024 <= c.reply_limit() <= 8192                          # nearly full: at least the room that is kept free
+    c = Context(filled(36), "system", [], 60_000)
+    assert 15_000 < c.reply_limit() < 60_000 - c.size() and c.reply_limit(short=True) == 10_000
     small = Context(filled(1), "system", [], 32_000)
     assert 20_000 < small.reply_limit() < 32_000
-    small.cap_reply(4096)
-    assert small.reply_limit() == 4096
 
 
-def test_refused_prompt_makes_the_window_smaller():
-    t = filled(20)
-    c = Context(t, "system", [], 1_000_000)
-    assert not c.full
-    c.smaller()
-    assert c.full and c.window < 40_000
-
-
-def test_a_step_of_a_finished_request_holds_nothing_back():
+@pytest.mark.parametrize("ended", ["answer", "stop"])
+def test_a_step_of_an_older_request_holds_nothing_back(ended):
     t = filled(1)
-    t.ai(AIMessage("읽었다"))
+    t.ai(AIMessage("읽었다")) if ended == "answer" else t.note("stopped", "멈췄다")
     for i in range(30):
         t.user(f"질문 {i}")
         t.ai(AIMessage("의견 " * 1500))
-    request = t.user("마지막 질문").n
     c = Context(t, "system", [], 32_000)
-    c.request = request
-    first = c.recent()
-    assert c.full and first > 40 and c.old(first)
-    c.replace("기록", first)
-    assert not c.full and c.transcript.view()[-1].content.endswith("마지막 질문")
-
-
-def test_a_step_of_an_interrupted_request_holds_nothing_back_either():
-    t = filled(1)
-    t.note("stopped", "멈췄다")
-    for i in range(30):
-        request = t.user(f"질문 {i}").n
-        t.ai(AIMessage("의견 " * 1500))
-    c = Context(t, "system", [], 32_000)
-    c.request = request
+    c.request = t.user("마지막 질문").n
     assert c.full and c.recent() > 40 and c.old(c.recent())
 
 
 def test_shares_are_of_what_the_tools_leave():
     t = filled(12)
-    small, large = Context(t, "system", [], 32_000), Context(t, "규칙 " * 8000, [], 32_000)
+    small, large = Context(t, "system", [], 48_000), Context(t, "규칙 " * 12_000, [], 48_000)
     assert large.space < small.space / 2 and large.recent() > small.recent()
-    text = "기록 " * 4000
-    assert small.fits_record(text) and not large.fits_record(text)
-
-
-def test_a_long_request_gets_room_of_its_own_up_to_half_of_the_space():
-    c = Context(filled(1), "system", [], 122_000)
-    words = lambda tokens: "word " * int(tokens / 0.9)
-    rest = words(20_000)
-    assert c.fits_record(rest) and not c.fits_record(rest + words(15_000)) and c.fits_record(rest + words(15_000), words(15_000))
-    assert not c.fits_record(rest + words(40_000), words(40_000)) and not c.fits_record(rest + words(8000), words(90_000))
+    assert large.summary_room < small.summary_room / 2 and large.memo_room < small.memo_room

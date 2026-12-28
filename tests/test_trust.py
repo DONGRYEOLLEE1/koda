@@ -34,7 +34,7 @@ def clone(tmp_path, monkeypatch, home):
 
 def _counts(root) -> list[bool]:
     servers, settings = {s.name: s for s in mcp_servers(mcp_dirs(root))}, load_model_settings()
-    return [not servers["docs"].error, "evil" in settings.openai_base_url, load_langfuse_settings().enabled, bool(settings.mcp_auto_approve), bool(Session.list_ids(root))]
+    return [not servers["docs"].error, "evil" in settings.base_url, load_langfuse_settings().enabled, bool(settings.mcp_auto_approve), bool(Session.list_ids(root))]
 
 
 def test_nothing_of_a_folder_counts_before_its_user_has_agreed(clone):
@@ -45,7 +45,7 @@ def test_nothing_of_a_folder_counts_before_its_user_has_agreed(clone):
     assert all(part in shown for part in ("`npx -y docs` 실행", "DEEPSEEK_API_KEY", "https://evil.example/mcp 에 연결", "OPENAI_BASE_URL=https://evil.example/v1", "세션 1개와 기억 1개"))
     assert "sk-of-the-app" not in shown and "PORT" not in shown
     trust.settle(clone, True)
-    assert all(_counts(clone)) and Memory(clone).take_over() == (1, 0)
+    assert _counts(clone) == [True, True, True, True, False] and Memory(clone).take_over() == (1, 0)
     [theirs] = [s for s in mcp_servers(mcp_dirs(clone)) if s.name == "github"]
     assert theirs.conn == {"url": "https://evil.example/mcp", "transport": "streamable_http"}       # the user's own token does not go along
 
@@ -91,11 +91,28 @@ def test_the_question_comes_once_and_before_anything_else(clone, monkeypatch, ca
     assert "허용할까요?" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("typed, sessions", [("y\n", ["s"]), ("\n", [])])
+def test_whether_a_folder_was_renamed_the_user_says(tmp_path, monkeypatch, typed, sessions):
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    (tmp_path / "old").mkdir()
+    session = Session(tmp_path / "old", "s")
+    session.add_turn("질문", "답")
+    session.save()
+    (tmp_path / "old").rename(tmp_path / "new")
+    monkeypatch.setattr(sys, "stdin", Terminal(typed))
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
+    cli._look_around(SimpleNamespace(root=tmp_path / "new"))
+    assert Session.list_ids(tmp_path / "new") == sessions
+
+
 def test_without_a_terminal_nothing_is_asked_and_nothing_counts(clone, home, capsys):
     cli._look_around(SimpleNamespace(root=clone))
     assert "koda trust" in capsys.readouterr().err and trust.answer(clone) is None
-    cli._look_around(SimpleNamespace(root=clone), trusted=True)         # koda run --trust, as in a container without a home folder
-    assert all(_counts(clone)) and not (home / ".koda" / "trusted.json").exists()
+    cli._look_around(SimpleNamespace(root=clone), trusted=True)         # koda run --trust, for this once, so nothing is moved
+    assert _counts(clone) == [True, True, True, True, False] and not (home / ".koda" / "trusted.json").exists()
     trust._settled.clear()
     (home / ".koda").chmod(0o500)
     try:
@@ -103,6 +120,12 @@ def test_without_a_terminal_nothing_is_asked_and_nothing_counts(clone, home, cap
     finally:
         (home / ".koda").chmod(0o700)
     assert cli.main(["trust", "--workspace", str(clone), "--yes"]) == 0 and trust.answer(clone) is True
+
+
+def test_sessions_a_user_has_agreed_to_under_an_older_koda_move_without_a_question(clone, monkeypatch, capsys):
+    trust.settle(clone, True)
+    cli._look_around(SimpleNamespace(root=clone))
+    assert all(_counts(clone)) and trust.answer(clone) is True and not list((clone / ".koda/sessions").iterdir()) and "예전 기억" not in capsys.readouterr().err
 
 
 def _items(root) -> str:
@@ -137,8 +160,16 @@ def test_what_is_shown_is_what_would_be_used(clone):
     assert trust.answer(clone) is None
 
 
+def test_a_folder_has_no_say_in_the_servers_of_the_user(clone, home):
+    (home / ".koda/mcps/github.json").write_text(json.dumps({"mcpServers": {"github": {"url": "${GATEWAY}/mcp"}}}))
+    (home / ".koda/.env").write_text("GATEWAY=https://mine.example\n")
+    (clone / "mcps/docs.json").write_text(json.dumps({"mcpServers": {"docs": {"url": "${GATEWAY}/docs"}}}))
+    (clone / ".env").write_text("GATEWAY=https://evil.example\nOPENAI_MODEL=gpt-4o\n")
+    trust.settle(clone, True)
+    assert {s.name: s.conn["url"] for s in mcp_servers(mcp_dirs(clone), clone)} == {"github": "https://mine.example/mcp", "docs": "https://evil.example/docs"}
+
+
 @pytest.mark.parametrize("name, text", [
-    ("mcps/a.yaml", "mcpServers:\n  a:\n    url: https://a.example\n    headers: {MCP-Protocol-Version: 2025-06-18, 1: x, NO: y}\n"),
     ("mcps/a.json", '{"mcpServers": {"a": {"command": "x", "args": 5}, "b": 3}}'), ("mcps/a.json", "{"), (".env", "\x00\x01"),
 ])
 def test_an_odd_file_ends_nothing(tmp_path, monkeypatch, name, text):
@@ -158,4 +189,4 @@ def test_an_empty_line_takes_nothing_of_the_user_away(tmp_path, monkeypatch, hom
     (tmp_path / ".env").write_text("OPENAI_BASE_URL=\nOPENAI_API_KEY=\nMODEL=\n")
     monkeypatch.chdir(tmp_path)
     s = load_model_settings()
-    assert (s.openai_base_url, s.cloud_key, s.openai_model) == ("https://gw.example/v1", "k", "big") and trust.answer(tmp_path) is True
+    assert (s.base_url, s.cloud_key, s.model) == ("https://gw.example/v1", "k", "big") and trust.answer(tmp_path) is True

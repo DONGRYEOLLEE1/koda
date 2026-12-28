@@ -12,9 +12,9 @@ from koda.workspace import Workspace
 # 결과가 사람마다 갈린다(koda 로 koda 를 개발하면 이 변수들이 셸에 상주한다). 값이 필요한 테스트는
 # monkeypatch.setenv 로 직접 세운다.
 _SETTINGS_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "LOCAL_", "DEEPSEEK_", "LANGFUSE_", "KODA_",
-                          "THINKING_BUDGET_", "REASONING_", "VISION_")
-_SETTINGS_ENV_NAMES = ("MODEL", "PRIMARY", "FALLBACK_ENABLED", "STRUCTURED_METHOD",
-                       "CONTEXT_BUDGET_TOKENS")
+                          "REASONING_", "THINKING_", "VISION_")
+_SETTINGS_ENV_NAMES = ("MODEL", "PRIMARY", "STRUCTURED_METHOD", "CONTEXT_BUDGET_TOKENS", "PROJECT_RULES_MAX_CHARS",
+                       "EXTRA_BODY", "MODEL_SILENCE_S", "FALLBACK_ENABLED")
 
 
 def pytest_collection_modifyitems(items):
@@ -37,8 +37,7 @@ def _isolate_settings_env(monkeypatch):
 def _forget_servers():
     """What koda learns about a model or a server holds for the whole process, and a test must not find what an earlier one left."""
     yield
-    llm.set_structured_method("")
-    for learnt in (llm._UNSUPPORTED_METHODS, llm._output_limits, llm._windows, llm._probed, llm._efforts, llm._efforts_refused, llm._refused, trust._settled):
+    for learnt in (llm._windows, llm._probed, llm._left_out, llm.ends_well, trust._settled):
         learnt.clear()
 
 

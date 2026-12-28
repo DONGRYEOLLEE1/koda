@@ -2,7 +2,7 @@
 
 **English** · [한국어](visual.ko.md) · back to the [README](../README.md)
 
-koda can use the screen as evidence while it codes. The agent renders a page headless, parses a capture or a render with a vision model, and compares two screens in code; the verifier reads those results before the agent's own claims. There is no GUI-driving agent: the three tools only read the workspace and write under `.koda/renders/`.
+koda can use the screen as evidence while it codes. The agent renders a page headless, parses a capture or a render with a vision model, and compares two screens in code; the verifier has the results in the tool log, as evidence, while the agent's answer counts as a claim. There is no GUI-driving agent: the three tools only read the workspace and write under `.koda/renders/`.
 
 [Scenarios](#scenarios) · [Tools](#tools) · [Files](#files) · [Install](#install) · [Settings](#settings) · [Limits](#limits)
 
@@ -13,21 +13,21 @@ Requests go through the TUI, `koda chat` or `koda run` as usual. An analysis-onl
 | | Request | What the agent does |
 |---|---|---|
 | Screenshot bug fix | "The title overlaps the menu like in bug.png. Find the cause, fix it and render again to check." | `parse_screen(bug.png)` lists the elements and the overlap issue. The agent finds the source by the element's text, edits it, then `render_page` and `parse_screen` on the render confirm the issue is gone. |
-| Refactor that must not change the screen | "The four cards are copy-pasted. Pull them into a data array and one template function. The screen must stay exactly the same." | `render_page(..., name="before")` before any edit, `render_page(..., name="after")` after it, then `screen_diff` must say `동등` (equal). A baseline taken after the first edit does not count. |
+| Refactor that must not change the screen | "The four cards are copy-pasted. Pull them into a data array and one template function. The screen must stay exactly the same." | `render_page(..., name="before")` before any edit, `render_page(..., name="after")` after it, then `screen_diff` must say `동등` (equal). A baseline taken after the first edit proves nothing. |
 | Design gap | "Match design.png. Add the missing section and fix the text that differs." | `parse_screen(design.png)` gives the design's size, the agent renders the page at that viewport, and `screen_diff(design.png, render)` lists missing elements and text mismatches. What remains is reported, not hidden. |
 
 How the verifier reads this evidence: [architecture.md](architecture.md#how-a-change-is-judged).
 
 ## Tools
 
-All three run without approval, like `analyze_image`, and the explorer has them too. Errors come back as a string starting with `오류:` instead of an exception, and the verifier treats such a call as if it had not happened.
+All three run without approval, like `analyze_image`, except a `script` on a localhost URL, and the explorer has them too. A call that cannot do its work comes back with the status `error` and the reason.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 
 - `target` is an HTML file inside the workspace (opened as `file://`) or a URL starting with `http://localhost` or `http://127.0.0.1`. Anything else is refused.
 - Headless chromium (without it the WebKit of macOS), device scale factor 1, animations disabled, caret hidden, `Math.random` pinned and a clock that begins at noon of the day and goes on only with the frames and timers of the page, so two renders of the same source on one day are byte-identical. With a `script` the real clock runs. `viewport` is `WxH` with each side 200 to 2000 and at most 2.4 megapixels; `full_page=True` captures the document up to 4000px high. A PNG over 5MB is discarded with an error.
 - Network: for a file target only `file:` requests under the workspace (minus `.koda/`, except `.koda/renders/`) and `data:` URLs load; for a localhost target only the same origin, WebSockets included, with redirects checked against the same rule. A page may also ask the other servers that koda has started in this session or that run in the project folder, whoever started them, so that a front end is seen together with its back end; a page opened as a file only when no `script` runs in it. Everything else is aborted and counted as blocked, except an address on this machine at which no server listens: that is an error of the page; popups are closed, and workers get no further either.
-- Output: `<name>.png`, `<name>.dom.json` (visible DOM boxes with type, text and pixel bbox) and `<name>.meta.json`. `name` defaults to the target path with `/` replaced by `_` (`site_index`), or `host_port` for a URL. Rendering over the same name replaces the files and drops the old parse.
+- Output: `<name>.png`, `<name>.dom.json` (visible DOM boxes with type, text and pixel bbox) and `<name>.meta.json`. `name` defaults to the target path with `/` replaced by `_` (`site_index`), or `host_port` and the path for a URL (`localhost_3000_app`). Rendering over the same name replaces the files and drops the old parse.
 - `script` is JavaScript that runs in the page before the picture is taken: the agent presses buttons, types, and gets back what it returns, so an app is tried and not only looked at. `await` works, a script has ten seconds, `confirm` is answered with yes, and what dialogs and the hints at form fields said is reported. When the page shown is not the one that was asked for, as behind a login, its address is reported, too, and so is that of a file the server sends to be saved. Each render begins with an empty storage. A script on a localhost URL can change what that server keeps, so it needs approval.
 - First line: `렌더 완료 · .koda/renders/<name>.png · 1280x800 · 콘솔 에러 N건 · 외부 차단 M건 · DOM 요소 K개`, then the file URL, the DOM file path and up to ten console errors.
 
@@ -42,7 +42,7 @@ All three run without approval, like `analyze_image`, and the explorer has them 
 
 - Inputs are render PNGs, workspace images or `.parse.json` paths.
 - Identical PNG bytes end the call at once with `동등 · 픽셀 동일`. Two renders with DOM boxes are compared in pixels (`DOM 비교`, default tolerance 2px). When either input is a workspace image, both are parsed with the vision model and compared in the normalized space (`VLM 비교`, default tolerance 30), which requires the same image size.
-- DOM diffs match elements by type and text, then by proximity. VLM diffs match by normalized text alone, then by proximity, and report a pair whose types differ separately as `type_changed`, along with text-less containers present on one side only as `container_diff`; neither affects `equal`, and the second line lists their counts (`참고: type 변경 t · 컨테이너 차이 c`). The result lists `missing`, `added`, `text_changed` and `moved`, and `equal` holds only when all four are empty. The first line is the verdict: `동등 · DOM 비교 · 요소 N/N 일치 · 이동 0 · 글자 변경 0 (허용 2px)` or `차이 K건 · VLM 비교 · 누락 a · 추가 b · 글자 변경 c · 이동 d (허용 30)`.
+- DOM diffs match elements by type and text, then by proximity. VLM diffs match by normalized text alone, then by proximity, and report a pair whose types differ separately as `type_changed`, along with text-less containers present on one side only as `container_diff`; neither affects `equal`, and the second line lists their counts and says that moves and type changes hold the error of the vision model (`참고: type 변경 t · 컨테이너 차이 c · …`). The result lists `missing`, `added`, `text_changed` and `moved`, and `equal` holds only when all four are empty. The first line is the verdict: `동등 · DOM 비교 · 요소 N/N 일치 · 이동 0 · 글자 변경 0 (허용 2px)` or `차이 K건 · VLM 비교 · 누락 a · 추가 b · 글자 변경 c · 이동 d (허용 30)`.
 - Two renders of an unchanged workspace carry a `소스 동일(리팩토링 증거 아님)` mark. A file under `.koda/renders/` that changed outside koda is refused; one left by an earlier run is accepted with a note.
 - Saved as `.koda/renders/<before>__<after>.diff.json`.
 
@@ -63,14 +63,14 @@ Without either, `render_page` returns an error that tells the agent to go on wit
 
 ## Settings
 
-Image calls (`parse_screen`, `analyze_image`) go to the fast model (the primary model with thinking off) unless a separate vision model is set:
+Image calls (`parse_screen`, `analyze_image`) go to the main model with thinking off unless a separate vision model is set:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VISION_MODEL` | empty | Model for image calls. Empty means the fast model (the primary model without thinking) takes them. |
-| `VISION_BASE_URL` | empty | Endpoint for that model; empty uses the URL of the provider in use. It is also where koda probes `/props` for llama.cpp vision support. |
-| `VISION_API_KEY` | empty | Key for that endpoint; empty uses the key of the provider in use. |
-| `VISION_STRUCTURED_METHOD` | empty | `json_schema`, `function_calling` or `auto` for the vision model alone; empty follows `STRUCTURED_METHOD`. A failure here never switches the text calls off their method. |
+| `VISION_MODEL` | empty | Model for image calls. Empty means the main model takes them, without thinking. |
+| `VISION_BASE_URL` | empty | Endpoint for that model; empty uses that of the main model. As with the main model, the address says who serves it. |
+| `VISION_API_KEY` | empty | Key for that endpoint; empty uses the one koda has for that address, such as `OPENAI_API_KEY` at OpenAI, and never the key of another host. |
+| `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` on the host of the main model, and the provider elsewhere. |
 
 Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280x800 parse took about 43 seconds and returned 21 elements with correct Korean text.
 
@@ -79,12 +79,12 @@ Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280
 - Colors and fonts are not compared. The diff sees element types, text and positions only.
 - An `overlap` issue is raised when two leaf elements collide: IoU 0.2 or more, or 30% of the smaller box covered. For leaf pairs full containment counts too, since a heading that swallows a menu link whole is exactly the fault being looked for. The 90% nesting exception applies only where nesting is legitimate: a leaf inside a NAV or DIALOG, an ICON or INPUT holding another leaf, or the same label reported twice.
 - A localhost server that sends the page without an HTML content type (none, `text/plain`, `application/octet-stream`) still gets rendered as HTML by Chromium, while WebKit treats it as a browser does; either way the type is named. Opening the file path directly avoids the problem.
-- Vision model coordinates carry error. A VLM diff reports `moved` and type changes, but the verifier trusts only missing elements and text changes from it; DOM diffs between two renders are exact.
-- If the model answers in pixels, any coordinate above 1000 makes koda read the box as pixels; a small box that stays under 1000 in pixels is read as normalized and lands in the wrong place.
+- Vision model coordinates carry error, and so do the `moved` and type changes of a VLM diff. Look at missing elements and text changes first. DOM diffs between two renders are exact.
+- If the model answers in pixels, one coordinate above 1000 makes koda read all boxes as pixels. Where there is none, as in a small image, they are read as normalized and land in the wrong place.
 - The render blocks every external network request. A page that loads CSS, fonts or scripts from a CDN renders without them; vendor those files into the workspace.
 - A page opened as a file is treated as a browser treats it: `import` of a module and `fetch` of a file next to it fail. The console line says so. Render the page from a local server instead.
 - WebKit draws as Safari does, so fonts and form controls look a little different from Chromium. It draws into a window that is never shown, with sound and speech off, and without your clipboard, camera or keyboard. A link that belongs to another app, such as `mailto:`, opens nothing and is named instead.
 - Pixel-identical renders prove equality, but a pixel difference is not evidence of a layout difference. Compare with `screen_diff`.
 - A design taller than the viewport is rendered with the viewport height set to the design height, not with `full_page`, so that the two sizes match.
 - The TUI shows the tool lines (`렌더 · ...`, `화면 분석 · ...`, `화면 비교 · ...`) but does not display images.
-- Images outside the workspace are not read; copy them into the workspace first.
+- `parse_screen` and `screen_diff` read images in the workspace only; copy others into it first.

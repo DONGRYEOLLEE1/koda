@@ -49,14 +49,26 @@ def test_an_answer_that_was_cut_and_went_on_is_one(tmp_path):
     t.note("cut", "이어서 써라")
     t.ai(AIMessage("0 이다."))
     assert t.answer == "값은 10 이다."
-    t.user("단위도 알려줘")
-    assert t.answered == "값은 10 이다."
+    t.note("verify", "아니다")
+    step(t, 2)
+    assert t.answer == "값은 10 이다."          # the newest there is, whatever became of it
     t.ai(AIMessage("단위는 m"))
     t.note("cut", "이어서 써라")
+    assert t.answer == ""                       # half of one
+    t.user("표도 붙여줘")                       # said while the first half was written
     t.ai(AIMessage("m 다."))
-    assert t.answer == "단위는 mm 다."
-    t.note("verify", "아니다")
-    assert t.answer == "" and t.answer_in(t.unfinished, t.rejected.n + 1) == "단위는 mm 다."
+    assert t.answer == "단위는 mm 다." == t.answer_since(7) and t.answer_since(len(t.entries)) == ""
+
+
+def test_an_answer_that_koda_has_sent_back_is_none(tmp_path):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("고쳐줘")
+    t.ai(AIMessage("다 고쳤습니다."))
+    t.note("no_work", "한 일이 없다")
+    step(t, 1)
+    assert t.answer == ""
+    t.ai(AIMessage("이제 고쳤습니다."))
+    assert t.answer == "이제 고쳤습니다."
 
 
 def test_what_is_read_back_is_what_was_sent(tmp_path):
@@ -172,17 +184,19 @@ def test_a_turn_is_over_when_the_log_says_so():
 
 
 def test_a_request_is_done_when_only_its_check_was_stopped():
-    def goes_on(*steps):
+    def broken_off(*steps):
         t = Transcript()
         t.user("전부 옮겨줘")
         step(t, 1)
         for s in steps:
             t.ai(AIMessage("옮겼습니다")) if s == "answer" else t.note(s, "koda 의 말")
         t.end()
-        return t.begun(t.user("계속해줘").n) == 0
+        [(n, words, note), _] = t.requests(t.user("계속해줘").n + 1)
+        assert (n, words) == (0, ["전부 옮겨줘"])
+        return bool(note)
 
-    assert not goes_on("answer", "stopped") and goes_on("stopped") and goes_on("answer", "verify", "stopped")
-    assert goes_on("limit", "answer") and goes_on("limit", "answer", "stopped")          # out of calls, so there is work left
+    assert not broken_off("answer", "stopped") and broken_off("stopped") and broken_off("answer", "verify", "stopped")
+    assert broken_off("limit", "answer") and broken_off("limit", "answer", "stopped")          # out of calls, so there is work left
 
 
 def test_step_that_can_not_be_written_is_not_remembered(tmp_path, monkeypatch):
@@ -197,25 +211,6 @@ def test_step_that_can_not_be_written_is_not_remembered(tmp_path, monkeypatch):
         t.ai(AIMessage("답"))
     monkeypatch.setattr(os, "write", real)
     assert len(t.entries) == 1 and len(Transcript.load(t.path).entries) == 1
-
-
-def test_an_answer_that_was_refuted_is_none():
-    t = Transcript()
-    t.user("테스트를 추가해줘")
-    t.ai(AIMessage("추가했고 전부 통과했습니다."))
-    t.user("존댓말로 해줘")
-    assert t.answered == "추가했고 전부 통과했습니다."
-    t.ai(AIMessage("네."))
-    t.note("job", "그 전에 시작한 명령의 결과", stands=False)
-    assert t.answered == ""
-    t.user("다시")
-    assert t.answered == ""
-    t.ai(AIMessage("이제 추가했습니다."))
-    t.user("이름도 알려줘")
-    t.note("job", "그 뒤에 시작한 명령의 결과", stands=True)
-    assert t.answered == "이제 추가했습니다."
-    t.note("no_work", "도구를 하나도 호출하지 않았다")
-    assert t.answered == ""
 
 
 def test_parts_of_a_reply_stand_apart():

@@ -7,9 +7,9 @@ import json
 import sys
 import threading
 from datetime import datetime, timezone
-from pathlib import Path
 
 import pytest
+from harness import fails, invoke
 
 from koda.screen import store
 from koda.screen.render import (
@@ -219,8 +219,8 @@ def test_missing_playwright_gives_the_install_hint(site, monkeypatch):
     assert str(exc.value) == PLAYWRIGHT_MISSING
     assert "설치하지 말고" in PLAYWRIGHT_MISSING and "docs/visual.md" in PLAYWRIGHT_MISSING        # what a tool says last is what a small model does next
 
-    tool = {t.name: t for t in make_screen_tools(site, None, "http://x/props")}["render_page"]
-    assert tool.invoke({"target": "site/clean.html"}) == f"오류: {PLAYWRIGHT_MISSING}"
+    tool = {t.name: t for t in make_screen_tools(site, None)}["render_page"]
+    assert fails(tool, target="site/clean.html") == PLAYWRIGHT_MISSING
 
 
 def test_rejects_non_local_urls_non_html_and_escapes(site):
@@ -269,9 +269,9 @@ def test_name_rules(site):
 
 
 def test_render_page_tool_output_format(site):
-    tool = {t.name: t for t in make_screen_tools(site, None, "http://x/props")}["render_page"]
+    tool = {t.name: t for t in make_screen_tools(site, None)}["render_page"]
 
-    out = tool.invoke({"target": "site/index.html", "name": "tool"})
+    out = invoke(tool, target="site/index.html", name="tool")
     lines = out.splitlines()
 
     assert lines[0].startswith("렌더 완료 · .koda/renders/tool.png · 1280x800 · 콘솔 에러 2건 · 외부 차단 3건 · DOM 요소 ")
@@ -281,12 +281,12 @@ def test_render_page_tool_output_format(site):
     assert lines[4] == "콘솔: boom" and lines[5].endswith("late")
     assert len(lines) == 6
 
-    capped = tool.invoke({"target": "site/tall.html", "full_page": True, "viewport": "600x400"})
+    capped = invoke(tool, target="site/tall.html", full_page=True, viewport="600x400")
     assert capped.splitlines()[0].startswith(f"렌더 완료 · .koda/renders/site_tall.png · 600x{MAX_FULL_PAGE_HEIGHT} · 콘솔 에러 0건 · 외부 차단 0건 · DOM 요소 ")
     assert capped.splitlines()[0].endswith("높이 상한 적용")
 
-    assert tool.invoke({"target": "https://example.com"}) == f"오류: {NOT_LOCAL}"
-    assert tool.invoke({"target": "site/clean.html", "viewport": "10x10"}).startswith("오류: 뷰포트")
+    assert fails(tool, target="https://example.com") == NOT_LOCAL
+    assert fails(tool, target="site/clean.html", viewport="10x10").startswith("뷰포트")
 
 
 @pytest.fixture(scope="module")
@@ -442,9 +442,9 @@ def test_documents_served_without_an_html_content_type_still_render_as_html(site
     finally:
         httpd.shutdown()
 
-    tool = {t.name: t for t in make_screen_tools(site, None, "http://127.0.0.1:1/props")}["render_page"]
-    out = tool.invoke({"target": f"http://127.0.0.1:{served}/plain.txt", "name": "plain"})
+    tool = {t.name: t for t in make_screen_tools(site, None)}["render_page"]
+    out = invoke(tool, target=f"http://127.0.0.1:{served}/plain.txt", name="plain")
     assert out.splitlines()[0].startswith("렌더 완료 · .koda/renders/plain.png")
     assert any(line.startswith("경고: 서버가 문서를 content-type text/plain") for line in out.splitlines())
-    out = tool.invoke({"target": f"http://127.0.0.1:{served}/served.html", "name": "served"})
+    out = invoke(tool, target=f"http://127.0.0.1:{served}/served.html", name="served")
     assert not any(line.startswith("경고:") for line in out.splitlines())

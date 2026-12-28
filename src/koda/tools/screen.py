@@ -6,10 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 from langchain_core.messages import HumanMessage
 
-from ..llm import astructured
 from ..prompts import load_prompt
 from ..screen import store
 from ..screen.diff import (
@@ -22,22 +21,20 @@ from ..screen.diff import (
     render_diff,
 )
 from ..screen.dom import MAX_DOM_BOXES
-from ..screen.render import DEFAULT_VIEWPORT, LOCAL_HOSTS, RenderError, render
+from ..screen.render import DEFAULT_VIEWPORT, LOCAL_HOSTS, render
 from ..screen.geometry import find_issues
 from ..screen.schema import Issue, ScreenParse, ScreenParseOut, normalize_parse, normalize_text
-from ..proc import sync_version
 from ..threads import in_thread
 from ..workspace import SandboxError, Workspace
-from .vision import _MM_PROJ_ERROR, IMAGE_REJECTED, OUTSIDE_WORKSPACE, _has_server_error, _vision_supported, picture, why_not
+from .vision import no_picture, picture, why_not
 
 MAX_LISTED_ELEMENTS = 80
 MAX_CONSOLE_LINES = 10
 MAX_PLAY_CHARS = 3000        # of what a script in the page has returned
 
-NO_STRUCTURED_OUTPUT = "오류: 이 엔드포인트는 구조화 출력을 지원하지 않는다"
-SERVER_ERROR = "오류: 화면 파싱 중 서버 오류가 발생했다. 다시 시도하거나 텍스트 정보로만 진행하라"
-EXTERNALLY_MODIFIED = "오류: .koda/renders 의 파일이 koda 가 만든 것과 다르다(외부 수정)"
-DOM_ONLY_BETWEEN_RENDERS = "오류: dom.json 은 렌더끼리만 비교한다. 렌더 PNG 경로를 넘겨라"
+NO_STRUCTURED_OUTPUT = "이 엔드포인트는 구조화 출력을 지원하지 않는다"
+EXTERNALLY_MODIFIED = ".koda/renders 의 파일이 koda 가 만든 것과 다르다(외부 수정)"
+DOM_ONLY_BETWEEN_RENDERS = "dom.json 은 렌더끼리만 비교한다. 렌더 PNG 경로를 넘겨라"
 CACHED_NOTE = "참고: 같은 이미지의 기존 파싱을 재사용"
 STALE_NOTE = f"참고: {STALE_INPUTS_NOTE}"
 
@@ -97,72 +94,52 @@ def _play_lines(r) -> list[str]:
     return lines
 
 
-def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_methods=None, ports=set) -> list:
-    """The three screen evidence tools bound to a workspace and a vision model.
-
-    structured_methods pins the structured-output methods tried for the vision model (from
-    VISION_STRUCTURED_METHOD); None keeps the global rule. ports: says where the servers of this project take connections.
-    """
-    methods = tuple(structured_methods) if structured_methods else None
-
-    def _sandbox_error(rel: str, e: SandboxError) -> str:
-        return OUTSIDE_WORKSPACE if store.is_outside(ws, rel) else f"오류: {e}"
-
-    async def _parse_image(image: Path, focus: str = "") -> tuple[ScreenParse | None, str]:
-        """Parse a resolved image with the vision model and save the parse. Returns (parse, error text)."""
+def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
+    """The three screen evidence tools bound to a workspace and a vision model. ports: says where the servers of this project take connections."""
+    async def _parse_image(image: Path, focus: str = "") -> ScreenParse:
+        """Parse a resolved image with the vision model and save the parse."""
         rel = store.relative_path(ws, image)
         sha = store.file_sha256(image)
         source = "render" if store.is_render_path(ws, image) else "image"
-        if _vision_supported(props_url) is False:
-            return None, _MM_PROJ_ERROR
         instruction = load_prompt("screen_parse")
         if focus.strip():
             instruction += f"\n이 영역 또는 주제를 우선해 빠짐없이: {focus.strip()}"
         try:
             content = [{"type": "text", "text": instruction}, picture(image)]
         except OSError as e:
-            return None, f"오류: 이미지 파일을 읽을 수 없다({type(e).__name__})."
-        errors: list[Exception] = []
+            raise ToolException(f"이미지 파일을 읽을 수 없다({type(e).__name__}).") from e
         try:
-            out = await astructured(vision_model, ScreenParseOut, [HumanMessage(content=content)],
-                                    remember=False, methods=methods, errors=errors)
+            out = await vision_model.with_structured_output(ScreenParseOut).ainvoke([HumanMessage(content=content)])
         except Exception as e:
-            errors.append(e)
-            out = None
+            raise ToolException(why_not(e, "화면 파싱")) from e
         if out is None:
-            said = [why_not(e, "화면 파싱") for e in errors] or [NO_STRUCTURED_OUTPUT]
-            return None, IMAGE_REJECTED if IMAGE_REJECTED in said else said[-1]
-        if _has_server_error(out.model_dump_json()):
-            return None, SERVER_ERROR
+            raise ToolException(NO_STRUCTURED_OUTPUT)
         parse = normalize_parse(out, rel, store.image_size(image), image_sha256=sha, source=source)
-        try:
-            store.save_parse(ws, parse)
-        except SandboxError as e:
-            return None, f"오류: {e}"
-        return parse, ""
+        store.save_parse(ws, parse)
+        return parse
 
-    def _cached_parse(image: Path, sha: str) -> tuple[ScreenParse | None, bool, str]:
+    def _cached_parse(image: Path, sha: str) -> tuple[ScreenParse | None, bool]:
         """The stored parse of this image, only when it was made from these exact bytes.
 
-        Returns (parse, stale, error). A parse this process wrote and that changed since is refused
+        Returns (parse, stale). A parse this process wrote and that changed since is refused
         (spec 7.3 V4); one left by an earlier process is accepted and flagged stale.
         """
         path = store.parse_path(ws, image)
         if not path.is_file():
-            return None, False, ""
+            return None, False
         status = store.registry_status(path)
         if status == "modified":
-            return None, False, EXTERNALLY_MODIFIED
+            raise ToolException(EXTERNALLY_MODIFIED)
         try:
             parse = store.load_parse(path)
         except (ValueError, OSError):
-            return None, False, ""
+            return None, False
         if parse.image_sha256 != sha:
-            return None, False, ""
+            return None, False
         # Issues are a pure function of the elements; recompute them so a parse stored by an older
         # overlap rule does not hide a fault the current rule reports.
         parse.issues = find_issues(parse.elements, [i for i in parse.issues if i.kind != "overlap"])
-        return parse, status == "unknown", ""
+        return parse, status == "unknown"
 
     def _parse_text(parse: ScreenParse, cached: bool, stale: bool = False) -> str:
         rel_parse = f"{store.RENDERS_DIR}/{store.parse_name(parse.image)}"
@@ -192,22 +169,15 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         store.next_ordinal()
         try:
             image = store.resolve_image(ws, path)
-        except SandboxError as e:
-            return _sandbox_error(path, e)
-        except (ValueError, FileNotFoundError) as e:
-            return f"오류: {e}"
+        except (SandboxError, ValueError, FileNotFoundError) as e:
+            raise no_picture(ws, path, e) from e
         if store.is_render_path(ws, image) and store.registry_status(image) == "modified":
-            return EXTERNALLY_MODIFIED
+            raise ToolException(EXTERNALLY_MODIFIED)
         sha = store.file_sha256(image)
-        cached, stale, err = (None, False, "") if focus.strip() else _cached_parse(image, sha)
-        if err:
-            return err
+        cached, stale = (None, False) if focus.strip() else _cached_parse(image, sha)
         if cached is not None:
             return _parse_text(cached, cached=True, stale=stale)
-        parse, err = await _parse_image(image, focus)
-        if err:
-            return err
-        return _parse_text(parse, cached=False)
+        return _parse_text(await _parse_image(image, focus), cached=False)
 
     @tool
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
@@ -226,12 +196,10 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             for process in filter(None, list(running)):       # a page that hangs would go on for the better part of a minute
                 process.kill()
             raise
-        except RenderError as e:
-            return f"오류: {e}"
-        except SandboxError as e:
-            return f"오류: {e}"
+        except ToolException:
+            raise
         except Exception as e:
-            return f"오류: 렌더 실패({type(e).__name__}: {_first_line(e)})"
+            raise ToolException(f"렌더 실패({type(e).__name__}: {_first_line(e)})") from e
         # The DOM box count sits on the first line because the tool log keeps only that line for the
         # verifier: 25 boxes against 1 is what tells a rendered page from a blank or a text blob.
         head = (f"렌더 완료 · {r.rel_png} · {r.width}x{r.height} · 콘솔 에러 {len(r.console_errors)}건"
@@ -254,7 +222,7 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")
         return "\n".join(lines)
 
-    def _classify(rel: str) -> tuple[_Input | None, str]:
+    def _classify(rel: str) -> _Input:
         rel = (rel or "").strip()
         try:
             if rel.endswith(store.PARSE_SUFFIX):
@@ -264,31 +232,27 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             else:
                 p = store.resolve_image(ws, rel)
                 kind = "render_png" if store.is_render_path(ws, p) else "image"
-        except SandboxError as e:
-            return None, _sandbox_error(rel, e)
-        except (ValueError, FileNotFoundError) as e:
-            return None, f"오류: {e}"
+        except (SandboxError, ValueError, FileNotFoundError) as e:
+            raise no_picture(ws, rel, e) from e
         inp = _Input(kind=kind, path=p, rel=store.relative_path(ws, p), sha=store.file_sha256(p), name=store.stem(p.name))
         if store.is_render_path(ws, p):
             status = store.registry_status(p)
             if status == "modified":
-                return None, EXTERNALLY_MODIFIED
+                raise ToolException(EXTERNALLY_MODIFIED)
             inp.stale = status == "unknown"
         if inp.is_render:
-            err = _load_sidecars(inp)
-            if err:
-                return None, err
+            _load_sidecars(inp)
         if kind == "parse":
             try:
                 inp.parse = store.load_parse(p)
             except (ValueError, OSError) as e:
-                return None, f"오류: 파싱 파일을 읽을 수 없다({type(e).__name__}): {rel}"
-        return inp, ""
+                raise ToolException(f"파싱 파일을 읽을 수 없다({type(e).__name__}): {rel}") from e
+        return inp
 
-    def _load_sidecars(inp: _Input) -> str:
+    def _load_sidecars(inp: _Input) -> None:
         """Read a render's dom.json and meta.json with the same registry and size rules as a direct
         input: a sidecar edited behind koda's back is refused, one from an earlier run marks the
-        diff stale, and an oversized one is an error rather than a silent read. Returns the error text."""
+        diff stale, and an oversized one is an error rather than a silent read."""
         for suffix, resolve, attr in ((store.DOM_SUFFIX, store.resolve_dom, "dom_doc"),
                                       (store.META_SUFFIX, store.resolve_meta, "meta")):
             path = store.render_path(ws, inp.name, suffix)
@@ -296,31 +260,26 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
                 continue
             status = store.registry_status(path)
             if status == "modified":
-                return EXTERNALLY_MODIFIED
+                raise ToolException(EXTERNALLY_MODIFIED)
             inp.stale = inp.stale or status == "unknown"
             try:
                 resolve(ws, store.relative_path(ws, path))
-            except (ValueError, FileNotFoundError, SandboxError) as e:
-                return f"오류: {e}"
+            except (ValueError, FileNotFoundError) as e:
+                raise ToolException(str(e)) from e
             try:
                 doc = store.load_dom(path) if attr == "dom_doc" else store.load_meta(path)
             except (ValueError, OSError):
                 doc = None
             if attr == "dom_doc" and doc is not None and len(doc.boxes) > MAX_DOM_BOXES:
-                return f"오류: DOM 박스가 너무 많다({len(doc.boxes)}개). 최대 {MAX_DOM_BOXES}개."
+                raise ToolException(f"DOM 박스가 너무 많다({len(doc.boxes)}개). 최대 {MAX_DOM_BOXES}개.")
             setattr(inp, attr, doc)
-        return ""
 
-    async def _parse_for(inp: _Input) -> tuple[ScreenParse | None, str]:
+    async def _parse_for(inp: _Input) -> ScreenParse:
         if inp.parse is not None:
-            return inp.parse, ""
-        cached, stale, err = _cached_parse(inp.path, inp.sha)
-        if err:
-            return None, err
-        if cached is not None:
-            inp.stale = inp.stale or stale
-            return cached, ""
-        return await _parse_image(inp.path)
+            return inp.parse
+        cached, stale = _cached_parse(inp.path, inp.sha)
+        inp.stale = inp.stale or stale
+        return cached or await _parse_image(inp.path)
 
     @tool
     async def screen_diff(before: str, after: str, tolerance: int = 0) -> str:
@@ -331,14 +290,9 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
         화면이 그대로여야 하는 변경이면 before 는 고치기 전에 찍은 렌더여야 한다. 시안과 비교할 때는 시안과 같은 크기를 viewport 로 준 렌더를 쓴다(full_page 없이).
         비전 파싱 비교의 이동·type 변경에는 좌표 오차가 섞이니 누락과 글자 변경을 먼저 본다."""
         store.next_ordinal()
-        b, err = _classify(before)
-        if err:
-            return err
-        a, err = _classify(after)
-        if err:
-            return err
+        b, a = _classify(before), _classify(after)
         if b.rel == a.rel:
-            return f"오류: before 와 after 가 같은 파일이다({b.rel}). 고치기 전과 후를 서로 다른 name 으로 렌더해 넘겨라. 같은 name 은 앞의 렌더를 덮어쓴다"
+            raise ToolException(f"before 와 after 가 같은 파일이다({b.rel}). 고치기 전과 후를 서로 다른 name 으로 렌더해 넘겨라. 같은 name 은 앞의 렌더를 덮어쓴다")
         source_identical = bool(
             b.meta and a.meta and b.meta.source_digest and b.meta.source_digest == a.meta.source_digest
         )
@@ -357,23 +311,13 @@ def make_screen_tools(ws: Workspace, vision_model, props_url: str, structured_me
             )
         else:
             if b.kind == "dom" or a.kind == "dom":
-                return DOM_ONLY_BETWEEN_RENDERS
-            pb, err = await _parse_for(b)
-            if err:
-                return err
-            pa, err = await _parse_for(a)
-            if err:
-                return err
+                raise ToolException(DOM_ONLY_BETWEEN_RENDERS)
+            pb, pa = await _parse_for(b), await _parse_for(a)
             if (pb.size.w, pb.size.h) != (pa.size.w, pa.size.h):
-                return (f"오류: 이미지 크기가 다르다({pb.size.w}x{pb.size.h} vs {pa.size.w}x{pa.size.h}). "
-                        "같은 viewport·full_page 로 렌더하라")
+                raise ToolException(f"이미지 크기가 다르다({pb.size.w}x{pb.size.h} vs {pa.size.w}x{pa.size.h}). 같은 viewport·full_page 로 렌더하라")
             result = diff_parses(pb, pa, tol or DEFAULT_TOLERANCE, source_identical=source_identical,
                                  stale_inputs=b.stale or a.stale)
-        try:
-            store.save_diff(ws, result)
-        except SandboxError as e:
-            return f"오류: {e}"
+        store.save_diff(ws, result)
         return render_diff(result)
 
-    render_page.func = sync_version(render_page.coroutine)
     return [parse_screen, render_page, screen_diff]

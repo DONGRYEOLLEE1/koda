@@ -1,2 +1,2 @@
-from .recall import make_title, review_session, says_a_rule
+from .title import make_title, review_session
 from .run import compact, run_task

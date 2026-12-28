@@ -23,6 +23,7 @@ DiffMethod = Literal["pixel", "dom", "vlm"]
 _METHOD_LABEL = {"pixel": "픽셀 동일", "dom": "DOM 비교", "vlm": "VLM 비교"}
 SOURCE_IDENTICAL_NOTE = "소스 동일(리팩토링 증거 아님)"
 STALE_INPUTS_NOTE = "이전 실행 산출물"
+VLM_ERROR_NOTE = "이동과 type 변경에는 비전 모델의 오차가 섞인다"
 
 # Types whose text-less instances are grouping or decoration. A VLM reports them inconsistently
 # between two parses of near-identical screens, so their missing/added go to container_diff.
@@ -322,10 +323,10 @@ def _ids(before: str, after: str) -> str:
 
 
 def notes(result: DiffResult) -> list[str]:
-    """Second-line remarks: VLM side counts the verifier must not treat as differences, and stale inputs."""
+    """Second-line remarks: VLM side counts the verifier must not treat as differences, what a VLM gets wrong, and stale inputs."""
     parts = []
     if result.method == "vlm":
-        parts.append(f"type 변경 {len(result.type_changed)} · 컨테이너 차이 {len(result.container_diff)}")
+        parts += [f"type 변경 {len(result.type_changed)} · 컨테이너 차이 {len(result.container_diff)}", VLM_ERROR_NOTE]
     if result.stale_inputs:
         parts.append(STALE_INPUTS_NOTE)
     return parts

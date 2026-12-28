@@ -229,7 +229,6 @@ def native_koda(out: Path) -> dict:
         "cache_read_tokens": cu.get("cache_read_tokens"),
         "calls_without_usage": cu.get("calls_without_usage"),
         "tool_calls": res.get("tool_calls"),
-        "tool_summary": res.get("tool_summary"),
         "route": res.get("route"), "verdict": res.get("verdict"),
         "empty_final": res.get("empty_final"), "retries": res.get("retries"),
         "note": "calls outside the callback chain (e.g. make_title after run_task) can be missing -> the proxy is the wire truth",

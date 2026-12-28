@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import date, timedelta
 
 import pytest
 
-from koda.config import store_of
 import koda.memory as M
-from koda.memory import LIMITS, Memory, parse_remember, project_of
+from koda.config import store_of
+from koda.memory import Memory, parse_remember, project_of
 
 
 @pytest.fixture
@@ -41,35 +40,55 @@ def test_entry_is_replaced_and_removed(memory):
         memory.remember("x", replaces="없는 것")
 
 
-@pytest.mark.parametrize("text, why", [("x" * 201, "200자"), ("", "비어"), ("토큰은 ghp_" + "a1" * 12, "비밀값")])
+@pytest.mark.parametrize("text, why", [("", "비어"), ("토큰은 ghp_" + "a1" * 12, "비밀값")])
 def test_what_is_not_kept(memory, text, why):
     with pytest.raises(ValueError, match=why):
         memory.remember(text)
     assert memory.items("project") == []
 
 
-def test_full_memory_asks_what_goes(memory):
-    for i in range(100):
-        try:
-            memory.remember(f"사실 {i} " + "가" * 90)
-        except ValueError as e:
-            assert "가득 찼다" in str(e) and "사실 0" in str(e)
-            break
-    kept = memory.items("project")
-    assert 10 < len(kept) < 100 and sum(map(len, kept)) <= LIMITS["project"]
-    assert memory.remember("새 사실", replaces="사실 0 ") and len(memory.items("project")) == len(kept)
+@pytest.mark.parametrize("entry, part, text", [
+    ("커밋은 'relay: ' 로 시작하고, 오류 문구는 한국어로 쓰며, gen/ 은 손으로 고치지 않는다", "'relay: ' 로 시작", "커밋은 '[relay] ' 로 시작한다"),
+    ("Commits start with 'relay: ', error messages are in Korean, and gen/ is never edited by hand", "'relay: '", "Commits start with '[relay] '"),
+    ("コミットは「relay: 」で始め、エラー文は韓国語で書き、gen/ は手で直さない", "「relay: 」", "コミットは「[relay] 」で始める"),
+    ("커밋은 'relay: ' 로 시작하고, 오류 문구는 한국어로 쓰며, gen/ 은 손으로 고치지 않는다", "'relay: '", ""),
+])
+def test_what_else_an_entry_holds_does_not_go_unasked(memory, entry, part, text):
+    memory.remember(entry)
+    with pytest.raises(ValueError, match="남길 것은 text 에"):
+        memory.remember(text, replaces=part)
+    assert memory.items("project") == [entry]
+    memory.remember(text, replaces=entry)           # all of it was named, so all of it is meant
+    assert memory.items("project") == [text] * bool(text)
 
 
-def test_invisible_characters_are_taken_out(memory):
-    memory.remember("앞\u202e뒤\u200b 끝\n둘째 줄")
-    assert memory.items("project") == ["앞 뒤 끝 둘째 줄"]
+def test_an_entry_of_one_thing_is_replaced_by_a_few_words_of_it(memory):
+    memory.remember("이 프로젝트의 테스트는 `PROFILE=a ./dev test` 로 실행한다")
+    [(day, _)] = memory.entries("project")
+    assert memory.remember(f"{day} 테스트는 `PROFILE=b ./dev test` 로 돌린다", replaces=f"{day} 이 프로젝트의 테스트는 `PROFILE=a")          # with the day, as it stands in the list
+    assert memory.items("project") == ["테스트는 `PROFILE=b ./dev test` 로 돌린다"]
+    memory.remember("2027-01-15 까지 v1 을 남긴다")
+    assert memory.holding("2027-01-15 까지", "project") == "2027-01-15 까지 v1 을 남긴다"        # a day of the user's own stays
 
 
-def test_old_entry_shows_its_age(memory, tmp_path):
-    memory.remember("오래된 사실")
-    path = store_of(tmp_path / "ws") / "memory.md"
-    path.write_text(path.read_text().replace(date.today().isoformat(), (date.today() - timedelta(days=40)).isoformat()))
-    assert "오래된 사실 (40일 전에 적음)" in memory.read()
+def test_full_memory_asks_what_goes(memory, monkeypatch):
+    monkeypatch.setenv("KODA_MEMORY_MAX_CHARS", "60")
+    memory.remember("첫째 사실은 이것이다")
+    memory.remember("둘째 사실은 저것이다")
+    with pytest.raises(ValueError, match="가득 찼다[^가-힣]*60자.*\n[^첫]*첫째 사실은"):
+        memory.remember("셋째 사실은 그것이다")
+    assert memory.remember("셋째 사실은 그것이다", replaces="첫째") and memory.items("project") == ["둘째 사실은 저것이다", "셋째 사실은 그것이다"]
+    monkeypatch.setenv("KODA_MEMORY_MAX_CHARS", "10")          # there is more already than may be: nothing new, but something can go
+    with pytest.raises(ValueError, match="가득 찼다"):
+        memory.remember("넷째", replaces="둘째")
+    assert memory.remember("", replaces="둘째") and memory.items("project") == ["셋째 사실은 그것이다"]
+
+
+def test_what_would_play_with_the_screen_goes_and_the_letters_of_every_language_stay(memory):
+    memory.remember("앞\u202e뒤\x1b[2J\n둘째 줄")
+    memory.remember("می\u200cخواهم 👨\u200d👩\u200d👧")
+    first, second = memory.items("project")
+    assert "\u202e" not in first and "\x1b" not in first and first.endswith("둘째 줄") and second == "می\u200cخواهم 👨\u200d👩\u200d👧"
 
 
 def test_worktrees_share_one_memory_and_same_names_do_not(tmp_path):
@@ -109,17 +128,6 @@ def test_parse_remember():
     assert parse_remember("user") == ("project", "user")
 
 
-def test_memory_that_was_larger_before_takes_a_correction(memory, monkeypatch):
-    for i in range(12):
-        memory.remember(f"{i}번 사실 " + "가" * 150)
-    monkeypatch.setitem(M.LIMITS, "project", 1000)      # the older koda allowed more
-    with pytest.raises(ValueError, match="가득"):
-        memory.remember("새 사실")
-    assert memory.remember("고친 사실", replaces="3번 사실") and len(memory.items("project")) == 12
-    with pytest.raises(ValueError, match="가득"):
-        memory.remember("4번 사실 " + "나" * 190, replaces="4번 사실")
-
-
 def test_replacing_one_by_another_that_is_there_removes_it(memory):
     memory.remember("테스트는 pytest -q 로 돌린다")
     memory.remember("테스트는 make check 로 돌린다")
@@ -137,10 +145,6 @@ def test_a_memory_that_came_with_the_repository_is_not_read(tmp_path, home):
         home.chmod(0o700)
 
 
-def test_a_full_stop_makes_no_other_entry(memory):
-    assert memory.remember("커밋은 영어로 쓴다.") and not memory.remember("커밋은 영어로 쓴다") and memory.items("project") == ["커밋은 영어로 쓴다."]
-
-
 def test_lines_written_by_hand_are_kept(memory, tmp_path):
     memory.remember("하나")
     path = memory._files["project"]
@@ -155,12 +159,3 @@ def test_projects_in_a_home_folder_that_is_a_repository_are_kept_apart(tmp_path)
     for name in ("shop", "bank"):
         (tmp_path / "work" / name).mkdir(parents=True)
     assert M.project_of(tmp_path / "work/shop") == tmp_path / "work/shop" != M.project_of(tmp_path / "work/bank")
-
-
-def test_notes_of_earlier_conversations_alone(tmp_path):
-    memory = Memory(tmp_path)
-    memory.remember("테스트는 ./dev test 로 돌린다", "project")
-    before = memory.items("project")
-    memory.remember("답은 짧게 한다", "user")
-    assert "./dev test" in memory.notes(before) and "짧게" not in memory.notes(before) and "### 사용자" not in memory.notes(before)
-    assert "./dev test" in memory.notes() and "짧게" in memory.notes() and memory.notes([]) == ""

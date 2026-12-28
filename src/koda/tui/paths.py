@@ -10,7 +10,7 @@ MAX_INDEX = 20_000
 
 
 def index_paths(ws: Workspace, limit: int = MAX_INDEX) -> list[str]:
-    """워크스페이스의 파일·폴더 상대 경로(폴더는 끝에 /). 무시 규칙은 Workspace 와 같고 얕은 경로가 앞에 온다."""
+    """Files and folders of the workspace, a folder with a / at its end, those near the top first."""
     out: list[str] = []
     for dirpath, dirnames, filenames in os.walk(ws.root):
         dirnames[:] = sorted(d for d in dirnames if not is_ignored_dir(d))
@@ -29,14 +29,16 @@ def _subsequence(q: str, s: str) -> bool:
 
 
 def match_paths(query: str, paths: list[str], limit: int = 5) -> list[str]:
-    """`@` 뒤 입력과 맞는 경로 최대 limit 건. 우선순위: 경로 접두 > 파일명 접두 > 부분 문자열 > 순서 부분열. 대소문자 무시."""
+    """Paths that begin with the query come first, then names that do, then paths that hold it, then those with its letters in that order."""
     q = query.lower()
     if not q:
         return paths[:limit]
+    if query in paths and not query.endswith("/"):         # a file that is typed out in full. Enter sends the request then
+        return []
     scored = []
     for p in paths:
         pl = p.lower()
-        if pl == q:            # 이미 다 입력한 경로는 후보가 아니다(폴더를 고른 직후엔 그 하위가 보여야 한다)
+        if pl == q:             # it is typed already, and what is in a folder should come up
             continue
         name = pl.rstrip("/").rsplit("/", 1)[-1]
         if pl.startswith(q):

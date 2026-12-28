@@ -1,7 +1,7 @@
 """Thin wrapper that runs the koda CLI (`koda run ...`) unchanged and only observes its result and token usage.
 
 koda's source is not modified. `koda.cli.main()` is called as-is, but
-- `koda.cli.run_task` is wrapped to capture its result dict (route/verdict/tool_calls/tool_summary, ...), and
+- `koda.cli.run_task` is wrapped to capture its result dict (verdict, tool_calls, retries, ...), and
 - one LangChain callback is attached through run_task's public `extra_callbacks` argument to sum per-call
   usage_metadata (the same callback chain Langfuse sees; calls outside it, e.g. title generation, may be
   missed -- the wire truth is usage_proxy).
@@ -63,8 +63,7 @@ _orig_run_task = cli.run_task
 async def _wrapped_run_task(*args, **kwargs):
     kwargs["extra_callbacks"] = [*(kwargs.get("extra_callbacks") or []), TAP]
     result = await _orig_run_task(*args, **kwargs)
-    for k in ("route", "verdict", "tool_calls", "tool_summary", "empty_final", "empty_reason",
-              "retries", "empty_retries", "title"):
+    for k in ("verdict", "tool_calls", "empty_final", "empty_reason", "retries", "title"):
         CAPTURED[k] = result.get(k)
     return result
 

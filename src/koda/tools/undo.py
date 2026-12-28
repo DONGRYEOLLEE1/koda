@@ -1,125 +1,221 @@
-"""Taking back what was done for an earlier request, for a user who asks for it in words. /undo does the same for one who types it."""
+"""Taking back what an earlier request has changed: /undo for a user who types it, and a tool of the agent for one who asks for it in words."""
 from __future__ import annotations
 
-import os
+from collections.abc import Iterable
+from contextlib import contextmanager, suppress
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
-_LISTED, _NAMED = 12, 30       # requests in the list, files in a report
+from ..checkpoint import Change, Checkpoints, Plan
+from ..files import readable
+from ..prompts import note_text
+from ..session import Session, SessionBusy
+
+OTHERS = "에이전트의 수정 도구만으로 바뀐 것이 아닌 파일입니다. 이 요청의 명령이나, 그 사이에 사용자나 다른 세션이 바꿨을 수 있습니다."
+_MARKS = {"A": "없앰", "M": "이전 상태로", "D": "복구"}
+_NAMED = 20         # files that a question or a report names
 
 
-def _name(turn: dict) -> str:
-    return "\"" + " ".join(turn["task"].split())[:80] + "\""
+def few(names: Iterable[str]) -> str:
+    names = list(names)
+    return ", ".join(names[:_NAMED]) + (f" 외 {len(names) - _NAMED}개" if len(names) > _NAMED else "")
 
 
-def _few(names: list[str], most: int) -> str:
-    return ", ".join(names[:most]) + (f" 외 {len(names) - most}개" if len(names) > most else "")
+def places(stays: dict[str, str]) -> list[str]:
+    """What an undo leaves, each with the place where it was before."""
+    return [readable(f"{path} (원래 {old})" if old else path) for path, old in sorted(stays.items())]
+
+
+def listed(changes: list[Change], stays: dict[str, str]) -> list[str]:
+    """What an undo would do, for the person who is asked: a line for each file, and the names of those that stay as they are."""
+    lines = [f"{readable(c.path)} ({_MARKS[c.mark]})" for c in changes[:_NAMED]]
+    if len(changes) > _NAMED:
+        lines.append(f"외 {len(changes) - _NAMED}개")
+    if stays:
+        lines.append(f"그대로 두는 파일: {few(places(stays))}")
+    return lines
+
+
+def _record_of(turn: dict) -> str:
+    """The id of what a turn has stored for its way back, "" without one."""
+    entry = turn.get("undo")
+    return entry.get("record", "") if isinstance(entry, dict) else ""           # an older koda kept something else there
+
+
+class Undo:
+    """The way back to before a turn, or else before the newest that has changed something and has not been taken back.
+
+    Each use goes one turn further, never past a turn that cannot be undone: skip() does that.
+    """
+
+    def __init__(self, session: Session, turn: dict | None = None):
+        self.session = session
+        self.turn = turn or self._newest()
+        self.aside = ""         # after run(): the folder that holds the files as they were until then
+
+    @property
+    def words(self) -> str:
+        """How the request began that would be taken back."""
+        return " ".join(self.turn["task"].split())[:80]
+
+    def _newest(self) -> dict | None:
+        for t in reversed(self.session.turns):
+            if (t.get("undo") or "answer" not in t) and not t.get("undone") and not t.get("skipped"):
+                return t
+        return None
+
+    @contextmanager
+    def _held(self):
+        """The session for this window alone, as it is now. OSError when another window has gone on in it since the user was asked."""
+        with self.session.working():
+            now = self._newest()
+            if now is None or now.get("at") != self.turn.get("at"):
+                raise OSError("그 사이에 다른 창에서 이 세션이 이어졌다. 다시 확인하고 /undo 하라")
+            self.turn = now
+            yield
+
+    def _record(self) -> str:
+        """OSError when this turn has no way back."""
+        if record := _record_of(self.turn):
+            return record
+        entry = self.turn.get("undo")
+        raise OSError(isinstance(entry, dict) and entry.get("why") or "되돌릴 기록이 없거나 이전 버전의 koda 가 남긴 것이다")
+
+    def plan(self) -> Plan:
+        """OSError when this turn has no way back."""
+        if "answer" not in self.turn:           # koda was killed in it, and whoever holds the session next gives it its end
+            try:
+                with self.session.working():
+                    self.turn = self._newest() or self.turn
+            except SessionBusy as e:
+                raise OSError(str(e)) from None
+        return Checkpoints(self.session.root).plan(self._record())
+
+    def _mark(self, turn: dict, undone: bool) -> None:
+        """Taking back a turn in which the agent has undone another brings that one to life again."""
+        turn["undone"] = undone
+        for t in self.session.turns:
+            if _record_of(t) in turn.get("took_back", ()):
+                self._mark(t, not undone)
+
+    def take_back(self, others: bool = False, log=None) -> tuple[list[Change], dict[str, str]]:
+        """(what went back, what stays). others: also what not only the edit tools have changed. log: of the turn that does it, if one does."""
+        with self.session.moving:
+            restored, left, self.aside = Checkpoints(self.session.root).undo(self._record(), others)
+            for c in restored if log else ():
+                log.was_at(c.path, c.new)
+            if restored:
+                self._mark(self.turn, True)
+                if log and (now := self.session.begun):
+                    now.setdefault("took_back", []).append(self._record())
+        return restored, left
+
+    def run(self, others: bool = False) -> tuple[list[Change], dict[str, str]]:
+        with self._held():
+            restored, left = self.take_back(others)
+            if restored:
+                files = few(readable(c.path) for c in restored)
+                note = note_text("undone", task=self.words, files=files, aside=self.aside or "(없음)")
+                with suppress(OSError):         # the files are back, whatever a full disk says. This goes with the next save
+                    self.session.transcript.note("undone", note)
+                    self.session.save()
+            return restored, left
+
+    def skip(self) -> None:
+        """Leaves this turn as it is, so that the next /undo looks at the one before it."""
+        with self._held():
+            self.turn["skipped"] = True
+            with suppress(OSError):             # as in run()
+                self.session.save()
 
 
 class UndoTool:
-    """The agent picks the request by its number from a list. "The last one" alone would be a guess: after an undo it can mean one step further back or the opposite."""
+    """The agent picks the request from a list, by an id. A number would be a guess that hits something: "one step back" is not request 1."""
 
-    def __init__(self, session, log=None):
+    def __init__(self, session: Session, log=None):
         """log: of the running turn, which has to know what was put back."""
         self._session, self._log = session, log
-        self._listed = -1       # the reply of the agent that has asked for the list
 
-    def _reply(self) -> int:
-        reply = self._session.transcript.last("ai")
-        return reply.n if reply else 0
-
-    def _chosen(self, number: int):
-        """The way back of that request, None while there is nothing to do. The agent has to have read the list in this turn, so that a number is never a guess."""
-        from ..session_turn import Undo         # it needs the log of a turn, which needs the tools
-        turns = self._session.turns
-        turn = turns[number - 1] if 0 < number <= len(turns) and self._session.transcript.unfinished < self._listed < self._reply() else {}
-        return Undo(self._session, turn) if turn.get("undo") and self._state(turn)[0] else None
-
-    def _state(self, turn: dict) -> tuple[bool, list, list, str]:
-        """(whether there is anything to take back, what, what would stay, why not). A request of which only a part went back is not done with."""
-        from ..session_turn import Undo, standing
-        there = any(t is turn for t in standing(self._session.turns))
-        try:
-            todo, left = Undo(self._session, turn).plan()
-        except (OSError, ValueError) as e:
-            return there, [], [], str(e)
-        return there or bool(todo), todo, left, ""
+    def _turns(self) -> dict[str, dict]:
+        """{id: turn} of the requests that have a way back, the newest first."""
+        return {record[:6]: t for t in reversed(self._session.turns) if (record := _record_of(t))}
 
     def about(self, args: dict) -> dict | None:
         """What the user is asked, None when the call will change nothing."""
-        number = int(args.get("request") or 0)
-        if not (back := self._chosen(number)):
+        if not (turn := self._turns().get(str(args.get("request") or ""))):
             return None
+        undo, everything = Undo(self._session, turn), bool(args.get("everything"))
         try:
-            todo, left = back.plan()
+            plan = undo.plan()
         except TimeoutError as e:
-            return {"about": f"요청 {number} {_name(back.turn)} 에서 바꾼 파일을 되돌립니다. 무엇이 바뀔지는 확인하지 못했습니다: {e}"}
+            return {"about": f"요청 \"{undo.words}\" 에서 바꾼 파일을 되돌립니다. 무엇이 바뀔지는 확인하지 못했습니다: {e}"}
         except (OSError, ValueError):
-            todo = []
-        if not todo:
             return None         # the tool says why
-        lines = [f"요청 {number} {_name(back.turn)} 에서 바꾼 파일 {len(todo)}개를 되돌립니다.", *self._files(todo, 10)]
-        return {"about": "\n".join([*lines, *([f"그대로 두는 파일: {_few(left, 5)}"] if left else [])])}
+        others = plan.others if everything else []
+        if not plan.own and not others:
+            return None
+        lines = [f"요청 \"{undo.words}\" 에서 바뀐 파일 {len(plan.own) + len(others)}개를 되돌립니다."]
+        if others:
+            lines += [*listed(plan.own, {}), OTHERS, *listed(others, plan.stays)]
+        else:
+            lines += listed(plan.own, plan.without_others)
+        return {"about": "\n".join(lines)}
 
-    @staticmethod
-    def _files(todo: list[tuple[str, str]], most: int) -> list[str]:
-        from ..session_turn import UNDO_MARKS
-        return [*(f"{path} ({UNDO_MARKS[mark]})" for mark, path in todo[:most]), *([f"외 {len(todo) - most}개"] if len(todo) > most else [])]
-
-    def _list(self, number: int) -> str:
-        from ..session_turn import standing
-        self._listed = self._reply()
-        turns = self._session.turns
-        numbers, there = {t.get("request"): n for n, t in enumerate(turns, 1)}, {id(t) for t in standing(turns) if t.get("undo")}
-        changed, lines, behind = [(n, t) for n, t in reversed([*enumerate(turns, 1)]) if t.get("undo")], [], {}
-        for n, t in changed[:_LISTED]:
-            is_open, todo, left, why = self._state(t)
-            if not is_open:
-                by = sorted({numbers[b] for b in t.get("undone_by", ()) if b in numbers and id(turns[numbers[b] - 1]) in there}, reverse=True)
-                kept = [path for path in t.get("kept", ()) if path in behind or os.path.lexists(self._session.root / path)]         # a later request can have given it another name
-                first = sorted({behind[path] for path in kept if path in behind}, reverse=True)
-                done = f"일부만 되돌렸다. 그대로 남은 것: {_few(kept, 3)} ({', '.join(map(str, first))}번을 먼저 되돌려야 한다)" if first else f"되돌렸다. 그 뒤에 요청 밖에서 또 바뀌어 그대로 둔 것: {_few(kept, 3)}" if kept else "이미 되돌렸다"
-                lines.append(f"{n}. {_name(t)}: {done}" + (f". 다시 살리려면 {', '.join(map(str, by))}번을 되돌린다" if by else ""))
-                continue
-            behind |= {path: n for _, path in todo}
-            what = f"되돌릴 수 없다({why})" if why else _few([path for _, path in todo], 4) or "이 도구로는 되돌릴 수 없다(그 뒤에 또 바뀌었거나 내용이 기록되지 않았다)"
-            took = [m for m, u in enumerate(turns, 1) if t.get("request") in u.get("undone_by", ()) and m < n]
-            lines.append(f"{n}. {_name(t)}: {what}" + (f". 그대로 남는 것: {_few(left, 3)}" if todo and left else "")
-                         + (f" ({', '.join(map(str, took))}번을 되돌린 요청이라, 이것을 되돌리면 그것이 다시 살아난다)" if took else ""))
+    def _list(self) -> str:
+        store, lines = Checkpoints(self._session.root), []
+        for id, turn in self._turns().items():
+            try:
+                own, others = store.files(_record_of(turn))
+                files = few(map(readable, own))
+                if others:
+                    files += f" (수정 도구만으로 바뀐 것이 아닌 것: {few(map(readable, others))})"
+            except (OSError, ValueError) as e:
+                files = str(e)
+            lines.append(f"- {id} \"{Undo(self._session, turn).words}\"{' (되돌림)' if turn.get('undone') else ''}: {files}")
         if not lines:
-            return "실패: 되돌릴 것이 없다. 이 세션의 앞 요청 중에 파일을 바꾼 것이 없다."
-        if older := len(changed) - len(lines):
-            lines.append(f"(더 오래된 요청 {older}개는 뺐다: {_few([str(n) for n, _ in changed[_LISTED:]], 20)}번. 그 번호도 쓸 수 있다)")
-        head = f"{number}번은 바로 되돌릴 수 없다. " if number else ""
-        return f"{head}파일을 바꾼 앞 요청을 새것부터 적었다. 사용자의 말에 맞는 것을 골라 undo(request=번호) 로 불러라. 여러 개를 되돌릴 때는 큰 번호부터 하나씩 한다.\n" + "\n".join(lines)
+            raise ToolException("되돌릴 것이 없다. 이 세션의 앞 요청 중에 파일을 바꾸고 그 기록이 남은 것이 없다.")
+        return ("파일을 바꾼 앞 요청을 새것부터 적었다. 사용자의 말에 맞는 것을 골라 그 id 로 다시 불러라. "
+                "여러 개를 되돌릴 때는 새것부터 하나씩 한다.\n" + "\n".join(lines))
 
-    def run(self, number: int) -> str:
-        from ..session_turn import PUT_BACK
-        if not (back := self._chosen(number)):
-            return self._list(number)
+    def run(self, id: str, everything: bool = False) -> tuple[str, bool]:
+        """(report, whether files went back)"""
+        if not (turn := self._turns().get(id)):
+            return self._list(), False
+        undo = Undo(self._session, turn)
         try:
-            todo = back.plan()[0]
-            restored, left = back.take_back(by=self._session.transcript.unfinished, log=self._log)
+            plan = undo.plan()
+            restored, left = undo.take_back(everything, self._log)
         except (OSError, ValueError) as e:
-            return f"실패: 요청 {number} {_name(back.turn)} 은 이 도구로 되돌릴 수 없다({e}). 사용자가 원하면 직접 고쳐서 되돌려라."
-        kept = f"그대로 둠: {_few(left, _NAMED)}. 그 뒤에 또 바뀌었거나, 그 요청이 바꾼 것이 아니거나, 내용이 기록되지 않았거나(비밀값, 아주 큰 파일), 쓸 수 없는 파일이다."
-        if any("(원래 " in path for path in left):
-            kept += " 괄호에 적은 것은 원래 자리다. 옮긴 것을 쓰는 코드가 지금 자리를 가리키는지 보라."
-        if not restored:
-            return f"실패: 요청 {number} {_name(back.turn)} 에서 되돌린 파일이 없다. {kept} 사용자가 원하면 직접 고쳐서 되돌려라."
-        return "\n".join([f"{PUT_BACK}: 요청 {number} {_name(back.turn)} 이 바꾼 파일을 그 전으로 돌렸다.", *([kept] if left else []),
-                          *self._files([(mark, path) for mark, path in todo if path in restored], _NAMED),
-                          *([f"되돌리기 직전의 파일은 {back.aside} 에 있다."] if back.aside else [])])
+            raise ToolException(f"요청 \"{undo.words}\" 은 이 도구로 되돌릴 수 없다({e}). 사용자가 원하면 직접 고쳐서 되돌려라.") from None
+        others = [] if everything else plan.others
+        said = [f"요청 \"{undo.words}\" 에서 {'바뀐 파일을 그 전으로 돌렸다' if restored else '되돌린 파일이 없다'}.", *listed(restored, {})]
+        if others:
+            said += ["다음은 아직 그대로다. 수정 도구만으로 바뀐 것이 아니라, 그 요청의 명령이 바꿨거나 그 사이에 다른 곳에서 바뀌었다. 괄호는 되돌리면 될 일이다.",
+                     *listed(others, {})]
+            if plan.ran:
+                said.append("그 요청이 실행한 것: " + few(f"`{text}`" for text in plan.ran))
+            said.append("사용자의 말이 그 요청 전체를 뜻하면 everything=true 로 다시 불러 이것까지 되돌려라. "
+                        "그 요청의 명령이 바꾼 것으로 보이지 않는 파일이 섞여 있으면 사용자의 것일 수 있으니 먼저 물어라.")
+        if stays := {path: old for path, old in left.items() if path not in {c.path for c in others}}:
+            said.append(f"되돌릴 수 없는 것: {few(places(stays))}. 그 뒤에 또 바뀌었거나, 내용이 기록되지 않았다.")
+        if not restored and not others:
+            raise ToolException("\n".join(said))
+        if undo.aside:
+            said.append(f"되돌리기 직전의 파일은 {undo.aside} 에 있다.")
+        return "\n".join(said), bool(restored)
 
     def tools(self) -> list:
-        @tool
-        def undo(request: int = 0) -> str:
-            """사용자가 앞 요청에서 한 변경을 되돌려 달라고 할 때 쓴다("방금 거 취소해줘", "그 전이 나았어", "아니다 다시 살려줘"). 기억을 더듬어 손으로 고치지 말고 이것을 쓴다.
-            인자 없이 부르면 파일을 바꾼 앞 요청의 번호를 보여 준다. 그 번호로 다시 부르면 그 요청이 바꾼 파일을 모두 그 전의 내용으로 돌린다.
+        @tool(response_format="content_and_artifact")
+        def undo(request: str = "", everything: bool = False) -> tuple[str, bool]:
+            """사용자가 앞 요청에서 한 변경을 되돌려 달라고 할 때 쓴다("방금 거 취소해줘", "그 전이 나았어", "아니다 다시 살려줘").
+            기억을 더듬어 손으로 고치지 말고 이것을 쓴다. 인자 없이 부르면 파일을 바꾼 앞 요청의 목록을 보여 준다.
+            거기 적힌 id 로 다시 부르면, 그 요청에서 수정 도구로 바꾼 파일을 모두 그 전의 내용으로 돌린다.
+            명령이 바꿨거나 그 사이에 다른 곳에서 바뀐 파일은 이름만 알려 주니, 사용자의 말이 그 요청 전체를 뜻하면 everything=true 로 함께 되돌린다.
             한 요청에서 한 일의 일부만 뺄 때는 쓰지 말고 직접 고친다.
 
             Args:
-                request: 되돌릴 요청의 번호. 목록을 보기 전에는 비운다
+                request: 되돌릴 요청의 id. 목록을 보기 전에는 비운다
+                everything: 수정 도구만으로 바뀐 것이 아닌 파일까지 되돌린다
             """
-            return self.run(request)
+            return self.run(request, everything)
         return [undo]

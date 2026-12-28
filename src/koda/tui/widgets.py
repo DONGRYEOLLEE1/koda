@@ -4,54 +4,49 @@ import datetime
 import re
 import time
 from collections import Counter
+from dataclasses import dataclass
+from itertools import groupby
 
-from rich.console import Group
+from rich.console import Group, RenderableType
 from rich.syntax import Syntax
-from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.events import Key
+from textual.events import Key, Paste
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, Input, OptionList, Static, TextArea
-from textual.widgets.option_list import Option
+from textual.widgets.option_list import Option, OptionDoesNotExist
 
-from ..agent.toollog import is_error
 from ..approvals import preview as _args_preview
+from ..config import PROVIDER_PROFILES
 from ..mcp import child_log_path
-from .model import DIFF_TOOLS
+from ..mcpcli import SCOPES
+from .model import DIFF_TOOLS, ApprovalRequest, ToolStart
+from .tool_handler import LOOKS, label_of, title_of
 
 
 class PromptArea(TextArea):
-    """질의 입력창(다중행). Enter=제출, 줄바꿈=Alt+Enter·Shift+Enter·Ctrl+J, 내용에 따라 자동 성장하며 높이는 CSS max-height 로 상한(초과분은 내부 스크롤).
+    """The prompt. Enter sends, and it grows with its text."""
 
-    Ctrl+J(LF)는 Enter(CR)와 항상 구분돼 전달되므로, Alt+Enter 가 평범한 Enter 로 합쳐져 버리는 터미널(향상된 키보드 프로토콜 미지원)에서도 동작하는 줄바꿈 폴백이다.
-    """
-
-    _NEWLINE_KEYS = ("alt+enter", "shift+enter", "ctrl+j")
-
+    _NEWLINE_KEYS = ("alt+enter", "shift+enter", "ctrl+j")      # the last one for terminals that make a plain Enter of the others
     _PICKER_KEYS = ("up", "down", "tab", "enter", "escape")
 
+    @dataclass
     class Submitted(Message):
-        """Enter 제출. value 는 개행 포함 원문."""
+        value: str
 
-        def __init__(self, value: str) -> None:
-            self.value = value
-            super().__init__()
-
+    @dataclass
     class PickerNav(Message):
-        """후보 목록(@경로·/명령)이 열려 있을 때의 이동·선택·닫기 키."""
+        """A key for the list of paths or commands above the prompt."""
 
-        def __init__(self, key: str) -> None:
-            self.key = key
-            super().__init__()
+        key: str
 
-    picker_open = False   # 앱이 후보 목록을 띄우는 동안 True. 이때 방향키·Tab·Enter·Esc 는 목록으로 간다
+    picker_open = False         # set by the app. The keys of the list go to it then
 
     def slash_token(self) -> tuple[str, tuple[int, int]] | None:
-        """첫 줄이 `/` 로 시작하고 커서가 그 첫 단어 안에 있으면 (입력 중인 명령, 시작 위치)."""
+        """(the command that is being typed, where it begins)."""
         row, col = self.cursor_location
         head = self.document.get_line(0)[:col]
         if row != 0 or not head.startswith("/") or any(c.isspace() for c in head):
@@ -59,7 +54,7 @@ class PromptArea(TextArea):
         return head, (0, 0)
 
     def at_token(self) -> tuple[str, tuple[int, int]] | None:
-        """커서 앞의 `@질의`. (질의, @ 위치) 를 돌려주고 없으면 None. `@` 는 줄 처음이나 공백 뒤에만 인정한다."""
+        """(what stands behind an @ in front of the cursor, where that begins). An @ inside a word is none."""
         row, col = self.cursor_location
         line = self.document.get_line(row)[:col]
         i = line.rfind("@")
@@ -71,7 +66,7 @@ class PromptArea(TextArea):
         return query, (row, i)
 
     def complete(self, start: tuple[int, int], text: str) -> None:
-        """start 부터 커서까지를 text 로 바꾼다(후보 선택)."""
+        """Puts what was picked in the place of what was typed."""
         self.replace(text, start, self.cursor_location)
 
     async def _on_key(self, event) -> None:
@@ -80,7 +75,6 @@ class PromptArea(TextArea):
             event.prevent_default()
             self.post_message(self.PickerNav(event.key))
             return
-        # Enter 는 TextArea 기본 동작(개행 삽입) 대신 제출로 가로챈다. 줄바꿈은 _NEWLINE_KEYS.
         if event.key == "enter":
             event.stop()
             event.prevent_default()
@@ -96,55 +90,41 @@ class PromptArea(TextArea):
         await super()._on_key(event)
 
 
-_TITLE_LIMIT = 110      # 스텝 제목 한 줄 상한. 넘치면 … 으로 끊고 전체는 본문에 둔다
-_SUMMARY_LIMIT = 60
-_SENTENCE_LIMIT = 80
-_WIDE = 100             # columns of a conversation in which every line has room for its label
-_TASK_LIMIT, _NOW_LIMIT = 60, 48        # of a sub-agent: what it was given, and what it does at the moment
-MAX_EXPLORE = 32        # 한 탐색 줄에 병합하는 최대 건수
+MAX_EXPLORE = 32        # looks in one line
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 
 
 def elapsed_text(secs: int) -> str:
     """47s / 4m 07s / 1h 02m 09s"""
-    if secs < 60:
-        return f"{secs}s"
-    return f"{secs // 60}m {secs % 60:02d}s" if secs < 3600 else f"{secs // 3600}h {secs % 3600 // 60:02d}m {secs % 60:02d}s"
+    minutes, secs = divmod(secs, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
 
 
-def _cut(text: str, limit: int) -> str:
-    return text[:limit] + "…" if len(text) > limit else text
-
-
-def first_line(output: str, limit: int = _SUMMARY_LIMIT) -> str:
-    """출력 요약 한 줄. 셸 출력은 exit_code 줄 대신 stdout 첫 줄을 쓰고, 실패면 exit_code 를 앞세운다."""
+def first_line(output: str) -> str:
+    """What an output says in one line. Of a command that failed the exit code comes first."""
     m = _EXIT.match(output)
     body = output[m.end():] if m else output
-    lines = [" ".join(ln.split()) for ln in body.splitlines() if ln.strip() and ln not in ("stdout:", "stderr:")]
-    head = lines[0] if lines else ""
+    head = next((" ".join(line.split()) for line in body.splitlines() if line.strip()), "")
     if m and m.group(1) != "0":
         head = f"exit_code={m.group(1)}" + (f" · {head}" if head else "")
-    return _cut(head, limit)
+    return head
 
 
 def went_wrong(output: str, ok: bool) -> bool:
-    """Whether a call ended badly: with an error, or as a command with another exit code than 0. That is a normal step of the work, so it is counted and not painted red."""
+    """With an error, or as a command with another exit code than 0. That is a normal step of the work, so it is counted and not painted red."""
     m = _EXIT.match(output)
-    return not ok or is_error(output) or bool(m and m.group(1) != "0")
-
-
-def first_sentence(text: str, limit: int = _SENTENCE_LIMIT) -> str:
-    """사고 원문의 첫 문장(마침표·줄바꿈 기준). 모델 언어를 바꾸지 않는다."""
-    head = re.split(r"(?<=[.。!?])\s|\n", text.strip(), maxsplit=1)[0].strip()
-    return _cut(head, limit)
+    return not ok or bool(m and m.group(1) != "0")
 
 
 class StepLine(Collapsible):
-    """과정 한 줄. `⏺ 제목 ⎿ 요약` 이고 클릭하면 출력 전체. 상태(진행·성공·실패)는 CSS 클래스로 색만 바꾼다."""
+    """One step: `⏺ title ⎿ first line of what came back`. A click opens the whole output. How it stands is told by the color alone."""
 
     def __init__(self, title: str, name: str = "", glyph: str = "⏺", command: str = "") -> None:
         self._label, self._command = title, command
-        self._tool_name = name   # DOMNode 가 _name 을 위젯 name 으로 예약하므로 충돌 회피
+        self._tool_name = name      # Textual has a _name of its own
         self._glyph = glyph
         self._summary = ""
         self.failed = False
@@ -152,214 +132,168 @@ class StepLine(Collapsible):
         super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run")
         self._refresh_title()
 
+    @property
+    def labels(self) -> list[str]:
+        """What was done here, one entry for each call."""
+        return [label_of(self._tool_name)]
+
+    @property
+    def failures(self) -> int:
+        return int(self.failed)
+
     def _refresh_title(self) -> None:
-        text = f"{self._glyph} {_cut(self._label, _TITLE_LIMIT)}"
+        text = f"{self._glyph} {self._label}"
         if self._summary:
             text += f"  ⎿ {self._summary}"
-        self.title = Content(text)   # 경로의 대괄호가 마크업으로 먹히지 않게 평문으로
+        self.title = Content(text)      # brackets in it are no markup
 
     def set_state(self, ok: bool | None) -> None:
-        self.remove_class("-run", "-ok", "-fail")   # set_classes 는 Collapsible 의 -collapsed 까지 지운다
+        """None: it runs. False: it was cut off."""
+        self.remove_class("-run", "-ok", "-fail")
         self.add_class("-run" if ok is None else ("-ok" if ok else "-fail"))
 
     def finish(self, output: str, ok: bool) -> None:
-        self.set_state(ok)
+        self.set_state(True)
         self.failed = went_wrong(output, ok)
         self._summary = first_line(output)
         self._refresh_title()
         summary, _, body = output.partition("\n")
         if self._tool_name in DIFF_TOOLS and body.startswith("@@"):
-            # 편집 성공: 요약줄은 평문(Text), diff 본문만 Syntax("diff")로 토큰 채색(전체 줄 배경 X — solid-블록 회피).
-            self._body.update(Group(Text(summary), Syntax(body, "diff", theme="ansi_dark", word_wrap=False)))
+            self._body.update(Group(Text(summary), _diff(body)))
         else:
             self._body.update((f"$ {self._command}\n" if self._command else "") + (output or "(출력 없음)"))
 
 
+def _diff(text: str) -> Syntax:
+    return Syntax(text, "diff", theme="ansi_dark", word_wrap=False)
+
+
 class ExploreStep(StepLine):
-    """연속 탐색(읽기·목록·검색·조사·문서·웹)을 한 줄에 누적한다. 제목은 ToolStart 순, 출력은 run_id 로 제자리에 넣는다."""
+    """Calls that only look, one after the other in one line. Their outputs stand below in the order of the calls."""
 
     def __init__(self) -> None:
-        self._entries: list[tuple[str, str, str]] = []   # (run_id, 종류, 대상)
-        self._commands: dict[str, str] = {}
+        self._calls: dict[str, tuple[str, str, str]] = {}       # by the id: (tool, what it is about, command)
         self._outputs: dict[str, tuple[str, bool]] = {}
         super().__init__("탐색")
 
     @property
-    def count(self) -> int:
-        return len(self._entries)
+    def labels(self) -> list[str]:
+        return [label_of(tool) for tool, *_ in self._calls.values()]
 
     @property
-    def entries(self) -> list[tuple[str, str, str]]:
-        return self._entries
-
-    def lost(self, kind: str = "") -> int:
-        """How many of them ended badly, of one kind or of all."""
-        return sum(went_wrong(*self._outputs[run_id]) for run_id, what, _ in self._entries if run_id in self._outputs and kind in ("", what))
+    def failures(self) -> int:
+        return sum(went_wrong(*output) for output in self._outputs.values())
 
     @property
-    def full(self) -> bool:
-        return self.count >= MAX_EXPLORE
+    def open(self) -> bool:
+        """Whether another one may join: there is room, and none of them has failed."""
+        return len(self._calls) < MAX_EXPLORE and not self.has_class("-fail")
 
-    def add(self, run_id: str, kind: str, target: str, command: str = "") -> None:
-        self._entries.append((run_id, kind, target))
-        self._commands[run_id] = command
+    def add(self, run_id: str, tool: str, about: str, command: str = "") -> None:
+        self._calls[run_id] = tool, about, command
         self.set_state(None)
-        self._label = "탐색 · " + " · ".join(self._segments())
+        parts = ["탐색"]
+        for same, calls in groupby(self._calls.values(), key=lambda call: call[0]):
+            parts.append(f"{label_of(same)} {', '.join(what for _, what, _ in calls)}")
+        self._label = " · ".join(parts)
         self._refresh_title()
 
-    def _segments(self) -> list[str]:
-        """같은 종류가 이어지면 대상을 모아 `a, b 읽음` 꼴로 합친다."""
-        out: list[str] = []
-        for _, kind, target in self._entries:
-            if kind in ("읽음", "목록", "검색") and out and out[-1].endswith(f" {kind}"):
-                out[-1] = out[-1][: -len(kind) - 1] + f", {target} {kind}"
-            elif kind in ("읽음", "목록", "검색"):
-                out.append(f"{target} {kind}")
-            elif kind == "조사":
-                out.append(target)
-            else:
-                out.append(f"{kind} {target}")
-        return out
-
     def finish_one(self, run_id: str, output: str, ok: bool) -> None:
-        self._outputs[run_id] = (output, ok)
-        if len(self._outputs) >= self.count:
-            self.set_state(all(v[1] for v in self._outputs.values()))
-        if not ok:
-            self.set_state(False)
+        self._outputs[run_id] = output, ok
+        if len(self._outputs) == len(self._calls):
+            self.set_state(True)
         parts = []
-        for rid, kind, target in self._entries:
-            body, _ = self._outputs.get(rid, ("실행 중…", True))
-            parts.append(f"--- {kind} {target}\n" + (f"$ {self._commands[rid]}\n" if self._commands[rid] else "") + (body or "(출력 없음)"))
+        for key, (tool, what, command) in self._calls.items():
+            body, _ = self._outputs.get(key, ("실행 중…", True))
+            parts.append(f"--- {title_of(tool, what)}\n" + (f"$ {command}\n" if command else "") + (body or "(출력 없음)"))
         self._body.update("\n".join(parts))
 
 
+def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
+    """The line of a call. One that only looks joins the looks right in front of it, everything else has a line of its own."""
+    if call.name not in LOOKS:
+        return StepLine(title_of(call.name, call.about), call.name, command=call.command)
+    line = last if isinstance(last, ExploreStep) and last.open else ExploreStep()
+    line.add(call.run_id, call.name, call.about, call.command)
+    return line
+
+
 class ReasoningStep(StepLine):
-    """LLM 호출 하나의 사고. 제목은 첫 문장(흐린 이탤릭), 클릭하면 원문."""
+    """The thoughts of one reply. A click opens all of them."""
+
+    labels = ["사고"]
 
     def __init__(self, text: str) -> None:
-        super().__init__(first_sentence(text) or "사고", glyph="∙")
+        super().__init__(text.strip().partition("\n")[0], glyph="∙")
         self.set_state(True)
         self._body.update(text)
 
 
 class DiffBlock(Static):
-    """편집 도구가 낸 unified diff. 과정이 아니라 결과이므로 대화에 그대로 보여 주고, 과정 그룹이 접혀도 남는다."""
+    """What an edit has changed. It is no step but a result, so it stays when the steps fold."""
 
     def __init__(self, title: str, diff: str) -> None:
-        super().__init__(Group(Text(title, style="bold"), Syntax(diff, "diff", theme="ansi_dark", word_wrap=False)),
-                         classes="diff-block", markup=False)
-
-
-def _fit(text: str, cells: int) -> str:
-    """As much of the text as goes into so many columns, of which a Korean letter takes two."""
-    if cell_len(text) <= cells:
-        return text
-    while text and cell_len(text) > cells - 1:
-        text = text[:-1]
-    return f"{text.rstrip()}…"
+        super().__init__(Group(Text(title, style="bold"), _diff(diff)), classes="diff-block", markup=False)
 
 
 class AgentStep(StepLine):
-    """A sub-agent: one line with what it was given to do, what it does at the moment and how long it has been at it. Behind the line stand its steps and its report."""
+    """A sub-agent: its state, how long it has been at it, what it does now and what it was given to do. Behind the line stand its steps and its report."""
 
-    def __init__(self, kind: str, task: str, waits: bool = False) -> None:
+    def __init__(self, name: str, task: str, waits: bool = False) -> None:
         """waits: only so many work at a time, and its turn is yet to come. See start()."""
-        self._what, self._given = kind, " ".join(task.split())
-        self._t0, self._secs, self._used, self._doing, self.waits = time.monotonic(), 0, 0, "", waits
+        self.waits = waits
+        self._t0 = time.monotonic()
+        self._secs = 0
+        self._doing = ""
+        self._used = 0          # calls
         self._ended = ""
-        self._explore: ExploreStep | None = None
-        super().__init__(task, glyph="◆")
+        self.last: StepLine | None = None
+        super().__init__(task, name, glyph="◆")
         self._body.update("일하는 중…")
-
-    @property
-    def given(self) -> str:
-        return self._given
 
     def start(self) -> None:
         self.waits, self._t0 = False, time.monotonic()
         self._refresh_title()
 
     def _refresh_title(self) -> None:
-        self._secs = self._secs if self._ended else int(time.monotonic() - self._t0)
+        if not self._ended:
+            self._secs = int(time.monotonic() - self._t0)
         state = self._ended or ("차례를 기다리는 중" if self.waits else "일하는 중")
-        line = lambda *parts: " · ".join(filter(None, parts))
-        given, used, took = _cut(self._given, _TASK_LIMIT), f"도구 {self._used}번" if self._used else "", "" if self.waits else elapsed_text(self._secs)
-        doing, room = "" if self._ended else _cut(" ".join(self._doing.split()), _NOW_LIMIT), self.content_size.width - 3
-        name = f"{self._glyph} {given}" if 0 < room < _WIDE else line(f"{self._glyph} {self._what}", given)         # in a narrow window the sign alone says who it is
-        said = line(name, state, used, took, doing)
-        if 0 < room < cell_len(said):       # what it does now is worth more than its whole name
-            rest = line(state, took, doing)
-            said = line(_fit(name, max(12, room - cell_len(rest) - 3)), rest)
-        self.title = Content(said)
-
-    def on_resize(self) -> None:
-        self._refresh_title()
+        took = "" if self.waits else elapsed_text(self._secs)
+        used = f"도구 {self._used}번" if self._used else ""
+        self.title = Content(" · ".join(filter(None, [f"{self._glyph} {state}", took, used, self._doing, self._label])))
 
     def tick(self) -> None:
         """Once a second while it works."""
         if not self._ended and int(time.monotonic() - self._t0) != self._secs:
             self._refresh_title()
 
-    async def begin(self, run_id: str, name: str, title: str, target: tuple[str, str] | None, command: str = "") -> StepLine:
-        """The line for a call of the sub-agent."""
+    def does(self, what: str) -> None:
+        """A call of the sub-agent begins."""
         if self.waits:
             self.start()
-        self._used, self._doing = self._used + 1, title
+        self._used, self._doing = self._used + 1, what
         self._refresh_title()
-        fresh = target is None or self._explore is None or self._explore.full
-        if target is None:
-            self._explore, step = None, StepLine(title, name, command=command)
-        else:
-            step = self._explore = ExploreStep() if fresh else self._explore
-            step.add(run_id, *target, command)
-        if fresh:
-            await self.query_one(Collapsible.Contents).mount(step, before=self._body)
-        return step
+
+    async def add(self, step: StepLine) -> None:
+        self.last = step
+        await self.query_one(Collapsible.Contents).mount(step, before=self._body)
 
     def finish(self, output: str, ok: bool) -> None:
         self._refresh_title()
-        self.set_state(ok)
-        self.failed = not ok or is_error(output)
-        self._ended = "실패" if self.failed else "끝남"
+        self.set_state(True)
+        self.failed = not ok
+        self._ended, self._doing = "실패" if self.failed else "끝남", ""
         self._refresh_title()
         self._body.update(f"보고\n{output or '(보고 없음)'}")
 
 
-def tally(steps) -> Counter:
-    """What was done in these steps. files: the names of those that were read."""
-    done: Counter = Counter()
-    files: set[str] = set()
-    for step in steps:
-        if isinstance(step, ReasoningStep):
-            done["thoughts"] += 1
-        elif isinstance(step, AgentStep):
-            done["agents"] += 1
-        elif isinstance(step, ExploreStep):
-            for _, kind, target in step.entries:
-                if kind == "읽음":
-                    files.add(target)
-                else:
-                    done[{"목록": "looks", "검색": "looks", "조사": "commands"}.get(kind, "others")] += 1
-            done["lost"] += step.lost("조사")
-            done["wrong"] += step.lost() - step.lost("조사")
-        elif step._tool_name == "run_command":
-            done["commands"] += 1
-            done["lost"] += step.failed
-        else:
-            changes = step._tool_name in DIFF_TOOLS or step._tool_name in ("write_file", "create_dir", "delete_path")
-            done["edits" if changes else "others"] += 1
-            done["wrong"] += step.failed
-    done["files"] = len(files)
-    return done
-
-
-def in_short(done: Counter) -> str:
-    said = [f"파일 {done['files']}개 읽음" if done["files"] else "", f"검색 {done['looks']}번" if done["looks"] else "",
-            f"명령 {done['commands']}개 실행" + (f"({done['lost']}개 실패)" if done["lost"] else "") if done["commands"] else "",
-            f"수정 {done['edits']}번" if done["edits"] else "", f"도구 {done['others']}번" if done["others"] else "", f"{done['wrong']}개 실패" if done["wrong"] else "",
-            f"하위 에이전트 {done['agents']}개" if done["agents"] else ""]
-    return " · ".join(filter(None, said)) or f"사고 {done['thoughts']}번"
+def in_short(steps: list[StepLine]) -> str:
+    """What was done in these steps: `읽기 6 · 검색 2 · 명령 10 · 실패 1`. Thoughts count when there is nothing else."""
+    acts = [s for s in steps if not isinstance(s, ReasoningStep)] or steps
+    done = Counter(what for s in acts for what in s.labels)
+    done["실패"] = sum(s.failures for s in acts)
+    return " · ".join(f"{what} {n}" for what, n in done.items() if n)
 
 
 class ProcessGroup(Collapsible):
@@ -371,6 +305,7 @@ class ProcessGroup(Collapsible):
         self._t0 = time.monotonic()
         self._added = 0
         self._folding = self.told = False
+        self.last: StepLine | None = None
         super().__init__(title="실행 중", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
 
     @property
@@ -379,13 +314,14 @@ class ProcessGroup(Collapsible):
 
     async def add(self, step: StepLine) -> None:
         self._added += 1
+        self.last = step
         await self.query_one(Collapsible.Contents).mount(step)
 
     def _what_was_done(self) -> str:
         acts = [s for s in self.steps() if not isinstance(s, ReasoningStep)]
-        if len(acts) == 1 and not (isinstance(acts[0], ExploreStep) and acts[0].count > 1):       # a single one says more by itself
+        if len(acts) == 1 and len(acts[0].labels) == 1:       # a single one says more by itself
             return str(acts[0].title)
-        return in_short(tally(self.steps()))
+        return in_short(self.steps())
 
     def steps(self) -> list[StepLine]:
         return [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
@@ -436,17 +372,20 @@ def todo_text(todos: list[dict], rows: int = 6) -> Text:
     out = Text(f"할 일 {sum(t['status'] == 'completed' for t in todos)}/{len(todos)}", style="bold")
     for t in todos[first:first + rows]:
         mark, style = {"completed": ("✓", "dim"), "in_progress": ("▸", "bold")}.get(t["status"], ("○", ""))
-        out.append(f"\n {mark} {_cut(' '.join(t['content'].split()), 90)}", style=style)
-    if left := len(todos) - min(len(todos), rows):
-        out.append(f"\n   외 {left}개", style="dim")
+        out.append(f"\n {mark} {' '.join(t['content'].split())}", style=style)
+    if len(todos) > rows:
+        out.append(f"\n   외 {len(todos) - rows}개", style="dim")
     return out
 
 
 class Question(ModalScreen[object]):
-    """A dialog that needs an answer. It can come up while the user types, for the prompt or in another dialog, so its buttons never take the focus (the Enter at the end of a request would press one), and what is typed on is no answer: that takes one letter alone, after a pause of QUIET_S, and then Enter. The mouse and Esc count at once."""
+    """A dialog that needs an answer: one letter alone, and Enter. The mouse and Esc count at once.
+
+    It can come up while the user types. So its buttons never take the focus, or the Enter at the end of a request would press one, and what is
+    longer than an answer goes on to the prompt.
+    """
 
     AUTO_FOCUS = "VerticalScroll"       # for the arrow keys
-    QUIET_S = 0.7
     BINDINGS = [("escape", "dismiss(False)", "거부")]
 
     def __init__(self, title: str, body: str, answers: list[tuple], note: str = "") -> None:
@@ -454,14 +393,8 @@ class Question(ModalScreen[object]):
         super().__init__()
         self._title, self._body, self._note = title, body, note
         self._answers = answers
-        self._opened_at = time.monotonic()
-        self._line, self._meant = "", False     # typed since the last Enter, and whether that began after a pause
-        self._astray: list[str] = []            # lines that were meant for the prompt
-
-    @property
-    def armed(self) -> bool:
-        """Whether a letter pressed now could begin an answer and not the next word of something else."""
-        return time.monotonic() - max(self._opened_at, self.app.last_key_at) >= self.QUIET_S
+        self._letters = "·".join(letter for letter, *_ in answers)
+        self._line = ""         # typed since the last Enter
 
     def compose(self) -> ComposeResult:
         with Vertical(id="question"):
@@ -471,51 +404,60 @@ class Question(ModalScreen[object]):
             with Vertical(id="question_answers"):
                 if self._note:
                     yield Static(self._note, id="question_note", markup=False)
-                yield Static(f"{'·'.join(letter for letter, *_ in self._answers)} 중 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
+                yield Static(f"{self._letters} 중 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
                 with Horizontal():
-                    for letter, label, variant, id, _ in self._answers:
-                        button = Button(f"{label} ({letter})", variant=variant, id=id)
+                    for letter, words, variant, id, _ in self._answers:
+                        button = Button(f"{words} ({letter})", variant=variant, id=id)
                         button.can_focus = False
                         yield button
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
 
+    def on_paste(self, event: Paste) -> None:
+        self._line += event.text
+
     def on_key(self, event: Key) -> None:
-        if event.key == "enter":
-            line, self._line = self._line, ""
-            for letter, *_, value in self._answers:
-                if line.lower() == letter and self._meant:
-                    self.dismiss(value)
-                    return
-            if len(line) > 1:
-                self._astray.append(line)
-            if line:        # one row in every window, or the question itself would lose its place
-                self.query_one("#question_keys", Static).update(f"답이 아닙니다. {'·'.join(letter for letter, *_ in self._answers)} 중 하나만 누르고 Enter")
-        elif event.key == "backspace":
+        if event.key == "backspace":
             self._line = self._line[:-1]
         elif event.is_printable:
-            self._meant = self._meant if self._line else event.time - max(self._opened_at, event.before) >= self.QUIET_S       # the pause before this very key. Those behind it may have reached the app already
             self._line += event.character
+        elif event.key == "enter" and self._line:
+            for letter, *_, value in self._answers:
+                if self._line.lower() == letter:
+                    self.dismiss(value)
+                    return
+            self._hand_on("\n")
+            # In the row of the hint: another one would push the question out of a small window.
+            self.query_one("#question_keys", Static).update(f"답이 아닙니다. {self._letters} 중 하나만 누르고 Enter")
+
+    def _hand_on(self, end: str = "") -> None:
+        """More than a letter was meant for the prompt behind this dialog. A dialog in between can have been asking for a key."""
+        if len(self._line) > 1 and len(self.app.screen_stack) == 2:
+            self.app.query_one("#prompt", PromptArea).insert(self._line + end)
+        self._line = ""
 
     def dismiss(self, result=None):
-        text, self._astray = "\n".join([*self._astray, *([self._line] if len(self._line) > 1 else [])]), []
-        if text and len(self.app.screen_stack) == 2:        # behind this dialog is the prompt. In another dialog the text can be a key
-            self.app.query_one("#prompt", PromptArea).insert(text)
+        self._hand_on()
         return super().dismiss(result)
 
 
 class ApprovalModal(Question):
     """Whether a tool may run: True for this once, an approvals.Scope for the session, False for no."""
 
-    def __init__(self, tool: str, args: object, offers=(), request=None) -> None:
-        self.tool, self.request = tool, request
-        scopes = list(zip("as", offers))
-        super().__init__(f"[승인 필요] 도구: {tool}", _args_preview(tool, args), [
-            ("y", "승인", "success", "approve", True),
-            *((letter, "세션 허용", "warning" if i else "primary", f"approve_session_{i}", scope) for i, (letter, scope) in enumerate(scopes)),
-            ("n", "거부", "error", "deny", False),
-        ], note="\n".join(f"{letter}: 이번 세션 동안 {scope.label} 허용" for letter, scope in scopes) or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.")
+    def __init__(self, request: ApprovalRequest) -> None:
+        self.request = request
+        scopes = list(zip("as", request.offers))
+        for_all = [
+            (letter, "세션 허용", "warning" if letter == "s" else "primary", f"approve_session_{letter}", scope)
+            for letter, scope in scopes
+        ]
+        note = "\n".join(f"{letter}: 이번 세션 동안 {scope.label} 허용" for letter, scope in scopes)
+        super().__init__(
+            f"[승인 필요] 도구: {request.tool}", _args_preview(request.tool, request.args, request.why),
+            [("y", "승인", "success", "approve", True), *for_all, ("n", "거부", "error", "deny", False)],
+            note=note or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.",
+        )
 
 
 class ConfirmScreen(Question):
@@ -525,8 +467,12 @@ class ConfirmScreen(Question):
         super().__init__(title, body, [("y", yes, "error", "confirm_yes", True), ("n", "취소", "default", "confirm_no", False)])
 
 
-_STATUS = {"connecting": ("⋯", "dim", "연결 중"), "ok": ("✔", "green", "연결됨"),
-           "fail": ("✘", "red", "실패"), "off": ("⊘", "dim", "꺼짐")}
+_STATUS = {
+    "connecting": ("⋯", "dim", "연결 중"),
+    "ok": ("✔", "green", "연결됨"),
+    "fail": ("✘", "red", "실패"),
+    "off": ("⊘", "dim", "꺼짐"),
+}
 
 
 def _server_state(server, connecting: bool) -> str:
@@ -538,13 +484,18 @@ def _server_state(server, connecting: bool) -> str:
 
 
 class McpScreen(ModalScreen[None]):
-    """/mcp 서버 관리 화면. a 추가 · x 삭제 · r 재연결 · d 이 세션만 켜기/끄기 · A 영구 켜기/끄기 · ESC 닫기. 강조된 서버의 도구가 아래에 보인다."""
+    """The servers, and below them the tools of the one that is highlighted."""
 
-    BINDINGS = [("escape", "close", "닫기"), ("r", "reconnect", "재연결"), ("d", "toggle", "이 세션 켜기/끄기"),
-                ("A", "persist", "영구 켜기/끄기"), ("a", "add", "추가"), ("x", "delete", "삭제")]
+    BINDINGS = [
+        ("escape", "close", "닫기"),
+        ("a", "add", "추가"),
+        ("x", "delete", "삭제"),
+        ("r", "reconnect", "재연결"),
+        ("d", "toggle", "이 세션 켜기/끄기"),
+        ("A", "persist", "영구 켜기/끄기"),
+    ]
 
-    def __init__(self, servers: list, dirs: list, connecting: bool, on_toggle, on_reconnect,
-                 on_add=None, on_delete=None, on_persist=None) -> None:
+    def __init__(self, servers: list, dirs: list, connecting: bool, on_toggle, on_reconnect, on_add, on_delete, on_persist) -> None:
         super().__init__()
         self._servers = servers
         self._dirs = dirs
@@ -554,7 +505,7 @@ class McpScreen(ModalScreen[None]):
         self._on_add = on_add
         self._on_delete = on_delete
         self._on_persist = on_persist
-        self._selected = servers[0].name if servers else None   # 강조 서버. 목록을 다시 그려도 이름으로 유지한다
+        self._selected = servers[0].name if servers else None
 
     def _row(self, s) -> Text:
         glyph, style, label = _STATUS[_server_state(s, self._connecting)]
@@ -562,19 +513,15 @@ class McpScreen(ModalScreen[None]):
         t.append(f"{glyph} ", style=f"bold {style}")
         t.append(f"{s.name:<14}", style="bold")
         t.append(f" {label:<4} ", style=style)
-        t.append(f" {s.source} · {s.transport} ", style="dim")
+        t.append(f" {SCOPES[s.scope]} · {s.transport} ", style="dim")
         t.append(f" 도구 {len(s.tools)}" if not s.error else f" {s.error[:50]}", style="dim" if not s.error else "red")
-        if s.ended and not s.error:
-            t.append(f" · {s.ended}번 끝나 다시 띄움", style="yellow")
         return t
 
     def _detail(self, s) -> str:
         lines = [f"{s.target}"]
         if s.error:
             lines.append(f"오류: {s.error}")
-        if s.ended:
-            lines.append(f"이번 실행에서 {s.ended}번 스스로 끝났습니다. 그때 서버가 들고 있던 상태는 없어졌습니다.")
-        if (s.error or s.ended) and s.transport == "stdio":
+        if s.error and s.transport == "stdio":
             lines.append(f"로그: {child_log_path(s.conn.get('cwd'))}")
         for t in s.tools:
             desc = next(iter((getattr(t, "description", "") or "").strip().splitlines()), "")[:70]
@@ -595,7 +542,7 @@ class McpScreen(ModalScreen[None]):
         return next((s for s in self._servers if s.name == self._selected), None)
 
     def refresh_servers(self, connecting: bool = False, servers: list | None = None) -> None:
-        """연결 결과·토글이 바뀌었을 때 행과 상세를 다시 그린다. 추가·삭제로 목록 자체가 바뀌면 servers 로 교체한다."""
+        """servers: when one was added or deleted."""
         self._connecting = connecting
         if servers is not None:
             self._servers = servers
@@ -605,7 +552,8 @@ class McpScreen(ModalScreen[None]):
         lst.display = bool(self._servers)       # it can be empty at first: while koda still connects, or before the first server is added
         lst.clear_options()
         if not self._servers:
-            self.query_one("#mcp_detail", Static).update("서버에 연결하는 중입니다." if connecting else "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다.")
+            none = "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다."
+            self.query_one("#mcp_detail", Static).update("서버에 연결하는 중입니다." if connecting else none)
             return
         lst.add_options([Option(self._row(s), id=s.name) for s in self._servers])
         names = [s.name for s in self._servers]
@@ -635,50 +583,53 @@ class McpScreen(ModalScreen[None]):
             self._on_reconnect(s)
 
     def action_add(self) -> None:
-        if self._on_add:
-            self._on_add()
+        self._on_add()
 
     def action_delete(self) -> None:
-        if self._on_delete and (s := self._current()) is not None:
+        if (s := self._current()) is not None:
             self._on_delete(s)
 
     def action_persist(self) -> None:
-        """설정 파일에 켜짐/꺼짐을 기록한다. d 는 이 세션만, A 는 다음 실행에도 남는다."""
-        if self._on_persist and (s := self._current()) is not None:
+        if (s := self._current()) is not None:
             self._on_persist(s)
 
 
-class McpAddScreen(ModalScreen[str | None]):
-    """/mcp 의 a — 문서에서 복사한 설정 스니펫이나 URL·명령을 그대로 붙여 넣는다. Enter 추가, ESC 취소."""
+class _AnyLines(Input):
+    """Takes all lines that are pasted, and not the first alone."""
+
+    def _on_paste(self, event: Paste) -> None:
+        event.text = " ".join(event.text.splitlines())
+
+
+class McpAddScreen(ModalScreen[tuple | None]):
+    """(what the documentation of a server gives, the name it shall have)"""
 
     BINDINGS = [("escape", "cancel", "취소")]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="mcp_add_dialog"):
             yield Static("MCP 서버 추가  (Enter 추가 · ESC 취소)", id="mcp_add_title", markup=False)
-            yield Static('문서의 {"mcpServers": {…}} 스니펫, 원격 URL, 또는 실행 명령을 붙여 넣으세요.',
-                         id="mcp_add_hint", markup=False)
-            yield Input(placeholder='https://mcp.exa.ai/mcp  ·  npx @playwright/mcp@latest  ·  {"mcpServers":{…}}',
-                        id="mcp_add_input")
+            yield Static('문서의 {"mcpServers": {…}} 스니펫, 원격 URL, 또는 실행 명령을 붙여 넣으세요.', id="mcp_add_hint", markup=False)
+            yield _AnyLines(placeholder='https://mcp.exa.ai/mcp  ·  npx @playwright/mcp@latest  ·  {"mcpServers":{…}}', id="mcp_add_input")
+            yield Input(placeholder="서버 이름 (스니펫에는 이미 들어 있습니다)", id="mcp_add_name")
 
     def on_mount(self) -> None:
         self.query_one("#mcp_add_input", Input).focus()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.dismiss(event.value.strip() or None)
+    def on_input_submitted(self) -> None:
+        text, name = (self.query_one(f"#mcp_add_{field}", Input) for field in ("input", "name"))
+        given = text.value.strip()
+        if given and not given.startswith("{") and not name.value.strip():
+            name.focus()
+        else:
+            self.dismiss((given, name.value.strip()) if given else None)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
-_PROVIDER_ROWS = (("local", "사내 vLLM · llama.cpp 등 자체 호스팅 (LOCAL_*)"),
-                  ("openai", "OpenAI API (OPENAI_*)"),
-                  ("anthropic", "Claude API (ANTHROPIC_API_KEY)"),
-                  ("deepseek", "DeepSeek API (DEEPSEEK_API_KEY)"))
-
-
 class ModelScreen(ModalScreen[dict | None]):
-    """/model 대화형 전환. provider 를 고른 뒤 모델명 → base_url → API 키를 차례로 채운다. Enter 다음 칸, 마지막 칸에서 Enter 적용, ESC 뒤로/닫기."""
+    """/model without a name: first the provider, then name, address and key one after the other."""
 
     BINDINGS = [("escape", "back", "뒤로")]
 
@@ -687,25 +638,10 @@ class ModelScreen(ModalScreen[dict | None]):
         self._st = settings
         self._provider = ""
 
-    def _current(self, provider: str) -> str:
-        st = self._st
-        if provider == "local":
-            return f"{st.local_model} · {st.local_base_url}"
-        if (st.primary != "local") and st.provider_name == provider:
-            return f"{st.openai_model} · {st.openai_base_url}"
-        return ""
-
     def compose(self) -> ComposeResult:
-        from ..config import PROVIDER_PROFILES  # noqa: F401  (기본 URL 은 _defaults 에서 쓴다)
         with Vertical(id="model_dialog"):
             yield Static("모델 전환  (Enter 선택 · ESC 닫기)", id="model_title", markup=False)
-            rows = []
-            for name, desc in _PROVIDER_ROWS:
-                t = Text(); t.append(f"{name:<11}", style="bold"); t.append(desc, style="dim")
-                if cur := self._current(name):
-                    t.append(f"   현재: {cur}", style="dim")
-                rows.append(Option(t, id=name))
-            yield OptionList(*rows, id="model_providers")
+            yield OptionList(*(Option(self._row(name), id=name) for name in ("local", *PROVIDER_PROFILES)), id="model_providers")
             with Vertical(id="model_form"):
                 yield Static("", id="model_form_title", markup=False)
                 yield Input(placeholder="모델명", id="m_name")
@@ -713,17 +649,26 @@ class ModelScreen(ModalScreen[dict | None]):
                 yield Input(placeholder="API 키 (비우면 기존 값 유지)", id="m_key", password=True)
                 yield Static("Enter 다음 칸 · 마지막 칸에서 Enter 적용 · ESC 뒤로", id="model_hint", markup=False)
 
+    def _row(self, provider: str) -> Text:
+        model, url = self._defaults(provider)
+        t = Text(f"{provider:<11}", style="bold")
+        t.append(url, style="dim")
+        if model:
+            t.append(f"   현재: {model}", style="dim")
+        return t
+
     def on_mount(self) -> None:
         self.query_one("#model_form").display = False
         self.query_one("#model_providers", OptionList).highlighted = 0
 
     def _defaults(self, provider: str) -> tuple[str, str]:
-        from ..config import PROVIDER_PROFILES
+        """(model, address) as they are set now. No model for a provider that is not in use."""
         st = self._st
         if provider == "local":
             return st.local_model, st.local_base_url
-        same = st.primary != "local" and st.provider_name == provider
-        return (st.openai_model if same else ""), (st.openai_base_url if same else PROVIDER_PROFILES[provider]["base_url"])
+        if st.primary != "local" and st.cloud == provider:
+            return st.model, st.base_url
+        return "", PROVIDER_PROFILES[provider]["base_url"]
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self._provider = str(event.option.id)
@@ -758,11 +703,11 @@ class ModelScreen(ModalScreen[dict | None]):
 
 
 class InfoScreen(ModalScreen[None]):
-    """제목과 본문 한 덩어리를 보여 주는 읽기 전용 모달(/status·/context). body 는 평문이거나 서식 있는 Text 다. ESC 로 닫는다."""
+    """Something to read, such as /status and /context."""
 
     BINDINGS = [("escape", "close", "닫기")]
 
-    def __init__(self, title: str, body: "str | Text") -> None:
+    def __init__(self, title: str, body: RenderableType) -> None:
         super().__init__()
         self._title = title
         self._body = body
@@ -777,9 +722,8 @@ class InfoScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-def _ago(ts: float, now: float | None = None) -> str:
-    """세션 목록용 상대 시간. 이틀 안은 상대 표기, 그 밖은 MM-DD."""
-    d = int((now if now is not None else time.time()) - ts)
+def _ago(ts: float) -> str:
+    d = int(time.time() - ts)
     if d < 60:
         return "방금"
     if d < 3600:
@@ -792,45 +736,38 @@ def _ago(ts: float, now: float | None = None) -> str:
 
 
 class SessionPanel(Vertical):
-    """왼쪽 세션 목록. 항목은 `제목 + 마지막 답변 시각` 두 줄이고, 세션마다 상태(대기 ●·답변 중 스피너·승인 대기)를 따로 표시한다."""
+    """The sessions of the workspace, with the state of each that is open."""
 
     BINDINGS = [("n", "new_session", "새 세션"), ("d", "delete_session", "삭제")]
 
+    @dataclass
     class Resume(Message):
-        """목록에서 Enter/클릭으로 고른 세션으로 전환 요청."""
-
-        def __init__(self, session_id: str) -> None:
-            self.session_id = session_id
-            super().__init__()
+        session_id: str
 
     class New(Message):
-        """n — 새 세션 요청 (/clear 동등)."""
+        pass
 
+    @dataclass
     class Delete(Message):
-        """d — 강조된 세션 삭제 요청."""
+        session_id: str
 
-        def __init__(self, session_id: str) -> None:
-            self.session_id = session_id
-            super().__init__()
-
-    _NAME_LIMIT = 24   # 패널 폭(30열)에 맞춘 워크스페이스 이름 상한
-
-    def __init__(self, workspace: str = "", *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._workspace = workspace   # 프로세스 하나에 워크스페이스 하나라 세션 행이 아니라 머리글에 둔다
-        self._drawn: dict[str, tuple] = {}   # 행별 마지막 렌더 키 — 틱마다 안 바뀐 행을 다시 그리지 않는다
+    def __init__(self, workspace: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._workspace = workspace
+        self._drawn: dict[str, tuple] = {}      # what each row was drawn from, so that a tick draws only what has changed
 
     def compose(self) -> ComposeResult:
-        name = self._workspace or "세션"
-        yield Static("📁 " + (name if len(name) <= self._NAME_LIMIT else "…" + name[-self._NAME_LIMIT:]),
-                     id="sp_title", markup=False)
+        yield Static(f"📁 {self._workspace}", id="sp_title", markup=False)
         yield OptionList(id="sp_list")
         yield Static("n 새로 · Enter 전환 · d 삭제 · ^B 접기", id="sp_hint", markup=False)
 
-    # 상태 글리프 어휘는 병렬 에이전트 TUI 들의 관례를 따른다: 실행 중 스피너, 입력 대기 노랑, 실패 빨강, 유휴 회색.
-    _BRANCH_LIMIT = 13   # 패널 폭(30열) 안에서 브랜치 + 시각이 한 줄에 들어가는 상한
-    _GLYPH = {"running": ("", "bold cyan"), "approval": ("◐ ", "bold yellow"),
-              "failed": ("✕ ", "bold red"), "current": ("● ", "bold green"), "idle": ("○ ", "dim")}
+    _GLYPH = {
+        "running": ("", "bold cyan"),           # the spinner
+        "approval": ("◐ ", "bold yellow"),
+        "failed": ("✕ ", "bold red"),
+        "current": ("● ", "bold green"),
+        "idle": ("○ ", "dim"),
+    }
 
     @staticmethod
     def _key(s: dict, current: bool, state: str, spin: str) -> tuple:
@@ -839,29 +776,27 @@ class SessionPanel(Vertical):
 
     @classmethod
     def _row(cls, s: dict, current: bool, state: str, spin: str) -> Text:
-        name = s.get("title") or " ".join((s.get("first_task") or "").split())[:15] or "새 세션"
-        glyph, style = cls._GLYPH[state if state != "idle" else ("current" if current else "idle")]
+        """Two lines. What is too long for the panel is cut at the end, so the time stands in front of the branch."""
+        glyph, style = cls._GLYPH["current" if current and state == "idle" else state]
         t = Text()
         t.append(f"{spin} " if state == "running" else glyph, style=style)
-        t.append(name, style="bold" if current else "")
+        t.append(s.get("title") or " ".join((s.get("first_task") or "").split()) or "새 세션", style="bold" if current else "")
         if state == "running":
             t.append("\n  답변 중", style="yellow")
             return t
         if state == "approval":
             t.append("\n  승인 대기", style="bold yellow")
             return t
-        when = _ago(s["answered"]) if s.get("answered") else "대화 없음"
         t.append("\n  ")
-        if state == "failed":   # 실패 줄에는 브랜치를 빼 두 줄 안에 들어가게 한다
+        if state == "failed":
             t.append("실패 · ", style="bold red")
-        elif branch := s.get("branch"):
-            t.append(f"⎇ {_cut(branch, cls._BRANCH_LIMIT)} · ", style="dim")
-        t.append(when, style="dim")
+        t.append(_ago(s["answered"]) if s.get("answered") else "대화 없음", style="dim")
+        if s.get("branch"):
+            t.append(f" · ⎇ {s['branch']}", style="dim")
         return t
 
-    def refresh_sessions(self, rows: list[dict], current_id: str, states: dict | None = None, spin: str = "") -> None:
-        """목록 전체를 다시 그린다. 패널을 조작 중이면 강조를 그대로 두고, 아니면 현재 세션에 맞춘다."""
-        states = states or {}
+    def refresh_sessions(self, rows: list[dict], current_id: str, states: dict, spin: str) -> None:
+        """Draws the list anew. Whoever is at work in it keeps their place, otherwise the session on the screen is highlighted."""
         lst = self.query_one("#sp_list", OptionList)
         keep = None
         if lst.has_focus and lst.highlighted is not None and lst.option_count:
@@ -880,7 +815,7 @@ class SessionPanel(Vertical):
             lst.highlighted = ids.index(target)
 
     def set_states(self, rows: list[dict], current_id: str, states: dict, spin: str) -> None:
-        """열려 있는 세션 행의 상태 표시만 갱신한다 — 목록 전체를 다시 그리지 않아 강조·스크롤이 흔들리지 않는다."""
+        """Only the rows of the open sessions, so that the list stands still."""
         lst = self.query_one("#sp_list", OptionList)
         for s in rows:
             state = states.get(s["id"], "idle")
@@ -889,8 +824,8 @@ class SessionPanel(Vertical):
                 continue
             try:
                 lst.replace_option_prompt(s["id"], self._row(s, s["id"] == current_id, state, spin))
-            except Exception:
-                continue  # 아직 목록에 없는 세션이면 다음 refresh 가 그린다
+            except OptionDoesNotExist:      # refresh_sessions() will draw it
+                continue
             self._drawn[s["id"]] = key
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
@@ -907,7 +842,7 @@ class SessionPanel(Vertical):
 
 
 class SessionPicker(ModalScreen[str | None]):
-    """/resume 세션 선택 — 최근 수정순 목록에서 Enter 로 고르고 ESC 로 닫는다(None)."""
+    """/resume without an id."""
 
     BINDINGS = [("escape", "cancel", "닫기")]
 

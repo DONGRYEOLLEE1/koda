@@ -4,17 +4,36 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableLambda
+from langchain_core.tools import ToolException
 from pydantic import PrivateAttr
 
-from koda.agent.run import Agent
+from koda.agent.run import Agent, Kit, Models
 from koda.agent.toollog import ToolLog
-from koda.agent.verify import Name, Grounds, LaterVerdict
+from koda.agent.verify import Grounds
+from koda.config import DEFAULT_CONTEXT_BUDGET, RETRY_S, ModelSettings
+from koda.memory import Memory
 from koda.notes import note_kind
+from koda.project import Project, load_project
+from koda.session import Session
+from koda.transcript import Transcript
 from koda.workspace import Workspace
+
+
+def invoke(tool, **args) -> str:
+    """What a tool says, called as the agent calls it."""
+    return asyncio.run(tool.ainvoke(args))
+
+
+def fails(tool, **args) -> str:
+    """What a tool says when it could not do its work."""
+    with pytest.raises(ToolException) as e:
+        invoke(tool, **args)
+    return str(e.value)
 
 
 def calls(*items, finish="tool_calls", text="", **extra) -> AIMessage:
@@ -49,13 +68,15 @@ class ScriptedModel(BaseChatModel):
     """steps: AIMessage, Exception, or a function of the messages that returns one of them. The last step repeats."""
 
     steps: list
-    work: bool = True           # what the judge of an answer without tools says: the request asks for work ...
+    work: bool = True           # what the judge of an answer without a tool call says: the request asks for work ...
     unseen: bool = False        # ... or the answer names facts nobody has looked at
     verdicts: list = ["pass"]
     structured: bool = True     # False: a server without structured output
+    memo: str | None = "메모"    # what it writes down before the conversation is cut. That is no step. None: it is asked like for any reply
     _requests: list = PrivateAttr(default_factory=list)
     _options: list = PrivateAttr(default_factory=list)
     _judged: list = PrivateAttr(default_factory=list)
+    _asked: list = PrivateAttr(default_factory=list)
 
     @property
     def requests(self) -> list:
@@ -70,6 +91,11 @@ class ScriptedModel(BaseChatModel):
         """The verifier's inputs."""
         return self._judged
 
+    @property
+    def asked(self) -> list:
+        """What the judge of an answer without a tool call was given."""
+        return self._asked
+
     def bind_tools(self, tools, **kw):
         return self.bind(**{k: v for k, v in kw.items() if v is not None})
 
@@ -78,17 +104,19 @@ class ScriptedModel(BaseChatModel):
             if not self.structured:
                 raise ValueError("response_format is not supported")
             if schema is Grounds:
+                self._asked.append(messages[-1].content)
                 return Grounds(work=self.work, unseen=self.unseen)
             self._judged.append(messages[-1].content)
             v = self.verdicts[min(len(self._judged), len(self.verdicts)) - 1]
             if isinstance(v, Exception):
                 raise v
-            v, names = v if isinstance(v, tuple) else (v, [])          # (verdict, [(what the user has called it, what it is called now)])
-            return schema(names=[Name(said=said, made=made) for said, made in names], reasoning=f"근거 {len(self._judged)}", missing="빠진 요구" if v == "fail" else "", verdict=v, **({"withdrawn": "b.py"} if schema is LaterVerdict else {}))
+            return schema(reasoning=f"근거 {len(self._judged)}", missing="빠진 요구" if v == "fail" else "", verdict=v)
         return RunnableLambda(answer)
 
     def _generate(self, messages, stop=None, run_manager=None, **kw) -> ChatResult:
         check_request(messages)
+        if self.memo is not None and "적어 둬라" in messages[-1].text:
+            return ChatResult(generations=[ChatGeneration(message=says(self.memo))])
         self._requests.append(list(messages))
         self._options.append(kw)
         step: Any = self.steps[min(len(self._requests), len(self.steps)) - 1]
@@ -106,12 +134,23 @@ class ScriptedModel(BaseChatModel):
 class Run:
     """One turn through the real agent. Several with one transcript are a session."""
 
-    def __init__(self, root, steps, approver=lambda name, args: True, work=True, unseen=False, verdicts=("pass",), task="고쳐줘", log=None, transcript=None, structured=True, **build):
-        self.model = ScriptedModel(steps=list(steps), work=work, unseen=unseen, verdicts=list(verdicts), structured=structured)
+    def __init__(self, root, steps, approver=lambda name, args, why="": True, verdicts=("pass",), task="고쳐줘", log=None, transcript=None, structured=True, work=True,
+                 unseen=False, memo="메모", window=DEFAULT_CONTEXT_BUDGET, max_calls=1000, retry_s=RETRY_S, jobs=None, seen=None, turns=list, inbox=list,
+                 extra_tools=(), own_tools=(), about=None, store=None, callbacks=(), **settings):
+        """settings: of ModelSettings."""
+        assert settings.keys() <= ModelSettings.model_fields.keys(), settings.keys() - ModelSettings.model_fields.keys()
+        self.model = ScriptedModel(steps=list(steps), verdicts=list(verdicts), structured=structured, work=work, unseen=unseen, memo=memo)
         self.phases: list[str] = []
         self.tokens: list[str] = []
-        self.log = log or ToolLog()
-        self.agent = Agent(self.model, self.model, Workspace(root), approver, self.tokens.append, self.phases.append, transcript, log=self.log, **build)
+        self.log = log or ToolLog(root)
+        session, ws = Session(root), Workspace(root)
+        session.transcript = transcript if transcript is not None else Transcript()
+        session.jobs, session.seen, session.turns = jobs or session.jobs, seen or session.seen, turns()
+        wanted = ModelSettings(_env_file=None, context_budget_tokens=window, koda_max_calls=max_calls, **settings).model_copy(update={"koda_retry_s": retry_s})
+        rules = Project(rules=load_project(ws.root).rules)          # without the facts about this machine, so that a prompt is as long on every one
+        kit = Kit(Memory(root), rules, store=store, shared=extra_tools, own=own_tools, about=about)
+        models = Models("scripted", self.model, self.model, self.model)
+        self.agent = Agent(session, ws, wanted, models, kit, approver, self.tokens.append, self.phases.append, self.log, inbox, callbacks)
         self.transcript = self.agent.loop.transcript
         self.task = task
 

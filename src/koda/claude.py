@@ -19,20 +19,15 @@ from langchain_core.runnables import RunnableLambda
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import SecretStr
 
-from .transcript import BROKEN_OFF
+from .config import MAX_OUTPUT_TOKENS
 
-HOST = "api.anthropic.com"
 INSTALL = ("Claude 를 쓰려면 anthropic 패키지가 필요합니다. koda 를 `claude` 와 함께 다시 설치하세요:\n"
            "  uv tool install --python 3.13 --force \"koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda\"")
-_BETAS = {"display": "thinking-display-updates-2026-08-18", "block_binding": "thinking-binding-controls-2026-08-01"}       # field of _THINKING -> the header it needs
+_BETAS = ["thinking-display-updates-2026-08-18", "thinking-binding-controls-2026-08-01"]       # for the two last fields of _THINKING
 _THINKING = {"type": "adaptive", "display": "updates", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}        # updates: what the model says between two calls comes as a thought with text in it. A real thought comes empty
 _CACHED = {"type": "ephemeral"}
 _ENDS = {"end_turn": "stop", "stop_sequence": "stop", "pause_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length", "model_context_window_exceeded": "length", "refusal": "content_filter"}
-_EMPTY = "(출력 없음)"
 _LATE = {"overloaded_error": 529, "rate_limit_error": 429, "timeout_error": 504, "invalid_request_error": 400}        # an error inside a stream comes with the 200 the stream began with
-_LEAST = 8_192              # tokens for a short answer: a thought comes in front of it, even of a yes or no
-_NOT_KNOWN = {"display": re.compile("display", re.I), "block_binding": re.compile("block_binding|prefix_mismatch", re.I), "thinking": re.compile("adaptive|thinking", re.I)}       # how a refusal names what a model of before does not take
-_lacks: dict[str, set[str]] = {}        # model name -> what it has refused. It is left out of every request from then on
 _NAME = re.compile(r"[^a-zA-Z0-9_-]")     # what the id of a call may not have here. Other servers write functions.read_file:0
 _clients: WeakKeyDictionary = WeakKeyDictionary()       # event loop -> {(address, key): client}. A connection belongs to the loop it was opened in, and every turn has its own
 
@@ -106,7 +101,9 @@ def to_claude(messages, thoughts: bool = True) -> tuple[list[dict], list[dict]]:
                 used.add(name)
             role, blocks = "assistant", _own(m, names, thoughts)
         elif isinstance(m, ToolMessage):
-            role, blocks = "user", [{"type": "tool_result", "tool_use_id": names.get(m.tool_call_id, m.tool_call_id), "content": _blocks(m.content) or _EMPTY, "is_error": m.status == "error"}]
+            said = _blocks(m.content)           # a failure that says nothing would be refused
+            result = {"content": said, "is_error": m.status == "error"} if said else {}
+            role, blocks = "user", [{"type": "tool_result", "tool_use_id": names.get(m.tool_call_id, m.tool_call_id), **result}]
         else:
             role, blocks = "user", _blocks(m.content)
         if not blocks:
@@ -127,19 +124,14 @@ def _usage(start, end) -> dict:
 
 
 class ClaudeChat(BaseChatModel):
-    """The fields have the names under which the rest of koda knows those of the other models."""
-
     model_name: str
-    openai_api_base: str = "https://api.anthropic.com"
-    openai_api_key: SecretStr = SecretStr("")
-    max_tokens: int = 32_768
-    reasoning_effort: str = "medium"
-    temperature: float | None = None            # the current models take none
+    base_url: str = "https://api.anthropic.com"
+    api_key: SecretStr = SecretStr("")
+    max_tokens: int = MAX_OUTPUT_TOKENS
+    reasoning_effort: str = ""          # "": as Anthropic has set it. none: as little as it can do with, because it cannot be told not to think
     max_retries: int = 2
-    request_timeout: float = 600.0              # of silence. The service sends a sign of life while a model thinks
-    use_responses_api: bool = False
-    replay_reasoning: bool = False
-    replay_empty_reasoning: bool = False
+    silence_s: float = 900              # the service sends a sign of life while a model thinks
+    tell: Any = None                    # hears what the user should
 
     @property
     def _llm_type(self) -> str:
@@ -155,22 +147,11 @@ class ClaudeChat(BaseChatModel):
         except ImportError as e:
             raise RuntimeError(INSTALL) from e
         clients = _clients.setdefault(asyncio.get_running_loop(), {})
-        base, key = self.openai_api_base.rstrip("/").removesuffix("/v1"), self.openai_api_key.get_secret_value()        # the package adds /v1 itself
+        base, key = self.base_url.rstrip("/").removesuffix("/v1"), self.api_key.get_secret_value()        # the package adds /v1 itself
         if (base, key) not in clients:
-            clients[base, key] = AsyncAnthropic(api_key=key, base_url=base, timeout=Timeout(self.request_timeout, connect=30.0), open_telemetry=False)       # langfuse would count each call twice
+            # Without open_telemetry, or langfuse would count each call twice.
+            clients[base, key] = AsyncAnthropic(api_key=key, base_url=base, timeout=Timeout(self.silence_s, connect=30.0), open_telemetry=False)
         return clients[base, key].with_options(max_retries=self.max_retries)
-
-    def _effort(self) -> str:
-        from .llm import EFFORTS, effort_of
-        wanted, instead = self.reasoning_effort, effort_of(self.model_name, self.reasoning_effort)
-        if instead != wanted:       # the model has refused that one
-            return instead
-        return "low" if wanted in ("", "none", "minimal") else wanted if wanted in EFFORTS else "medium"        # it always thinks
-
-    def with_effort(self, effort: str, **changes) -> "ClaudeChat":
-        """The same model for other work. "": as little thinking as it can do with, because it cannot be told not to."""
-        room = changes.get("max_tokens") or self.max_tokens
-        return self.model_copy(update={**changes, "reasoning_effort": effort or "low", "max_tokens": room if effort else max(room, _LEAST)})
 
     def bind_tools(self, tools, *, tool_choice=None, **kw):
         ready = []
@@ -186,14 +167,17 @@ class ClaudeChat(BaseChatModel):
             return schema.model_validate_json(reply.text)
         return RunnableLambda(ask)
 
-    def _request(self, messages, tools=None, tool_choice=None, answer_as=None, max_completion_tokens=None, **_) -> dict:
-        lacks = _lacks.get(self.model_name, set())
-        system, told = to_claude(messages, "thinking" not in lacks)
-        config = {"effort": effort} if (effort := self._effort()) else {}
+    def _request(self, messages, tools=None, tool_choice=None, answer_as=None, max_completion_tokens=None, left_out: tuple = (), **_) -> dict:
+        """left_out: see llm.ask(). With BARE that is all an older model may not know."""
+        from .llm import BARE, THOUGHTS
+        bare = left_out == BARE
+        system, told = to_claude(messages, thoughts=not bare and THOUGHTS not in left_out)
         request: dict = {"model": self.model_name, "max_tokens": max_completion_tokens or self.max_tokens, "messages": told}
-        if "thinking" not in lacks:
-            request["thinking"] = {k: v for k, v in _THINKING.items() if k not in lacks}
-            request |= {"betas": betas} if (betas := [b for field, b in _BETAS.items() if field not in lacks]) else {}
+        config: dict = {}
+        if not bare:
+            request |= {"thinking": _THINKING, "betas": _BETAS}
+            if self.reasoning_effort and "effort" not in left_out:
+                config["effort"] = "low" if self.reasoning_effort == "none" else self.reasoning_effort
         if tools:           # the conversation of an agent, which comes back with every step. A single question would pay for a cache nobody reads
             request |= {"tools": [*tools[:-1], {**tools[-1], "cache_control": _CACHED}], "cache_control": _CACHED}        # the tools are the same in every session, so the next one finds them there
             system = [*system[:-1], {**system[-1], "cache_control": _CACHED}] if system else system
@@ -204,35 +188,16 @@ class ClaudeChat(BaseChatModel):
             config["format"] = {"type": "json_schema", "schema": transform_schema(answer_as.model_json_schema())}
         return request | ({"output_config": config} if config else {}) | ({"system": system} if system else {})
 
-    def _learn(self, said: str, sent: dict) -> None:
-        """What a model of before does not know is left out from now on: that alone, because without the binding of the thoughts a current one would refuse every request after a cut."""
-        from .llm import EFFORTS, nearest_effort, remember_effort
-        if "signature" in said:
-            return
-        asked = (sent.get("output_config") or {}).get("effort")
-        if asked and "effort" in said.lower():
-            offered = [e for e in EFFORTS if e != asked and re.search(rf"\b{e}\b", said)]
-            remember_effort(self, nearest_effort(asked, offered) if offered else "high" if asked in ("xhigh", "max") else "")
-            return
-        if what := next((what for what, named in _NOT_KNOWN.items() if named.search(said)), None):
-            _lacks.setdefault(self.model_name, set()).add(what)
-        elif "beta" in said.lower():
-            _lacks.setdefault(self.model_name, set()).update(_BETAS)
-
     async def _events(self, messages, **kw):
         """The events of one reply."""
+        from .llm import ask, first_thought          # which builds on this module
         client = self._client()
-        while True:
-            sent = self._request(messages, **kw)
-            try:
-                events = await client.beta.messages.create(**sent, stream=True)
-                break
-            except Exception as e:
-                if getattr(e, "status_code", None) != 400:
-                    raise
-                self._learn(str(e), sent)
-                if self._request(messages, **kw) == sent:         # it is about something else. When a request at its side has learnt it, this one is another now as well
-                    raise
+
+        async def send(left_out: tuple):
+            return await client.beta.messages.create(**self._request(messages, left_out=left_out, **kw), stream=True)
+
+        kind, optional = (self.base_url, self.model_name, self.reasoning_effort), ("effort",) * bool(self.reasoning_effort)
+        events = await ask(send, kind, optional, bool(kw.get("answer_as")), self.tell, first_thought(messages))
         async with events:
             try:
                 async for e in events:
@@ -244,7 +209,7 @@ class ClaudeChat(BaseChatModel):
         def piece(content, **more) -> ChatGenerationChunk:
             return ChatGenerationChunk(message=AIMessageChunk(content, **more))
 
-        began, args, notes = None, {}, {}
+        began, args = None, {}
         async for e in self._events(messages, **kw):
             if e.type == "message_start":
                 began = e.message
@@ -265,15 +230,9 @@ class ClaudeChat(BaseChatModel):
                     args[at][1] += d.partial_json
                     yield piece("", tool_call_chunks=[{"name": None, "args": d.partial_json, "id": None, "index": at, "type": "tool_call_chunk"}])
                 elif d.type == "thinking_delta":
-                    notes[at] = notes.get(at, "") + d.thinking
-                    if not BROKEN_OFF.startswith(notes[at]):          # until then it may be the line of the service itself, which no user is to see
-                        yield piece([{"type": "thinking", "thinking": notes[at], "index": at}])
-                        notes[at] = ""
+                    yield piece([{"type": "thinking", "thinking": d.thinking, "index": at}])
                 elif d.type == "signature_delta":
                     yield piece([{"type": "thinking", "signature": d.signature, "index": at}])
-            elif e.type == "content_block_stop":
-                if left := notes.pop(e.index, ""):
-                    yield piece([{"type": "thinking", "thinking": left, "index": e.index}])
             elif e.type == "message_delta" and began:
                 why = e.delta.stop_reason or ""
                 cut = [name for name, text in args.values() if not is_json(text)]          # arguments come as they are written, and nobody else looks whether they are whole

@@ -21,4 +21,5 @@ def test_match_ranks_prefix_then_name_then_substring_then_subsequence():
     assert match_paths("mcp.py", paths) == ["src/koda/mcp.py", "tests/test_mcp.py"]        # 파일명 접두 > 부분 문자열
     assert "src/koda/tui/model.py" in match_paths("skm", paths)                           # 순서 부분열
     assert match_paths("zzz", paths) == []
+    assert match_paths("README.md", ["README.md", "docs/README.md"]) == [] and match_paths("readme", ["README.md", "docs/README.md"])       # typed out, Enter sends it
     assert len(match_paths("s", paths)) == 5                                              # 상한 5

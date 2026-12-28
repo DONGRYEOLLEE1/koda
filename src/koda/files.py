@@ -1,9 +1,9 @@
 """Which files belong to a project, which were left out of that answer, and what is at a path."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
-import re
 import stat
 import subprocess
 import time
@@ -14,14 +14,11 @@ from pathlib import Path
 
 from .textfile import printable
 
-# 순회에서 제외할 무거운/무관한 디렉토리. .koda 는 koda 산출물(세션·메모리·artifact)이라 노출하지 않는다.
-IGNORE_DIRS = {
-    ".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache",
-    ".pytest_cache", ".ruff_cache", ".idea", ".vscode", ".tox", "dist", "build", ".koda",
-}
+# Nobody keeps work of their own in these. What else is build output, the .gitignore of a project says.
+IGNORE_DIRS = {".git", ".koda", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox"}
+NOISE = (".pyc", ".DS_Store")       # how the names of files end that no person has made
 LARGE_BYTES = 10 * 1024 * 1024      # datasets and model weights: their content is never kept
-_TIMEOUT_S = 30
-_CLOSED = re.compile(r"could not open directory '(.*/)'")
+GIT_TIMEOUT_S = 30
 
 
 def is_ignored_dir(name: str) -> bool:
@@ -31,19 +28,6 @@ def is_ignored_dir(name: str) -> bool:
 def fold(path: str) -> str:
     """One text for all spellings a file system can take for the same name: other case, or Korean in decomposed form."""
     return unicodedata.normalize("NFC", path).casefold()
-
-
-_CODE = re.compile(r"\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|java|kts?|scala|groovy|swift|rb|php|cs|fs|c|cc|cpp|cxx|h|hpp|mm?|exs?|erl|clj[sc]?|dart|lua|pl|r|jl|sh|bats|hs|ml|nim|zig)\Z", re.I)
-_TEST_NAME = re.compile(r"(?:^|[._-])tests?[._-]|Tests?\.\w+\Z|[._-](?:spec|cy)\.(?:[cm]?[jt]sx?|rb|vue|svelte)\Z|Spec\.(?:java|kts?|scala|groovy|swift|hs|cs|fs|php)\Z|^conftest\.py\Z")
-_TEST_FOLDER = re.compile(r"(?i:(?:^|[._-])(?:tests?|specs?)_*\Z)|[a-z]Tests?\Z")
-_RESULTS = {"snapshots", "golden", "goldens", "expected"}        # in a folder of tests
-
-
-def is_test(path: str) -> bool:
-    """Whether a file of the project is a test, or a result that tests compare with. A CI workflow called test.yml and a spec.md are neither."""
-    *folders, name = path.split("/")
-    among_tests = any(map(_TEST_FOLDER.search, folders))
-    return bool(_CODE.search(name) and (among_tests or _TEST_NAME.search(name)) or name.endswith(".snap") or {"__snapshots__", "testdata"} & {*folders} or among_tests and _RESULTS & {*folders})
 
 
 def readable(path: str) -> str:
@@ -75,18 +59,6 @@ def content_id(path: str | Path) -> str:
     return f"{st.st_size}-{st.st_mtime_ns}"
 
 
-def trail(root: Path, path: str) -> list[tuple[float, float]]:
-    """(mtime, ctime) of a file and of each folder above it up to root. A file with old times that is new to its place came there with one of these folders."""
-    out = []
-    for place in (Path(path), *Path(path).parents):
-        try:
-            st = os.lstat(root / place)
-            out.append((st.st_mtime, st.st_ctime))
-        except (OSError, ValueError):
-            out.append((0.0, 0.0))
-    return out
-
-
 def above(path: str) -> list[str]:
     """The folders on a path, the outermost first: a/ and a/b/ for a/b/c and for a/b/ itself."""
     parts = path.split("/")
@@ -106,46 +78,19 @@ def stat_of(root: Path, path: str) -> os.stat_result | None:
         return None
 
 
-_MOST_FOLDERS = 3000        # that are looked at before and after a command, which then takes some 70 ms each time
-
-
-def folders(root: Path) -> dict[int, str] | None:
-    """{the number the disk has given a folder: its path}. A folder keeps its number under every name. None when there are too many."""
-    out, todo = {}, [(root, "")]
-    while todo:
-        folder, prefix = todo.pop()
+def locked(file, seconds: float) -> bool:
+    """Whether the lock on an open file is ours now, after waiting so long for it. It goes when the file is closed, also when koda is killed."""
+    until = time.monotonic() + seconds
+    while True:
         try:
-            with os.scandir(folder) as entries:
-                inner = [(e.path, prefix + e.name, e.inode()) for e in entries if e.is_dir(follow_symlinks=False) and not is_ignored_dir(e.name)]
-        except OSError:
-            continue
-        out |= {number: path for _, path, number in inner}
-        todo += [(at, path + "/") for at, path, _ in inner]
-        if len(out) > _MOST_FOLDERS:
-            return None
-    return out
-
-
-def inner(folder: Path, most: int) -> dict[str, list[int]] | None:
-    """{path of a file in a folder: [its number on the disk, when it was written]}, as far as the folders in it can be read. None when there are more than most."""
-    out, todo = {}, [(folder, "")]
-    while todo:
-        at, prefix = todo.pop()
-        try:
-            with os.scandir(at) as entries:
-                for e in entries:
-                    if e.is_dir(follow_symlinks=False):
-                        todo.append((e.path, f"{prefix}{e.name}/"))
-                    else:
-                        with suppress(OSError):         # an app at work has taken it away meanwhile
-                            st = e.stat(follow_symlinks=False)
-                            out[prefix + e.name] = [st.st_ino, st.st_mtime_ns]
-                    if len(out) + len(todo) > most:
-                        return None
-        except OSError:
-            if not prefix:
-                return None
-    return out
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except (BlockingIOError, PermissionError):
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.02)
+        except OSError:         # a disk without locks, such as an NFS without lockd
+            return True
 
 
 # --- the project's files ---
@@ -153,23 +98,17 @@ def inner(folder: Path, most: int) -> dict[str, list[int]] | None:
 @dataclass
 class Listing:
     until: float                                                        # when to give up
-    files: dict[str, os.stat_result] = field(default_factory=dict)      # by path relative to the folder, spelled as on disk
-    left_out: set[str] = field(default_factory=set)                     # what is there but not in files; a folder ends with "/"
-    empty: set[str] = field(default_factory=set)                        # folders without anything in them
-
-    def add(self, name: str, entry: os.DirEntry) -> None:
-        try:
-            self.files[name] = entry.stat(follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            self.left_out.add(name)
+    files: dict[str, os.stat_result] = field(default_factory=dict)      # by path relative to the folder
+    left_out: set[str] = field(default_factory=set)                     # what git ignores, and packages. A folder ends with "/"
 
 
 def _ask_git(folder: Path, *args: str, **env: str) -> subprocess.CompletedProcess | None:
-    """None when git has no answer. One that comes too late is not the same as none: files it did not name would count as deleted. The repository can have come with an archive, so no program its config names is started. For the same reason git need not refuse one of another user, as a folder mounted into a container is."""
+    """None when git has no answer. TimeoutError when it takes too long: files it did not name would count as deleted."""
+    # The repository can have come with an archive, so no program that its config names is started. Then git need not refuse one
+    # of another user either, as a folder mounted into a container is.
+    settings = ["-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
     try:
-        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-C", str(folder), *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT_S,
+        r = subprocess.run(["git", *settings, "-C", str(folder), *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT_S,
                            env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", **env})
     except subprocess.TimeoutExpired:
         raise _too_slow(folder) from None
@@ -182,55 +121,20 @@ def _too_slow(folder: Path) -> TimeoutError:
     return TimeoutError(f"{folder} 에 파일이 너무 많아 목록을 제때 만들지 못했다. 더 좁은 폴더를 지정하라")
 
 
-def _split(output: bytes) -> list[str]:
+def split_names(output: bytes) -> list[str]:
+    """What git prints with -z."""
     return [n.decode("utf-8", "surrogateescape") for n in output.split(b"\0") if n]
 
 
 def _above(folder: Path) -> str | None:
-    """Where folder lies in the repository around it, "" at its top. None without one, or when it ignores the folder as a whole: asked about its files git would then answer that there are none."""
+    """Where folder lies in the repository around it, "" at its top. None without one, or when that ignores the folder as a whole."""
     r = _ask_git(folder, "rev-parse", "--show-prefix")
     above = r and r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
     return None if above and _ask_git(folder, "check-ignore", "-q", ".") else above
 
 
-class _Disk:
-    """The folders below one root as they are on disk, each read once. git names tracked files as its index spells them, whatever their case is now, and also those behind a folder that has become a link."""
-
-    def __init__(self, root: Path):
-        self.root, self.closed = root, set()
-        self._folders: dict[str, tuple[str, dict[str, os.DirEntry]]] = {"": self._read("")}
-
-    def find(self, path: str) -> tuple[str, os.DirEntry] | None:
-        """(the path as it is spelled on disk, its entry), or None when nothing is there."""
-        folder, _, name = path.rpartition("/")
-        if folder not in self._folders:
-            self._folders[folder] = self._read(folder)
-        real, entries = self._folders[folder]
-        entry = entries.get(name) or entries.get(fold(name) + "/")
-        return (real + entry.name, entry) if entry else None
-
-    def _read(self, folder: str) -> tuple[str, dict[str, os.DirEntry]]:
-        real = ""
-        if folder:
-            found = self.find(folder)
-            if not found or not found[1].is_dir(follow_symlinks=False):
-                return "", {}
-            real = found[0] + "/"
-        try:
-            entries = list(os.scandir(self.root / real))
-        except OSError:
-            self.closed.add(real)
-            return real, {}
-        return real, {**{fold(e.name) + "/": e for e in entries}, **{e.name: e for e in entries}}       # no name on disk ends with "/"
-
-    def rest(self, known: set[str]) -> dict[str, os.DirEntry]:
-        """The folders nothing was looked for in, beside those where something was."""
-        known = known | {real for real, _ in self._folders.values()}
-        return {place: e for real, entries in self._folders.values() for e in entries.values() if e.is_dir(follow_symlinks=False) and (place := f"{real}{e.name}/") not in known and not is_ignored_dir(e.name)}
-
-
 def _packages(path: str) -> str:
-    """The first folder on a path that usually holds installed packages or build output, "" when there is none."""
+    """The first folder on a path that nobody keeps work of their own in, "" when there is none."""
     folders = path.split("/")[:-1]
     at = next((i for i, name in enumerate(folders) if is_ignored_dir(name)), None)
     return "" if at is None else "/".join(folders[:at + 1]) + "/"
@@ -241,69 +145,77 @@ def _with_git(folder: Path, prefix: str, out: Listing) -> bool:
     above = _above(folder)
     if above is None or (tracked := _ask_git(folder, "ls-files", "-z")) is None:
         return False
-    # Only status tells a folder that is ignored from one that just holds nothing but ignored files. Without an index it goes by names alone; with one it would read every file whose time stamp is new.
-    seen = _ask_git(folder, "--no-optional-locks", "status", "--porcelain", "-z", "-uall", "--no-renames", "--ignored=matching", "--ignore-submodules=all", "--", ".",
-                    GIT_INDEX_FILE="/nonexistent/index")
-    names = dict.fromkeys(_split(tracked.stdout))
+    # Only status tells a folder that is ignored from one that just holds nothing but ignored files. Without an index it goes by
+    # names alone; with one it would read every file whose time stamp is new.
+    seen = _ask_git(folder, "--no-optional-locks", "status", "--porcelain", "-z", "-uall", "--no-renames", "--ignored=matching",
+                    "--ignore-submodules=all", "--", ".", GIT_INDEX_FILE="/nonexistent/index")
+    names = dict.fromkeys(split_names(tracked.stdout))
     if seen is None or "./" in names:
         return False
-    disk, untracked, repositories = _Disk(folder), {}, set()
-    for line in _split(seen.stdout):
-        mark, name = line[:2], line[3:].removeprefix(above)
-        if mark == "!!":
-            found = disk.find(name.rstrip("/"))
-            out.left_out.add(prefix + (found[0] if found else name.rstrip("/")) + ("/" if name.endswith("/") else ""))
-        elif mark == "??" and name.rstrip("/") not in names:
-            untracked[name] = _packages(name)
-    # Installed packages and build output count as the project's files only where the project tracks some of them.
-    own = {"", *map(_packages, names)}
-    for name, packages in untracked.items():
-        if packages in own:
-            names[name] = None
-        else:
+    own = {"", *map(_packages, names)}      # installed packages are the project's only where it tracks some of them
+    shown = [(line[:2], line[3:].removeprefix(above)) for line in split_names(seen.stdout) if line[0] in "?!"]        # the rest is what HEAD has
+    there = {name.rstrip("/") for _, name in shown}
+    spelled = set(map(fold, there))
+    for name in names.keys() - there:       # a disk that ignores case has a renamed file under both names, and git's index knows the old one
+        if fold(name) in spelled:
+            del names[name]
+    for mark, name in shown:
+        if name.rstrip("/") in names:
+            continue
+        if (packages := _packages(name)) not in own:
             out.left_out.add(prefix + packages)
+        elif mark == "!!" and not name.endswith(NOISE):
+            out.left_out.add(prefix + name)
+        elif mark == "??" and not name.endswith(NOISE):
+            names[name] = None
+    linked = {"": False}
+
+    def behind(place: str) -> bool:
+        """Whether a folder is a link or lies behind one: what git has tracked there is somewhere else now."""
+        if place not in linked:
+            linked[place] = behind(place.rpartition("/")[0]) or os.path.islink(folder / place)
+        return linked[place]
+
     for name in names:
-        if found := disk.find(name.rstrip("/")):        # else tracked but deleted on disk
-            real, entry = found
-            if entry.is_dir(follow_symlinks=False):     # a submodule or another repository inside this one
-                repositories.add(real + "/")
-                _collect(folder / real, f"{prefix}{real}/", out, True)
-            else:
-                out.add(prefix + real, entry)
+        if behind(name.rstrip("/").rpartition("/")[0]):
+            continue
+        try:
+            st = os.lstat(os.path.join(folder, name))
+        except OSError:         # tracked, but deleted on the disk
+            continue
+        if stat.S_ISDIR(st.st_mode):        # a submodule or another repository inside this one
+            _collect(folder / name, f"{prefix}{name.rstrip('/')}/", out, True)
+        else:
+            out.files[prefix + name] = st
     if prefix and os.path.lexists(folder / ".git"):       # its history, which goes where the folder goes
         out.left_out.add(f"{prefix}.git" + "/" * (folder / ".git").is_dir())
-    closed = _CLOSED.findall(seen.stderr.decode("utf-8", "surrogateescape"))
-    out.left_out |= {prefix + name.removeprefix(above) for name in closed} | {prefix + name for name in disk.closed}
-    for real, entry in disk.rest(repositories).items():     # git does not speak of folders without files
-        if prefix + real not in out.left_out and _packages(real) in own:
-            _collect(Path(entry.path), prefix + real, out, False)
     return True
 
 
 def _collect(folder: Path, prefix: str, out: Listing, ask_git: bool) -> None:
     if time.monotonic() > out.until:
         raise _too_slow(folder)
+    if ask_git and _with_git(folder, prefix, out):
+        return
     try:
         entries = list(os.scandir(folder))
     except OSError:
-        out.left_out.add(prefix)
-        return
-    if prefix and not entries:
-        out.empty.add(prefix)
-        return
-    if ask_git and _with_git(folder, prefix, out):
         return
     for e in entries:
-        if not e.is_dir(follow_symlinks=False):
-            out.add(prefix + e.name, e)
-        elif is_ignored_dir(e.name):
-            out.left_out.add(f"{prefix}{e.name}/")
-        else:
-            _collect(Path(e.path), f"{prefix}{e.name}/", out, os.path.lexists(os.path.join(e.path, ".git")))
+        if e.is_dir(follow_symlinks=False):
+            if is_ignored_dir(e.name):
+                out.left_out.add(f"{prefix}{e.name}/")
+            else:
+                _collect(Path(e.path), f"{prefix}{e.name}/", out, os.path.lexists(os.path.join(e.path, ".git")))
+        elif e.name == ".git":          # of a worktree or a submodule whose repository is gone
+            out.left_out.add(prefix + e.name)
+        elif not e.name.endswith(NOISE):
+            with suppress(OSError):         # it has just been deleted
+                out.files[prefix + e.name] = e.stat(follow_symlinks=False)
 
 
 def list_project(folder: Path, seconds: float = float("inf")) -> Listing:
-    """The project's own files. Every repository, also one inside another folder, applies its own ignore rules. TimeoutError when it takes longer than seconds."""
+    """The project's own files. Every repository, also one inside another folder, applies its own ignore rules."""
     folder, out = Path(folder), Listing(time.monotonic() + seconds)
     _collect(folder, "", out, True)
     out.files = {name: st for name, st in sorted(out.files.items()) if not name.startswith(".koda/")}

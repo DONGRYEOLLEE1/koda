@@ -1,10 +1,12 @@
 """A shell line read as words: which programs it starts, with which arguments and into which files. The deny gate and the approval rules both build on it.
 
-It does not have to understand all of bash. Whatever the words do not show (a variable, a substitution, a group, a heredoc, a background job) clears Line.plain, and a caller that needs certainty then asks a person.
+It does not have to understand all of bash. Whatever the words do not show (a variable, a substitution, a group, a heredoc, a background job) clears Line.plain,
+and a caller that needs certainty then asks a person.
 """
 from __future__ import annotations
 
 import itertools
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -20,7 +22,8 @@ _ODD = re.compile(r"[^\S \t\n]|[\x00-\x08\x0e-\x1f\x7f]")
 
 
 class Word(str):
-    """One argument, without its quotes. wild: it holds an unquoted wildcard and can become several file names. glob: it starts with one, so a name it becomes can look like an option."""
+    """One argument, without its quotes. wild: it holds an unquoted wildcard and can become several file names.
+    glob: it starts with one, so a name it becomes can look like an option."""
 
     glob = wild = False
 
@@ -34,11 +37,7 @@ class Command:
     nested: list[str] = field(default_factory=list)         # command text that runs for it in a shell of its own: $(...), `...`, <(...), ( ... ), ... &
     after: str = ""                                         # what joins it to the command before it: && || | ;
     in_pipe: bool = False                                   # a cd or a variable there ends with it
-    background: bool = False                                # nobody waits for it
     braces: bool = False                                    # nested is a { group; }, which runs in the same shell
-    lists: list[str] = field(default_factory=list)          # what of nested may be no commands but words: a=(b c), [[ $x =~ ^(b|c)$ ]]. It is judged all the same, because an array can be run
-    tests: list[str] = field(default_factory=list)          # what of nested stands in parentheses inside [[ ... ]]: a group or a pattern, which names files and opens none
-    pattern: bool = False                                   # it may be the pattern of a case
 
     def __bool__(self) -> bool:
         return any((self.words, self.writes, self.reads, self.given, self.nested))
@@ -59,11 +58,17 @@ class Line:
 
 
 def _closing(text: str, i: int, closes: str = ")", test: bool = False, pattern: bool = False) -> int:
-    """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote, a heredoc or a comment closes nothing. test, pattern: see _Reader."""
+    """Index of the parenthesis or brace that closes the one just before i, or the end. Read as commands, because one in a quote or a comment closes nothing.
+    test, pattern: see _Reader."""
     reader = _Reader(text, i)
     reader.test, reader.pattern = test, pattern
     reader.read(closes)
     return min(reader.i, len(text))
+
+
+def _no_product(text: str) -> str:
+    """What stands in $(...) or in (...). In a second pair of parentheses it is arithmetic, and a * there names no files."""
+    return text.replace("*", "\\*") if text.startswith("(") and text.endswith(")") else text
 
 
 def _alternatives(text: str) -> list[str]:
@@ -100,9 +105,9 @@ class _Reader:
         if self.word is None:
             return
         c = self.command
-        for text in _alternatives(self.word) if self.braces and not _ASSIGNMENT.match(self.word) else [self.word]:
+        for text in _alternatives(self.word) if self.braces and not ASSIGNMENT.match(self.word) else [self.word]:
             word = Word(text)
-            word.glob, word.wild = self.glob, self.wild
+            word.glob, word.wild = self.glob, self.wild and not self.test
             {"": c.words, ">": c.writes, "<": c.reads, "<<<": c.given}[self.into].append(word)
         if keywords(c.words) == c.words:
             if self.word in _BLOCKS:
@@ -133,7 +138,7 @@ class _Reader:
         """At the & behind a list of commands: a shell of its own runs them."""
         self.end_word()
         first, at = self.list
-        own = Command(after=self.line.commands[first].after, nested=[self.text[at:self.i]], background=True)
+        own = Command(after=self.line.commands[first].after, nested=[self.text[at:self.i]])
         self.heredocs = [(own if any(command is c for c in self.line.commands[first:]) else command, end, expands) for command, end, expands in self.heredocs]
         self.line.commands[first:] = [own]
         self.line.plain = False
@@ -153,7 +158,7 @@ class _Reader:
         self.line.plain = False
         if text.startswith("$(", i):
             end = _closing(text, i + 2)
-            self.nest(text[i + 2:end])
+            self.nest(_no_product(text[i + 2:end]))
             self.i = end + 1
         elif text[i] == "`":
             end = _BACKTICKS.match(text, i + 1).end()
@@ -254,7 +259,7 @@ class _Reader:
                 self.i = end + 1
             elif m := _REDIRECT.match(text, self.i):
                 self.redirect(m.group(0))
-            elif ch == "|" and self.test and self.word != "]]" and text[self.i + 1:self.i + 2] != "|":        # inside [[ ]] a single one stands in a pattern: (a)|(#b)
+            elif ch == "|" and self.test and self.word != "]]" and text[self.i + 1:self.i + 2] != "|":        # in a pattern: [[ $x =~ (a)|(#b) ]]
                 self.add(ch)
                 self.i += 1
             elif ch in "|&;\n":
@@ -271,17 +276,15 @@ class _Reader:
             elif ch == "(" and self.word is None and self.command.words[-1:] == ["in"] and self.blocks and self.blocks[-1][0] == "case":
                 self.i += 1         # case x in (a) ...: the same without it, and what follows the ) is a command
             elif ch == "(":
-                end = _closing(text, self.i + 1, test=self.test, pattern=self.pattern or self.test and (self.word is not None or self.command.words[-1:] == ["=~"]))
+                matched = self.test and self.command.words[-1:] == ["=~"]
+                end = _closing(text, self.i + 1, test=self.test, pattern=self.pattern or matched or self.test and self.word is not None)
                 if (self.word is not None or self.command.words) and not text[self.i + 1:end].strip():
                     self.end_word()
                     self.command.words.insert(len(keywords(self.command.words)), Word("function"))      # f() is function f
                     line.plain = False
                 else:
-                    self.nest(text[self.i + 1:end])
-                    if self.test:
-                        self.command.tests.append(text[self.i + 1:end])
-                    if self.word is not None or self.test and self.command.words[-1:] == ["=~"]:        # a=(b c): what it stands for is not in the word. (^| )#[0-9]+ is one word, too
-                        self.command.lists.append(text[self.i + 1:end])
+                    self.nest(_no_product(text[self.i + 1:end]))         # of an array or a pattern too: "${a[@]}" can run what stands in one
+                    if self.word is not None or matched:        # a=(b c) and (^| )#[0-9]+ are one word, and what it stands for is not in it
                         self.add("$" + text[self.i:end + 1])
                 self.i = end + 1
             elif ch == ")":
@@ -289,10 +292,8 @@ class _Reader:
                 if closes == ch and not (self.blocks and self.blocks[-1][0] == "case"):
                     break
                 line.plain = False              # behind the pattern of a case
-                for c in reversed(line.commands[self.list[0]:]):
-                    c.pattern = True
-                    if "case" in keywords(c.words):
-                        break
+                for word in self.command.words:
+                    word.glob = word.wild = False
                 self.i += 1
                 self.end_command()
             elif ch in "{}" and self.word is None and text[self.i:self.i + 2] != "{}" and (text[self.i + 1:self.i + 2] or " ") in " \t\n;|&)":
@@ -327,35 +328,37 @@ class _Reader:
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 # Words in front of the program that runs, with their options that take a value.
-WRAPPERS = {"env": {"-u", "-C", "-P", "-S", "--unset", "--chdir"}, "nohup": set(), "nice": {"-n", "--adjustment"}, "setsid": set(), "command": set(), "builtin": set(), "exec": {"-a"}, "time": {"-f", "-o", "--format", "--output"},
-            "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}, "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k", "--signal", "--kill-after"},
-            "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-S", "-a", "-J", "-R", "--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-procs", "--process-slot-var"},
-            "ionice": {"-c", "-n", "--class", "--classdata"}, "coproc": set(), "unbuffer": set(), "xvfb-run": {"-e", "-f", "-n", "-p", "-s", "-w", "--error-file", "--auth-file", "--server-num", "--xauth-protocol", "--server-args", "--wait"}, "busybox": set(), "watch": {"-n", "-q", "--interval", "--equexit"}, "script": {"-t", "-T"}}
+WRAPPERS = {
+    "env": {"-u", "-C", "-P", "--unset", "--chdir"},
+    "nohup": set(),
+    "nice": {"-n", "--adjustment"},
+    "setsid": set(),
+    "command": set(),
+    "builtin": set(),
+    "exec": {"-a"},
+    "time": {"-f", "-o", "--format", "--output"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "gtimeout": {"-s", "-k", "--signal", "--kill-after"},       # the same on a Mac
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-S", "-a", "-J", "-R",
+              "--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-procs", "--process-slot-var"},
+}
+_SPLIT_STRING = re.compile(r"-[i0v]*S|--split-string=?")         # env -S 'sudo id'
 _RESERVED = {"if", "then", "elif", "else", "while", "until", "do", "!"}
 _BLOCKS = {"if", "for", "while", "until", "select", "case"}
 _BLOCK_ENDS = {"fi", "done", "esac"}
-KEYWORDS = _RESERVED | _BLOCKS | _BLOCK_ENDS
-_MAX_PLACES = 1000          # every cd that can fail doubles them
-_ASSIGNMENT = re.compile(r"(\w+)(\+?)=")
+ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)(\+?)=")
 
 
 def keywords(words: list[str]) -> list[str]:
     """The words in front that only shape the line: do for, then !, done."""
-    return list(itertools.takewhile(KEYWORDS.__contains__, words))
-
-
-_IN_ONE_WORD = {"env": re.compile(r"-[i0v]*S|--split-string=?"), "script": re.compile(r"-[aefq]*c|--command=?")}
-_NEVER = re.compile(r"(?!)")
+    return list(itertools.takewhile((_RESERVED | _BLOCKS | _BLOCK_ENDS).__contains__, words))
 
 
 def _value_follows(option: str, valued: set[str]) -> bool:
-    """Whether the next word is the value of this option: -n 50, --max-args 50 and -0n 50, where only the last letter takes one. In -n50 and -IDIR the value stands in the same word."""
+    """Whether the next word is the value of this option: -n 50, --max-args 50 and -0n 50. In -n50 and -IDIR it stands in the same word."""
     letters = "".join(o[1] for o in valued if len(o) == 2)
     return option in valued or bool(letters) and re.fullmatch(f"-[^-{letters}]+[{letters}]", option) is not None
-
-
-def _to_shell(line: str) -> list[str]:
-    return [Word("sh"), Word("-c"), Word(line)]
 
 
 def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
@@ -365,73 +368,81 @@ def program(words: list[str]) -> tuple[list[str], dict[str, str], bool]:
         name = words[0].rsplit("/", 1)[-1]
         if words[0] in _RESERVED:
             words = words[1:]
-        elif m := _ASSIGNMENT.match(words[0]):
-            names[m.group(1)] = (f"${{{m.group(1)}}}" if m.group(2) else "") + words[0][m.end():]
+        elif m := ASSIGNMENT.match(words[0]):
+            names[m[1]] = (f"${{{m[1]}}}" if m[2] else "") + words[0][m.end():]
             words = words[1:]
         elif name in WRAPPERS and not (name == "command" and words[1:2] in (["-v"], ["-V"])):       # command -v only looks a program up
             fed |= name == "xargs"
-            words, first = words[1:], {"timeout": 1, "gtimeout": 1, "script": 1}.get(name, 0)        # a time, a file
-            while words and (words[0].startswith("-") or name == "script" and first):
-                if m := _IN_ONE_WORD.get(name, _NEVER).match(words[0]):     # the command stands in one word, the same or the next
-                    text, words = (words[0][m.end():], words[1:]) if words[0][m.end():] else ("".join(words[1:2]), words[2:])
-                    if name == "script":
-                        return _to_shell(text), names, fed
-                    words, first = [*map(Word, text.split()), *words], 0
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                if name == "env" and (m := _SPLIT_STRING.match(words[0])):
+                    text = words[0][m.end():] or "".join(words[1:2])        # in the same word or in the next
+                    words = [*map(Word, text.split()), *words[1 if words[0][m.end():] else 2:]]
                     break
-                first = first if words[0].startswith("-") else 0        # script takes options behind its file too
                 words = words[2 if _value_follows(words[0], WRAPPERS[name]) else 1:]
-            if name == "watch" and words:
-                return _to_shell(" ".join(words)), names, fed
-            words = words[first:]
+            if name.endswith("timeout"):
+                words = words[1:]           # the time itself
         else:
             break
     return words, names, fed
 
 
+_GIT_VALUES = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}       # options of git itself with a value behind them
+
+
+def git_call(args: list[str]) -> tuple[list[str], str, list[str]]:
+    """(the folders git is sent to, its subcommand or "", what stands behind that) of the words behind `git`."""
+    folders = []
+    while args and args[0].startswith("-"):
+        folders += args[1:2] if args[0] == "-C" else []
+        args = args[2 if args[0] in _GIT_VALUES else 1:]
+    return folders, args[0] if args else "", args[1:]
+
+
+_MOST_FOLDERS = 100         # each cd that can fail doubles them, and a line of thirty would never be done with
+
+
 class Walk:
-    """Where the commands of a line run. A cd can fail, and only what && joins to it knows that it did not; one inside if, for or case may not run at all. So there can be several places."""
+    """The folders the commands of a line can run in. A cd can fail, and only what && joins to it knows that it did not, or what comes after `cd x || exit`."""
 
     def __init__(self, start: set):
-        self.start = self.here = set(start)
-        self.done, self.failed = set(start), set()          # the places after the last command, by how it ended
-        self.blocks: list[tuple[Command, set, set]] = []    # the open ones, where a branch of them begins, and where branches have ended
+        self.here = set(start)
+        self.stayed: set = set()        # where the shell still is when a cd in this chain of && has failed
+        self.blocks = 0                 # if, for, while and case that are open. What stands in one may not run at all
+        self._went_well: set = set()
 
     def enter(self, c: Command) -> set:
-        """The places the next command can run in."""
-        if c.after == "&&":
-            here, self.done = self.done or self.failed, set()
-        elif c.after == "||":
-            here, self.failed = self.failed or self.done, set()
-        else:
-            here, self.done, self.failed = self.done | self.failed, set(), set()
-        here = here or self.start
-        words = set(keywords(c.words))
-        if self.blocks:
-            block, begin, ended = self.blocks.pop()
-            if words & _BLOCK_ENDS:
-                here = begin if c.in_pipe or block.in_pipe else here | begin | ended
-            else:
-                if words & {"then", "do"}:          # the condition may have moved
-                    begin = here | begin
-                elif words & {"else", "elif"}:
-                    here, ended = begin, here | ended
-                elif "case" in block.words:         # any command can be the first of a branch
-                    here = ended = here | begin | ended
-                self.blocks.append((block, begin, ended))
-        if words & _BLOCKS:
-            self.blocks.append((c, here, set()))
-        if len(here) > _MAX_PLACES:
-            raise OverflowError("too many places")
-        self.here = here
-        return here
+        """The folders a command can run in. To be asked about each command of a line, one after the other."""
+        words = keywords(c.words)
+        self.blocks += sum(w in _BLOCKS for w in words) - sum(w in _BLOCK_ENDS for w in words)
+        self._went_well = self.here
+        if c.after != "&&":
+            self.here, self.stayed = self.here | self.stayed, set()
+        if len(self.here) > _MOST_FOLDERS:
+            raise OverflowError("too many folders")
+        return self.here
 
-    def leave(self, c: Command, done: set, failed: set) -> None:
-        """done, failed: the places after the command went well and after it did not."""
-        if c.in_pipe:
-            done = failed = self.here
-        if c.negated:
-            done, failed = failed, done
-        self.done, self.failed = self.done | done, self.failed | failed
+    def leave(self, c: Command, to: set | None = None, sure: bool = False) -> None:
+        """to: where a cd leads. One into a folder that is there does not fail. sure: it has been taken care of that it may."""
+        if c.in_pipe and not self.blocks:           # it ends with the command there, but `ls | if cd x; then` holds as long as the block
+            return
+        if c.after == "||" and not self.blocks and _ends_shell(c):
+            self.here = self._went_well
+        elif to is None:
+            return
+        elif c.negated or c.after == "||":
+            self.here = self.here | to
+        else:
+            if c.after == "&&" or self.blocks or not sure and not all(map(os.path.isdir, to)):         # behind && or in a block it may not run at all
+                self.stayed = self.stayed | self.here
+            self.here = to
+
+
+def _ends_shell(c: Command) -> bool:
+    """exit, or a { group; } with one at its end."""
+    if c.braces and not c.words:
+        return any(last.words[:1] == ["exit"] and last.after in ("", ";") and not last.in_pipe for last in read_line(c.nested[0]).commands[-1:])
+    return c.words[:1] == ["exit"]
 
 
 def read_line(text: str) -> Line:

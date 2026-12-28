@@ -191,7 +191,7 @@ do_install() {
 
     if [ "$OS" = linux ]; then
         if has bwrap; then
-            ok "bubblewrap found: shell commands will run in the OS sandbox (set BH_SANDBOX=off if they fail inside a container)"
+            ok "bubblewrap found: shell commands will run in the OS sandbox (set KODA_SANDBOX=off if they fail inside a container)"
         else
             note "install bubblewrap (e.g. 'sudo apt install bubblewrap') to run shell commands in an OS sandbox. Without it only koda's deny list and approval gate apply."
         fi
