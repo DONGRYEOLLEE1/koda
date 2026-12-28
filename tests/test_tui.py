@@ -146,6 +146,24 @@ def test_token_stream_accumulates(tmp_path):
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("theme", ["koda-dark", "textual-light", "ansi-dark"])
+def test_a_question_stands_in_a_box_of_its_own_color(tmp_path, theme):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("답")
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test() as pilot:
+            app.theme = theme
+            await _submit(pilot, "첫 줄\n둘째 줄")
+            assert await _wait(pilot, _turn_done(app))
+            box, answer = app.conv.query_one(".user-turn"), app.conv.query(".turn-footer").last()
+            assert _static_text(box) == "첫 줄\n둘째 줄" and box.size.height == 2 and box.outer_size.height == 4          # an empty line above and below
+            assert box.styles.background.rgb != app.conv.styles.background.rgb and box.background_colors[1] != answer.background_colors[1] and box.region.width == app.conv.scrollable_content_region.width
+    asyncio.run(go())
+
+
 # --- AC 6: 이벤트가 올바른 영역에 표시된다 (+ retry 리셋, think/heartbeat 는 status 전용) ---
 
 def test_events_routed(tmp_path):
@@ -1002,7 +1020,7 @@ def test_resume_command_replays_history_and_switches_session(tmp_path):
             assert await _wait(pilot, lambda: app.runner.session.id == "old1")
             conv = app.conv
             texts = [_static_text(w) for w in conv.query(".user-turn")]
-            assert texts == ["» 이전 질문"]                      # 이전 user 턴이 화면에 재생됨
+            assert texts == ["이전 질문"]                      # 이전 user 턴이 화면에 재생됨
             assert len(conv.query(".answer")) == 1               # assistant 답변도 재생됨
             assert app.runner.session.id == "old1"
             # 이어서 대화하면 재개한 세션에 턴이 쌓인다
@@ -3613,7 +3631,7 @@ def test_words_sent_meanwhile_are_shown_where_the_agent_takes_them(tmp_path):
             await _submit(pilot, "둘")
             assert await _wait(pilot, _turn_done(app))
             said = [_static_text(w) for w in app.conv.query(".user-turn")]
-            assert said == ["» 하나", "» 둘"] and len(app._active.session.turns) == 1 and not app._active.queue
+            assert said == ["하나", "둘"] and len(app._active.session.turns) == 1 and not app._active.queue
             assert len(app.conv.query("Markdown.answer")) == 2          # what came before and after it
     asyncio.run(go())
 
@@ -3637,11 +3655,11 @@ def test_a_long_conversation_leaves_the_screen_from_its_beginning(tmp_path, monk
         async with app.run_test() as pilot:
             await app._switch_to("long")
             asked = lambda: [str(w.content) for w in app._active.conv.query(".user-turn")]
-            assert asked() == [f"» 질문 {i}" for i in range(6, 10)] and "앞의 요청 6개" in str(app._active.conv.query_one(".left-out").content)
+            assert asked() == [f"질문 {i}" for i in range(6, 10)] and "앞의 요청 6개" in str(app._active.conv.query_one(".left-out").content)
             for i in range(4):
                 await _submit(pilot, f"새 질문 {i}")
                 assert await _wait(pilot, _turn_done(app))
-            assert len(asked()) <= 7 and asked()[-1] == "» 새 질문 3" and len(app._active.conv.query(".left-out")) == 1
+            assert len(asked()) <= 7 and asked()[-1] == "새 질문 3" and len(app._active.conv.query(".left-out")) == 1
             assert len(app._active.session.turns) == 14
 
     asyncio.run(go())

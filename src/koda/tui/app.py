@@ -228,7 +228,8 @@ class KodaTui(App):
     #path_picker { height: auto; max-height: 12; border: none; background: $panel; padding: 0 1; }
     #activity { height: 1; padding: 0 1; }
     #statusline { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
-    .user-turn { color: $accent; text-style: bold; margin: 1 0 0 0; }
+    .user-turn { height: auto; padding: 1 2; margin: 1 0; border-left: thick $accent; background: $primary 28%; color: $text; text-style: bold; }
+    .user-turn:ansi { background: ansi_white; color: ansi_black; }
     .diff-block { margin: 0 0 1 0; padding: 0 0 0 2; }
     .turn-footer { color: $text-muted; margin: 0 0 1 0; }
     SessionPicker { align: center middle; }
@@ -1202,6 +1203,11 @@ class KodaTui(App):
 
         self.push_screen(SessionPicker(sessions), picked)
 
+    @staticmethod
+    def _question(text: str) -> Static:
+        """What the user has said, in a box of its own color. In the color of the text alone it was lost between long answers."""
+        return Static(text, classes="user-turn", markup=False)
+
     async def _leave_out(self, run: SessionRun, more: int = 0) -> None:
         """The oldest requests go from the screen once there are many. The session keeps them. more: requests that were not even drawn."""
         asked = [w for w in run.conv.children if w.has_class("user-turn")]
@@ -1219,7 +1225,7 @@ class KodaTui(App):
         for m in history[2 * more:]:
             content = tame(m.get("content") or "")
             if m.get("role") == "user":
-                await run.conv.mount(Static(f"» {content}", classes="user-turn", markup=False))
+                await run.conv.mount(self._question(content))
             else:
                 await run.conv.mount(Markdown(content, classes="answer"))
         await self._leave_out(run, more)
@@ -1364,7 +1370,7 @@ class KodaTui(App):
         # 질의 Static 은 turn_widgets 에 안 넣는다 — retry 시 산문/툴만 폐기하고 질의는 보존.
         # 산문 세그먼트는 lazy mount(툴 직전 빈 세그먼트 방지).
         await self._leave_out(run)
-        await run.conv.mount(Static(f"» {tame(task)}", classes="user-turn", markup=False))
+        await run.conv.mount(self._question(tame(task)))
         run.conv.anchor()
         self._refresh_statusline()
         self._activity_on(run, _WORKING)
@@ -1568,12 +1574,13 @@ class KodaTui(App):
         verdict = result.get("verdict")
         elapsed = int(time.monotonic() - run.turn_t0)
         # 경로(route)와 trace 주소는 진단용이라 답변 아래에 남기지 않는다. 필요하면 /status 와 langfuse 에서 본다.
-        footer = Text()
-        footer.append(f"✓ 완료 · {elapsed}초", style=f"bold {self._theme_color('success')}")
+        footer = Text()         # quiet, so that the next question is what the eye finds
+        footer.append("✓", style=self._theme_color("success"))
+        footer.append(f" 완료 · {elapsed}초", style="dim")
         if verdict:
             footer.append("  ·  ", style="dim")
             verdict_color = self._theme_color({"pass": "success", "unverified": "warning"}.get(verdict, "error"))
-            footer.append(f"verdict: {verdict}", style=f"bold {verdict_color}")
+            footer.append(f"verdict: {verdict}", style=verdict_color if verdict == "pass" else f"bold {verdict_color}")
         if result.get("verify_detail"):   # 검증 상세는 우측 패널 대신 턴 footer 인라인 (패널 폐지)
             footer.append(f"\n판정: {result['verify_detail']}", style="dim")
         if result.get("old_tests"):
@@ -1642,7 +1649,7 @@ class KodaTui(App):
         run.cur_group = run.cur_explore = None
         self._keep_up(run)
         for text in msg.texts:
-            await run.conv.mount(Static(f"» {text}", classes="user-turn", markup=False))
+            await run.conv.mount(self._question(text))
         self._answer_starts(run)
 
     @staticmethod
