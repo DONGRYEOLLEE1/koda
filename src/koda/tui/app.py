@@ -1627,7 +1627,8 @@ class KodaTui(App):
         if len(way) < 2 or not steps:
             return
         run.work = WorkLine(f"{elapsed_text(int(time.monotonic() - turn.began))} 작업함 · {in_short(steps)}", way)
-        await run.conv.mount(run.work, before=turn.widgets[0])
+        own = set(turn.widgets)         # a thought that came after the first words stands in front of them, but not in this list
+        await run.conv.mount(run.work, before=next(w for w in run.conv.children if w in own))
 
     @staticmethod
     def _stays(widget, answer: str) -> bool:

@@ -1557,6 +1557,26 @@ def test_a_turn_is_summed_up_and_folds_when_the_next_one_begins(tmp_path):
     asyncio.run(go())
 
 
+def test_the_sum_of_a_turn_stands_in_front_of_its_first_thought(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        on_token("a.py 를 봅니다.")
+        await asyncio.sleep(0.2)
+        post(ReasoningEnd("a.py 부터 봐야 한다"))           # models send it when the reply is complete
+        post(ToolStart("1", "read_file", "a.py"))
+        post(ToolEnd("1", "1| x", name="read_file"))
+        on_token("봤습니다.")
+        return _result(final="봤습니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await _submit(pilot, "봐줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert _conv_types(app)[1:4] == ["WorkLine", "ProcessGroup", "Markdown"]
+    asyncio.run(go())
+
+
 def test_no_part_of_the_answer_folds_away(tmp_path):
     from koda.tui.model import Delivered, ReplyStart, ToolEnd, ToolStart
 
