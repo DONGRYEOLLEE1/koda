@@ -136,7 +136,7 @@ def test_recall_finds_steps_and_shows_them_whole(tmp_path):
     [tool] = make_recall_tool(s.transcript)
     found = tool.invoke({"query": "undefined FROBNICATE"})
     assert found.startswith("[2] run_command 결과:") and "undefined symbol: frobnicate_v2" in found and len(found) < 600
-    assert "make build" in tool.invoke({"query": "make build"})
+    assert tool.invoke({"query": "make build"}) == "[1] 호출: run_command(command=make build) → 결과 [2]"        # what it said does not name the command
     whole = tool.invoke({"step": 2})
     assert whole.startswith("[2] run_command 결과\nexit_code=2") and "undefined symbol" in whole
     assert "없다" in tool.invoke({"query": "없는글자"}) and fails(tool) and "단계 99" in fails(tool, step=99)
@@ -163,7 +163,8 @@ def test_recall_finds_what_is_there(tmp_path):
     t.tool(ToolMessage("없다", tool_call_id="call-0", name="recall"))
     [tool] = make_recall_tool(t)
     assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command 결과")
-    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출")
+    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출") and tool.invoke({"step": 3}).endswith("→ 결과 [4]")
+    assert tool.invoke({"query": "command=ls"}).endswith("→ 결과 [2]")
     assert "나머지 절반" in tool.invoke({"step": n}) and tool.invoke({"query": "나머지 절반"}).startswith(f"[{n}]")
     over = t.note("over", "(koda: 뒤에서 돌던 작업이 그 사이 끝났다. exit_code=2 error TS2339)").n
     assert tool.invoke({"query": "TS2339"}).startswith(f"[{over}]")
@@ -183,3 +184,25 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
     assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session
+
+
+def test_recall_says_where_else_something_is(tmp_path):
+    # An agent looked for the minutes the user had pasted into this conversation among the earlier sessions, heard "not there", and asked the user for them.
+    old = Session(tmp_path, "old")
+    old.add_turn("로그인 버그를 고쳐줘", "세션 만료 시간을 30분으로 바꿨습니다.", "pass")
+    old.save()
+    s = conversation(tmp_path)
+    s.transcript.user("회의록을 붙일게. 유나: 예약부터 정합시다")
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
+    here = tool.invoke({"query": "회의록", "past_sessions": True})
+    assert here.startswith("'회의록' 이(가) 지난 세션에는 없고 이 대화에 있다.\n[3] 사용자: 회의록을 붙일게")
+    assert tool.invoke({"query": "만료 시간"}).startswith("'만료 시간' 이(가) 이 대화에는 없고 지난 세션에 있다.\n[2")
+    assert tool.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에도 지난 세션에도 없다."
+    s.transcript.user("지난달 측정 결과는 37.5 였어")
+    assert tool.invoke({"query": "측정 결과"}).startswith("[4] 사용자") and "호출" not in tool.invoke({"query": "결과는"})
+    assert "run_command(command=make build)" not in tool.invoke({"query": "결과"})        # koda's own word beside a call is no hit
+    for damaged in ("[]", "null", '{"turns": 3}', '{"turns": [3]}', "{"):
+        (Session.files(tmp_path)[0].parent / "damaged.json").write_text(damaged)
+        assert "30분" in tool.invoke({"query": "만료 시간"}) and "없다" in tool.invoke({"query": "없는글자"})
+    [alone] = make_recall_tool(s.transcript)
+    assert alone.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에 없다."          # a sub-agent has no others to look in

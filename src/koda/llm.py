@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -388,6 +389,8 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
 
 
 SHORT_OUTPUT_TOKENS = 8_192         # for titles and small judgements. Some models think before the shortest answer
+_TRY_AGAIN_S = (2, 4, 8, 16)        # seconds before each next try of a call beside the conversation ...
+_PATIENCE_S = 60                    # ... and all the time it may take, because the user waits for the answer meanwhile
 _BUDGET_FIELDS = "thinking_budget_tokens", "thinking_token_budget"          # the limit of a thought, as llama.cpp and as vLLM and Splash call it
 
 
@@ -398,10 +401,11 @@ def _room_for(settings: ModelSettings, tokens: int) -> int:
 
 def build_model(settings: ModelSettings, tell=None, quick: bool = False, **more):
     """The model as the user has set it. tell: hears what the user should.
-    quick: for titles and small judgements. It does not think, has a short limit, and gives the same answer to the same question."""
+    quick: for titles and small judgements. It does not think, has a short limit, and gives the same answer to the same question. structured() asks
+    it again, so its client does not: five tries of three requests each would make the user wait for minutes."""
     model, base, key = settings.in_use
     effort, silence = "none" if quick else settings.effort, settings.silence_s
-    more = {"max_tokens": _room_for(settings, SHORT_OUTPUT_TOKENS) if quick else settings.koda_max_output_tokens, "tell": tell, **more}
+    more = {"max_tokens": _room_for(settings, SHORT_OUTPUT_TOKENS) if quick else settings.koda_max_output_tokens, "tell": tell, **({"max_retries": 0} if quick else {}), **more}
     if settings.provider == "anthropic":
         return ClaudeChat(model_name=model, base_url=base, api_key=key, reasoning_effort=effort, silence_s=silence, **more)
     if effort == "none":
@@ -428,7 +432,7 @@ def build_judge(settings: ModelSettings, tell=None):
     """The model for verdicts. Where an answer in a given form can be had from a model that thinks, it does: a little, or as the user has set it."""
     if not (effort := settings.row.get("judge_effort")):
         return build_model(settings, tell, quick=True)
-    return build_model(settings.model_copy(update={"reasoning_effort": settings.reasoning_effort or effort}), tell)
+    return build_model(settings.model_copy(update={"reasoning_effort": settings.reasoning_effort or effort}), tell, max_retries=0)
 
 
 def build_vision_model(settings: ModelSettings, tell=None):
@@ -448,8 +452,23 @@ def no_default(schema: dict) -> None:
     schema.pop("default", None)
 
 
+async def structured(model, schema, messages, config=None):
+    """An answer in the form of the schema. A call beside the conversation is made again while the server is away for a moment, or a dropped line would
+    cost a verdict. The conversation itself waits much longer, see Loop._ask()."""
+    ask, began = model.with_structured_output(schema), time.monotonic()
+    for wait in _TRY_AGAIN_S:
+        try:
+            return await ask.ainvoke(messages, config=config)
+        except Exception as e:
+            pause = max(wait, asked_to_wait(e))
+            if not is_transient(e) or time.monotonic() - began + pause > _PATIENCE_S:
+                raise
+            await asyncio.sleep(pause)
+    return await ask.ainvoke(messages, config=config)
+
+
 async def astructured(model, schema, messages, config=None):
-    """An answer in the form of the schema, None when the server or the model gives none."""
+    """The same, None when the server or the model gives none."""
     with suppress(Exception):
-        return await model.with_structured_output(schema).ainvoke(messages, config=config)
+        return await structured(model, schema, messages, config)
     return None

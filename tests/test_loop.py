@@ -4,11 +4,12 @@ import asyncio
 import os
 import re
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from harness import Run, calls, says
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.loop as loop
 from koda import proc
@@ -663,6 +664,100 @@ def test_agent_writes_down_what_it_needs_before_a_cut(ws):
     assert f"여기까지 {len(memos(run)) - 1}" in last and "여기까지 0" not in last and "적어 둬라" not in last
     assert "사람0" not in "".join(run.tokens) and "wait:memo" in run.phases             # a memo for itself is no part of the answer
     assert "여기까지 0" in make_recall_tool(run.transcript)[0].invoke({"query": "여기까지 0"})
+
+
+def test_many_files_at_once_push_out_nothing_that_came_before(ws):
+    # Twenty-four notes read in one step were more than the window. The one thing nobody could read twice went for a summary to make room, all the notes
+    # lost their middles, the agent no longer trusted what it had written down, and gave up.
+    (ws / "once.sh").write_text("cat code.txt; rm code.txt\n")
+    (ws / "code.txt").write_text("".join(f"{i}번 항목은 값{i}\n" for i in range(80)))
+    for i in range(16):
+        (ws / f"n{i}.md").write_text(f"{i}번 회의 이야기\n" * 360)
+    run = Run(ws, [calls(("run_command", {"command": "sh once.sh"})), calls(*(("read_file", {"path": f"n{i}.md"}) for i in range(16))), says("다 읽었다")], work=False, window=60_000)
+    assert run()["answer"] == "다 읽었다" and not memos(run) and SUMMARY not in cuts(run) and "note:cut" in run.phases
+    said = [m.text for m in run.model.requests[-1] if m.type == "tool"]
+    assert "79번 항목은 값79" in said[0] and "40번 항목은 값40" in said[0]
+    whole = [i for i in range(16) if "전문은 recall" not in said[i + 1]]
+    assert whole == list(range(len(whole))) and 4 < len(whole) < 16 and "15번 회의" in said[16]
+    assert f"{16 - len(whole)}개는 앞뒤만 실었다" in run.model.requests[-1][-1].text         # or it takes them for read
+    known = run.agent.session.seen.current
+    assert known(ws / "n0.md") and known(ws / "n15.md") is None         # nor may it write over what it has not seen
+
+
+def test_the_question_for_a_memo_leaves_room_for_itself(ws):
+    # A server that adds the reply it is asked for to the prompt refused every question with many names in it, and the window was emptied without a memo.
+    for i in range(90):
+        (ws / f"{i:03}-a-weekly-meeting-of-the-whole-team.md").write_text("a line of the minutes\n" * 200)
+
+    def server(messages):
+        size, most = run.agent.loop.context.fixed + count_tokens(messages[1:]), run.model.options[-1].get("max_completion_tokens") or 32_000
+        if size + most > 48_000:
+            return Refused("This model's maximum context length is 48000 tokens")
+        if "적어 둬라" in messages[-1].text:
+            return says("메모")
+        done = len(run.log.calls)
+        return calls(*(("read_file", {"path": f"{i:03}-a-weekly-meeting-of-the-whole-team.md"}) for i in range(done, done + 5))) if done < 90 else says("다 읽었다")
+
+    run = Run(ws, [server], work=False, window=48_000, memo=None)
+    assert run()["answer"] == "다 읽었다" and len(memos(run)) == run.phases.count("wait:memo") > 1
+
+
+def test_an_agent_is_not_told_that_it_reads_again_what_it_has_never_seen(ws):
+    for i in range(16):
+        (ws / f"n{i}.md").write_text(f"{i}번 회의 이야기\n" * 400)
+    looks = [calls(*(("read_file", {"path": f"n{i}.md"}) for i in some)) for some in (range(16), range(12, 16), range(12, 16), range(12))]
+    run = Run(ws, [*looks, says("다 읽었다")], work=False, window=60_000)
+    assert run()["answer"] == "다 읽었다" and len(memos(run)) > 1
+    told = [re.findall(r"n\d+\.md", m.split("전에 읽은 ")[1].split("다시 읽었다")[0]) if "전에 읽은 " in m else [] for m in memos(run)]
+    assert told[0] == [] and any(told) and all(int(name[1:-3]) >= 12 for names in told[:2] for name in names)
+
+
+def test_the_note_on_what_was_not_seen_breaks_no_answer_in_two(ws):
+    for i in range(16):
+        (ws / f"n{i}.md").write_text(f"{i}번 회의 이야기\n" * 400)
+    steps = [calls(*(("read_file", {"path": f"n{i}.md"}) for i in range(16))), says("1장. " + words(6000), finish="length"), says("2장. 끝.")]
+    run = Run(ws, steps, work=False, window=60_000)
+    answer = run()["answer"]
+    assert answer.startswith("1장. ") and answer.endswith("2장. 끝.") and run.phases.count("note:cut") > 1
+    assert sum(e.kind == "note" and e.data["note"] == "portions" for e in run.transcript.entries) == 1         # the second time the agent had seen them
+
+
+def test_the_question_for_a_memo_names_the_files_that_go(ws):
+    # Asked for "what is still needed", Haiku kept 37 of 240 findings about notes it had just read whole, and read them all again. By name it was 159.
+    for i in range(0, 60, 2):
+        (ws / f"n{i}.md").write_text("회의 이야기\n" * 400)
+    asked = []
+
+    def model(messages):
+        if "적어 둬라" in messages[-1].text:
+            asked.append((len(run.log.calls), messages[-1].text.split("보이지 않게 되는 파일: ")[1].split(". 하나도")[0].split(", ")))
+            return says("메모")
+        done = len(run.log.calls)
+        return calls(("read_file", {"path": f"n{done}.md"}), ("run_command", {"command": f"echo {done}"})) if done < 60 else says("다 읽었다")
+
+    run = Run(ws, [model], work=False, window=24_000, memo=None)
+    run()
+    gone, named = run.transcript.limits, {name for _, files in asked for name in files}
+    read = {e.n: run.transcript.call_of(e)["args"]["path"] for e in run.transcript.entries if e.kind == "tool" and e.data["name"] == "read_file"}
+    assert len(asked) > 1 and {path for n, path in read.items() if n in gone or n < run.transcript.start} <= named           # none went without its name
+    assert all(f"n{done - 2}.md" not in files for done, files in asked) and not set(asked[0][1][:5]) & set(asked[1][1])         # the newest stays, and what has gone is not named again
+
+
+def test_a_file_that_was_looked_up_again_goes_under_its_name():
+    t = Transcript()
+    t.user("읽어줘")
+    looks = [("read_file", {"path": "a.md"}), ("recall", {"step": "2"}), ("recall", {"query": "회의"}), ("read_file", {"path": "b.md"}), ("recall", {"step": 4}), ("recall", {"step": 99}), ("recall", {"step": 14}),
+             ("read_file", {"path": "none.md"})]
+    for name, args in looks:
+        t.ai(AIMessage("", tool_calls=[{"name": name, "args": args, "id": "call-0"}]))         # some servers number the calls of every reply from 0
+        t.tool(ToolMessage("회의", tool_call_id="call-0", name=name, status="error" if "none" in str(args) or 99 in args.values() else "success"))
+    half = SimpleNamespace(transcript=t)
+    half._file = lambda result: loop.Loop._file(half, result)
+    leaving = lambda first: loop.Loop._leaving(half, first)
+    assert [half._file(t.entries[n]) for n in range(2, 17, 2)] == ["a.md", "a.md", "", "b.md", "a.md", "", "", ""]
+    assert "파일: a.md, b.md." in leaving(99) and "파일: a.md." in leaving(8)
+    t.add("short", limits={2: 100, 4: 100})
+    assert "파일: b.md, a.md." in leaving(99) and not leaving(8)
 
 
 @pytest.mark.parametrize("edits, goes_round", [(False, True), (True, False)])

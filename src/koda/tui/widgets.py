@@ -4,7 +4,9 @@ import datetime
 import re
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby
 
 from rich.console import Group, RenderableType
@@ -128,8 +130,11 @@ class StepLine(Collapsible):
         self._glyph = glyph
         self._summary = ""
         self.failed = False
+        self._state: bool | None = None
+        self._said: tuple[str, bool] | None = None      # what came back, and whether it went well
         self._body = Static(f"$ {command}" if command else "실행 중…", markup=False)
-        super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run")
+        # Textual sets -collapsed when it mounts the widget. Until then the output would count, and the view jump by its height.
+        super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run -collapsed")
         self._refresh_title()
 
     @property
@@ -141,6 +146,10 @@ class StepLine(Collapsible):
     def failures(self) -> int:
         return int(self.failed)
 
+    @property
+    def ended(self) -> bool:
+        return self._state is not None
+
     def _refresh_title(self) -> None:
         text = f"{self._glyph} {self._label}"
         if self._summary:
@@ -149,10 +158,24 @@ class StepLine(Collapsible):
 
     def set_state(self, ok: bool | None) -> None:
         """None: it runs. False: it was cut off."""
+        self._state = ok
         self.remove_class("-run", "-ok", "-fail")
         self.add_class("-run" if ok is None else ("-ok" if ok else "-fail"))
 
+    def again(self) -> Callable[[], StepLine]:
+        """Draws it once more. A widget that has left the screen cannot come back."""
+        made, said, state = (self._label, self._tool_name, self._glyph, self._command), self._said, self._state
+
+        def draw() -> StepLine:
+            step = StepLine(*made)
+            if said:
+                step.finish(*said)
+            step.set_state(state)
+            return step
+        return draw
+
     def finish(self, output: str, ok: bool) -> None:
+        self._said = output, ok
         self.set_state(True)
         self.failed = went_wrong(output, ok)
         self._summary = first_line(output)
@@ -198,6 +221,19 @@ class ExploreStep(StepLine):
         self._label = " · ".join(parts)
         self._refresh_title()
 
+    def again(self) -> Callable[[], StepLine]:
+        calls, outputs, state = self._calls, self._outputs, self._state
+
+        def draw() -> StepLine:
+            step = ExploreStep()
+            for run_id, call in calls.items():
+                step.add(run_id, *call)
+            for run_id, output in outputs.items():
+                step.finish_one(run_id, *output)
+            step.set_state(state)
+            return step
+        return draw
+
     def finish_one(self, run_id: str, output: str, ok: bool) -> None:
         self._outputs[run_id] = output, ok
         if len(self._outputs) == len(self._calls):
@@ -225,8 +261,35 @@ class ReasoningStep(StepLine):
 
     def __init__(self, text: str) -> None:
         super().__init__(text.strip().partition("\n")[0], glyph="∙")
+        self._text = text
         self.set_state(True)
         self._body.update(text)
+
+    def again(self) -> Callable[[], StepLine]:
+        return partial(ReasoningStep, self._text)
+
+
+class Steps(Collapsible):
+    """Something that holds steps. Folded, and with newer requests below it, it lets go of them until somebody opens it: each step is four widgets,
+    and a day of work left 15,000 of them, 700 MB and twice the work for every piece of an answer."""
+
+    _away: list[Callable[[], StepLine]] = []
+
+    def steps(self) -> list[StepLine]:
+        """They are not on the screen while it rests."""
+        return [draw() for draw in self._away] or [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
+
+    async def rest(self) -> None:
+        """Not while one of them runs: its end would find nobody."""
+        if self.collapsed and not self._away and (steps := self.steps()) and all(step.ended for step in steps):
+            self._away = [step.again() for step in steps]
+            await self.query_one(Collapsible.Contents).remove_children(steps)
+
+    def _watch_collapsed(self, collapsed: bool) -> None:
+        super()._watch_collapsed(collapsed)
+        if self._away and not collapsed:
+            drawn, self._away = [draw() for draw in self._away], []
+            self.query_one(Collapsible.Contents).mount_all(drawn, before=0 if self.query_one(Collapsible.Contents).children else None)
 
 
 class DiffBlock(Static):
@@ -236,7 +299,7 @@ class DiffBlock(Static):
         super().__init__(Group(Text(title, style="bold"), _diff(diff)), classes="diff-block", markup=False)
 
 
-class AgentStep(StepLine):
+class AgentStep(StepLine, Steps):
     """A sub-agent: its state, how long it has been at it, what it does now and what it was given to do. Behind the line stand its steps and its report."""
 
     def __init__(self, name: str, task: str, waits: bool = False) -> None:
@@ -296,7 +359,7 @@ def in_short(steps: list[StepLine]) -> str:
     return " · ".join(f"{what} {n}" for what, n in done.items() if n)
 
 
-class ProcessGroup(Collapsible):
+class ProcessGroup(Steps):
     """The steps between two things the agent says. Open while they run, then one line that says what was done."""
 
     FULL = 40       # steps. Each one more has the whole open group laid out again: after 400 calls the screen stood still for 0.7 s at every call
@@ -322,9 +385,6 @@ class ProcessGroup(Collapsible):
         if len(acts) == 1 and len(acts[0].labels) == 1:       # a single one says more by itself
             return str(acts[0].title)
         return in_short(self.steps())
-
-    def steps(self) -> list[StepLine]:
-        return [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
 
     def summarize(self) -> None:
         """Folds the group, once: whoever opens it again wants to read it."""

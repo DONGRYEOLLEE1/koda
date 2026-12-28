@@ -8,10 +8,10 @@ from typing import Literal
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from ..llm import astructured, explain, no_default
+from ..llm import astructured, explain, no_default, structured
 from ..prompts import load_prompt
 from ..textfile import both_ends
-from .context import text_tokens
+from .context import share, text_tokens
 
 _MOST = 20_000      # tokens the judge reads, at most half of a small window. They are read anew for every verdict
 _GLANCE = 4000      # ... and for the question that comes after every answer without a tool call
@@ -29,7 +29,7 @@ class Verdict(BaseModel):
 async def judge(model, text: str, config=None) -> tuple[str, str]:
     """(verdict, reason). A judge that could not run has found no fault, and a fail has to name what is missing."""
     try:
-        v = await model.with_structured_output(Verdict).ainvoke([SystemMessage(load_prompt("verifier")), HumanMessage(text)], config=config)
+        v = await structured(model, Verdict, [SystemMessage(load_prompt("verifier")), HumanMessage(text)], config)
     except Exception as e:
         return "unverified", f"검증을 실행하지 못했다. {explain(e).splitlines()[0]}"
     if v is None:
@@ -42,26 +42,29 @@ async def judge(model, text: str, config=None) -> tuple[str, str]:
 Part = str | Callable[[int], str]       # a text, or a function that gives it within so many characters
 
 
-def _share(sizes: list[int], room: int) -> int:
-    """The most each of them may have, so that all of them fit: the small ones stay whole, and the large ones are cut to one size."""
-    left = sorted(sizes)
-    while left and left[0] <= room // len(left):
-        room -= left.pop(0)
-    return room // len(left) if left else max(sizes, default=0)
+def _fitting(way: Callable[[int], str], text: str, most: int) -> str:
+    """The text in so many tokens. What stays can weigh more for each letter than the whole did, as Korean notes behind pages of code, so it is weighed again."""
+    size = len(text)
+    for _ in range(5):
+        if (tokens := text_tokens(text)) <= most:
+            break
+        text = way(size := size * max(0, most) // tokens)
+    return text
 
 
 def case_file(parts: list[tuple[str, Part]], room: int) -> str:
     """The parts that say something, within so many tokens in all. One that is too long becomes shorter in its own way, a plain text by its middle."""
     ways = [(title, part if callable(part) else partial(both_ends, part)) for title, part in parts]
     whole = [(title, way, text, text_tokens(text)) for title, way in ways if (text := way(_ALL))]
-    most = _share([tokens for *_, tokens in whole], room)
-    return "\n\n".join(f"[{title}]\n{text if tokens <= most else way(len(text) * most // tokens)}" for title, way, text, tokens in whole)
+    most = share([tokens for *_, tokens in whole], room)
+    cut = [(title, _fitting(way, text, most)) for title, way, text, _ in whole]
+    return "\n\n".join(f"[{title}]\n{text}" for title, text in cut if text)
 
 
 async def verify(model, window: int, config=None, *, asked: list[str], answer: str, calls: Part, changed: list[str], diff: Part,
-                 earlier: Part = "", before: str = "", named: str = "", rules: str = "", noted: str = "") -> tuple[str, str]:
+                 looked: Part = "", earlier: Part = "", before: str = "", named: str = "", rules: str = "", noted: str = "") -> tuple[str, str]:
     """asked: the request, and what the user has added during the work. earlier: the requests before it. before: the answer it replies to.
-    named: the files it speaks of. noted: what koda remembers from one conversation to the next."""
+    named: the files it speaks of. looked: what the agent has read. noted: what koda remembers from one conversation to the next."""
     first, *later = asked
     parts = [
         ("앞선 요청", earlier),
@@ -77,7 +80,10 @@ async def verify(model, window: int, config=None, *, asked: list[str], answer: s
         ("프로젝트 규칙", rules),
         ("기억해 둔 것. 다음 세션도 이것은 안다", noted or "(없음)"),
     ]
-    return await judge(model, case_file(parts, min(_MOST, window // 2)), config)
+    text = case_file(parts, room := min(_MOST, window // 2))
+    # Last, and only in what the others leave: no diff becomes shorter for a page that was read.
+    read = case_file([("읽은 것. 위에서 첫 줄만 보인 출력을 자리가 남는 만큼 실었다", looked)], room - text_tokens(text))
+    return await judge(model, "\n\n".join(filter(None, [text, read])), config)
 
 
 class Grounds(BaseModel):

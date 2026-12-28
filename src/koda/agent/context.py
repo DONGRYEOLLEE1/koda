@@ -6,12 +6,13 @@ nearly full, and then so much goes at once that it lasts for many steps.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from ..config import MAX_OUTPUT_TOKENS
-from ..transcript import ENDS, Transcript, shown, text_of
+from ..transcript import ENDS, Entry, Transcript, ends, shown, text_of
 
 RESERVE = 26_000        # tokens kept free for a reply and what its calls bring, at most a third of the window
 KEEP = 24_000           # tokens of the newest steps that a cut leaves word for word, at most a quarter of the space
@@ -42,6 +43,14 @@ def count_tokens(messages) -> int:
 def schema_tokens(tools) -> int:
     """What the tool schemas take of every prompt. Measured, because a few MCP servers can add tens of thousands."""
     return count_tokens([HumanMessage(json.dumps([convert_to_openai_tool(t) for t in tools], ensure_ascii=False))]) if tools else 0
+
+
+def share(sizes: list[int], room: int) -> int:
+    """The most each of them may have, so that all of them fit: the small ones stay whole, and the large ones are cut to one size."""
+    left = sorted(sizes)
+    while left and left[0] <= room // len(left):
+        room -= left.pop(0)
+    return room // len(left) if left else max(sizes, default=0)
 
 
 def full_from(window: int) -> int:
@@ -97,12 +106,14 @@ class Context:
     # --- making room ---
 
     def recent(self, keep: int = KEEP) -> int:
-        """Position of the first step that stays word for word. Never less than the newest step of the running request, and never a result without its
-        call."""
+        """Position of the first step that stays word for word. Never less than the newest step of the running request or one the agent has not answered
+        to, and never a result without its call."""
         steps, limits = self.transcript.steps(), self.transcript.limits
         budget, last = min(keep, self.space // 4), steps[-1].n if steps else 0
         calls = (e.n for e in reversed(steps) if e.kind == "ai" and e.data["calls"] and e.n >= self.request)
         newest = next(calls, min(self.request, last))       # a call of an older request would hold everything since
+        if self.transcript.unread():                        # but not one that was stopped before the agent had read what came back
+            newest = min(newest, self.transcript.last("ai").n)
         first, used = last + 1, 0
         for e in reversed(steps):
             used += int(count_tokens([shown(e, limits)]) * self._ratio)
@@ -131,25 +142,54 @@ class Context:
                 return True
         return False
 
-    def squeeze(self) -> bool:
-        """Files read at once can be more than the window on their own. Each result then has its share of the room, and the small ones stay whole."""
+    def burst(self) -> int:
+        """Makes room among the results that have just come, when they are much and there is little else. To forget that little would win nothing, and
+        it can be what nobody can look up again."""
+        new, much = self.transcript.unread(), self.space // 4 / self._ratio
+        return self.squeeze(new, enough=True) if count_tokens([e.message for e in new]) > much > self.old(self.recent()) else 0
+
+    def squeeze(self, among: list[Entry] | None = None, enough: bool = False) -> int:
+        """Files read at once can be more than the window on their own. The small results stay whole, and of the large ones as many as there is room for,
+        because half a file is soon taken for all of it. The others keep their ends, and the agent looks at them again when it is done with these.
+        among: these results, all when it is None. enough: nothing is cut when that would not bring the prompt under the limit. Returns how many it has
+        cut."""
         if (over := self.size() - self.limit) <= 0:
-            return False
+            return 0
         limits = self.transcript.limits
-        texts = {e.n: text_of(shown(e, limits).content) for e in self.transcript.steps() if e.kind == "tool"}
-        sizes = {n: text_tokens(text) for n, text in texts.items()}
-        share = max(0, sum(sizes.values()) - over / self._ratio) / max(1, len(sizes))
-        cut = {n: int(len(texts[n]) * share / size) for n, size in sizes.items() if size > share}
+        texts = {e.n: text_of(shown(e, limits).content) for e in (self.transcript.steps() if among is None else among) if e.kind == "tool"}
+        sizes, least = {n: text_tokens(text) for n, text in texts.items()}, {n: text_tokens(ends(text, n)) for n, text in texts.items()}
+        room = max(0, sum(sizes.values()) - int((over + _MARGIN) / self._ratio))           # with a place for what koda has to say about it
+        if enough and sum(least.values()) > room:
+            return 0
+        most = share(list(sizes.values()), room)
+        cut = [n for n, size in sizes.items() if size > most]
+        room -= sum(size for n, size in sizes.items() if size <= most)
+        for n in list(cut):
+            if sizes[n] + sum(least[other] for other in cut if other != n) <= room:
+                room -= sizes[n]
+                cut.remove(n)
         if cut:
-            self.transcript.add("short", limits=limits | cut)
-        return bool(cut)
+            self.transcript.add("short", limits=limits | {n: int(len(texts[n]) * room / len(cut) / sizes[n]) for n in cut})
+        return len(cut)
+
+    @contextmanager
+    def room_for_a_memo(self):
+        """Results that have just come wait while the agent writes down what it knew before them, when they leave it no room for that. Together they take
+        a quarter of what is kept free then: a token has at least one character."""
+        free, new = self.window - self.limit, self.transcript.unread()
+        if self.window - self.size() < free // 2 and new:
+            self.transcript.held = dict.fromkeys((e.n for e in new), min(ENDS, int(free / 4 / self._ratio / len(new))))
+        try:
+            yield
+        finally:
+            self.transcript.held = {}
 
     # --- the reply ---
 
-    def reply_limit(self, short: bool = False) -> int | None:
+    def reply_limit(self, short: bool = False, beside: int = 0) -> int | None:
         """Tokens the next reply may have, None for the model's own limit. Many servers refuse a request whose prompt and reply do not fit together.
-        short: one has, so the reply gets half of what is kept free."""
-        free = self.window - self.size() - _MARGIN
+        short: one has, so the reply gets half of what is kept free. beside: tokens of what stands in this one prompt beside the conversation."""
+        free = self.window - self.size() - int(beside * self._ratio) - _MARGIN
         if short:
             free = min(free, (self.window - self.limit) // 2)
         if free >= self.max_output:

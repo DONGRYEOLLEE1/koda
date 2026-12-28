@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
 import pytest
 from langchain_core.runnables import RunnableLambda
 
 import koda.agent.verify as V
+import koda.llm as L
 from koda.agent.context import text_tokens
 from koda.textfile import both_ends
 
@@ -38,11 +40,83 @@ def test_a_judge_that_cannot_say_what_is_wrong_has_found_no_fault(answer, verdic
     assert given == verdict and ("tool_choice is not supported" in why) is isinstance(answer, Exception)          # what the user needs to set it right
 
 
+@pytest.mark.parametrize("breaks, verdict, tries", [([True, True], "pass", 3), ([True] * 9, "unverified", 5), ([False], "unverified", 1)])
+def test_a_dropped_line_costs_no_verdict(breaks, verdict, tries):
+    # The call of a judge was made once, and a network that is away for ten seconds took the verdict on ten minutes of work with it.
+    asked = []
+
+    class Judge:
+        def with_structured_output(self, schema):
+            def ask(messages):
+                asked.append(1)
+                if len(asked) <= len(breaks):
+                    raise httpx.RemoteProtocolError("peer closed connection") if breaks[len(asked) - 1] else ValueError("no such model")
+                return schema(reasoning="됐다", verdict="pass")
+            return RunnableLambda(ask)
+
+    assert asyncio.run(V.judge(Judge(), "x"))[0] == verdict and len(asked) == tries
+
+
+def test_nobody_waits_for_a_verdict_longer_than_a_minute(monkeypatch):
+    # The client of the server has tries of its own. Five times three requests to one that asked for a minute each were eleven minutes.
+    asked = []
+
+    class Busy(ConnectionError):
+        response = httpx.Response(429, headers={"retry-after": "3600"})
+
+    class Judge:
+        def with_structured_output(self, schema):
+            def ask(messages):
+                asked.append(1)
+                raise Busy("slow down")
+            return RunnableLambda(ask)
+
+    verdict, why = asyncio.run(V.judge(Judge(), "x"))
+    assert verdict == "unverified" and len(asked) == 1
+    local = L.ModelSettings(_env_file=None, primary="local", local_api_key="x", local_base_url="http://localhost:9", local_model="m")
+    cloud = L.ModelSettings(_env_file=None, primary="openai", openai_api_key="x", openai_model="gpt-6-luna")
+    assert [L.build_judge(s).max_retries for s in (local, cloud)] == [0, 0] and L.build_model(cloud, quick=True).max_retries == 0
+
+
 def test_the_judge_reads_what_was_recorded():
     _, given = _judged({"reasoning": "됐다", "verdict": "pass"})
     places = [given.index(part) for part in ("탭 대신 빈칸", "버그를 모두 고쳐줘", "- b.py 는 두고", "고쳤다", "#1 edit_file", "M a.py", "+x = 2", "영어로")]
     assert places == sorted(places) and "직전 답변" not in given         # nothing is said of what there is not
     assert given.endswith("(없음)")          # but that nothing is remembered is something to go by
+
+
+def test_the_judge_reads_the_sources_in_the_room_that_is_left():
+    # A table made from six notes was "unverified" two times out of three, and a wrong number in it was never seen: of what had been read the judge got one line each.
+    given = []
+
+    def ask(window, diff, looked):
+        class Judge:
+            def with_structured_output(self, schema):
+                return RunnableLambda(lambda messages: given.append(messages[1].text) or schema(reasoning="됐다", verdict="pass"))
+        asyncio.run(V.verify(Judge(), window, asked=["표로 정리해줘"], answer="했다", calls="- #1 read_file(a.md)", changed=["A t.csv"], diff=diff, looked=looked))
+        return given[-1]
+
+    sources = lambda room: "- #1 read_file(a.md) → 성공:\n    1| 택시 41,500원" if room > 60 else ""
+    text = ask(122_000, "+택시,41500", sources)
+    assert text.endswith("1| 택시 41,500원") and text.index("+택시,41500") < text.index("[읽은 것") and "[읽은 것" not in ask(122_000, "+x", "")
+    diff = "+한 줄 고침\n" * 20_000
+    full, without = ask(122_000, diff, sources), ask(122_000, diff, "")
+    assert full.count("+한 줄 고침") == without.count("+한 줄 고침") and text_tokens(full) < 20_200         # the diff gives nothing up for it
+
+
+def test_letters_that_weigh_more_take_no_more_room():
+    # Of pages of code with Korean notes behind them the notes stay, and one of their letters weighs as much as three of the code.
+    pages = [f"value_{i} = compute(value_{i})\n" * 60 for i in range(60)] + ["회의에서 정한 것을 적는다. " * 100 for _ in range(20)]
+
+    def newest(room):
+        out = []
+        for page in reversed(pages):
+            if len(page) <= room:
+                out, room = [page, *out], room - len(page)
+        return "".join(out)
+
+    text = V.case_file([("읽은 것", newest)], 9000)
+    assert 5000 < text_tokens(text) < 9100 and "회의에서 정한 것" in text
 
 
 def test_all_that_the_judge_reads_fits_into_one_budget():

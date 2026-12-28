@@ -207,7 +207,8 @@ def test_the_agent_can_keep_for_the_next_session_how_a_command_is_run(run):
     (run.root / "dev").write_text("#!/bin/sh\n[ -n \"$PROFILE\" ] || exit 7\n")
     (run.root / "dev").chmod(0o755)
     way = "테스트는 `PROFILE=ci ./dev test` 로 돌린다"
-    run(calls(("run_command", {"command": "./dev test"})), calls(("run_command", {"command": "PROFILE=ci ./dev test"})), calls(("remember", {"text": way})), says("통과했다"))
+    run(calls(("run_command", {"command": "./dev test"})), calls(("run_command", {"command": "PROFILE=ci ./dev test"})), calls(("remember", {"text": way})), says("통과했다"),
+        settings=settings(koda_verify=False))
     hint = "`./dev test` 는 exit_code=7"
     assert [hint in str(request[-1].content) for request in run.model.requests[:4]] == [False, False, True, False]
     run(says("안녕하세요"), task="안녕")

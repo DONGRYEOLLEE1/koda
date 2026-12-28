@@ -5,6 +5,7 @@ import asyncio
 import os
 import re
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -34,6 +35,7 @@ from ..tools import make_all_tools, make_readonly_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.memory import make_memory_tool
 from ..tools.recall import make_recall_tool
+from ..tools.sandbox import find_file
 from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
@@ -248,20 +250,26 @@ class Agent:
         head = Head(session.transcript, kit.skills, kit.project, kit.memory)
         tools = _agent_tools(session, ws, kit, self._hand_over, on_phase)
         self.loop = self._loop(
-            head.current(), session.transcript, tools, on_token, on_phase, self._ears.heard, facts=self._running, did=self._did, new_head=head.write)
+            head.current(), session.transcript, tools, on_token, on_phase, self._ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
 
-    def _loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, **more) -> Loop:
+    def _loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, seen: Seen, **more) -> Loop:
+        def unseen(files: list[str]) -> None:
+            for path in files:
+                with suppress(OSError, ToolException):
+                    seen.forget(find_file(self.ws, path))
+
         s = self.settings
         gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away)
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens)
-        return Loop(self.models.agent, system, transcript, context, calls, on_token, on_phase, self.callbacks, inbox, retry_s=s.koda_retry_s, **more)
+        return Loop(
+            self.models.agent, system, transcript, context, calls, on_token, on_phase, self.callbacks, inbox, unseen=unseen, retry_s=s.koda_retry_s, **more)
 
     async def _hand_over(self, role: str, task: str, title: str) -> str:
         """The report of a sub-agent, which works in a conversation of its own. role: its prompt.
         An explorer only reads, a worker has all tools for files and commands."""
-        key, shown, began, own = agent_key(title, task), " ".join((title or task).split())[:60], time.monotonic(), Transcript()
+        key, shown, began, own, seen = agent_key(title, task), " ".join((title or task).split())[:60], time.monotonic(), Transcript(), Seen()
         explores = role == "explore"
 
         def changed() -> str:
@@ -272,10 +280,10 @@ class Agent:
         async with self._places:
             self.on_phase(f"agent:{key}:begins:0:0:{shown}")
             AT_WORK.set(key)        # for this call alone: a tool runs in a context of its own
-            hands = make_readonly_tools(self.ws) if explores else make_all_tools(self.ws, self.jobs, Seen())
+            hands = make_readonly_tools(self.ws) if explores else make_all_tools(self.ws, self.jobs, seen)
             system = system_prompt(role, project=self.kit.project, memory_text=self.kit.memory.read())
             loop = self._loop(system, own, [*hands, *self.kit.shared, *make_recall_tool(own)], lambda text: None,
-                              lambda event: self.on_phase(event) if event.startswith("tool:") else None, self._ears.listener(),
+                              lambda event: self.on_phase(event) if event.startswith("tool:") else None, self._ears.listener(), seen,
                               did=lambda: {0: f"수정한 파일: {changed() or '없음'}"})
             report = broke = ""
             try:
@@ -383,7 +391,7 @@ class Agent:
         turn.verdict, turn.verify_detail = await verify(
             self.models.judge, self.settings.context_budget_tokens, self._aside,
             asked=self._asked(), earlier=self._earlier, before=self._answer_before(), named=self._named(changed),
-            answer=stop.answer, calls=log.evidence, changed=changed, diff=lambda room: fair_share(by_file, room),
+            answer=stop.answer, calls=log.evidence, looked=log.looked, changed=changed, diff=lambda room: fair_share(by_file, room),
             rules=self.kit.project.rules, noted=self.kit.memory.read())
         # A person's no is an answer, so the agent is not sent back to ask again.
         return note_text("objection", detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
