@@ -16,6 +16,7 @@ from koda.agent.context import count_tokens, text_tokens
 from koda.agent.summary import compose
 from koda.config import store_of
 from koda.memory import Memory
+from koda.prompts import note_text
 from koda.seen import Seen
 from koda.tools.memory import make_memory_tool
 from koda.tools.recall import make_recall_tool
@@ -695,7 +696,7 @@ def test_the_thought_before_a_memo_does_not_take_its_room(ws):
     run = Run(ws, [model], work=False, window=40_000, memo=None)
     assert run()["answer"] == "다 읽었다"
     room = run.agent.loop.context.memo_room
-    assert limits and min(limits) > 2 * room and all(text_tokens(memo) < room + 100 and "꼬리" not in memo for memo in memos(run))
+    assert limits and min(limits) > 2 * room and all(text_tokens(memo) <= room + text_tokens(note_text("memo", memo="")) and "꼬리" not in memo for memo in memos(run))
 
 
 def test_cut_comes_also_when_nothing_could_be_written_down(ws):
