@@ -34,15 +34,16 @@ def fold(path: str) -> str:
 
 
 _CODE = re.compile(r"\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|java|kts?|scala|groovy|swift|rb|php|cs|fs|c|cc|cpp|cxx|h|hpp|mm?|exs?|erl|clj[sc]?|dart|lua|pl|r|jl|sh|bats|hs|ml|nim|zig)\Z", re.I)
-_TEST_NAME = re.compile(r"(?:^|[._-])(?:tests?|spec)[._-]|(?:Tests?|Spec)\.\w+\Z")
-_TESTS, _RESULTS = {"test", "tests", "__tests__", "spec", "specs"}, {"__snapshots__", "snapshots", "golden", "goldens", "testdata"}
+_TEST_NAME = re.compile(r"(?:^|[._-])tests?[._-]|Tests?\.\w+\Z|[._-](?:spec|cy)\.(?:[cm]?[jt]sx?|rb|vue|svelte)\Z|Spec\.(?:java|kts?|scala|groovy|swift|hs|cs|fs|php)\Z|^conftest\.py\Z")
+_TEST_FOLDER = re.compile(r"(?i:(?:^|[._-])(?:tests?|specs?)_*\Z)|[a-z]Tests?\Z")
+_RESULTS = {"snapshots", "golden", "goldens", "expected"}        # in a folder of tests
 
 
 def is_test(path: str) -> bool:
     """Whether a file of the project is a test, or a result that tests compare with. A CI workflow called test.yml and a spec.md are neither."""
     *folders, name = path.split("/")
-    folders = {folder.lower() for folder in folders}
-    return bool(_CODE.search(name) and (_TEST_NAME.search(name) or folders & _TESTS) or name.endswith(".snap") or folders & _RESULTS)
+    among_tests = any(map(_TEST_FOLDER.search, folders))
+    return bool(_CODE.search(name) and (among_tests or _TEST_NAME.search(name)) or name.endswith(".snap") or {"__snapshots__", "testdata"} & {*folders} or among_tests and _RESULTS & {*folders})
 
 
 def readable(path: str) -> str:

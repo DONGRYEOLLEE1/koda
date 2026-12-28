@@ -470,16 +470,20 @@ class Agent:
         whole = sum(not note and entry not in gone for entry, _, note in asked)
         return f"이 세션의 {len(asked) + 1}번째 요청" + (f". 중단하거나 되돌린 것을 빼고 세면 {whole + 1}번째" if whole < len(asked) else "") if asked else ""
 
-    def _done_before(self) -> tuple[list[str], str]:
-        """(changed files, diff) of the requests this one goes on with, until they were broken off. The turn's own diff begins behind it, and a judge that sees half of the work cannot say that it is done."""
-        now, listed, shown = self.loop.turn.start, [], []
+    def _broken_off(self) -> list[str]:
+        """Records of the requests this one goes on with, of what they had changed until they were broken off."""
+        now = self.loop.turn.start
         begun = self.loop.transcript.begun(now)
-        for turn in self._turns():
-            if begun <= turn.get("request", turn.get("cut_off", -1)) < now and not turn.get("undone") and (record := (turn.get("undo") or {}).get("record")):
-                with suppress(OSError, ValueError):         # the record may be gone
-                    lines, diff = self.checkpoints.shown(record, min(MAX_TOTAL_CHARS, self.window) // 4)
-                    listed += [f"{line} (중단된 앞선 요청에서)" for line in lines]
-                    shown.append(diff)
+        return [record for turn in self._turns() if begun <= turn.get("request", turn.get("cut_off", -1)) < now and not turn.get("undone") and (record := (turn.get("undo") or {}).get("record"))]
+
+    def _done_before(self) -> tuple[list[str], str]:
+        """(changed files, diff) of the requests this one goes on with. The turn's own diff begins behind it, and a judge that sees half of the work cannot say that it is done."""
+        listed, shown = [], []
+        for record in self._broken_off():
+            with suppress(OSError, ValueError):         # the record may be gone
+                lines, diff = self.checkpoints.shown(record, min(MAX_TOTAL_CHARS, self.window) // 4)
+                listed += [f"{line} (중단된 앞선 요청에서)" for line in lines]
+                shown.append(diff)
         return listed, "\n".join(shown)
 
     def _named(self, changed: list[str]) -> str:
@@ -535,7 +539,8 @@ class Agent:
         """(changed files, diff) for the verifier. For the user, which old tests were changed: green tests prove little then, and the answer does not always say it."""
         after = self.checkpoints.take(like=before)
         with suppress(Exception):       # a line for the user is not worth the verdict
-            tests = [f"{readable(path)} {lines}줄" for path, lines in self.checkpoints.old_tests(before, after, self.log)]
+            found = self.checkpoints.old_tests(before, after, self.log, self._broken_off())
+            tests = [f"{readable(path)} {lines}줄" for path, lines in sorted(found.items(), key=lambda item: (-item[1], item[0]))]
             self.loop.turn.old_tests = ", ".join(tests[:_FILES]) + (f" 외 {len(tests) - _FILES}개 파일" if len(tests) > _FILES else "")
         return self.checkpoints.evidence(before, after, self.log, min(MAX_TOTAL_CHARS, self.window))
 

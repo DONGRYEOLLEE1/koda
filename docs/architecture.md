@@ -67,7 +67,7 @@ The verdict is `pass`, `fail` or `unverified`:
 - `unverified` means that the evidence cannot settle the question or that the judge could not run. It blocks nothing.
 - A turn that was asked for work, ran nothing and changed nothing fails without a model call. If a call was refused, or the answer asks you something, it is `unverified`.
 
-Green tests prove little when they were changed along with the code. So koda names, below the answer, the tests from before the request in which lines were changed or taken out, and how many, also when a command did it. It counts and does not judge: whether the change was wanted is for you to see. Added lines and files that only got another name do not count.
+Green tests prove little when they were changed along with the code. So koda names, below the answer, the tests from before the request in which lines were changed or taken out, and how many, also when a command did it. It counts and does not judge: whether the change was wanted is for you to see. Added lines, lines that only moved or are indented in another way, and files that only got another name do not count, and a file you have changed at the same time is left out.
 
 An answer that has failed is marked in the conversation, so that the next request does not build on it. When the turn used the screen tools, the verifier reads their results before the agent's claims about the screen ([visual.md](visual.md)). The verdict itself is a model call, not a guarantee. Tests such as `test_claim_without_any_tool_is_sent_back_once_then_fails` pin this behaviour.
 

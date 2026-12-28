@@ -166,8 +166,8 @@ def test_without_git_the_verifier_still_gets_a_diff(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("path, yes", [
-    ("tests/test_a.py", True), ("tests/conftest.py", True), ("test.py", True), ("a_test.go", True), ("src/x.test.ts", True), ("e2e/login.spec.js", True), ("src/FooTest.java", True), ("spec/a_spec.rb", True), ("ui/__snapshots__/a.test.js.snap", True), ("render/testdata/want.txt", True),
-    (".github/workflows/test.yml", False), ("requirements-test.txt", False), ("specs/login/spec.md", False), ("spec/openapi.yaml", False), ("koda.spec", False), ("tests/e2e/package-lock.json", False), ("latest.py", False), ("src/contest.py", False), ("Contest.java", False), ("test-results.xml", False), ("src/testing.py", False)])
+    ("tests/test_a.py", True), ("tests/conftest.py", True), ("test.py", True), ("a_test.go", True), ("src/x.test.ts", True), ("e2e/login.spec.js", True), ("src/FooTest.java", True), ("spec/a_spec.rb", True), ("ui/__snapshots__/a.test.js.snap", True), ("render/testdata/want.txt", True), ("conftest.py", True), ("cypress/e2e/login.cy.ts", True), ("MyApp.Tests/UnitTest1.cs", True), ("app/src/androidTest/Login.kt", True), ("tests/expected/out.json", True), ("tests/golden/a.txt", True), ("src/LoginSpec.scala", True),
+    (".github/workflows/test.yml", False), ("requirements-test.txt", False), ("specs/login/spec.md", False), ("spec/openapi.yaml", False), ("koda.spec", False), ("tests/e2e/package-lock.json", False), ("latest.py", False), ("src/contest.py", False), ("Contest.java", False), ("test-results.xml", False), ("src/testing.py", False), ("src/snapshots/service.ts", False), ("data/snapshots/2026-12-01.json", False), ("oci/spec.go", False), ("src/tool_spec.py", False), ("docs/expected/a.json", False)])
 def test_what_counts_as_a_test(path, yes):
     assert is_test(path) is yes
 
@@ -178,17 +178,32 @@ def test_old_tests_that_were_changed(tmp_path, monkeypatch, git):
     _write(tmp_path, {f"tests/{name}.py": lines for name in ("changed", "gone", "theirs", "longer", "spaces", "same")} | {"src.py": lines, "tests/설정.py": "포트 = 80\n".encode("cp949")})
     if not git:
         monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
-    turn = Turn(tmp_path).edit("tests/changed.py", lines.replace("f(3) == 3", "f(3) == 4").replace("f(4) == 4", "f(4) == 5")).edit("tests/longer.py", lines + "assert f(20) == 20\n").edit("tests/spaces.py", lines.replace("f(1) == 1", "f( 1 )  ==  1"))
+    turn = Turn(tmp_path).edit("tests/changed.py", lines.replace("f(3) == 3", "f(3) == 4").replace("f(4) == 4", "f(4) == 5")).edit("tests/longer.py", lines + "assert f(20) == 20\n").edit("tests/spaces.py", "\n" + lines.replace("assert", "    assert "))
     turn.edit("tests/new.py", "x\n").edit("tests/new.py", "y\n").edit("src.py", "").edit("tests/설정.py", "포트 = 81\n".encode("cp949"))
     turn.somebody(lambda: _write(tmp_path, {"tests/theirs.py": "1\n"})).delete("tests/gone.py", (tmp_path / "tests/gone.py").unlink).end()
-    assert turn.store.old_tests(turn.before, turn.after, turn.log) == [("tests/changed.py", 2), ("tests/gone.py", 20), ("tests/설정.py", 1)]
+    assert turn.store.old_tests(turn.before, turn.after, turn.log) == {"tests/changed.py": 2, "tests/gone.py": 20, "tests/설정.py": 1}
+
+
+def test_old_tests_of_a_request_that_was_broken_off_and_goes_on(tmp_path):
+    _repo(tmp_path, {"tests/a.py": "assert x == 1\n", "tests/b.py": "assert y == 1\n"})
+    first = Turn(tmp_path).edit("tests/a.py", "assert x == 2\n").edit("tests/new.py", "assert z == 1\n").end()
+    record = first.record()
+    then = Turn(tmp_path).edit("tests/b.py", "assert y == 2\n").edit("tests/new.py", "assert z == 2\n").end()
+    assert then.store.old_tests(then.before, then.after, then.log, [record]) == {"tests/a.py": 1, "tests/b.py": 1}         # new.py is the request's own
+    assert then.store.old_tests(then.before, then.after, then.log) == {"tests/b.py": 1, "tests/new.py": 1}
+
+
+def test_a_blank_inside_what_a_test_expects_counts(tmp_path):
+    _repo(tmp_path, {"tests/a.py": "def test_a():\n    assert won(5) == '5 원'\n    assert won(6) == '6 원'\n"})
+    turn = Turn(tmp_path).edit("tests/a.py", "class TestA:\n    def test_a(self):\n        assert won(6) == '6 원'\n        assert won(5) == '5원'\n").end()
+    assert turn.store.old_tests(turn.before, turn.after, turn.log) == {"tests/a.py": 2}       # and the first line, which has got a self
 
 
 def test_a_test_that_only_got_another_place_was_not_changed(tmp_path):
     lines = "".join(f"assert f({i}) == {i}\n" for i in range(20))
     _repo(tmp_path, {"tests/a.py": lines, "tests/b.py": lines.replace("f", "g")})
     turn = Turn(tmp_path).run(lambda: ((tmp_path / "tests/a.py").rename(tmp_path / "tests/c.py"), (tmp_path / "tests/b.py").rename(tmp_path / "tests/d.py"))).edit("tests/d.py", lines.replace("f", "g").replace("== 7", "== 8")).end()
-    assert turn.store.old_tests(turn.before, turn.after, turn.log) == [("tests/b.py", 1)]
+    assert turn.store.old_tests(turn.before, turn.after, turn.log) == {"tests/b.py": 1}
 
 
 @pytest.mark.parametrize("git", [True, False])

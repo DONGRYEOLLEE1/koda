@@ -1120,6 +1120,15 @@ def test_the_user_reads_which_old_tests_were_changed(ws, call, named):
     assert run()["verdict"] == "pass" and run.agent.loop.turn.old_tests == named
 
 
+def test_the_tests_that_have_lost_most_are_named_first(ws):
+    (ws / "tests").mkdir()
+    for n in range(1, 6):
+        (ws / f"tests/test_{n}.py").write_text("".join(f"assert f({i}) == {i}\n" for i in range(n)))
+    run = Run(ws, [calls(("run_command", {"command": "for f in tests/*.py; do echo 'x = 1' > $f; done"})), says("했다")])
+    run()
+    assert run.agent.loop.turn.old_tests == "tests/test_5.py 5줄, tests/test_4.py 4줄, tests/test_3.py 3줄 외 2개 파일"
+
+
 def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):
     # "fix them all", then "leave b.py alone". The judge called it a failure that b.py was left alone, and the agent changed it after all.
     said = ["b.py 는 다른 사람이 고치고 있으니 건드리지 마"]
