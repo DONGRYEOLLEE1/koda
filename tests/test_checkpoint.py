@@ -208,11 +208,11 @@ def test_a_test_that_only_got_another_place_was_not_changed(tmp_path):
 
 @pytest.mark.parametrize("git", [True, False])
 def test_whether_the_project_used_a_word_before(tmp_path, monkeypatch, git):
-    _write(tmp_path, {"cli.py": "sub.add_parser('daily_report')\nreportage = 1\n", "docs/a.md": "x\n"})
+    _write(tmp_path, {"cli.py": "sub.add_parser('daily_report')\nreportage = 1\ntotal = []\n", "docs/a.md": "GET /api/items\n"})
     if not git:
         monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
     turn = Turn(tmp_path).edit("cli.py", "sub.add_parser('summary')\n").end()
-    assert [turn.store.had(turn.before, word) for word in ("report", "daily", "docs", "summary", "low", "repo")] == [True, True, True, False, False, False]
+    assert [turn.store.had(turn.before, word) for word in ("report", "daily", "docs", "api", "summary", "low", "repo", "total")] == [True] * 4 + [False] * 4        # total is only a variable
     assert turn.store.had(turn.after, "summary") and not turn.store.had(turn.after, "report") and turn.store.had(TOO_SLOW, "low")
 
 

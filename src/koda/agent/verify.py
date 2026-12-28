@@ -64,7 +64,7 @@ def _parts(text: str) -> list[str]:
 
 
 def renamed(names: list[Name], known: set[str], had: Callable[[str], bool] = lambda word: False) -> dict[str, str]:
-    """{name: the word in front of it that neither the user nor the project has ever used}: `report low` for `low`, `/api/todos` for `/todos`. Any other difference is for the judge, because an argument is no name and code cannot tell a better word from a wrong one. had: whether the project used a word before."""
+    """{name: the word in front of it that neither the user nor the project has ever used}: `report low` for `low`, `/api/todos` for `/todos`. Any other difference is for the judge, because an argument is no name and code cannot tell a better word from a wrong one. had: whether something in the project was called by a word before."""
     def strange(said: set[str], name: str) -> str:
         parts = _parts(_VALUE.sub(" ", name)) if name.isascii() else []         # else it is a description
         front = parts[:next((i for i, part in enumerate(parts) if part in said), 0)]
@@ -112,7 +112,7 @@ def _as_it_stands(task: str) -> str:
 
 
 async def verify_edit(model, task: str, answer: str, log, changed: list[str], diff: str, config=None, context: str = "", rules: str = "", noted: str = "", named: str = "", number: str = "", words: str = "", had: Callable[[str], bool] = lambda word: False) -> tuple[str, str]:
-    """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim. noted: what koda remembers of earlier conversations. named: what stands in the files the request names. number: which request of the session it is. words: all that was said to the user and by them, whole. had: whether the project used a word before."""
+    """(verdict, reason) for a turn that changed something or should have, from the diff and the tool log. The answer is passed along as a claim. noted: what koda remembers of earlier conversations. named: what stands in the files the request names. number: which request of the session it is. words: all that was said to the user and by them, whole. had: whether something in the project was called by a word before."""
     if not log.calls and not changed:
         if log.refused:
             return "unverified", "사용자가 승인을 거부했거나 안전 규칙이 막아 실행된 도구가 없다. 바뀐 것도 없다."
@@ -127,7 +127,7 @@ async def verify_edit(model, task: str, answer: str, log, changed: list[str], di
         vtask += f"\n\n[프로젝트 규칙 (요청과 함께 지켜야 한다. 충돌하면 요청이 우선이다)]\n{rules}"
     if noted:
         vtask += f"\n\n[지난 대화에서 기억해 둔 것 (지금 요청과 파일이 우선이다)]\n{noted}"
-    known = set(_parts("\n".join([task, words or context, named, rules, noted, *(line for line in diff.splitlines() if not line.startswith("+"))])))
+    known = set(_parts("\n".join([task, words or context, named, rules, noted])))
     return await _judge(model, vtask, config, LaterVerdict if ADDED in task else Verdict, lambda names: renamed(names, known, had))
 
 

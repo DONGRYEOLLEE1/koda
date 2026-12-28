@@ -146,7 +146,7 @@ def test_another_name_sends_work_back_that_the_judge_would_have_passed():
     ask = lambda diff="+sub.add_parser('report')", **kw: asyncio.run(verify_edit(Model(), "회의록에서 정한 보고를 만들어줘", "했습니다", ToolLog(), ["M a.py"], diff, **kw))
     verdict, why = ask(words=SAID)
     assert verdict == "fail" and "`report low` 에서 앞의 `report` 는 사용자도 이 프로젝트도 쓴 적이 없는 말이다" in why
-    assert ask(words=SAID + "\nreport 밑에 넣자")[0] == "pass" and ask(words=SAID, had=lambda word: True)[0] == "pass" and ask(" sub.add_parser('report')\n+x", words=SAID)[0] == "pass"
+    assert ask(words=SAID + "\nreport 밑에 넣자")[0] == "pass" and ask(words=SAID, had=lambda word: True)[0] == "pass"
     Model.verdict, Model.missing = "fail", "번호가 틀렸다"
     verdict, why = ask(words=SAID)
     assert verdict == "fail" and "번호가 틀렸다" in why and "앞의 `report` 는" in why         # both at once, because the work goes back only once

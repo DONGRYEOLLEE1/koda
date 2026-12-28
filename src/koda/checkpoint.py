@@ -330,15 +330,17 @@ class Checkpoints:
             return None
 
     def had(self, snap, word: str) -> bool:
-        """Whether the project used a word at the time of a snapshot, in a text or in the name of a file. True when nobody can say."""
+        """Whether something in the project was called by a word at the time of a snapshot: a file or folder, or what stands in quotes or in an address. A variable of that name is nothing a person types. True when nobody can say."""
+        word = re.escape(word)
+        in_name, in_text = f"(^|[^a-z]){word}([^a-z]|$)", f"[\"'`/]{word}([^a-z]|$)|(^|[^a-z]){word}[\"'`/]"
         if isinstance(snap, dict):
-            return any(re.search(rf"(?i)(?<![a-z]){re.escape(word)}(?![a-z])", f"{path}\n{f['text'] or ''}") for path, f in snap.items())
+            return any(re.search(in_name, path, re.I) or re.search(in_text, f["text"] or "", re.I | re.M) for path, f in snap.items())
         if snap == TOO_SLOW:
             return True
         try:
-            if re.search(rf"(?i)(?<![a-z]){re.escape(word)}(?![a-z])", self._git("ls-tree", "-r", "--name-only", f"{snap}:files").decode("utf-8", "replace")):
+            if re.search(in_name, self._git("ls-tree", "-r", "--name-only", f"{snap}:files").decode("utf-8", "replace"), re.I | re.M):
                 return True
-            self._git("grep", "-q", "-I", "-i", "-E", "-e", f"(^|[^a-z]){re.escape(word)}([^a-z]|$)", f"{snap}:files")
+            self._git("grep", "-q", "-I", "-i", "-E", "-e", in_text, f"{snap}:files")
         except TimeoutError:
             return True
         except OSError:         # nothing found
