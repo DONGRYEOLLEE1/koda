@@ -31,7 +31,7 @@ from .artifacts import redact_diff
 from .denygate import names_secret
 from .config import store_of
 from .diffscan import diff_report, fair_share, snapshot
-from .files import LARGE_BYTES, above, behind_link, content_id, fold, inner, is_ignored_dir, list_project, readable, stat_of, trail
+from .files import LARGE_BYTES, above, behind_link, content_id, fold, inner, is_ignored_dir, is_test, list_project, readable, stat_of, trail
 from .moves import Found, Move, find, possible, take_back
 from .textfile import NotTextError, decode, decode_lines, printable, write_atomic
 
@@ -103,6 +103,12 @@ class Work(NamedTuple):
     modes: dict[str, str]               # path -> "644 → 600" where only the mode changed
     made: set[str]                      # folders an undo takes away when it leaves them empty: not one the turn has only worked in
     had: set[str]                       # folders that were there before
+
+
+def _gone(old: str, new: str) -> int:
+    """How many lines of a text stand nowhere in the later one. How far they are indented does not matter."""
+    was, now = (Counter(" ".join(line.split()) for line in text.splitlines()) for text in (old, new))
+    return sum(n for line, n in (was - now).items() if line)
 
 
 def _comes_back(path: str) -> bool:
@@ -565,6 +571,43 @@ class Checkpoints:
         if len(lines) > _MAX_LISTED:
             lines = [*lines[:_MAX_LISTED], f"(외 {len(lines) - _MAX_LISTED}개)"]
         return list(map(readable, lines)), redact_diff(printable(diff))
+
+    def _texts(self, blobs: set[str]) -> dict[str, str]:
+        """{id: text} of contents in the store, read by one git process. What is no text is left out."""
+        out, order = {}, sorted(blobs)
+        with tempfile.TemporaryFile() as contents:
+            if order:
+                self._git("cat-file", "--batch", stdin=b"".join(blob.encode() + b"\n" for blob in order), stdout=contents)
+                contents.seek(0)
+            for blob in order:
+                if len(head := contents.readline().split()) == 3:        # <id> blob <size>, or <id> missing
+                    data = contents.read(int(head[2]) + 1)[:-1]
+                    with suppress(NotTextError):
+                        out[blob] = decode(data)[0]
+        return out
+
+    def old_tests(self, before, after, log, records=()) -> dict[str, int]:
+        """{path: lines that are gone} of the tests that were there before the request and that koda alone has changed. records: of the requests this one goes on with. Counted, not judged: whether a line held an expectation, and whether it had to go, is for the reader to see."""
+        put_back = lambda path: path in log.returned and any(not s.times and s.left == self._at(path) for s in log.sights.get(path, []))
+        if isinstance(before, dict):
+            (ours, _), sights, came = self._clock(log), set(map(fold, log.sights)), {f["sha"] for path, f in after.items() if path not in before}
+            mine = lambda path, f: fold(path) in sights or ours(path) if path in after else f["sha"] not in came       # one that is gone may stand under another name
+            texts = [(path, f["text"], after[path]["text"] if path in after else "") for path, f in before.items() if is_test(path) and f["sha"] != after.get(path, {}).get("sha") and mine(path, f) and not put_back(path)]
+            return {path: n for path, old, new in texts if None not in (old, new) and (n := _gone(old, new))}
+        parts = [(self.files(record), self._kept(record)["renamed"]) for record in records]
+        if TOO_SLOW not in (before, after) and any(c.old and is_test(c.path) for c in self._diff(before, after)[0]):
+            work = self._work(before, after, log)
+            parts.append((work.own, work.renamed))
+        pairs, made = [], set()
+        for changes, renamed in parts:
+            now, went = {c.path: c.new for c in changes}, {old: new for new, old in renamed.items()}
+            pairs += [(c.path, c.old, c.new or now.get(went.get(c.path), "")) for c in changes if c.old and is_test(c.path) and c.path not in made and not c.unshown and "folder" not in (c.old, c.new) and not put_back(c.path)]
+            made |= {c.path for c in changes if not c.old and c.path not in renamed}
+        texts, found = self._texts({blob for _, *both in pairs for blob in both if blob}), Counter()
+        for path, old, new in pairs:
+            if old in texts and (not new or new in texts):
+                found[path] += _gone(texts[old], texts.get(new, ""))
+        return dict(+found)
 
     # --- undo ---
 

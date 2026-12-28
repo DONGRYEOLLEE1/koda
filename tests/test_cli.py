@@ -557,6 +557,13 @@ def test_a_character_the_encoding_of_the_output_lacks_takes_nothing_else_along(t
     assert ended.returncode == 0 and ended.stdout.decode("euc-kr").startswith("다 됐습니다 ? 확인하세요\n")
 
 
+@pytest.mark.parametrize("argv, stdin", [(["run", "고쳐줘"], ""), (["chat"], "고쳐줘\n")])
+def test_the_user_hears_that_old_tests_expect_something_else_now(cli, capsys, argv, stdin):
+    assert cli(argv, [{**_result("테스트가 모두 통과합니다.", verdict="pass"), "old_tests": "tests/test_a.py 2줄"}], stdin) == 0
+    said = capsys.readouterr()
+    assert "기존 테스트에서 고치거나 지운 줄: tests/test_a.py 2줄" in said.out + said.err
+
+
 @pytest.mark.parametrize("argv, stdin", [(["run", "서버 띄워줘", "--yolo"], ""), (["chat", "--yolo"], "서버 띄워줘\n")])
 def test_the_user_hears_that_a_server_ends_with_koda(cli, tmp_path, capsys, argv, stdin):
     from koda import proc

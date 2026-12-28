@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,14 @@ _SETTINGS_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "LOCAL_", "DEEPSEEK_", "LANGF
                           "THINKING_BUDGET_", "REASONING_", "VISION_")
 _SETTINGS_ENV_NAMES = ("MODEL", "PRIMARY", "FALLBACK_ENABLED", "STRUCTURED_METHOD",
                        "CONTEXT_BUDGET_TOKENS")
+
+
+def pytest_collection_modifyitems(items):
+    """The CI has a minute, so it leaves out what takes longer than 0.8 s, which `pytest --durations=0` tells."""
+    slow = set((Path(__file__).parent / "slow.txt").read_text().split())
+    for item in items:
+        if f"{item.path.name}::{item.originalname}" in slow:
+            item.add_marker("slow")
 
 
 @pytest.fixture(autouse=True)

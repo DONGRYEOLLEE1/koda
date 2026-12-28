@@ -740,6 +740,35 @@ def test_a_request_that_goes_on_is_judged_by_all_of_its_work(session):
     assert "앞선 요청에서)" not in play(session, "4 로", [calls(edit("x = 2", "x = 4")), says("했다")], turns=lambda: session.turns).model.judged[0]         # that one is finished
 
 
+def test_old_tests_that_were_changed_before_a_stop_are_named_at_the_end(session):
+    (session.root / "tests").mkdir()
+    (session.root / "tests/test_a.py").write_text("assert x == 1\n")
+    turn = SessionTurn(session, "2 로")
+    run = Run(session.root, [calls(edit("x == 1", "x == 2", "tests/test_a.py")), calls(("run_command", {"command": "touch here; sleep 30"}))], transcript=session.transcript, log=turn.log, task=turn.task)
+
+    async def main():
+        task = asyncio.create_task(run.go())
+        while not (session.root / "here").exists():
+            await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    turn.interrupted("사용자가 중단함")
+    named = lambda task, old, new: play(session, task, [calls(edit(old, new)), says("했다")], turns=lambda: session.turns).agent.loop.turn.old_tests
+    assert named("계속해", "x = 1", "x = 2") == "tests/test_a.py 1줄" and named("3 으로", "x = 2", "x = 3") == ""
+
+
+def test_an_old_test_that_was_put_back_is_not_named(session):
+    (session.root / "tests").mkdir()
+    (session.root / "tests/test_a.py").write_text("assert x == 1\n")
+    play(session, "2 로", [calls(edit("x = 1", "x = 2"), edit("x == 1", "x == 2", "tests/test_a.py")), says("했다")])
+    assert undoing(session, 1).agent.loop.turn.old_tests == "" and (session.root / "tests/test_a.py").read_text() == "assert x == 1\n"
+    play(session, "2 로", [calls(edit("x = 1", "x = 2"), edit("x == 1", "x == 2", "tests/test_a.py")), says("했다")])
+    assert undoing(session, 3, then=[calls(edit("x == 1", "x == 3", "tests/test_a.py"))]).agent.loop.turn.old_tests == "tests/test_a.py 1줄"         # and then it was changed
+
+
 def test_the_judge_reads_the_file_a_request_points_to(session):
     root = session.root
     (root / "docs").mkdir()

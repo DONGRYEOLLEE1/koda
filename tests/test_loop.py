@@ -461,7 +461,7 @@ def test_window_that_the_server_names_is_learnt_at_once(ws, monkeypatch):
     (ws / "big.txt").write_text("alpha beta gamma\n" * 4000)
 
     def server(messages):
-        if count_tokens(messages) > count_tokens(run.model.requests[0]) + 6500:         # however long the system prompt is
+        if count_tokens(messages) > count_tokens(run.model.requests[0]) + 6700:         # however long the system prompt is, and with room for the words that ask for a memo
             refused.append(1)
             return Refused(f"Error code: 400 - prompt exceeds the context window: {count_tokens(messages)} tokens > 16000 maximum input tokens")
         n = len(run.log.calls)
@@ -1101,6 +1101,32 @@ def test_work_that_was_given_up_after_reading_is_taken_up_again(ws):
     assert stays()["verdict"] == "fail"             # and never as if all were well
     question = Run(ws, [calls(READ), says("이 파일만으로는 언제 만들었는지 알 수 없고, 변경 기록도 아직 없습니다.")], task="언제 만든 거야?", work=False)
     assert question()["verdict"] is None and len(question.model.requests) == 2
+
+
+OLD_TEST = "from a import x\n\n\ndef test_x():\n    assert x == 1\n"
+FIT = ("edit_file", {"path": "tests/test_a.py", "old": "x == 1", "new": "x == 2"})
+BY_COMMAND = ("run_command", {"command": "python3 -c \"import pathlib; p = pathlib.Path('tests/test_a.py'); p.write_text(p.read_text().replace('x == 1', 'x == 2'))\""})
+
+
+@pytest.mark.parametrize("call, named", [
+    (FIT, "tests/test_a.py 1줄"), (BY_COMMAND, "tests/test_a.py 1줄"),
+    (("write_file", {"path": "tests/test_b.py", "content": "def test_b():\n    assert 1 == 1\n"}), ""),
+    (("edit_file", {"path": "tests/test_a.py", "old": "    assert x == 1\n", "new": "    assert x == 1\n    assert x + 1 == 2\n"}), ""),
+    (EDIT, "")])
+def test_the_user_reads_which_old_tests_were_changed(ws, call, named):
+    (ws / "tests").mkdir()
+    (ws / "tests/test_a.py").write_text(OLD_TEST)
+    run = Run(ws, [calls(call), says("테스트가 모두 통과합니다.")])
+    assert run()["verdict"] == "pass" and run.agent.loop.turn.old_tests == named
+
+
+def test_the_tests_that_have_lost_most_are_named_first(ws):
+    (ws / "tests").mkdir()
+    for n in range(1, 6):
+        (ws / f"tests/test_{n}.py").write_text("".join(f"assert f({i}) == {i}\n" for i in range(n)))
+    run = Run(ws, [calls(("run_command", {"command": "for f in tests/*.py; do echo 'x = 1' > $f; done"})), says("했다")])
+    run()
+    assert run.agent.loop.turn.old_tests == "tests/test_5.py 5줄, tests/test_4.py 4줄, tests/test_3.py 3줄 외 2개 파일"
 
 
 def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):

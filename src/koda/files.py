@@ -33,6 +33,19 @@ def fold(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
+_CODE = re.compile(r"\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|java|kts?|scala|groovy|swift|rb|php|cs|fs|c|cc|cpp|cxx|h|hpp|mm?|exs?|erl|clj[sc]?|dart|lua|pl|r|jl|sh|bats|hs|ml|nim|zig)\Z", re.I)
+_TEST_NAME = re.compile(r"(?:^|[._-])tests?[._-]|Tests?\.\w+\Z|[._-](?:spec|cy)\.(?:[cm]?[jt]sx?|rb|vue|svelte)\Z|Spec\.(?:java|kts?|scala|groovy|swift|hs|cs|fs|php)\Z|^conftest\.py\Z")
+_TEST_FOLDER = re.compile(r"(?i:(?:^|[._-])(?:tests?|specs?)_*\Z)|[a-z]Tests?\Z")
+_RESULTS = {"snapshots", "golden", "goldens", "expected"}        # in a folder of tests
+
+
+def is_test(path: str) -> bool:
+    """Whether a file of the project is a test, or a result that tests compare with. A CI workflow called test.yml and a spec.md are neither."""
+    *folders, name = path.split("/")
+    among_tests = any(map(_TEST_FOLDER.search, folders))
+    return bool(_CODE.search(name) and (among_tests or _TEST_NAME.search(name)) or name.endswith(".snap") or {"__snapshots__", "testdata"} & {*folders} or among_tests and _RESULTS & {*folders})
+
+
 def readable(path: str) -> str:
     """A path for people and models: Korean composed, and bytes that are not UTF-8, which no request can carry, replaced."""
     return unicodedata.normalize("NFC", printable(path))

@@ -37,6 +37,7 @@ visual = [
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-xdist>=3.6",
 ]
 
 [project.scripts]
@@ -57,6 +58,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = ["slow: named in tests/slow.txt, left out by the CI"]
 
 # src-layout: 타입체커/IDE가 koda 를 해석하도록 경로 추가
 [tool.pyright]

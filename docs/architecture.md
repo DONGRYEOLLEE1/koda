@@ -67,6 +67,8 @@ The verdict is `pass`, `fail` or `unverified`:
 - `unverified` means that the evidence cannot settle the question or that the judge could not run. It blocks nothing.
 - A turn that was asked for work, ran nothing and changed nothing fails without a model call. If a call was refused, or the answer asks you something, it is `unverified`.
 
+Green tests prove little when they were changed along with the code. So koda names, below the answer, the tests from before the request in which lines were changed or taken out, and how many, also when a command did it. It counts and does not judge: whether the change was wanted is for you to see. Added lines, lines that only moved or are indented in another way, and files that only got another name do not count, and a file you have changed at the same time is left out.
+
 An answer that has failed is marked in the conversation, so that the next request does not build on it. When the turn used the screen tools, the verifier reads their results before the agent's claims about the screen ([visual.md](visual.md)). The verdict itself is a model call, not a guarantee. Tests such as `test_claim_without_any_tool_is_sent_back_once_then_fails` pin this behaviour.
 
 ## The context window
@@ -77,7 +79,7 @@ Each request is the system prompt, the tool schemas and the conversation. It onl
 
 While the agent works, nothing is cut until the window is nearly full. At the default of 122,000 tokens that is at about 95,800, because 8,192 stay free for the reply and 18,000 for the next step. Then koda makes room, in this order:
 
-1. **Memo.** The agent gets one reply without tools to write down what it still needs: values, decisions, what is left to do. Everything is still in the server's cache at that moment, so this costs the writing and nothing else. When a long request has collected many memos, the agent puts them together in one. After three memos in a row without a change to the project koda tells it to finish one thing at a time and to stop opening files by the dozen.
+1. **Memo.** The agent gets one reply without tools to write down what it still needs: values, decisions, what is left to do. What you have laid down is quoted letter by letter: in a memo of its own words a command `low` became `report low`, and from then on the agent followed the memo. Everything is still in the server's cache at that moment, so this costs the writing and nothing else. When a long request has collected many memos, the agent puts them together in one. After three memos in a row without a change to the project koda tells it to finish one thing at a time and to stop opening files by the dozen.
 2. **Shortening.** Old tool results keep between 4,096 and 256 characters, the older the fewer, and old thoughts keep their end. The newest steps stay whole, up to 16,000 tokens.
 3. **Record.** When that is not enough, a record takes the place of everything but the newest steps. It lists in order what you and the agent said, word for word, and each tool call as one line with its outcome. Code writes it, not a model, so there is nothing to wait for and nothing is reworded. It may take a quarter of the room for the conversation, in small windows more. When it grows longer it gives up detail step by step: first thoughts and the single calls of finished requests, then koda's old answers, then all but the newest of its memos. Your own words go last, and the request that is worked on stays whole, also when the work was broken off in between. The system prompt is written anew at the same time.
 

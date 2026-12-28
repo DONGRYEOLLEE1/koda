@@ -82,6 +82,7 @@ class Turn:
     unmerged: bool = False                                  # one memo in place of all the others got too long
     verdict: str | None = None
     verify_detail: str = ""
+    old_tests: str = ""                                     # the tests from before that it has changed, for the user
 
 
 class Loop:
