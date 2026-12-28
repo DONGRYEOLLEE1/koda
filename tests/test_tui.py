@@ -3618,6 +3618,96 @@ def test_a_long_conversation_leaves_the_screen_from_its_beginning(tmp_path, monk
     asyncio.run(go())
 
 
+def _steps_of(group) -> list[tuple]:
+    """Everything a user sees of the steps in a group, opened or not."""
+    return [(type(s).__name__, s.title.plain, _static_text(s._body), s.has_class("-ok"), s.has_class("-fail"), s.failures) for s in group.steps()]
+
+
+def test_steps_of_older_requests_are_drawn_again_when_somebody_opens_them(tmp_path):
+    # Folded steps of a day of work were 15,000 widgets, 700 MB and twice the work for every piece of an answer.
+    from uuid import uuid4
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        for name, args, said in (("read_file", {"path": "a.py"}, "1| x"), ("search_text", {"query": "x"}, "[1-1/총 1 히트]\na.py:1:x"),
+                                 ("run_command", {"command": "pytest -q", "description": "테스트 실행"}, "exit_code=1\n1 failed"), ("read_file", {"path": "b.py"}, "1| y")):
+            for cb in kw["extra_callbacks"]:
+                cb.on_tool_start({"name": name}, "", run_id=(call := uuid4()), inputs=args)
+                cb.on_tool_end(said, run_id=call)
+        on_token("답")
+        return _result("답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "하나")
+            assert await _wait(pilot, _turn_done(app))
+            first = app.query(ProcessGroup).first()
+            before, title = _steps_of(first), str(first.title)
+            assert [kind for kind, *_ in before] == ["ExploreStep", "StepLine", "ExploreStep"] and before[1][-1] == 1
+            for task in ("둘", "셋", "넷", "다섯"):
+                await _submit(pilot, task)
+                assert await _wait(pilot, _turn_done(app))
+            assert not first.query(StepLine) and str(first.title) == title and len(app.query(StepLine)) == 4 * len(before)      # of the newest, and of three before it
+            first.collapsed = False
+            assert await _wait(pilot, lambda: len(first.query(StepLine)) == len(before)) and _steps_of(first) == before
+            first.collapsed = True          # and they go again with the next request
+            await _submit(pilot, "여섯")
+            assert await _wait(pilot, _turn_done(app)) and not first.query(StepLine) and _steps_of(first) == before
+    asyncio.run(go())
+
+
+def test_steps_and_thoughts_of_a_sub_agent_come_back_in_their_places(tmp_path):
+    from koda.tui.widgets import AgentStep
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 40)) as pilot:
+            for event in (ToolStart("ka", "delegate", "주소 고치기", starts="ka"), ToolStart("1", "run_command", "make", agent="ka"), ToolEnd("1", "exit_code=0\nok", name="run_command", agent="ka"),
+                          ToolEnd("ka", "고쳤다", name="delegate"), ReasoningEnd("생각"), ToolStart("2", "run_command", "ls"), ToolEnd("2", "exit_code=0", name="run_command")):
+                app.post_message(event)
+            assert await _wait(pilot, lambda: app.query(ReasoningStep) and len(app.query(StepLine)) == 4)
+            agent, group = app.query_one(AgentStep), app.query_one(ProcessGroup)
+            group.summarize()
+            await pilot.pause()
+            for holder in (agent, group):
+                before = _steps_of(holder)
+                await holder.rest()
+                assert before and not holder.query(StepLine)
+                holder.collapsed = False
+                assert await _wait(pilot, lambda: len(holder.query(StepLine)) == len(before)) and _steps_of(holder) == before
+            assert list(agent.query_one("Contents").children)[-1] is agent._body and "고쳤다" in _static_text(agent._body)       # the report below its steps
+            group.collapsed = True
+            await group.rest()
+            await _submit(pilot, "/thinking hide")
+            group.collapsed = False
+            assert await _wait(pilot, lambda: group.query(ReasoningStep) and not group.query_one(ReasoningStep).display)
+    asyncio.run(go())
+
+
+def test_a_screen_holds_as_many_requests_as_it_can_draw(tmp_path, monkeypatch):
+    import koda.tui.app as A
+    monkeypatch.setattr(A, "_DRAWN", 60)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token(answer := "\n".join(f"- 줄 {i}" for i in range(8)))
+        return _result(answer)
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test() as pilot:
+            for i in range(8):
+                await _submit(pilot, f"질문 {i}")
+                assert await _wait(pilot, _turn_done(app))
+            shown = [str(w.content) for w in app._active.conv.query(".user-turn")]
+            assert 3 <= len(shown) <= 5 and shown[-1] == "질문 7" and "화면에서 뺐습니다" in str(app._active.conv.query_one(".left-out").content)
+            session = app._active.session
+        again = _make_app(tmp_path, fake, session=Session.load(tmp_path, session.id))
+        async with again.run_test() as pilot:
+            await pilot.pause()
+            assert 3 <= len(again._active.conv.query(".user-turn")) <= 5
+    asyncio.run(go())
+
+
 def test_a_model_without_a_key_is_not_switched_to(tmp_path):
     from koda.config import ModelSettings
 

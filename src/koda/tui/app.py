@@ -16,7 +16,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key, MouseDown
 from textual.screen import Screen
 from textual.theme import Theme
-from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
+from textual.widgets import Collapsible, Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from ..cli import _err, farewell, open_session
@@ -74,6 +74,7 @@ from .widgets import (
     SessionPanel,
     SessionPicker,
     StepLine,
+    Steps,
     WorkLine,
     elapsed_text,
     in_short,
@@ -89,7 +90,9 @@ _TYPING_PAUSE_S = 1.0       # without a key before a question comes up, or lette
 _REVIEW_AFTER_S = 20.0      # of quiet before a session is looked through for things to remember. The next request would share a local server with that
 _AGAIN_S = 2.0              # in which a second Ctrl+C or Esc belongs to the first
 _WARNING_S = 8.0            # how long a warning or an error stays. Textual's own time is for a word in passing
-_ON_SCREEN = 50             # requests a conversation shows. Textual arranges every widget anew for every piece of an answer
+_ON_SCREEN = 50             # requests a conversation shows at most
+_DRAWN = 1_500              # widgets of theirs. Textual arranges every one anew for every piece of an answer, also those above the screen
+_WHOLE = 3                  # requests that stay as they are, with their steps, however much that is
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _GAUGE_CELLS = 10
 _GRID_COLS = 10
@@ -1160,12 +1163,21 @@ class KodaTui(App):
         return Static(text, classes="user-turn", markup=False)
 
     async def _leave_out(self, run: SessionRun, more: int = 0) -> None:
-        """The oldest requests go from the screen once there are many. The session keeps them. more: requests that were not even drawn."""
+        """The oldest requests go from the screen when it holds much. The session keeps them. more: requests that were not even drawn."""
         drawn = list(run.conv.children)
-        asked = [w for w in drawn if w.has_class("user-turn")]
-        if len(asked) > _ON_SCREEN * 3 // 2:
-            more += len(asked) - _ON_SCREEN
-            await run.conv.remove_children(drawn[:drawn.index(asked[-_ON_SCREEN])])
+        begins = [i for i, w in enumerate(drawn) if w.has_class("user-turn")]
+        for w in drawn[:begins[-_WHOLE]] if len(begins) > _WHOLE else ():
+            if isinstance(w, Steps):
+                await w.rest()
+        kept, widgets, first = 0, 0, len(drawn)
+        for begin in reversed(begins):
+            widgets += sum(1 + len(w.walk_children()) for w in drawn[begin:first])
+            if kept == _ON_SCREEN or kept >= _WHOLE and widgets > _DRAWN:
+                break
+            kept, first = kept + 1, begin
+        if gone := len(begins) - kept:
+            more += gone
+            await run.conv.remove_children(drawn[:first])
         if more:
             run.left_out += more
             said = f"(앞의 요청 {run.left_out}개는 화면에서 뺐습니다. 세션에는 그대로 있습니다: {run.session.path})"
@@ -1173,7 +1185,13 @@ class KodaTui(App):
             await run.conv.mount(Static(said, classes="turn-footer left-out", markup=False), before=0)
 
     async def _replay_history(self, run: SessionRun, history: list) -> None:
-        more = max(0, len(history) // 2 - _ON_SCREEN)
+        shown, lines = 0, 0
+        for m in reversed(history):         # a line of an answer is about two widgets, and what would be taken off again is not drawn at all
+            lines += m["content"].count("\n") + 2
+            if shown == 2 * _ON_SCREEN or shown >= 2 * _WHOLE and 2 * lines > _DRAWN:
+                break
+            shown += 1
+        more = (len(history) - shown + 1) // 2
         for m in history[2 * more:]:
             text = tame(m["content"])
             await run.conv.mount(self._question(text) if m["role"] == "user" else Markdown(text, classes="answer"))
@@ -1241,6 +1259,11 @@ class KodaTui(App):
         for step in self.query(ReasoningStep):
             step.display = self._thinking_visible
         self.notify(f"사고 표시: {'켬' if self._thinking_visible else '끔'}")
+
+    @on(Collapsible.Expanded)
+    def _on_expanded(self, event: Collapsible.Expanded) -> None:
+        for step in event.collapsible.query(ReasoningStep):         # it may have been drawn just now
+            step.display = self._thinking_visible
 
     async def _cmd_exit(self, arg: str) -> None:
         self.action_graceful_quit()
@@ -1579,6 +1602,8 @@ class KodaTui(App):
             self._group_ends(run)
         if turn.group is None or not turn.group.is_attached:
             await self._close_prose(run)
+            for older in [w for w in turn.widgets if isinstance(w, ProcessGroup)][:-1]:
+                await older.rest()
             turn.group = await self._put(run, ProcessGroup())
         return turn.group
 
