@@ -48,14 +48,23 @@ def test_only_the_file_tools_make_a_file_known(play, tmp_path):
     assert "바뀌었다" in play("write_file", path="app.py", content="new") and (tmp_path / "app.py").read_text() == "newer\nmore\n"
 
 
-def test_the_first_page_of_a_long_file_is_not_the_file(play, tmp_path):
+def test_a_page_of_a_long_file_is_not_the_file(play, tmp_path):
     (tmp_path / "app.py").write_text("line\n" * 900)
-    for page in ({}, {"offset": 401}, {"limit": 5}, {"offset": 5000}):
+    for page, missing in (({"offset": 5000}, ""), ({"offset": 801}, "1-800"), ({}, "401-800"), ({"offset": 500, "limit": 5}, "401-499"), ({"offset": 401, "limit": 99}, "505-800")):
         play("read_file", path="app.py", **page)
-        assert "끝까지 본 기록이 없다" in play("write_file", path="app.py", content="new")
-    play("read_file", path="app.py", offset=801)
+        said = play("write_file", path="app.py", content="new")
+        assert "모두 본 기록이 없다" in said and (f"보지 않은 줄: {missing}." in said if missing else "보지 않은 줄" not in said)
+    play("read_file", path="app.py", offset=505)
     play("read_file", path="app.py", limit=5)           # a second look at a part takes nothing back
     assert play("write_file", path="app.py", content="new").startswith("덮어씀")
+
+
+def test_pages_of_two_states_of_a_file_are_no_whole(play, tmp_path):
+    (tmp_path / "app.py").write_text("line\n" * 500)
+    play("read_file", path="app.py")
+    (tmp_path / "app.py").write_text("other\n" * 500)
+    play("read_file", path="app.py", offset=401)
+    assert "보지 않은 줄: 1-400." in play("write_file", path="app.py", content="new")
 
 
 def test_a_file_that_only_has_a_mark_in_front_can_be_filled(play, tmp_path):

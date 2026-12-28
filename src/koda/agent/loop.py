@@ -18,6 +18,7 @@ from ..config import RETRY_S
 from ..llm import asked_to_wait, ends_well, is_overflow, is_transient, remember_window
 from ..notes import ASIDE, note
 from ..prompts import note_text
+from ..toolnames import EDIT_TOOLS
 from ..transcript import SUMMARY, Transcript, text_of
 from .calls import Calls
 from .context import Context, first_tokens
@@ -27,6 +28,7 @@ from .summary import compose
 _WAITS_S = (2, 4, 8, 16, 30)    # seconds before each next try of a call that a lost server did not answer. The last one holds from then on
 _BAD_IN_A_ROW = 3               # replies nobody can use, before the run ends
 _REFUSED = 3                    # refusals of one prompt for its length, before the user gets to read the last one
+_NAMED = 8                      # files of which the agent hears that it reads them again
 
 
 @dataclass
@@ -259,8 +261,8 @@ class Loop:
         """The agent writes down what it still needs of what goes out of sight. What a file has told it, it has often only thought, and without a memo
         it reads the same again. The question stands beside the conversation, which the server has in its cache, and only the memo joins it."""
         self.on_phase("wait:memo")
-        room = self.context.memo_room
-        question = note("memo_wanted", note_text("memo_wanted", tokens=room))
+        room, again = self.context.memo_room, self._again()
+        question = note("memo_wanted", "\n".join(filter(None, [note_text("memo_wanted", tokens=room), again])))
         try:
             reply = await self._ask(self._no_calls, self.transcript.view(question), self.context.reply_limit(), aside=True)        # its thoughts count too
         except Exception as e:
@@ -269,7 +271,25 @@ class Loop:
             return                      # a help, not a condition: the cut has to come either way
         if text := text_of(reply.content).strip():
             memo = first_tokens(text, room)
-            self.transcript.note("memo", note_text("memo", memo=memo), cut=was_cut(reply) or memo != text)
+            self.transcript.note("memo", "\n".join(filter(None, [note_text("memo", memo=memo), again])), cut=was_cut(reply) or memo != text)
+
+    def _again(self) -> str:
+        """What the agent has to know when the request goes round, "" when it does not. A job that needs more than the window holds is read, cut away
+        and read again, for as long as there are calls."""
+        parts, now = [], []
+        for e in self.transcript.entries[self.turn.start:]:
+            if e.kind == "note" and e.data["note"] == "memo":
+                parts.append(now)
+                now = []
+            elif e.kind == "ai":
+                now += e.data["calls"]
+        read = [str(c["args"].get("path")) for c in now if c["name"] == "read_file"]
+        before = {str(c["args"].get("path")) for part in parts for c in part if c["name"] == "read_file"}
+        twice = [path for path in dict.fromkeys(read) if path in before]
+        if not twice or any(c["name"] in EDIT_TOOLS for c in now):
+            return ""
+        said = [note_text("again", times=len(parts) + 1, files=", ".join(twice[:_NAMED]))]
+        return "\n".join(said + [note_text("again_share")] * ("delegate" in self.calls.tools))
 
     def start_over(self, first: int) -> None:
         """A summary in the place of everything in front of entry `first`. The server has to read much of the conversation again now, so this is the

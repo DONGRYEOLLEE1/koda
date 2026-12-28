@@ -199,6 +199,12 @@ def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
     assert [t["task"] for t in saved.turns] == ["하나", "둘"]
 
 
+def test_chat_carries_out_no_command_with_words_it_cannot_use(cli, tmp_path, capsys):
+    assert cli(["chat"], [_result("했다")], stdin="하나\n/undo 두 개\n/compact 해줘\n/exit\n", terminal=True) == 0
+    said = capsys.readouterr().err
+    assert "/undo 뒤에는 skip 만" in said and "/compact 는 뒤에 적은 말을" in said and "되돌릴" not in said and "문맥 압축:" not in said
+
+
 @pytest.mark.parametrize("begun", [True, False])
 def test_a_second_ctrl_c_does_not_keep_what_hangs(cli, tmp_path, begun):
     # It breaks off the agent, which was about to stop the command. What runs before the agent has the request is of an earlier turn, and an answer may have said that it goes on.

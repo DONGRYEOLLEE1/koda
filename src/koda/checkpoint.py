@@ -23,6 +23,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
@@ -53,6 +54,7 @@ _PAUSE_S = 600                          # before a folder that is too large is t
 _MAX_IGNORED_BYTES = 1024 * 1024        # of a single file that git ignores, such as config.local.json
 _MAX_IGNORED = 2000                     # of them. More are data and no settings
 _MAX_LISTED = 60                        # changed files named to the verifier
+_MAX_EMPTY = 1_000                      # empty folders a snapshot remembers
 _AROUND = 10                            # lines of the diff around a change
 _MAX_DIFF_BYTES = 32 * 1024 * 1024      # read before it is cut for the verifier
 _KEPT_DAYS = 7                          # snapshots, and with them the way back
@@ -295,6 +297,7 @@ class Checkpoints:
         self._write_index(files, {n: st for n, st in listing.files.items() if n not in files and stat.S_ISREG(st.st_mode)}, borrow)
         about = {
             "begun": begun,
+            "empty": [*islice(self._empty(apart), _MAX_EMPTY)],
             "ignored": sorted(small),
             "left_out": {n: st.st_ino for n, st in apart.items() if n not in small},        # the disk gives a thing a number, which it keeps when it is moved
             "closed": {n: stat.S_IMODE(st.st_mode) for n, st in files.items() if stat.S_ISREG(st.st_mode) and st.st_mode & 0o044 != 0o044},
@@ -302,6 +305,14 @@ class Checkpoints:
         tree = self._git("write-tree", borrow=borrow).decode().strip()
         entries = f"100644 blob {self._store(about)}\tabout\n040000 tree {tree}\tfiles\n"
         return self._git("mktree", stdin=entries.encode(), borrow=borrow).decode().strip()
+
+    def _empty(self, apart: Iterable[str]) -> Iterator[str]:
+        """The folders without a file, which a tree of git does not hold. A program can need them."""
+        for top in split_names(self._git("ls-files", "--others", "--directory", "-z")):
+            for place, inside, _ in os.walk(self.root / top) if top.endswith("/") and not _covers(apart, top) else ():
+                name = os.path.relpath(place, self.root) + "/"
+                inside[:] = [folder for folder in inside if f"{name}{folder}/" not in apart]
+                yield name
 
     def _write_index(self, files: dict[str, os.stat_result], unkept: dict[str, os.stat_result], borrow: bool) -> None:
         """Reads the files that have changed since the last time, and gives those that are not kept a stand-in."""
@@ -528,6 +539,10 @@ class Checkpoints:
                     restored.append(c)
                 except (OSError, ValueError):       # the others can still go back
                     stays[c.path] = ""
+        for folder in self._about(kept["before"]).get("empty", ()) if restored and "files" not in kept else ():
+            if not behind_link(self.root, folder):
+                with suppress(OSError):         # something else is there now
+                    (self.root / folder).mkdir(parents=True, exist_ok=True)
         self._clear_undone()
         return sorted(restored), stays, str(aside) if aside.exists() else ""
 

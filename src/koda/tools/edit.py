@@ -132,10 +132,11 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
             existed = True
             if seen and p.stat().st_size and not (current := seen.current(p)):
                 if current is None:
-                    raise ToolException(f"{path} 는 이미 있는 파일인데 네가 그 내용을 끝까지 본 기록이 없다 (무변경). "
-                                        "먼저 read_file 로 마지막 줄까지 보고(길면 offset 으로 이어서), 그래도 전체를 바꿀 것이면 다시 write_file 하라.")
+                    missing = f" 아직 보지 않은 줄: {lines}." if (lines := seen.not_shown(p)) else ""
+                    raise ToolException(f"{path} 는 이미 있는 파일인데 네가 그 내용을 모두 본 기록이 없다 (무변경).{missing} "
+                                        "먼저 read_file 로 모든 줄을 보고(길면 offset 으로 이어서), 그래도 전체를 바꿀 것이면 다시 write_file 하라. 일부만 바꿀 것이면 edit_file 을 써라.")
                 raise ToolException(f"{path} 는 네가 마지막으로 본 뒤에 바뀌었다 (무변경). "
-                                    "사용자나 다른 프로그램이 고쳤을 수 있으니 read_file 로 마지막 줄까지 다시 보고, 그 변경을 살려서 써라.")
+                                    "사용자나 다른 프로그램이 고쳤을 수 있으니 read_file 로 모든 줄을 다시 보고, 그 변경을 살려서 써라.")
             try:
                 before, fmt = decode(p.read_bytes(), ws.encodings.get(p, ""))
             except NotTextError:

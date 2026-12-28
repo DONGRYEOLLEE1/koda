@@ -21,6 +21,7 @@ from textual.widgets.option_list import Option
 
 from ..cli import _err, farewell, open_session
 from .. import claude
+from ..commands import unusable
 from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, switch_model
 from ..gitinfo import git_ref
 from ..proc import still_up
@@ -1084,6 +1085,9 @@ class KodaTui(App):
             if entry is None:
                 self.notify(f"알 수 없는 명령: {name} (/help 로 목록 확인)", severity="warning")
                 self._put_back(run, event.value)
+            elif why := unusable(name, "".join(arg)):
+                self.notify(why, severity="warning")
+                self._put_back(run, event.value)
             elif run.busy and name in _IDLE_ONLY:
                 self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning")
                 self._put_back(run, event.value)
@@ -1233,9 +1237,6 @@ class KodaTui(App):
             self.notify(f"테마: {arg}")
 
     async def _cmd_thinking(self, arg: str) -> None:
-        if arg not in ("", "show", "hide"):
-            self.notify("사용법: /thinking [show|hide]", severity="warning")
-            return
         self._thinking_visible = (arg == "show") if arg else not self._thinking_visible
         for step in self.query(ReasoningStep):
             step.display = self._thinking_visible

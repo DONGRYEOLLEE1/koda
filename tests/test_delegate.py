@@ -110,7 +110,7 @@ def test_a_sub_agent_may_not_overwrite_what_it_has_seen_in_part(tmp_path):
     reads, writes = calls(("read_file", {"path": "big.txt"})), calls(("write_file", {"path": "big.txt", "content": "정리함\n"}))
     run = Run(tmp_path, [hands_over, reads, writes, says("못 했다"), says("못 했습니다.")])
     run()
-    assert len((tmp_path / "big.txt").read_text().splitlines()) == 900 and any("끝까지 본 기록이 없" in t for t in run.texts(3))
+    assert len((tmp_path / "big.txt").read_text().splitlines()) == 900 and any("모두 본 기록이 없" in t for t in run.texts(3))
 
 
 def test_a_sub_agent_that_breaks_off_says_what_it_leaves(tmp_path):

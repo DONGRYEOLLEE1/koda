@@ -326,12 +326,16 @@ def test_what_changes_beside_a_turn_that_only_edits_is_not_its_work(session):
 def test_what_a_command_of_an_earlier_turn_still_writes_is_told(session):
     play(session, "빌드를 감시로 켜줘", [calls(shell("while sleep 0.1; do cp a.py out.py; done", background=True)), says("켰다")], jobs=session.jobs)
 
-    def built(messages):
-        while "x = 2" not in tree(session).get("out.py", ""):
+    def wait_for(line):
+        while line not in tree(session).get("out.py", ""):
             time.sleep(0.05)
+
+    def built(messages):
+        wait_for("x = 2")
         return says("했다")
 
     try:
+        wait_for("x = 1")           # in a sandbox it takes its time to begin, and what comes up later would be new
         judged = play(session, "2 로", [calls(edit("x = 1", "x = 2")), built], jobs=session.jobs).model.judged[0]
         play(session, "뭐 했어?", [says("고쳤다")], jobs=session.jobs, work=False)
     finally:

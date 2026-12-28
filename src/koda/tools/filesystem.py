@@ -19,12 +19,12 @@ def as_shown(line: str) -> str:
     return line if len(line) <= MAX_LINE_CHARS else f"{line[:MAX_LINE_CHARS]}{CUT_MARK}이 줄은 {len(line)}자다. 셸의 `cut -c{MAX_LINE_CHARS + 1}-` 나 search_text 로 나머지를 볼 수 있다)"
 
 
-def _page(text: str, path: str, offset: int, limit: int) -> tuple[str, bool]:
-    """(lines of a file with their numbers, whether the last one is among them)"""
+def _page(text: str, path: str, offset: int, limit: int) -> tuple[str, range, int]:
+    """(lines of a file with their numbers, which they are, how many the file has)"""
     lines, start = text.splitlines(), max(1, offset)
     total = len(lines)
     if total == 0:
-        return f"(빈 파일: {path}, 0줄)", True
+        return f"(빈 파일: {path}, 0줄)", range(0), 0
     if start > total:
         raise ToolException(f"offset {offset} 이 파일 총 {total}줄을 넘는다.")
     wanted = lines[start - 1:][:max(1, limit)]
@@ -32,7 +32,7 @@ def _page(text: str, path: str, offset: int, limit: int) -> tuple[str, bool]:
     shown = fitting([f"{number:>{width}}| {as_shown(line)}" for number, line in enumerate(wanted, start)])
     end = start + len(shown) - 1
     more = f"\n…(총 {total}줄 중 {start}–{end} 표시. 더 보려면 offset={end + 1} 로 재호출)" if end < total else ""
-    return "\n".join(shown) + more, end == total
+    return "\n".join(shown) + more, range(start, end + 1), total
 
 
 def not_found(ws: Workspace, path: str) -> ToolException:
@@ -67,11 +67,11 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             raise ToolException(f"{e}. 이 도구로 읽지 마라(텍스트 파일만).") from e
         if encoding:
             ws.encodings[file] = encoding
-        shown, to_its_end = _page(text, path, offset, limit)
+        shown, lines, total = _page(text, path, offset, limit)
         if str(fmt):        # the text comes without its BOM and with LF, so nobody could see it
             shown = f"(형식: {fmt})\n{shown}"
-        if seen and to_its_end:       # whoever has read the first page only would put it in place of the whole file
-            seen.note(file, content)
+        if seen:
+            seen.note_lines(file, content, lines, total)
         return shown
 
     @tool

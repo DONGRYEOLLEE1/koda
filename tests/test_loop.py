@@ -16,6 +16,7 @@ from koda.agent.context import count_tokens, text_tokens
 from koda.agent.summary import compose
 from koda.config import store_of
 from koda.memory import Memory
+from koda.prompts import note_text
 from koda.seen import Seen
 from koda.tools.memory import make_memory_tool
 from koda.tools.recall import make_recall_tool
@@ -664,6 +665,21 @@ def test_agent_writes_down_what_it_needs_before_a_cut(ws):
     assert "여기까지 0" in make_recall_tool(run.transcript)[0].invoke({"query": "여기까지 0"})
 
 
+@pytest.mark.parametrize("edits, goes_round", [(False, True), (True, False)])
+def test_an_agent_that_reads_the_same_again_and_again_hears_of_it(ws, edits, goes_round):
+    # A job that needs more than the window holds: whatever was read goes with the next cut, and is read again for as long as there are calls.
+    for i in range(30):
+        (ws / f"f{i}.txt").write_text((f"{i} " * 40 + "\n") * 100)
+    looks = [calls(*(("read_file", {"path": f"f{i}.txt"}) for i in range(n, n + 3))) for n in range(0, 30, 3)] * 4
+    writes = lambda i: [calls(("write_file", {"path": f"out{i}.txt", "content": "x"}))] if edits else []
+    run = Run(ws, [step for i, look in enumerate(looks) for step in (look, *writes(i))] + [says("다 봤다")], work=False, window=24_000)
+    run()
+    told = [m for m in memos(run) if "앞부분을 비운다" in m]
+    assert len(memos(run)) > 1 and bool(told) is goes_round
+    if goes_round:
+        assert "번째로 앞부분을 비운다" in told[0] and ".txt, f" in told[0] and "delegate" in told[0]
+
+
 def test_the_thought_before_a_memo_does_not_take_its_room(ws):
     # The limit of a reply holds for its thoughts too: with the few tokens of a memo a model that thinks would write none.
     limits = []
@@ -671,7 +687,7 @@ def test_the_thought_before_a_memo_does_not_take_its_room(ws):
     def model(messages):
         if "적어 둬라" in messages[-1].text:
             limits.append(run.model.options[-1].get("max_completion_tokens"))
-            return says("값 " * 9000 + "끝")
+            return says("값 " * 9000 + "꼬리")
         done = len(run.log.calls)
         return calls(("read_file", {"path": f"f{done}.txt"})) if done < 60 else says("다 읽었다")
 
@@ -680,7 +696,7 @@ def test_the_thought_before_a_memo_does_not_take_its_room(ws):
     run = Run(ws, [model], work=False, window=40_000, memo=None)
     assert run()["answer"] == "다 읽었다"
     room = run.agent.loop.context.memo_room
-    assert limits and min(limits) > 2 * room and all(text_tokens(memo) < room + 100 and "끝" not in memo for memo in memos(run))
+    assert limits and min(limits) > 2 * room and all(text_tokens(memo) <= room + text_tokens(note_text("memo", memo="")) and "꼬리" not in memo for memo in memos(run))
 
 
 def test_cut_comes_also_when_nothing_could_be_written_down(ws):
@@ -955,12 +971,13 @@ def test_a_file_that_was_cut_for_its_length_is_not_overwritten(ws, look):
     for name in "bcdefghi":
         (ws / f"{name}.py").write_text("".join(f"value_{i:03d} = '{'x' * (25 if len(look) > 1 else 60)}'\n" for i in range(300)))
     write = ("write_file", {"path": "b.py", "content": "new\n"})
-    run = Run(ws, [calls(*look), calls(write), calls(("read_file", {"path": "b.py", "offset": 200})), calls(write), says("썼다")], work=False)
+    rest = [calls(("read_file", {"path": "b.py", "offset": n})) for n in (40, 130, 200)]
+    run = Run(ws, [calls(*look), calls(write), *rest, calls(write), says("썼다")], work=False)
     run()
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
     first, last = results[len(look)], results[-1]
     assert "300줄 중 1–" in results[0]
-    assert "끝까지 본 기록이 없다" in first and last.startswith("덮어씀")
+    assert "모두 본 기록이 없다" in first and last.startswith("덮어씀")
 
 
 def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(ws):
