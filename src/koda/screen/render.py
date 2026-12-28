@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import os
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,9 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from urllib.request import url2pathname
 
-from ..diffscan import snapshot
+from langchain_core.tools import ToolException
+
+from ..files import content_id
 from ..workspace import SandboxError, Workspace
 from . import store, webkit
 from .dom import DOM_BOXES_JS, EVALUATE_TIMEOUT_MS, DomBox, boxes_from_raw, evaluate_isolated, extract_dom_boxes
@@ -110,8 +113,8 @@ def _played(script: str) -> str:
 }})()"""
 
 
-class RenderError(Exception):
-    """A render that could not be made. The message is the Korean text the tool returns after '오류: '."""
+class RenderError(ToolException):
+    """A render that could not be made. The message is what the agent reads."""
 
 
 class _NoBrowser(RenderError):
@@ -207,12 +210,13 @@ def check_target(ws: Workspace, target: str) -> RenderTarget:
 
 
 def source_digest(ws: Workspace) -> str:
-    """sha256 over the sorted (path, sha) pairs of diffscan.snapshot(ws.root): the state of every
-    source file at render time, with .koda, .git, .venv and node_modules left out (spec 7.9)."""
-    snap = snapshot(ws.root)
+    """The state of every source file at render time. Not .gitignore but these names decide what is none: a page can be a build in dist/."""
     h = hashlib.sha256()
-    for rel in sorted(snap):
-        h.update(f"{rel}\0{snap[rel]['sha']}\n".encode("utf-8", "surrogateescape"))
+    for folder, dirs, names in os.walk(ws.root):
+        dirs[:] = sorted({*dirs} - {".git", ".venv", ".koda", "node_modules", "__pycache__"})
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            h.update(f"{os.path.relpath(path, ws.root)}\0{content_id(path)}\n".encode("utf-8", "surrogateescape"))
     return h.hexdigest()
 
 

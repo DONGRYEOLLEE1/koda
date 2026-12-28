@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
 from ..skills import Skill, skill_body
 
@@ -23,10 +23,7 @@ def make_skill_tools(skills: list[Skill]) -> list:
         """
         s = by_name.get(name)
         if s is None:
-            return (
-                f"'{name}' 스킬이 없습니다. 사용 가능한 스킬:\n"
-                f"{names_list}"
-            )
+            raise ToolException(f"'{name}' 스킬이 없습니다. 사용 가능한 스킬:\n{names_list}")
         return skill_body(s)
 
     return [skill]

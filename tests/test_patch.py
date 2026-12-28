@@ -1,50 +1,21 @@
 from __future__ import annotations
 
+import pytest
+from harness import fails
 from koda.tools.edit import _apply_patch, make_editor_tools
 
 
-# --- _apply_patch 순수 함수: 개행/EOF 보존이 핵심 ---
-
-def test_apply_replace_middle():
-    assert _apply_patch("a\nb\nc\n", 2, 2, "B") == "a\nB\nc\n"
-
-
-def test_apply_replace_multiline():
-    assert _apply_patch("a\nb\nc\n", 2, 2, "X\nY") == "a\nX\nY\nc\n"
-
-
-def test_apply_delete_range():
-    assert _apply_patch("a\nb\nc\n", 2, 2, "") == "a\nc\n"
-    assert _apply_patch("a\nb\nc\nd\n", 2, 3, "") == "a\nd\n"
-
-
-def test_apply_insert_middle():
-    assert _apply_patch("a\nb\n", 2, 1, "X") == "a\nX\nb\n"   # line1 뒤에 삽입
-
-
-def test_apply_insert_eof():
-    assert _apply_patch("a\nb\n", 3, 2, "X") == "a\nb\nX\n"
-
-
-def test_apply_insert_empty_file():
-    assert _apply_patch("", 1, 0, "X") == "X\n"
-
-
-def test_apply_preserves_crlf():
-    assert _apply_patch("a\r\nb\r\n", 2, 2, "B") == "a\r\nB\r\n"
-
-
-def test_apply_preserves_no_trailing_newline():
-    assert _apply_patch("a\nb", 2, 2, "B") == "a\nB"          # 원본 EOF 개행 없음 → 유지
-
-
-def test_apply_no_double_newline_when_replacement_has_one():
-    assert _apply_patch("a\nb\nc\n", 2, 2, "B\n") == "a\nB\nc\n"
-
-
-def test_apply_replace_first_and_last():
-    assert _apply_patch("a\nb\nc\n", 1, 1, "A") == "A\nb\nc\n"
-    assert _apply_patch("a\nb\nc\n", 3, 3, "C") == "a\nb\nC\n"
+@pytest.mark.parametrize("text, start, end, new, after", [
+    ("a\nb\nc\n", 2, 2, "B", "a\nB\nc\n"), ("a\nb\nc\n", 2, 2, "X\nY\n", "a\nX\nY\nc\n"), ("a\nb\nc\nd\n", 2, 3, "", "a\nd\n"),
+    ("a\nb\n", 2, 1, "X", "a\nX\nb\n"), ("a\nb\n", 3, 2, "X", "a\nb\nX\n"), ("", 1, 0, "X", "X\n"),
+    # a last line without an end
+    ("a\nb", 1, 1, "A", "A\nb"), ("a\nb", 2, 2, "B", "a\nB"), ("a\nb", 3, 2, "X", "a\nb\nX"), ("a\r\nb", 2, 2, "", "a\r\n"),
+    # lines that end with something else than LF. New ones end like the line they stand for, or like the one in front
+    ("a\r\nb\r\nc\nd\r\n", 2, 2, "B\nB2", "a\r\nB\r\nB2\r\nc\nd\r\n"), ("a\r\nb\n", 2, 1, "X", "a\r\nX\r\nb\n"), ("a\nb\r\n", 1, 1, "X", "X\nb\r\n"),
+    ("a\r\nb\nc\x0cd\re\r\n", 2, 2, "B", "a\r\nB\nc\x0cd\re\r\n"), ("a\x0cb\n", 2, 2, "B", "a\x0cB\n"), ("a\rb\r", 3, 2, "X", "a\rb\rX\n"), ("a\nb\n", 2, 2, "x\x0cy", "a\nx\x0cy\n"),
+])
+def test_no_line_changes_but_those_that_are_named(text, start, end, new, after):
+    assert _apply_patch(text, start, end, new) == after
 
 
 # --- patch_file 도구 ---
@@ -60,9 +31,7 @@ def test_patch_replace(make_workspace):
 def test_patch_anchor_mismatch_no_change(make_workspace):
     ws = make_workspace({"a.py": "x = 1\ny = 2\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({
-        "path": "a.py", "start_line": 2, "end_line": 2, "replacement": "y = 20", "expected_head": "WRONG"})
-    assert "앵커 불일치" in out
+    assert "앵커 불일치" in fails(tools["patch_file"], path="a.py", start_line=2, end_line=2, replacement="y = 20", expected_head="WRONG")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 2\n"   # 무변경(자기검증)
 
 
@@ -79,7 +48,7 @@ def test_second_patch_of_a_reply_does_not_hit_another_line(make_workspace):
     ws = make_workspace({"a.py": "".join(f"line{i}\n" for i in range(1, 11))})
     patch = {t.name: t for t in make_editor_tools(ws)}["patch_file"]
     assert patch.invoke({"path": "a.py", "start_line": 2, "end_line": 3, "replacement": "", "expected_head": "line2"}).startswith("패치함")
-    out = patch.invoke({"path": "a.py", "start_line": 7, "end_line": 7, "replacement": "NEW", "expected_head": "line7"})
+    out = fails(patch, path="a.py", start_line=7, end_line=7, replacement="NEW", expected_head="line7")
     assert "앵커 불일치" in out and "실제: line9" in out and "지금 5번째 줄에 있다" in out
     assert patch.invoke({"path": "a.py", "start_line": 5, "end_line": 5, "replacement": "NEW", "expected_head": "line7\nline8\n"}).startswith("패치함")       # models also give the first few lines
     assert (ws.root / "a.py").read_text().split() == ["line1", "line4", "line5", "line6", "NEW", "line8", "line9", "line10"]
@@ -89,8 +58,7 @@ def test_second_patch_of_a_reply_does_not_hit_another_line(make_workspace):
 def test_patch_out_of_range_no_change(make_workspace):
     ws = make_workspace({"a.py": "x = 1\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 5, "end_line": 9, "replacement": "z", "expected_head": ""})
-    assert "실패" in out and "범위" in out
+    assert "범위" in fails(tools["patch_file"], path="a.py", start_line=5, end_line=9, replacement="z", expected_head="")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\n"
 
 
@@ -113,23 +81,6 @@ def test_patch_insert_then_delete(make_workspace):
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "b\nc\n"
 
 
-# --- 회귀 방지: 개행/EOF/앵커 손상 ---
-
-def test_apply_insert_eof_no_final_newline():
-    # 무-EOF 파일 끝 삽입: 줄 병합 없이, 무-EOF 상태 보존
-    assert _apply_patch("a\nb", 3, 2, "X") == "a\nb\nX"
-
-
-def test_apply_delete_last_line_no_final_newline():
-    # 무-EOF 파일의 마지막 줄 삭제: EOF 개행을 새로 만들지 않는다
-    assert _apply_patch("a\nb", 2, 2, "") == "a"
-
-
-def test_apply_mixed_newline_keeps_edited_line_lf():
-    # 파일 어딘가 CRLF 가 있어도 LF 줄 교체는 LF 유지
-    assert _apply_patch("a\nb\r\nc\n", 1, 1, "A") == "A\nb\r\nc\n"
-
-
 def test_patch_tool_preserves_crlf_bytes(make_workspace):
     # 도구가 read_text 로 CRLF 를 \n 으로 번역해 손상시키지 않는다
     ws = make_workspace({})
@@ -143,7 +94,5 @@ def test_patch_insert_anchor_catches_drift(make_workspace):
     # 삽입에서도 expected_head 로 드리프트를 잡는다
     ws = make_workspace({"a.py": "a\nDRIFT\nb\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({
-        "path": "a.py", "start_line": 2, "end_line": 1, "replacement": "X", "expected_head": "b"})
-    assert "앵커 불일치" in out
+    assert "앵커 불일치" in fails(tools["patch_file"], path="a.py", start_line=2, end_line=1, replacement="X", expected_head="b")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "a\nDRIFT\nb\n"   # 무변경

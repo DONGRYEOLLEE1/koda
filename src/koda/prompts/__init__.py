@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,3 +14,20 @@ def load_prompt(name: str) -> str:
     if not path.exists():
         raise FileNotFoundError(f"프롬프트 파일 없음: {path}")
     return path.read_text(encoding="utf-8").strip()
+
+
+@lru_cache(maxsize=None)
+def _sections(file: str) -> dict[str, str]:
+    """{name: text} of a file with many short texts, each below a line `## name`."""
+    _, *parts = re.split(r"^## (\w+)\n", load_prompt(file), flags=re.M)
+    return {name: text.strip() for name, text in zip(parts[::2], parts[1::2])}
+
+
+def section(file: str, name: str, /, **fields) -> str:
+    """One of the short texts of a file with its {fields} filled in."""
+    return _sections(file)[name].format(**fields)
+
+
+def note_text(name: str, /, **fields) -> str:
+    """What koda itself says to the model in a conversation: a section of notes.md with its fields filled in."""
+    return "(koda: " + section("notes", name, **fields) + ")"

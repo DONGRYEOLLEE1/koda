@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from harness import invoke
 
 from koda.screen import render as R
 from koda.screen import webkit as W
@@ -41,13 +42,14 @@ def page(tmp_path, monkeypatch, ports):
         raise R._NoBrowser(R.PLAYWRIGHT_MISSING)
 
     monkeypatch.setattr(R, "_with_chromium", none)
-    tool = next(t for t in make_screen_tools(Workspace(tmp_path), None, "http://x/props", None, lambda: ports) if t.name == "render_page")
+    tool = next(t for t in make_screen_tools(Workspace(tmp_path), None, lambda: ports) if t.name == "render_page")
+    tool.handle_tool_error = True           # as in agent/calls.py
 
     def go(html="", target="index.html", files=None, **args):
         (tmp_path / "index.html").write_text("<!DOCTYPE html><meta charset=utf-8>" + html, encoding="utf-8")
         for name, text in (files or {}).items():
             (tmp_path / name).write_text(text, encoding="utf-8")
-        out = tool.invoke({"target": target, **args})
+        out = invoke(tool, target=target, **args)
         if "WebKit 으로도" in out:
             pytest.skip(out)        # no screen to render for, as over ssh
         return out
@@ -195,7 +197,7 @@ def test_timers_and_frames_run_at_full_speed(page):
 def test_a_page_that_hangs_is_not_a_missing_browser(page, monkeypatch, html, script, whose):
     monkeypatch.setattr(R, "GOTO_TIMEOUT_MS", 1500)
     out = page(html, script=script)
-    assert out.startswith("오류: 페이지가 멈춰") and whose in out and "브라우저가 없다" not in out
+    assert out.startswith("페이지가 멈춰") and whose in out and "브라우저가 없다" not in out
 
 
 @pytest.mark.parametrize("html, what", [
@@ -552,7 +554,7 @@ def test_a_console_that_is_not_passed_on_leaves_what_the_page_says(tmp_path):
 
 def test_a_render_that_is_stopped_ends_at_once(page, tmp_path, served, monkeypatch):
     page("<body><p>x</p><script>while (true) {}</script>", target="index.htm")          # writes the file, and that target is not there
-    tool = next(t for t in make_screen_tools(Workspace(tmp_path), None, "http://x/props") if t.name == "render_page")
+    tool = next(t for t in make_screen_tools(Workspace(tmp_path), None) if t.name == "render_page")
 
     started, popen = [], subprocess.Popen
     monkeypatch.setattr(W.subprocess, "Popen", lambda *a, **kw: started.append(popen(*a, **kw)) or started[-1])
@@ -590,7 +592,7 @@ def test_a_page_of_a_local_server(page, tmp_path, served):
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         nobody = f"http://127.0.0.1:{free.getsockname()[1]}/"
-    assert page(target=nobody).startswith("오류: 페이지를 열 수 없다") and "떠 있는지 보라" in page(target=nobody)
+    assert page(target=nobody).startswith("페이지를 열 수 없다") and "떠 있는지 보라" in page(target=nobody)
 
 
 def test_a_browser_that_is_not_there_is_looked_for_once(tmp_path, monkeypatch):

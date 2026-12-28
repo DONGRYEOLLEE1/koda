@@ -6,28 +6,25 @@ import struct
 import zlib
 
 import pytest
+from harness import fails
 from langchain_core.messages import HumanMessage
 
-from koda.llm import _UNSUPPORTED_METHODS
 from koda.screen import store
+from koda.screen.diff import VLM_ERROR_NOTE
 from koda.screen.dom import DomBox
 from koda.screen.schema import ElementOut, ScreenParseOut
 from koda.tools import screen as screen_tools
-from koda.tools import vision
 from koda.tools.screen import (
     CACHED_NOTE,
     DOM_ONLY_BETWEEN_RENDERS,
     EXTERNALLY_MODIFIED,
-    IMAGE_REJECTED,
     NO_STRUCTURED_OUTPUT,
-    OUTSIDE_WORKSPACE,
-    SERVER_ERROR,
     STALE_NOTE,
     make_screen_tools,
 )
+from koda.tools.vision import OUTSIDE_WORKSPACE
 from koda.workspace import Workspace
 
-PROPS = "http://vision.test/props"
 
 
 def png_bytes(w: int, h: int, salt: bytes = b"") -> bytes:
@@ -54,12 +51,10 @@ class _FakeVision:
         self.result = result
         self.exc = exc
         self.calls = 0
-        self.methods: list[str] = []
         self.messages: list = []
 
-    def with_structured_output(self, schema, method=None):
+    def with_structured_output(self, schema):
         outer = self
-        outer.methods.append(method)
 
         class _Runnable:
             async def ainvoke(self, messages, config=None):
@@ -73,9 +68,7 @@ class _FakeVision:
 
 
 @pytest.fixture(autouse=True)
-def _isolate(monkeypatch):
-    # No HTTP probe: behave like a non-llama.cpp gateway. The registry starts empty.
-    monkeypatch.setitem(vision._VISION_SUPPORT_CACHE, PROPS, None)
+def _isolate():
     store.clear_registry()
     yield
     store.clear_registry()
@@ -89,8 +82,8 @@ def ws(tmp_path) -> Workspace:
     return Workspace(tmp_path)
 
 
-def _tools(ws, model=None, methods=None):
-    return {t.name: _Called(t) for t in make_screen_tools(ws, model or _FakeVision(_out(*_TWO)), PROPS, methods)}
+def _tools(ws, model=None):
+    return {t.name: _Called(t) for t in make_screen_tools(ws, model or _FakeVision(_out(*_TWO)))}
 
 
 class _Called:
@@ -99,8 +92,11 @@ class _Called:
     def __init__(self, tool):
         self._tool = tool
 
+    def ainvoke(self, args):
+        return self._tool.ainvoke(args)
+
     def invoke(self, args):
-        return asyncio.run(self._tool.ainvoke(args))
+        return asyncio.run(self.ainvoke(args))
 
 
 def _render(ws, name: str, boxes: list[DomBox], source_digest: str = "src", salt: bytes = b"") -> None:
@@ -114,7 +110,7 @@ def _box(i: int, t: str, text: str, px: list[int]) -> DomBox:
 
 
 def test_make_screen_tools_returns_the_three_tools_in_order(ws):
-    assert [t.name for t in make_screen_tools(ws, _FakeVision(), PROPS)] == ["parse_screen", "render_page", "screen_diff"]
+    assert [t.name for t in make_screen_tools(ws, _FakeVision())] == ["parse_screen", "render_page", "screen_diff"]
 
 
 # --- parse_screen ---
@@ -137,8 +133,8 @@ def test_parse_screen_saves_parse_and_formats_output(ws):
     assert data["image_sha256"] == store.file_sha256(ws.root / "shots" / "bug.png")
     assert store.registry_status(saved) == "fresh"
 
-    # The vision call carries the prompt and the image as a data URL, with remember=False.
-    assert model.calls == 1 and model.methods == ["json_schema"]
+    # The vision call carries the prompt and the image as a data URL.
+    assert model.calls == 1
     msg = model.messages[0][0]
     assert isinstance(msg, HumanMessage)
     assert "0~1000" in msg.content[0]["text"] and "최대 80개" in msg.content[0]["text"]
@@ -200,8 +196,8 @@ def test_parse_screen_refuses_a_tampered_cached_parse_and_notes_an_old_one(ws):
     saved.write_text(json.dumps(data), encoding="utf-8")
     assert store.registry_status(saved) == "modified"
 
-    assert tools["parse_screen"].invoke({"path": "shots/bug.png"}) == EXTERNALLY_MODIFIED
-    assert tools["screen_diff"].invoke({"before": "shots/bug.png", "after": "design.png"}) == EXTERNALLY_MODIFIED
+    assert fails(tools["parse_screen"], path="shots/bug.png") == EXTERNALLY_MODIFIED
+    assert fails(tools["screen_diff"], before="shots/bug.png", after="design.png") == EXTERNALLY_MODIFIED
     assert model.calls == 1
 
     store.clear_registry()                                # a parse left by an earlier koda process
@@ -209,7 +205,7 @@ def test_parse_screen_refuses_a_tampered_cached_parse_and_notes_an_old_one(ws):
     assert out.splitlines()[2:4] == [CACHED_NOTE, STALE_NOTE] and out.splitlines()[0].startswith("요소 0개")
     model.result = _out(*_TWO)
     out = tools["screen_diff"].invoke({"before": "shots/bug.png", "after": "design.png"})
-    assert out.splitlines()[1] == "참고: type 변경 0 · 컨테이너 차이 0 · 이전 실행 산출물"
+    assert out.splitlines()[1] == f"참고: type 변경 0 · 컨테이너 차이 0 · {VLM_ERROR_NOTE} · 이전 실행 산출물"
 
 
 def test_parse_screen_render_input_keeps_the_stem_and_marks_the_source(ws):
@@ -220,61 +216,33 @@ def test_parse_screen_render_input_keeps_the_stem_and_marks_the_source(ws):
 
 
 def test_parse_screen_structured_none_and_image_rejection(ws):
-    assert _tools(ws, _FakeVision(result=None))["parse_screen"].invoke({"path": "shots/bug.png"}) == NO_STRUCTURED_OUTPUT
+    assert fails(_tools(ws, _FakeVision(result=None))["parse_screen"], path="shots/bug.png") == NO_STRUCTURED_OUTPUT
 
     rejected = Exception("Error code: 400 - {'error': 'image input is not supported by this model'}")
     rejected.status_code = 400
-    assert _tools(ws, _FakeVision(exc=rejected))["parse_screen"].invoke({"path": "shots/bug.png"}) == IMAGE_REJECTED
-    assert not _UNSUPPORTED_METHODS                      # remember=False: the text calls keep their method
-
-    out = _tools(ws, _FakeVision(exc=RuntimeError("Error code: 400 - Failed to load image or audio file")))["parse_screen"].invoke({"path": "shots/bug.png"})
-    assert out.startswith("오류: 서버가 이 이미지를 거절했다(Error code: 400 - Failed to load image")
-
-    out = _tools(ws, _FakeVision(exc=RuntimeError("connection reset")))["parse_screen"].invoke({"path": "shots/bug.png"})
-    assert out.startswith("오류: 화면 파싱 실패(RuntimeError)")
+    out = fails(_tools(ws, _FakeVision(exc=rejected))["parse_screen"], path="shots/bug.png")
+    assert out.startswith("화면 파싱 실패(Exception: Error code: 400") and "image input is not supported by this model" in out and "VISION_MODEL" in out
     assert not (ws.root / ".koda" / "renders" / "src__shots_bug.parse.json").exists()
 
 
-def test_parse_screen_raising_structured_is_handled(ws, monkeypatch):
-    async def boom(*a, **kw):
-        raise RuntimeError("HTTP 400 Bad Request")
-    monkeypatch.setattr(screen_tools, "astructured", boom)
-    assert _tools(ws)["parse_screen"].invoke({"path": "shots/bug.png"}).startswith("오류: 서버가 이 이미지를 거절했다(HTTP 400 Bad Request)")
-
-
-def test_parse_screen_server_error_marker_and_mmproj(ws, monkeypatch):
-    poisoned = _out({"type": "TEXT", "text": "x", "bbox": [0, 0, 1, 1]}, summary="Media upload error: 500")
-    assert _tools(ws, _FakeVision(poisoned))["parse_screen"].invoke({"path": "shots/bug.png"}) == SERVER_ERROR
-
-    monkeypatch.setitem(vision._VISION_SUPPORT_CACHE, PROPS, False)
-    model = _FakeVision(_out(*_TWO))
-    out = _tools(ws, model)["parse_screen"].invoke({"path": "shots/bug.png"})
-    assert "mmproj" in out and model.calls == 0
-
-
-def test_parse_screen_pins_methods_from_settings(ws):
-    model = _FakeVision(_out(*_TWO))
-    _tools(ws, model, methods=("function_calling",))["parse_screen"].invoke({"path": "shots/bug.png"})
-    assert model.methods == ["function_calling"]
 
 
 def test_parse_screen_path_errors(ws):
     tool = _tools(ws, _FakeVision(exc=AssertionError("must not be called")))["parse_screen"]
-    assert tool.invoke({"path": "../x.png"}) == OUTSIDE_WORKSPACE
-    assert tool.invoke({"path": "/etc/x.png"}) == OUTSIDE_WORKSPACE
+    assert fails(tool, path="../x.png") == OUTSIDE_WORKSPACE
+    assert fails(tool, path="/etc/x.png") == OUTSIDE_WORKSPACE
     (ws.root / ".koda" / "sessions").mkdir(parents=True)
     (ws.root / ".koda" / "sessions" / "x.png").write_bytes(png_bytes(1, 1))
-    out = tool.invoke({"path": ".koda/sessions/x.png"})
-    assert out.startswith("오류:") and out != OUTSIDE_WORKSPACE
+    assert fails(tool, path=".koda/sessions/x.png") != OUTSIDE_WORKSPACE
     (ws.root / "note.txt").write_text("x")
-    assert "확장자" in tool.invoke({"path": "note.txt"})
-    assert "없음" in tool.invoke({"path": "missing.png"})
+    assert "확장자" in fails(tool, path="note.txt")
+    assert "없음" in fails(tool, path="missing.png")
 
 
 def test_parse_screen_refuses_an_externally_modified_render(ws):
     png = store.save_png(ws, "after", png_bytes(10, 10))
     png.write_bytes(png_bytes(10, 10, b"tampered"))
-    assert _tools(ws)["parse_screen"].invoke({"path": ".koda/renders/after.png"}) == EXTERNALLY_MODIFIED
+    assert fails(_tools(ws)["parse_screen"], path=".koda/renders/after.png") == EXTERNALLY_MODIFIED
 
 
 def test_parse_screen_lists_at_most_eighty_elements(ws):
@@ -302,8 +270,8 @@ def test_screen_diff_pixel_identical_needs_no_model(ws):
 
 def test_screen_diff_refuses_a_render_that_has_replaced_the_one_before(ws):
     _render(ws, "index", [_box(1, "HEADING", "제목", [40, 120, 420, 180])], "s1")
-    out = _tools(ws, _FakeVision())["screen_diff"].invoke({"before": ".koda/renders/index.png", "after": ".koda/renders/index.png"})
-    assert out.startswith("오류: before 와 after 가 같은 파일이다") and "서로 다른 name" in out
+    out = fails(_tools(ws, _FakeVision())["screen_diff"], before=".koda/renders/index.png", after=".koda/renders/index.png")
+    assert out.startswith("before 와 after 가 같은 파일이다") and "서로 다른 name" in out
 
 
 def test_screen_diff_dom_path_for_two_renders(ws):
@@ -349,7 +317,7 @@ def test_screen_diff_vlm_path_when_one_side_is_a_workspace_image(ws):
     lines = out.splitlines()
 
     assert lines[0] == "동등 · VLM 비교 · 요소 2/2 일치 · 이동 0 · 글자 변경 0 (허용 30)"
-    assert lines[1] == "참고: type 변경 0 · 컨테이너 차이 0"
+    assert lines[1] == f"참고: type 변경 0 · 컨테이너 차이 0 · {VLM_ERROR_NOTE}"
     assert model.calls == 2
     renders = ws.root / ".koda" / "renders"
     assert (renders / "src__design.parse.json").is_file() and (renders / "after.parse.json").is_file()
@@ -372,7 +340,7 @@ def test_screen_diff_accepts_parse_json_inputs(ws):
     assert model.calls == 2
     assert out.splitlines()[:3] == [
         "차이 1건 · VLM 비교 · 누락 1 · 추가 0 · 글자 변경 0 · 이동 0 (허용 30)",
-        "참고: type 변경 0 · 컨테이너 차이 0",
+        f"참고: type 변경 0 · 컨테이너 차이 0 · {VLM_ERROR_NOTE}",
         '누락: e2 TEXT "본문" [200,120,600,180]',
     ]
     assert (ws.root / ".koda" / "renders" / "src__shots_bug__src__design.diff.json").is_file()
@@ -380,8 +348,8 @@ def test_screen_diff_accepts_parse_json_inputs(ws):
 
 def test_screen_diff_size_mismatch_is_an_error_on_the_vlm_path(ws):
     (ws.root / "tall.png").write_bytes(png_bytes(1280, 1600))
-    out = _tools(ws)["screen_diff"].invoke({"before": "design.png", "after": "tall.png"})
-    assert out == "오류: 이미지 크기가 다르다(1280x800 vs 1280x1600). 같은 viewport·full_page 로 렌더하라"
+    out = fails(_tools(ws)["screen_diff"], before="design.png", after="tall.png")
+    assert out == "이미지 크기가 다르다(1280x800 vs 1280x1600). 같은 viewport·full_page 로 렌더하라"
 
     # DOM comparison is in px, so differing sizes still proceed.
     _render(ws, "wide", [_box(1, "TEXT", "x", [0, 0, 10, 10])])
@@ -400,11 +368,11 @@ def test_screen_diff_detects_external_modification_and_notes_stale_inputs(ws):
     meta = store.meta_path(ws, "after")
     meta.write_text(json.dumps({"target": "site/index.html", "source_digest": "forged"}), encoding="utf-8")
     assert store.registry_status(meta) == "modified"
-    assert tool.invoke({"before": ".koda/renders/before.png", "after": ".koda/renders/after.png"}) == EXTERNALLY_MODIFIED
+    assert fails(tool, before=".koda/renders/before.png", after=".koda/renders/after.png") == EXTERNALLY_MODIFIED
 
     _render(ws, "after", boxes, "s2")
     store.dom_path(ws, "after").write_text('{"image":"after.png","size":{"w":1280,"h":800},"boxes":[]}', encoding="utf-8")
-    assert tool.invoke({"before": ".koda/renders/before.png", "after": ".koda/renders/after.png"}) == EXTERNALLY_MODIFIED
+    assert fails(tool, before=".koda/renders/before.png", after=".koda/renders/after.png") == EXTERNALLY_MODIFIED
 
     store.clear_registry()                                 # as if a previous koda process made the files
     out = tool.invoke({"before": ".koda/renders/before.png", "after": ".koda/renders/after.png"})
@@ -417,11 +385,11 @@ def test_screen_diff_detects_external_modification_and_notes_stale_inputs(ws):
 
 def test_screen_diff_path_errors(ws):
     tool = _tools(ws, _FakeVision(exc=AssertionError("must not be called")))["screen_diff"]
-    assert tool.invoke({"before": "../x.png", "after": "design.png"}) == OUTSIDE_WORKSPACE
-    assert tool.invoke({"before": "design.png", "after": "/tmp/x.png"}) == OUTSIDE_WORKSPACE
-    assert tool.invoke({"before": "design.png", "after": "missing.png"}).startswith("오류:")
+    assert fails(tool, before="../x.png", after="design.png") == OUTSIDE_WORKSPACE
+    assert fails(tool, before="design.png", after="/tmp/x.png") == OUTSIDE_WORKSPACE
+    assert "missing.png" in fails(tool, before="design.png", after="missing.png")
     _render(ws, "after", [_box(1, "TEXT", "x", [0, 0, 10, 10])])
-    assert tool.invoke({"before": ".koda/renders/after.dom.json", "after": "design.png"}) == DOM_ONLY_BETWEEN_RENDERS
+    assert fails(tool, before=".koda/renders/after.dom.json", after="design.png") == DOM_ONLY_BETWEEN_RENDERS
 
 
 def test_screen_diff_rejects_parse_files_outside_renders(ws):
@@ -433,8 +401,7 @@ def test_screen_diff_rejects_parse_files_outside_renders(ws):
     for name in ("before.parse.json", "after.parse.json"):
         (ws.root / name).write_text(json.dumps(parse), encoding="utf-8")
     tool = _tools(ws, _FakeVision(exc=AssertionError("must not be called")))["screen_diff"]
-    out = tool.invoke({"before": "before.parse.json", "after": "after.parse.json"})
-    assert out.startswith("오류: 파싱 파일은 .koda/renders/ 아래에만 있다")
+    assert fails(tool, before="before.parse.json", after="after.parse.json").startswith("파싱 파일은 .koda/renders/ 아래에만 있다")
     assert not list((ws.root / ".koda" / "renders").glob("*.diff.json"))
 
 
@@ -446,13 +413,11 @@ def test_screen_diff_applies_size_limits_to_a_renders_sidecars(ws, monkeypatch):
     tool = _tools(ws, _FakeVision(exc=AssertionError("must not be called")))["screen_diff"]
 
     monkeypatch.setattr(store, "MAX_PARSE_BYTES", 100)
-    out = tool.invoke({"before": ".koda/renders/small.png", "after": ".koda/renders/big.png"})
-    assert out.startswith("오류: DOM 파일이 너무 크다")
+    assert fails(tool, before=".koda/renders/small.png", after=".koda/renders/big.png").startswith("DOM 파일이 너무 크다")
     monkeypatch.setattr(store, "MAX_PARSE_BYTES", 2 * 1024 * 1024)
 
     monkeypatch.setattr(screen_tools, "MAX_DOM_BOXES", 2)
-    out = tool.invoke({"before": ".koda/renders/small.png", "after": ".koda/renders/big.png"})
-    assert out == "오류: DOM 박스가 너무 많다(3개). 최대 2개."
+    assert fails(tool, before=".koda/renders/small.png", after=".koda/renders/big.png") == "DOM 박스가 너무 많다(3개). 최대 2개."
 
 
 def test_screen_diff_falls_back_to_vlm_when_a_render_has_no_dom(ws):

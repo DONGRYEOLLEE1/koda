@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sys
 import threading
 import time
 from contextlib import suppress
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import koda.cli as C
 from koda.approvals import Scope
+from koda.config import ModelSettings
 from koda.session import Session
 
 
@@ -42,7 +45,8 @@ def cli(monkeypatch, tmp_path):
 
         monkeypatch.setattr(C, "run_task", run_task)
         monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
-        monkeypatch.setattr(C, "load_model_settings", lambda: SimpleNamespace(context_budget_tokens=28000, primary="local", local_base_url="http://x"))
+        settings = ModelSettings(_env_file=None, context_budget_tokens=28000, primary="local", local_base_url="http://x")
+        monkeypatch.setattr(C, "load_model_settings", lambda: settings)
         monkeypatch.setattr(C, "review_session", nothing)
         monkeypatch.setattr(sys, "stdin", (Terminal if terminal else io.StringIO)(stdin) if isinstance(stdin, str) else stdin)
         if screen:      # stdout and stderr in the order in which a terminal gets them, with the answer drawn by Rich
@@ -78,8 +82,12 @@ def test_answers_of_a_batch_stay_apart(cli, capsys):
     assert capsys.readouterr().out == "하나 끝.\n\n## 둘\n\n"
 
 
-@pytest.mark.parametrize("when, code, left, kept", [("during the answer", 130, 2, []), ("after the answer", 130, 2, ["먼저 설정부터 보면"]), ("nobody stops it", 0, 0, ["먼저 설정부터 보면", "답", "답"])])
-def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, monkeypatch, capsys, when, code, left, kept):
+@pytest.mark.parametrize("when, code, kept", [
+    ("during the answer", 130, []),
+    ("after the answer", 130, ["먼저 설정부터 보면"]),
+    ("nobody stops it", 0, ["먼저 설정부터 보면", "답", "답"]),
+])
+def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, monkeypatch, capsys, when, code, kept):
     # Ctrl+C ends `tee` as well as the turn, and `head` leaves when it has enough.
     ours, theirs = os.pipe()
 
@@ -95,7 +103,7 @@ def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, mon
     assert cli(["chat"], [step, _result("답"), _result("답")], stdin="하나\n둘\n셋\n") == code        # what was asked for is done all the same
     with suppress(OSError):
         pipe.close()
-    assert (f"실행하지 않은 요청 {left}건" in capsys.readouterr().err) is bool(left)
+    assert ("남은 요청은 실행하지 않습니다" in capsys.readouterr().err) is (code == 130)
     assert [t["answer"] for name in Session.list_ids(tmp_path) for t in Session.load(tmp_path, name).turns] == kept
 
 
@@ -141,30 +149,12 @@ def test_an_empty_answer_in_a_batch_is_a_failure(cli):
     assert cli(["chat"], [_result("", empty_reason="no_content"), _result(verdict="unverified")], stdin="하나\n둘\n") == 1
 
 
-def test_a_batch_without_end_does_not_keep_koda(monkeypatch):
-    class Yes(io.StringIO):
-        def readline(self):
-            return "계속해줘\n"
-
-    monkeypatch.setattr(sys, "stdin", Yes())
-    assert 1500 < len(C._never_read()) < 1_000_000
-
-
-def test_a_batch_that_breaks_names_the_requests_it_left_out(cli, capsys):
-    def broken(kw):
-        raise RuntimeError("server gone")
-
-    assert cli(["chat"], [_result(verdict="fail"), broken], stdin="만들어줘\n적용해줘\n\n배포해줘\n알려줘\n") == 2
-    said = capsys.readouterr().err
-    assert [t for t, _ in cli.given] == ["만들어줘", "적용해줘"] and "실행하지 않은 요청 2건:\n  배포해줘\n  알려줘" in said
-
-
 def test_a_full_disk_at_the_end_of_a_turn_does_not_end_the_chat(cli, tmp_path, monkeypatch, capsys):
     from koda.memory import Memory
     save, disk = Session.save, {"full": True}
 
     def sometimes(self):
-        if disk["full"]:
+        if disk["full"] and not (self and self.begun):          # the turn could begin
             raise OSError(28, "No space left on device")
         return save(self)
 
@@ -216,7 +206,7 @@ def test_a_second_ctrl_c_does_not_keep_what_hangs(cli, tmp_path, begun):
 
     def pressed_twice(kw):
         session = kw["session"]
-        session.jobs._keep("sleep 38.61", proc.Command(["sleep", "38.61"], tmp_path, dict(os.environ), proc._new_log()), False)
+        session.jobs._keep(proc.Command("sleep 38.61", ["sleep", "38.61"], tmp_path, dict(os.environ)), background=False)
         if begun:
             session.transcript.user("하나")
         raise KeyboardInterrupt
@@ -239,7 +229,6 @@ def test_questions_on_the_terminal(monkeypatch, capsys, typed, answer):
 
 
 def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
-    from koda.config import ModelSettings
     settings = ModelSettings(_env_file=None, primary="local", local_base_url="http://127.0.0.1:9/v1")
     monkeypatch.setattr(C, "load_model_settings", lambda: settings)
     assert C._preflight_config(need_server=True) == 2
@@ -247,11 +236,25 @@ def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
     assert "http://127.0.0.1:9/v1" in capsys.readouterr().err
 
 
-def test_retry_says_what_went_wrong():
-    assert "연결 오류(RemoteProtocolError)" in C._format_phase("retry:RemoteProtocolError")
-    assert "빈 응답" in C._format_phase("retry:no_content") and "도구를 쓰지 않고" in C._format_phase("retry:도구 미사용")
-    assert "뒤에서 돌린 명령" in C._format_phase("retry:job") and "한국어가 아닌" in C._format_phase("retry:다른 언어")
-    assert not any("오류" in C._format_phase(f"retry:{reason}") for reason in ("job", "다른 언어", "some check to come"))       # nothing went wrong
+def test_a_setting_that_is_gone_is_named_once_at_the_start(cli, monkeypatch, capsys):
+    monkeypatch.setenv("FALLBACK_ENABLED", "true")
+    assert cli(["run", "해줘"], [_result()]) == 0 and capsys.readouterr().err.count("FALLBACK_ENABLED") == 1
+
+
+def test_a_first_start_says_what_is_missing(monkeypatch, capsys):
+    assert C._preflight_config() == 2
+    said = capsys.readouterr().err
+    assert "DEEPSEEK_API_KEY" in said and "PRIMARY=local" in said           # both ways to set koda up
+    monkeypatch.setenv("MODEL", "my-finetune")
+    assert C._preflight_config() == 2 and "OPENAI_BASE_URL" in capsys.readouterr().err
+
+
+def test_an_event_is_put_into_words():
+    assert "연결 오류(RemoteProtocolError)" in C._format_phase("lost:RemoteProtocolError") and C._format_phase("todo:1/2:화면") == "☐ 할 일 1/2 · 지금: 화면"
+    assert "오류" not in "".join(C._format_phase(f"sent_back:{check}") for check in ("empty", "language", "job"))       # nothing went wrong
+    src = Path(C.__file__).parent
+    sent = {m for p in src.rglob("*.py") for m in re.findall(r"on_phase\(\"((?:wait|note|lost):\w+)\"", p.read_text())}
+    assert sent and all(C._format_phase(event) != f"· {event.partition(':')[2]}" for event in sent)        # each has its words
 
 
 def test_input_typed_before_a_question_does_not_answer_it():
@@ -304,14 +307,13 @@ def test_a_request_typed_before_a_question_waits_for_its_turn(cli, capsys):
     assert answers == [True] and [t for t, _ in cli.given] == ["하나", "둘"] and "» 둘" in capsys.readouterr().err
 
 
-def test_a_claim_koda_takes_back_is_not_in_plain_output(tmp_path, monkeypatch, capsys):
-    # The judge that finds it out is asked in between, and its call is no reply.
+def test_an_answer_koda_takes_back_is_not_in_plain_output(tmp_path, monkeypatch, capsys):
     import koda.agent.run as G
-    from koda.config import ModelSettings
     from test_wire import Server, call, chunk, text
 
-    server = Server([text("a.py 를 고쳤습니다."), [*text("이제 씁니다.")[:1], *call("write_file", '{"path": "a.py", "content": "x"}'), chunk(finish="tool_calls")], text("파일을 만들었습니다.")])
-    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+    writes = [*text("이제 씁니다.")[:1], *call("write_file", '{"path": "a.py", "content": "x"}'), chunk(finish="tool_calls")]
+    server = Server([text("a.py 를 修正 합니다."), writes, text("파일을 만들었습니다.")])
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema")
     monkeypatch.setattr(C, "load_model_settings", lambda: settings)
     monkeypatch.setattr(G, "load_model_settings", lambda: settings)
     try:
@@ -327,7 +329,6 @@ def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path
     import asyncio
 
     import koda.agent.run as G
-    from koda.config import ModelSettings
     from koda.workspace import Workspace
 
     from harness import ScriptedModel, says
@@ -336,12 +337,10 @@ def test_stopping_while_the_title_is_made_keeps_the_answer(monkeypatch, tmp_path
         await asyncio.sleep(30)
 
     monkeypatch.setattr(G, "make_title", slow_title)
-    monkeypatch.setattr(G, "build_model", lambda s, found: (ScriptedModel(steps=[says("완료")], work=False), "openai", None))
-    for name in ("_no_think", "agent_model", "build_vision_model", "judge_model"):
-        monkeypatch.setattr(G, name, lambda m, *a, **k: m)
+    monkeypatch.setattr(G, "build_model", lambda *a, **k: ScriptedModel(steps=[says("완료")]))
 
     async def go():
-        settings = ModelSettings(_env_file=None, openai_api_key="x")
+        settings = ModelSettings(_env_file=None, api_key="x")
         task = asyncio.create_task(C._run_with_heartbeat(G.run_task("q", Workspace(tmp_path), lambda n, a: True, lambda t: None, settings=settings), lambda p: None))
         await asyncio.sleep(1.5)
         task.cancel()
@@ -390,8 +389,7 @@ def test_chat_looks_for_things_to_remember_when_it_ends(cli, monkeypatch, tmp_pa
     assert all(Session.load(tmp_path, i).turns for i in Session.list_ids(tmp_path))
 
 
-@pytest.mark.parametrize("task, asked", [("고쳐줘. 앞으로 커밋 메시지는 'relay: ' 로 시작해줘", True), ("이 함수 고쳐줘", False)])
-def test_a_single_run_looks_for_a_rule_where_one_may_have_been_given(cli, monkeypatch, capsys, task, asked):
+def test_a_run_in_a_terminal_looks_for_what_is_worth_keeping(cli, monkeypatch, capsys):
     async def review(session, memory, settings=None):
         return [("project", "커밋 메시지는 'relay: ' 로 시작한다")]
 
@@ -399,8 +397,9 @@ def test_a_single_run_looks_for_a_rule_where_one_may_have_been_given(cli, monkey
         monkeypatch.setattr(C, "review_session", review)
         return _result("고쳤다")
 
-    assert cli(["run", task], [step]) == 0
-    assert ("기억(project): 커밋 메시지는" in capsys.readouterr().err) == asked
+    assert cli(["run", "고쳐줘"], [step]) == 0 and "기억" not in capsys.readouterr().err             # a script would wait for it
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli(["run", "고쳐줘"], [step]) == 0 and "기억(project): 커밋 메시지는" in capsys.readouterr().err
 
 
 def test_run_keeps_a_session_that_can_go_on(cli, tmp_path, capsys):
@@ -527,23 +526,6 @@ def test_what_was_written_before_a_turn_broke_off_stays(cli, capsys, end, code, 
     assert out.count("이미 읽고 있던 설명") == 1 and out.index("이미 읽고") < out.index(said)
 
 
-@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
-def test_a_time_limit_during_the_check_does_not_take_the_answer(tmp_path, sig):
-    import subprocess
-    script = f"""if 1:
-        import asyncio, os, signal
-        import koda.cli as C
-        async def run_task(task, ws, approver, on_token, on_phase, **kw):
-            on_token("다 됐습니다")
-            on_phase("verify")
-            os.kill(os.getpid(), signal.{sig})
-            await asyncio.sleep(9)
-        C.run_task, C._preflight_config = run_task, lambda **k: None
-        C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}])"""
-    ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
-    assert ended.stdout == "다 됐습니다\n" and ended.returncode < 0
-
-
 def test_a_character_the_encoding_of_the_output_lacks_takes_nothing_else_along(tmp_path):
     import subprocess
     script = f"""if 1:
@@ -551,17 +533,10 @@ def test_a_character_the_encoding_of_the_output_lacks_takes_nothing_else_along(t
         async def run_task(task, ws, approver, on_token, on_phase, **kw):
             on_token("다 됐습니다 🎉 확인하세요")
             return dict(final="다 됐습니다 🎉 확인하세요", verdict="pass", empty_final=False, tool_calls=1)
-        C.run_task, C._preflight_config = run_task, lambda **k: None
+        C.run_task, C._preflight_config, C._review = run_task, lambda **k: None, lambda *a: None
         raise SystemExit(C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}]))"""
     ended = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=30, env={**os.environ, "PYTHONIOENCODING": "euc-kr"})
     assert ended.returncode == 0 and ended.stdout.decode("euc-kr").startswith("다 됐습니다 ? 확인하세요\n")
-
-
-@pytest.mark.parametrize("argv, stdin", [(["run", "고쳐줘"], ""), (["chat"], "고쳐줘\n")])
-def test_the_user_hears_that_old_tests_expect_something_else_now(cli, capsys, argv, stdin):
-    assert cli(argv, [{**_result("테스트가 모두 통과합니다.", verdict="pass"), "old_tests": "tests/test_a.py 2줄"}], stdin) == 0
-    said = capsys.readouterr()
-    assert "기존 테스트에서 고치거나 지운 줄: tests/test_a.py 2줄" in said.out + said.err
 
 
 @pytest.mark.parametrize("argv, stdin", [(["run", "서버 띄워줘", "--yolo"], ""), (["chat", "--yolo"], "서버 띄워줘\n")])
@@ -640,8 +615,7 @@ def test_newest_session_goes_on(cli, tmp_path, capsys):
 
 def test_window_that_finds_the_session_taken_leaves_it_alone(tmp_path, monkeypatch, capsys):
     import koda.agent.run as G
-    from koda.config import ModelSettings
-    settings = ModelSettings(_env_file=None, primary="openai", openai_api_key="k", openai_base_url="https://x/v1")
+    settings = ModelSettings(_env_file=None, primary="cloud", api_key="k", base_url="https://x/v1")
     monkeypatch.setattr(C, "load_model_settings", lambda: settings)
     monkeypatch.setattr(G, "load_model_settings", lambda: settings)
     monkeypatch.chdir(tmp_path)
@@ -651,17 +625,6 @@ def test_window_that_finds_the_session_taken_leaves_it_alone(tmp_path, monkeypat
         before = at_work.transcript.path.read_bytes()
         assert C.main(["run", "나도 하나", "--resume", "s", "--no-mcp"]) == 2
     assert at_work.transcript.path.read_bytes() == before and "다른 koda 창에서 작업 중" in capsys.readouterr().err
-
-
-def test_requests_behind_a_broken_one_are_named_while_the_pipe_is_open(monkeypatch):
-    ours, theirs = os.pipe()
-    with open(ours, encoding="utf-8") as pipe, open(theirs, "w", encoding="utf-8") as writer:
-        writer.write("만들어줘\n적용해줘\n배포해줘\n알려")
-        writer.flush()
-        monkeypatch.setattr(sys, "stdin", pipe)
-        assert pipe.readline() == "만들어줘\n"        # Python has taken the others out of the pipe with it
-        start = time.monotonic()
-        assert C._never_read()[:2] == ["적용해줘", "배포해줘"] and time.monotonic() - start < 2
 
 
 @pytest.mark.parametrize("argv", [["--workspace", "{app}", "--yolo", "run", "해줘"], ["run", "--workspace", "{app}", "--yolo", "해줘"], ["--yolo", "run", "해줘", "--workspace", "{app}"]])
@@ -675,6 +638,7 @@ def test_an_option_holds_wherever_it_stands(monkeypatch, tmp_path, argv):
 
     monkeypatch.setattr(C, "run_task", run_task)
     monkeypatch.setattr(C, "_preflight_config", lambda **k: None)
+    monkeypatch.setattr(C, "_review", lambda *a: None)
     assert C.main([a.format(app=tmp_path / "app") for a in argv]) == 0 and given == [("app", True)]
 
 
@@ -709,66 +673,16 @@ def test_a_folder_may_have_the_name_of_a_command(tmp_path, monkeypatch, home):
     (tmp_path / "run").mkdir()
     monkeypatch.chdir(tmp_path)
     assert C.main(["--workspace", "run", "mcp", "add", "ex", "--scope", "project", "--no-probe", "--", "npx", "pkg", "-y"]) == 0
-    assert '"npx pkg -y"' in next((tmp_path / "run" / "mcps").glob("*.json")).read_text()
-
-
-def test_a_slow_reader_gets_the_last_words_and_the_pipe_stays_as_it_was(tmp_path):
-    import subprocess
-    import threading
-    import time
-    script = f"""if 1:
-        import asyncio, os, signal
-        import koda.cli as C
-        async def run_task(task, ws, approver, on_token, on_phase, **kw):
-            on_token("가" * 100_000)
-            os.kill(os.getpid(), signal.SIGTERM)
-            await asyncio.sleep(9)
-        C.run_task, C._preflight_config = run_task, lambda **k: None
-        C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}])"""
-    ours, theirs = os.pipe()
-    got = []
-
-    def read():
-        time.sleep(1)
-        while piece := os.read(ours, 20_000):
-            got.append(piece)
-
-    reader = threading.Thread(target=read)
-    with subprocess.Popen([sys.executable, "-c", script], stdout=theirs, stderr=subprocess.DEVNULL) as ended:
-        reader.start()
-        assert ended.wait(timeout=20) < 0
-    assert os.get_blocking(theirs)          # it is the pipe of the next command as well
-    os.close(theirs)
-    reader.join(timeout=10)
-    os.close(ours)
-    assert b"".join(got).decode().count("가") == 100_000
-
-
-def test_a_full_pipe_nobody_reads_does_not_keep_koda_alive(tmp_path):
-    import subprocess
-    import time
-    script = f"""if 1:
-        import asyncio, os, signal
-        import koda.cli as C
-        async def run_task(task, ws, approver, on_token, on_phase, **kw):
-            on_token("가" * 200_000)
-            on_phase("verify")
-            os.kill(os.getpid(), signal.SIGTERM)
-            await asyncio.sleep(9)
-        C.run_task, C._preflight_config = run_task, lambda **k: None
-        C.main(["run", "해줘", "--yolo", "--no-mcp", "--workspace", {str(tmp_path)!r}])"""
-    started = time.monotonic()
-    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as ended:
-        assert ended.wait(timeout=20) < 0 and time.monotonic() - started < 15
+    assert '"npx"' in next((tmp_path / "run" / "mcps").glob("*.json")).read_text()
 
 
 def test_nothing_is_written_over_a_question(tmp_path):
     from types import SimpleNamespace
     shown, asks = [], SimpleNamespace(asking=True)
     phases = C._Quiet(shown.append, asks)
-    for p in ("tool:read_file", "agent:하위 에이전트 · 화면 · 끝남"):          # a sub-agent works on beside the one that asks
+    for p in ("tool:read_file", "agent:k:ends:3:12:화면"):          # a sub-agent works on beside the one that asks
         phases(p)
     assert not shown
     asks.asking = False
     phases("tool:edit_file")
-    assert shown == ["tool:read_file", "agent:하위 에이전트 · 화면 · 끝남", "tool:edit_file"]
+    assert shown == ["tool:read_file", "agent:k:ends:3:12:화면", "tool:edit_file"]

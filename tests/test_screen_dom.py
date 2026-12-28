@@ -13,7 +13,6 @@ from koda.screen.dom import (
     INPUT_TYPES,
     MAX_DOM_BOXES,
     TAG_TYPES,
-    DomBox,
     boxes_from_raw,
     dom_type,
     evaluate_isolated,
@@ -96,7 +95,6 @@ def test_boxes_from_raw_assigns_ids_sorts_flipped_and_drops_malformed():
     ]
     assert boxes[0].bbox == [31, 150, 328, 225]
     assert boxes_from_raw(None, (1, 1)) == []
-    assert DomBox(**boxes[0].to_dict()) == boxes[0]
 
 
 def test_boxes_from_raw_drops_infinite_and_nan_coordinates():

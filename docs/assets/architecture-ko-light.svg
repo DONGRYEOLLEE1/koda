@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1276" viewBox="0 0 1600 1276" role="img" aria-labelledby="arch-title arch-desc" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, &quot;Helvetica Neue&quot;, Arial, &quot;Noto Sans&quot;, sans-serif">
 <title id="arch-title">koda 아키텍처: 에이전트 하나, 대화 하나</title>
-<desc id="arch-desc">koda 아키텍처를 위에서 아래로 그린 그림. koda, koda chat, koda run 이 요청을 세션마다 하나뿐인 대화에 넣는다. 에이전트 루프는 모델에 응답을 요청하고 응답이 부른 도구를 실행한다. 응답이 도구를 부르지 않으면 검사 여섯이 결과를 본다. 빈 답, 다른 언어, 아직 도는 명령, 하다 멈춘 일, 한 일이 없는 답, 그리고 스냅샷 두 개의 diff 와 koda 가 적은 도구 실행 기록과 앞선 요청들을 읽는 verifier 다. 처음으로 문제를 찾은 검사가 같은 대화에 지시를 돌려보낸다. 모든 도구 호출은 상한, 차단 게이트, 승인, 워크스페이스 샌드박스, 자격증명 가림을 거친다. 프롬프트는 뒤에만 덧붙고, 창이 거의 차면 메모, 줄인 도구 결과, 가장 오래된 부분의 기록으로 자리를 만든다. 대화와 스냅샷과 기억은 워크스페이스가 아니라 홈 폴더에 둔다</desc>
+<desc id="arch-desc">koda 아키텍처를 위에서 아래로 그린 그림. koda, koda chat, koda run 이 요청을 세션마다 하나뿐인 대화에 넣는다. 에이전트 루프는 모델에 응답을 요청하고 응답이 부른 도구를 실행한다. 응답이 도구를 부르지 않으면 검사 다섯이 결과를 본다. 빈 답, 다른 언어, 아직 도는 명령, 도구를 하나도 쓰지 않은 답, 그리고 스냅샷 두 개의 diff 와 koda 가 적은 도구 실행 기록과 앞선 요청들을 읽는 verifier 다. 처음으로 문제를 찾은 검사가 같은 대화에 지시를 돌려보낸다. 모든 도구 호출은 상한, 차단 게이트, 승인, 워크스페이스 샌드박스, 자격증명 가림을 거친다. 프롬프트는 뒤에만 덧붙고, 창이 거의 차면 메모, 줄인 도구 결과, 가장 오래된 부분의 요약으로 자리를 만든다. 대화와 스냅샷과 기억은 워크스페이스가 아니라 홈 폴더에 둔다</desc>
 <defs><marker id="arch-arrow-muted" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#8a8a8a"/></marker><marker id="arch-arrow-primary" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#006fea"/></marker><marker id="arch-arrow-rose" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#e7000b"/></marker><marker id="arch-arrow-green" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#0a7e3a"/></marker></defs>
 <rect width="1600" height="1276" fill="#ffffff"/>
 <text x="48" y="66" font-size="36" fill="#262626"><tspan fill="#0a0a0a" font-weight="800">koda</tspan><tspan fill="#626262" font-weight="400">  에이전트 하나, 대화 하나</tspan></text>
@@ -29,11 +29,11 @@
 <text x="504" y="272" font-size="18" fill="#262626" data-box="arch-model">시스템 프롬프트 하나</text>
 <text x="504" y="298" font-size="18" fill="#262626" data-box="arch-model">대화 전체</text>
 <text x="504" y="324" font-size="18" fill="#626262" data-box="arch-model">사고는 모델에 맞춰</text>
-<text x="504" y="350" font-size="18" fill="#626262" data-box="arch-model">변화 없는 호출 400회까지</text>
+<text x="504" y="350" font-size="18" fill="#626262" data-box="arch-model">요청마다 호출 1,000번까지</text>
 <rect x="824" y="196" width="260" height="172" rx="14" fill="#ffffff" stroke="#006fea" stroke-width="2.5" id="arch-tools"/>
 <text x="846" y="238" font-size="32" font-weight="700" fill="#0a0a0a" data-box="arch-tools">도구</text>
 <text x="846" y="272" font-size="18" fill="#262626" data-box="arch-tools">읽기 · 검색 · 셸 · 작업</text>
-<text x="846" y="298" font-size="18" fill="#262626" data-box="arch-tools">편집 도구 6개</text>
+<text x="846" y="298" font-size="18" fill="#262626" data-box="arch-tools">편집 도구 5개</text>
 <text x="846" y="324" font-size="18" fill="#262626" data-box="arch-tools">recall · remember · MCP</text>
 <text x="846" y="350" font-size="18" fill="#626262" data-box="arch-tools">하위: explore, delegate</text>
 <path d="M732 258 H822" fill="none" stroke="#006fea" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
@@ -55,14 +55,11 @@
 <text x="533" y="566" font-size="18" fill="#262626" data-box="arch-checks">아직 도는 명령이 있나?</text>
 <circle cx="795" cy="500" r="10" fill="#626262" stroke="#626262" stroke-width="1.5"/>
 <text x="795" y="504.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">4</text>
-<text x="813" y="506" font-size="18" fill="#262626" data-box="arch-checks">하다 멈췄나?</text>
-<circle cx="795" cy="530" r="10" fill="#626262" stroke="#626262" stroke-width="1.5"/>
+<text x="813" y="506" font-size="18" fill="#262626" data-box="arch-checks">도구를 안 썼나?</text>
+<circle cx="795" cy="530" r="10" fill="#0a7e3a" stroke="#0a7e3a" stroke-width="1.5"/>
 <text x="795" y="534.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">5</text>
-<text x="813" y="536" font-size="18" fill="#262626" data-box="arch-checks">한 일이 없나?</text>
-<circle cx="795" cy="560" r="10" fill="#0a7e3a" stroke="#0a7e3a" stroke-width="1.5"/>
-<text x="795" y="564.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">6</text>
-<text x="813" y="566" font-size="18" fill="#262626" data-box="arch-checks">증거가 맞나?</text>
-<text x="838" y="472" font-size="16" fill="#626262" data-box="arch-checks">5 와 6 은 모델에 묻는다</text>
+<text x="813" y="536" font-size="18" fill="#262626" data-box="arch-checks">증거가 맞나?</text>
+<text x="838" y="472" font-size="16" fill="#626262" data-box="arch-checks">4 와 5 는 모델에 묻는다</text>
 <path d="M482 512 H468 Q456 512 456 500 V294 Q456 282 468 282 H480" fill="none" stroke="#e7000b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
 <text x="470" y="406" font-size="16" fill="#c8000a">지시가 돌아간다</text>
 <rect x="1160" y="140" width="392" height="228" rx="14" fill="#ffffff" stroke="#0a7e3a" stroke-width="2.5" id="arch-verifier"/>
@@ -76,7 +73,7 @@
 <text x="1182" y="342" font-size="17" fill="#262626" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-verifier">→ pass | fail | unverified</text>
 <path d="M1040 432 V412 Q1040 400 1052 400 H1344 Q1356 400 1356 388 V370" fill="none" stroke="#0a7e3a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-green)"/>
 <circle cx="1080" cy="400" r="10" fill="#0a7e3a" stroke="#0a7e3a" stroke-width="1.5"/>
-<text x="1080" y="404.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">6</text>
+<text x="1080" y="404.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">5</text>
 <rect x="1160" y="432" width="392" height="158" rx="14" fill="#fafafa" stroke="#8a8a8a" stroke-width="2" id="arch-answer"/>
 <text x="1182" y="472" font-size="28" font-weight="700" fill="#0a0a0a" data-box="arch-answer">답</text>
 <text x="1182" y="506" font-size="18" fill="#262626" data-box="arch-answer">더 문제 삼는 검사가 없을 때</text>
@@ -89,7 +86,7 @@
 <text x="48" y="726" font-size="16" fill="#626262">호출</text>
 <rect x="150" y="690" width="296" height="134" rx="12" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-step0"/>
 <text x="170" y="726" font-size="22" font-weight="700" fill="#0a0a0a" data-box="arch-step0">이름과 상한</text>
-<text x="170" y="758" font-size="18" fill="#262626" data-box="arch-step0">인자 이름을 맞춘다</text>
+<text x="170" y="758" font-size="18" fill="#262626" data-box="arch-step0">인자를 검사한다</text>
 <text x="170" y="784" font-size="18" fill="#262626" data-box="arch-step0">쓰기는 하나씩 차례로</text>
 <text x="170" y="810" font-size="18" fill="#626262" data-box="arch-step0">끝없는 되풀이는 멈춘다</text>
 <path d="M446 742 H478" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
@@ -116,7 +113,7 @@
 <circle cx="1171" cy="752" r="10" fill="#006fea" stroke="#006fea" stroke-width="1.5"/>
 <text x="1171" y="756.68" font-size="13" font-weight="800" fill="#ffffff" text-anchor="middle">4</text>
 <text x="1188" y="758" font-size="18" fill="#262626" data-box="arch-step3">자격증명을 가린다</text>
-<text x="1160" y="784" font-size="18" fill="#262626" data-box="arch-step3">도구별 상한 3k~16k자</text>
+<text x="1160" y="784" font-size="18" fill="#262626" data-box="arch-step3">12,000자에서 자른다</text>
 <text x="1160" y="810" font-size="18" fill="#626262" data-box="arch-step3">원문은 read_artifact 로</text>
 <path d="M1436 742 H1550" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-muted)"/>
 <text x="1552" y="726" font-size="16" fill="#626262" text-anchor="end">결과</text>
@@ -127,15 +124,15 @@
 <rect x="262" y="900" width="176" height="54" rx="8" fill="#f3f3f3" stroke="#a1a1a1" stroke-width="2" id="arch-part1"/>
 <text x="350" y="933" font-size="18" fill="#262626" text-anchor="middle" data-box="arch-part1">도구 스키마</text>
 <rect x="442" y="900" width="232" height="54" rx="8" fill="#ffffff" stroke="#aa6a00" stroke-width="2" stroke-dasharray="6 5" id="arch-part2"/>
-<text x="558" y="933" font-size="18" fill="#262626" text-anchor="middle" data-box="arch-part2">3 기록</text>
+<text x="558" y="933" font-size="18" fill="#262626" text-anchor="middle" data-box="arch-part2">3 요약</text>
 <rect x="678" y="900" width="326" height="54" rx="8" fill="#ffffff" stroke="#aa6a00" stroke-width="2" id="arch-part3"/>
 <text x="841" y="933" font-size="18" fill="#262626" text-anchor="middle" data-box="arch-part3">2 오래된 단계, 줄여서</text>
 <rect x="1008" y="900" width="326" height="54" rx="8" fill="#ffffff" stroke="#006fea" stroke-width="2" id="arch-part4"/>
 <text x="1171" y="933" font-size="18" fill="#262626" text-anchor="middle" data-box="arch-part4">새 단계, 그대로</text>
 <rect x="1338" y="900" width="212" height="54" rx="8" fill="#ffffff" stroke="#8a8a8a" stroke-width="2" stroke-dasharray="5 5" id="arch-part5"/>
 <text x="1444" y="933" font-size="18" fill="#626262" text-anchor="middle" data-box="arch-part5">응답 자리</text>
-<text x="48" y="988" font-size="18" fill="#262626">거의 차면:  1 에이전트가 아직 필요한 것을 적어 둔다  →  2 오래된 도구 결과를 오래될수록 더 줄인다  →  3 가장 오래된 부분을 기록으로 바꾼다.</text>
-<text x="48" y="1014" font-size="18" fill="#626262">기록에는 오간 말이 원문 그대로, 호출은 한 줄씩 남는다. 모델이 아니라 코드가 쓴다. 앞의 단계는 recall 로 찾는다.</text>
+<text x="48" y="988" font-size="18" fill="#262626">거의 차면:  1 에이전트가 아직 필요한 것을 적어 둔다  →  2 오래된 도구 결과는 앞뒤만 남긴다  →  그래도 차면 3 가장 오래된 부분을 요약으로 바꾼다.</text>
+<text x="48" y="1014" font-size="18" fill="#626262">요약에는 사용자의 말, koda 가 본 요청마다 한 일, 에이전트의 메모가 남는다. 코드가 만든다. 앞의 단계는 recall 로 찾는다.</text>
 <text x="48" y="1070" font-size="17" font-weight="700" fill="#626262" letter-spacing="0.4">디스크에 두는 것</text>
 <text x="186" y="1070" font-size="18" fill="#626262">워크스페이스가 아니라 ~/.koda/projects/&lt;이름&gt;-&lt;해시&gt;/ 에 있다</text>
 <rect x="48" y="1090" width="358" height="128" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="1.5" id="arch-disk0"/>
@@ -158,5 +155,5 @@
 <text x="1216" y="1152" font-size="18" fill="#262626" data-box="arch-disk3">직접 워크스페이스에 두는 규칙,</text>
 <text x="1216" y="1177" font-size="18" fill="#262626" data-box="arch-disk3">필요할 때 읽는 지침,</text>
 <text x="1216" y="1202" font-size="18" fill="#262626" data-box="arch-disk3">다른 서버의 도구</text>
-<text x="48" y="1254" font-size="16" fill="#626262" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace">src/koda/agent/ (run, loop, calls, context, record, verify) · transcript.py · denygate.py · approvals.py · checkpoint.py</text>
+<text x="48" y="1254" font-size="16" fill="#626262" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace">src/koda/agent/ (run, loop, calls, context, summary, verify) · transcript.py · denygate.py · approvals.py · checkpoint.py</text>
 </svg>

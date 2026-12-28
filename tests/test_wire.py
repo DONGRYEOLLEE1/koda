@@ -5,21 +5,19 @@ A scripted model cannot show these: LangChain repairs unfinished JSON while it m
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.loop as loop
-from koda.agent.run import Agent, compact, run_task, tools_of
+from koda.agent.run import Agent, Kit, Models, run_task, tools_of
 from koda.agent.toollog import ToolLog
-from koda.agent.verify import _judge
 from koda.config import ModelSettings
-from koda.llm import _chat, _no_think, agent_model, build_model, reply_limit
+from koda.llm import build_model
+from koda.memory import Memory
 from koda.session import Session
 from koda.workspace import Workspace
 
@@ -37,6 +35,19 @@ def call(name, args: str, i=0, id="call_1"):
 
 def text(t, finish="stop"):
     return [chunk({"content": t}), chunk(finish=finish)]
+
+
+def items(*output):
+    """The events of the Responses API for a reply that consists of these items."""
+    reply = {"id": "r", "object": "response", "created_at": 1, "model": "m", "parallel_tool_calls": True, "tool_choice": "auto", "tools": [], "output": []}
+    out = [{"type": "response.created", "response": reply}]
+    for i, item in enumerate(output):
+        out.append({"type": "response.output_item.added", "output_index": i, "item": item})
+        if item["type"] == "message":
+            said = {"content_index": 0, "item_id": item["id"], "delta": item["content"][0]["text"]}
+            out.append({"type": "response.output_text.delta", "output_index": i, **said})
+        out.append({"type": "response.output_item.done", "output_index": i, "item": item})
+    return [*out, {"type": "response.completed", "response": {**reply, "status": "completed", "output": list(output)}}]
 
 
 class Server:
@@ -107,10 +118,11 @@ def play(tmp_path, monkeypatch):
     def go(*replies, refuses=lambda body: "", **given):
         servers.append(server := Server(replies, refuses))
         given = {name: server.url if value == "here" else value for name, value in given.items()}
-        settings = ModelSettings(_env_file=None, **{**dict(primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort"), **given})
-        model, provider, _ = build_model(settings)
-        fast, log = _no_think(model, settings), ToolLog()
-        agent = Agent(agent_model(model, settings, provider, True, 2048, "splash"), fast, Workspace(tmp_path), lambda n, a: True, lambda t: None, lambda p: None, log=log)
+        usual = dict(primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema")
+        settings, log = ModelSettings(_env_file=None, **{**usual, **given}), ToolLog()
+        quick = build_model(settings, quick=True)
+        models = Models("m", build_model(settings, max_retries=0), quick, quick)
+        agent = Agent(Session(tmp_path), Workspace(tmp_path), settings, models, Kit(Memory(tmp_path)), lambda n, a: True, lambda t: None, lambda p: None, log)
         turn, stop = asyncio.run(asyncio.wait_for(agent.run("고쳐줘"), 20))
         return server, {"answer": stop.answer, "verdict": turn.verdict}, log
 
@@ -127,7 +139,7 @@ def test_next_turn_does_not_begin_with_the_connections_of_the_last(tmp_path):
     # Every turn has an event loop of its own, and most servers keep a connection open for the next request.
     looks = [*call("list_files", '{"path": "."}'), chunk(finish="tool_calls")]
     server, seen = Server([looks, text("하나"), looks, text("둘"), looks, text("셋")]), []
-    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort")
+    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema")
     session = Session(tmp_path)         # without a title, which is a call without a stream: such a connection stays open
     try:
         answers = [asyncio.run(asyncio.wait_for(run_task("무슨 파일이 있어?", Workspace(tmp_path), lambda n, a: True, lambda t: None, seen.append, session=session, settings=settings), 20))["final"] for _ in range(3)]
@@ -135,53 +147,13 @@ def test_next_turn_does_not_begin_with_the_connections_of_the_last(tmp_path):
     finally:
         server.http.shutdown()
         server.http.server_close()
-    assert answers == ["하나", "둘", "셋"] and not [p for p in seen if p.startswith("retry:")]
+    assert answers == ["하나", "둘", "셋"] and not [p for p in seen if p.startswith(("lost:", "sent_back:"))]
 
 
 def test_thinking_goes_back_with_the_call_it_led_to(play):
     server, out, _ = play([chunk({"reasoning_content": "먼저 "}), chunk({"reasoning_content": "쓴다"}), *call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
     sent = [m for m in server.bodies[1]["messages"] if m["role"] == "assistant"][-1]
     assert out["answer"] == "썼다" and sent["reasoning_content"] == "먼저 쓴다" and json.loads(sent["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"
-    assert "temperature" not in server.bodies[0] and server.bodies[0]["thinking_token_budget"] == 2048
-
-
-def test_effort_the_model_has_no_name_for_is_asked_for_by_another(play):
-    server, out, _ = play((400, "Unexpected reasoning effort medium. Supported types are xhigh (default), high, and low."), [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
-    assert out["answer"] == "썼다" and [b["reasoning_effort"] for b in server.bodies] == ["medium", "high", "high"]
-
-
-def test_a_memo_the_server_refuses_for_its_effort_is_asked_for_again(tmp_path):
-    session = Session(tmp_path)         # opened again: the memo of /compact is the first thing the server is asked for
-    session.transcript.user("원인을 찾아줘")
-    for i in range(8):
-        session.transcript.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": f"m{i}.py"}, "id": f"c{i}"}]))
-        session.transcript.tool(ToolMessage("x = 1\n" * 900, tool_call_id=f"c{i}", name="read_file"))
-    session.transcript.note("stopped", "멈췄다")
-    server = Server([(400, "Unexpected reasoning effort low. Supported types are xhigh (default), and high."), text("알아낸 것: loader.py 412번째 줄")])
-    settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema", reasoning_style="effort", reasoning_effort="low")
-    try:
-        asyncio.run(compact(session, Workspace(tmp_path), settings))
-    finally:
-        server.http.shutdown()
-        server.http.server_close()
-    assert [b["reasoning_effort"] for b in server.bodies] == ["low", "high"] and any("412번째 줄" in m.text for m in session.transcript.view())
-
-
-def test_a_judge_asks_for_no_more_than_the_model_can_write():
-    asked = []
-
-    def refuses(body):
-        asked.append(body.get("max_completion_tokens") or body.get("max_tokens"))
-        return "max_tokens is too large: 12000. This model supports at most 4096 completion tokens, whereas you provided 12000." if asked[-1] > 4096 else ""
-
-    server = Server([], refuses)
-    try:
-        verdict = asyncio.run(asyncio.wait_for(_judge(_chat("writes-little", server.url, "k", max_tokens=12_000), "판정해라"), 20))
-    finally:
-        server.http.shutdown()
-        server.http.server_close()
-    assert verdict == ("pass", "ok") and asked == [12_000, 4096]
-    assert reply_limit(ModelSettings(_env_file=None), "writes-little") > 4096         # a service can allow the agent more, whose replies are streamed
 
 
 @pytest.mark.parametrize("finish", ["tool_calls", "stop", None])
@@ -191,6 +163,9 @@ def test_half_a_call_is_never_run_whatever_the_server_says(play, tmp_path, finis
     server, out, log = play(half, [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"))
     assert (tmp_path / "a.py").read_text() == "LIMIT = 1000\n" and len(log.calls) == 1 and out["answer"] == "썼다"
     told = server.bodies[1]["messages"]
+    if finish is None:          # for a reply that broke off, so the same is asked again
+        assert told == server.bodies[0]["messages"]
+        return
     assert "잘려" in told[-1]["content"] and json.loads(told[-2]["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"      # what goes back is valid JSON
 
 
@@ -207,40 +182,70 @@ def test_reply_that_the_server_gave_up_on_is_no_answer(play, end):
 
 
 def test_server_that_never_says_how_a_reply_ended(play):
-    server, out, _ = play([*call("write_file", WRITE)], [chunk({"content": "썼다"})])
-    assert out["answer"] == "썼다" and len(server.bodies) == 2
+    # The first reply without a word on it is asked for once more.
+    server, out, _ = play(call("write_file", WRITE), call("write_file", WRITE), [chunk({"content": "썼다"})])
+    assert out["answer"] == "썼다" and len(server.bodies) == 3
     server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], [chunk({"content": "썼다"})], [chunk({"content": "썼다"})])      # another server since: asked twice, not for ever
     assert out["answer"] == "썼다" and len(server.bodies) == 3
 
 
 def test_prompt_that_is_refused_inside_the_stream_is_made_smaller(play):
-    refused = [{"error": {"message": "This model's maximum context length is 32768 tokens. However, your request has 40000 input tokens.", "code": 400}}]
+    refused = [{"error": {"message": "This model's maximum context length is 32000 tokens. However, your request has 40000 input tokens.", "code": 400}}]
     server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], refused, text("썼다"))
     assert out["answer"] == "썼다" and len(server.bodies) == 3
 
 
 def test_usage_decides_how_much_room_a_reply_gets(play):
-    used = {"usage": {"prompt_tokens": 100000, "completion_tokens": 100, "total_tokens": 100100}, "choices": []}
+    used = {"usage": {"prompt_tokens": 90000, "completion_tokens": 100, "total_tokens": 90100}, "choices": []}
     server, _, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls"), {**chunk(), **used}], text("썼다"))
     first, second = (b.get("max_tokens") or b.get("max_completion_tokens") for b in server.bodies[:2])
-    assert first == 32768 and 17000 < second < 19000         # 122,000 minus what the server counted, not minus an estimate of a short conversation
+    assert first == 32000 and 25000 < second < 32000         # 122,000 minus what the server counted, not minus an estimate of a short conversation
 
 
-CLOUD = dict(primary="openai", openai_base_url="here", openai_api_key="k", openai_model="big")
+CLOUD = dict(primary="cloud", base_url="here", api_key="k", model="big")
 
 
-def test_what_a_service_does_not_take_is_left_out_of_every_request(play):
-    # The newest models of OpenAI refuse a temperature, and Mistral every field it does not know. No setting helped, and the judges never learnt.
-    def strict(body):
-        for field, why in (("temperature", "Unsupported parameter: 'temperature' is not supported with this model."), ("stream_options", "[{'type': 'extra_forbidden', 'loc': ['body', 'stream_options'], 'msg': 'Extra inputs are not permitted'}]"),
-                           ("max_completion_tokens", "Unrecognized request argument supplied: max_completion_tokens")):
-            if field in body:
-                return why
-        return "Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', and 'high'." if body.get("reasoning_effort") == "none" else ""
+def test_a_service_that_takes_only_what_it_must_gets_no_more(play):
+    must = {"model", "messages", "tools", "tool_choice", "stream", "response_format"}
+    strict = lambda body: "Extra inputs are not permitted" if body.keys() - must or any("reasoning_content" in m for m in body["messages"]) else ""
+    thinks = [chunk({"reasoning_content": "먼저 쓴다"}), *call("write_file", WRITE), chunk(finish="tool_calls")]
+    server, out, _ = play(thinks, text("썼다"), refuses=strict, **CLOUD)
+    assert out == {"answer": "썼다", "verdict": "pass"} and len(server.refused) == 3          # two of the agent and one of the judge
 
-    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"), refuses=strict, **CLOUD)
-    assert out == {"answer": "썼다", "verdict": "pass"} and len(server.refused) == 4        # each once
-    assert all(b["max_tokens"] > 8000 and b["reasoning_effort"] == "medium" for b in server.bodies)          # nor was the refusal taken for a limit
+
+def test_a_service_that_refuses_the_limit_of_a_reply_gets_all_the_rest(play):
+    newer = lambda body: "Unsupported parameter: 'max_tokens' is not supported with this model." if "max_tokens" in body else ""
+    writes, mine = [*call("write_file", WRITE), chunk(finish="tool_calls")], dict(reasoning_effort="high", koda_temperature=0.5)
+    server, out, _ = play(writes, text("썼다"), refuses=newer, **mine, **CLOUD)
+    first = server.bodies[0]
+    assert out["answer"] == "썼다" and "max_tokens" not in first and (first["reasoning_effort"], first["temperature"]) == ("high", 0.5)
+
+
+def test_over_the_responses_api_the_thoughts_travel_with_the_request(play):
+    thought = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"}
+    use = {"type": "function_call", "id": "fc_1", "call_id": "c_1", "name": "write_file", "arguments": WRITE}
+    said = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "썼다", "annotations": []}]}
+    replies = items(thought, use), items(said)
+    server, out, _ = play(*replies, use_responses_api=True, **CLOUD)
+    first, second = server.bodies
+    assert out["answer"] == "썼다" and "store" not in first          # as the service has it: told to keep nothing, the model calculated worse in long work
+    assert second["input"][:len(first["input"])] == first["input"] and second["tools"] == first["tools"]          # what the cache of the service needs
+    assert [i.get("encrypted_content") or i["call_id"] for i in second["input"][len(first["input"]):]] == ["sealed", "c_1", "c_1"]
+
+    foreign = lambda body: "The encrypted content could not be verified" if any(i.get("type") == "reasoning" for i in body.get("input", ())) else ""
+    server, out, _ = play(*replies, use_responses_api=True, refuses=foreign, **CLOUD)
+    assert out["answer"] == "썼다" and [i["type"] for i in server.bodies[1]["input"][-2:]] == ["function_call", "function_call_output"]
+
+
+@pytest.mark.parametrize("seconds, tries", [(0, 1), (1, 2)])
+def test_the_setting_decides_how_long_a_lost_server_is_asked(tmp_path, monkeypatch, seconds, tries):
+    monkeypatch.setattr(loop, "_WAITS_S", (0.7,))
+    seen = []
+    settings = ModelSettings(_env_file=None, model="big", base_url="http://127.0.0.1:9/v1", api_key="k", koda_retry_s=seconds)
+    turn = run_task("고쳐줘", Workspace(tmp_path), lambda n, a: True, lambda t: None, seen.append, settings=settings, mcp_tools=[])
+    with pytest.raises(Exception, match="Connection error"):
+        asyncio.run(asyncio.wait_for(turn, 20))
+    assert sum(p.startswith("lost:") for p in seen) == tries - 1 and ("wait:server" in seen) == (tries > 1)
 
 
 def test_a_reply_the_filter_of_a_service_has_ended_says_so_and_is_not_paid_for_again(play):
@@ -248,21 +253,12 @@ def test_a_reply_the_filter_of_a_service_has_ended_says_so_and_is_not_paid_for_a
     assert out["answer"].startswith("그 방법은 먼저\n\n(koda: 모델 서비스의 내용 필터가") and len(server.bodies) == 2
 
 
-def test_a_service_that_takes_a_request_and_says_nothing_is_asked_again(play, monkeypatch):
+def test_a_service_that_takes_a_request_and_says_nothing_is_asked_again(play):
     # koda run waited for it without end, in a script that nobody watches.
-    import koda.llm as L
-    monkeypatch.setattr(L, "_CLOUD", dataclasses.replace(L._CLOUD, silence_s=1.0))
-    server, out, _ = play("silence", [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"), **CLOUD)
+    server, out, _ = play("silence", [*call("write_file", WRITE), chunk(finish="tool_calls")], text("썼다"), silence_s=1, **CLOUD)
     assert out["answer"] == "썼다" and len(server.bodies) == 3
 
 
 def test_a_filtered_answer_to_a_request_for_work_is_not_sent_back(play):
     server, out, _ = play(text("그건 도울 수", "content_filter"))
     assert "내용 필터" in out["answer"] and len(server.bodies) == 1
-
-
-def test_a_limit_per_minute_is_a_window_that_the_conversation_is_made_to_fit(play):
-    big = [*call("run_command", json.dumps({"command": "seq 1 9000"})), chunk(finish="tool_calls")]
-    said = "Request too large for big on tokens per min (TPM): Limit 24000, Requested 45000. The input or output tokens must be reduced."
-    server, out, _ = play(big, big, (429, said), text("끝"), **CLOUD)
-    assert out["answer"] == "끝" and server.bodies[-1]["max_completion_tokens"] <= 24_000 and len(server.bodies) == 4

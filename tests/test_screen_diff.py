@@ -6,6 +6,7 @@ from koda.screen.diff import (
     DEFAULT_TOLERANCE_PX,
     MAX_TOLERANCE,
     MIN_TOLERANCE,
+    VLM_ERROR_NOTE,
     DiffResult,
     TextChange,
     TypeChange,
@@ -20,7 +21,7 @@ from koda.screen.diff import (
 from koda.screen.dom import DomBox
 from koda.screen.schema import Element, Scene, ScreenParse, Size
 
-VLM_NOTE_ZERO = "참고: type 변경 0 · 컨테이너 차이 0"
+VLM_NOTE_ZERO = f"참고: type 변경 0 · 컨테이너 차이 0 · {VLM_ERROR_NOTE}"
 
 
 def _parse(image: str, *elements: tuple[str, str, list[int]], render: bool = True, size=(1280, 800)) -> ScreenParse:
@@ -112,7 +113,7 @@ def test_missing_added_text_changed_and_moved_with_summary():
     text = render_diff(r)
     assert text.splitlines() == [
         r.summary,
-        "참고: type 변경 0 · 컨테이너 차이 1",
+        f"참고: type 변경 0 · 컨테이너 차이 1 · {VLM_ERROR_NOTE}",
         '누락: e2 BUTTON "받기" [700,600,820,660]',
         '추가: e5 TEXT "새 문단" [40,400,420,440]',
         '글자 변경: e1 "오늘의 추천" → "오늘 추천"',
@@ -174,7 +175,7 @@ def test_same_text_with_different_type_is_a_type_change_not_a_difference():
     assert r.equal is True
     assert render_diff(r).splitlines() == [
         "동등 · VLM 비교 · 요소 1/1 일치 · 이동 0 · 글자 변경 0 (허용 30)",
-        "참고: type 변경 1 · 컨테이너 차이 0",
+        f"참고: type 변경 1 · 컨테이너 차이 0 · {VLM_ERROR_NOTE}",
         "type 변경: e1 BUTTON → LINK",
     ]
 
@@ -271,7 +272,7 @@ def test_source_identical_and_stale_inputs_are_shown():
 
     assert r.source_identical and r.stale_inputs
     assert r.summary == "동등 · VLM 비교 · 요소 1/1 일치 · 이동 0 · 글자 변경 0 (허용 30) · 소스 동일(리팩토링 증거 아님)"
-    assert render_diff(r).splitlines()[1] == "참고: type 변경 0 · 컨테이너 차이 0 · 이전 실행 산출물"
+    assert render_diff(r).splitlines()[1] == f"{VLM_NOTE_ZERO} · 이전 실행 산출물"
 
 
 # --- pixel short circuit ---

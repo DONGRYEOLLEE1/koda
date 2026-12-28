@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 COORD_MAX = 1000
@@ -136,9 +136,6 @@ class DomBox:
     text: str = ""
     bbox_px: list[int] = field(default_factory=list)
     bbox: list[int] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 def normalize_box(bbox_px: list[int], size: tuple[int, int]) -> list[int]:

@@ -4,55 +4,85 @@ They lie in the home folder and not in the workspace, so a cloned repository can
 """
 from __future__ import annotations
 
+import fcntl
+import os
 import re
-import subprocess
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import date
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from .artifacts import redact
-from .config import koda_home, mark, store_of
-from .ways import Ways, changing
+from .config import koda_home, load_model_settings, mark, store_of
+from .files import _ask_git
+from .prompts import load_prompt
+from .textfile import tame
 
 SCOPES = ("user", "project")
-_TITLES = {"user": "사용자", "project": "이 프로젝트"}
-LIMITS = {"user": 1500, "project": 2500}        # characters. All of it stands in every prompt
-MAX_ENTRY = 200
 _LINE = re.compile(r"(?:[-*] )?(?:(\d{4}-\d\d-\d\d) )?(.+)")      # a line somebody wrote by hand counts too
-_INVISIBLE = re.compile(r"[\x00-\x1f\x7f​-‏‪-‮⁠-⁯﻿]")
 
 
 class MemoryFull(ValueError):
     """Its text tells the agent what to do. Somebody who types /remember cannot name an entry to replace."""
 
 
+class WouldLose(ValueError):
+    """An entry goes as a whole, and neither the words to replace nor the new ones speak of all that is in it."""
+
+
+_LITTLE = 24        # bytes, which say about as much in one script as in another: a few words that only frame the rest
+
+
+def _loses(entry: str, part: str, text: str) -> bool:
+    """Whether more than a few words of an entry are in neither `part` nor `text`."""
+    rest = entry.replace(part, "\n", 1)
+    same = [False] * len(rest)
+    for block in SequenceMatcher(None, rest, text, autojunk=False).get_matching_blocks():
+        if block.size > 2:          # shorter ones are in any two texts
+            same[block.a:block.a + block.size] = [True] * block.size
+    return len("".join(c for c, kept in zip(rest, same) if c.isalnum() and not kept).encode()) > _LITTLE
+
+
+def _find(entries: list[tuple[str, str]], part: str) -> tuple[str, list[int]]:
+    """(the words as they stand in an entry, where they do). Models copy the day in front of an entry along from the list."""
+    part = " ".join(part.split())
+    bare = m.group(2) if (m := _LINE.fullmatch(part)) else part
+    for words in filter(None, (part, bare)):
+        if hits := [i for i, (_, text) in enumerate(entries) if words in text]:
+            return words, hits
+    return part, []
+
+
 def parse_remember(arg: str) -> tuple[str, str]:
-    """`/remember [user|project] <내용>` 인자를 (범위, 내용)으로. 범위를 안 쓰면 project."""
+    """(scope, text) of what stands behind /remember, project where no scope is named."""
     head, _, rest = arg.strip().partition(" ")
     return (head, rest.strip()) if head in SCOPES and rest.strip() else ("project", arg.strip())
 
 
-def _git(root: Path, *args: str) -> str:
-    try:
-        r = subprocess.run(["git", "-C", str(root), "-c", "core.fsmonitor=false", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return r.stdout.strip() if r.returncode == 0 else ""
+def quoted(proof: str, words: str) -> bool:
+    """Whether the words hold the proof. Only letters and digits count: marks, spaces and line breaks are what models change when they copy."""
+    proof, words = ("".join(filter(str.isalnum, text)) for text in (proof, words))
+    return bool(proof) and proof in words
 
 
 def project_of(root: Path) -> Path:
     """The folder that stands for the project: all worktrees of a repository are one. The common directory of a submodule or a bare clone is not called .git and stands for itself, because the folder above it holds others too."""
-    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir") or root)
-    if common != root and _git(root, "check-ignore", "."):       # inside a home folder that is itself a repository, with everything ignored
-        return root
-    return common.parent if common.name == ".git" else common
+    with suppress(TimeoutError):
+        if not (r := _ask_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+            return root
+        common = Path(os.fsdecode(r.stdout).strip())
+        if common != root and _ask_git(root, "check-ignore", "-q", "."):       # inside a home folder that is itself a repository, with everything ignored
+            return root
+        return common.parent if common.name == ".git" else common
+    return root
 
 
 _OLD_FILES = ("memory/semantic.md", "memory/procedural.md", "memory/episodic.md", "memory.md")
 
 
 def left_in(root: Path) -> list[str]:
-    """What an older koda has remembered in the folder itself."""
+    """What a koda before 0.2 has remembered in the folder itself. This and take_over() go with 0.4."""
     lines = []
     for path in (root / ".koda" / name for name in _OLD_FILES):
         if path.is_file():
@@ -61,16 +91,18 @@ def left_in(root: Path) -> list[str]:
     return lines
 
 
-def _same(text: str) -> str:
-    return text.casefold().rstrip(" .!")
+@contextmanager
+def _changing(path: Path) -> Iterator[None]:
+    """While a file is read and written anew. Two sessions can learn something at the same time."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        with suppress(OSError):         # some network disks have no locks
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
-def _age(day: str) -> str:
-    try:
-        days = (date.today() - date.fromisoformat(day)).days
-    except ValueError:
-        return ""
-    return "" if days < 7 else f" ({days}일 전에 적음)"
+def _lines(entries) -> str:
+    return "\n".join(f"- {day} {text}" if day else f"- {text}" for day, text in entries)
 
 
 class Memory:
@@ -80,7 +112,6 @@ class Memory:
         self._files = {"user": home / "memory" / "user.md"} if home else {}
         if home and (store := store_of(self.project)).is_relative_to(home):       # one in the workspace can have come with the repository
             self._files["project"] = store / "memory.md"
-        self.ways = Ways(self._root, self.project)
 
     def _file(self, scope: str) -> Path | None:
         if scope not in SCOPES:
@@ -109,52 +140,48 @@ class Memory:
                 left += 1
         return len(lines) - left, left
 
-    def notes(self, among=None) -> str:
-        """The entries. among: only those with one of these texts."""
-        there = {s: [f"- {text}{_age(day)}" for day, text in self.entries(s) if among is None or text in among] for s in SCOPES}
-        return "\n\n".join(f"### {_TITLES[s]}\n" + "\n".join(lines) for s, lines in there.items() if lines)
-
-    def read(self, runs=()) -> str:
-        """The text for the system prompt. runs: see Ways.read()."""
-        ways = self.ways.read(runs)
-        return "\n\n".join(filter(None, (self.notes(), ways and f"### 이 프로젝트에서 통한 테스트·빌드 명령 (koda 가 실행 결과로 적었다)\n{ways}")))
+    def read(self) -> str:
+        """The text for a prompt, "" when nothing is remembered."""
+        kept = {scope: _lines(self.entries(scope)) for scope in SCOPES}
+        return load_prompt("memory").format(**{place: text or "(없음)" for place, text in kept.items()}) if any(kept.values()) else ""
 
     def holding(self, part: str, scope: str) -> str:
         """The one entry with these words in it, which `replaces` would take away as a whole. "" when there is none, or more than one."""
-        hits = [t for t in self.items(scope) if part.strip() and " ".join(part.split()) in t]
-        return hits[0] if len(hits) == 1 else ""
+        _, hits = _find(entries := self.entries(scope), part)
+        return entries[hits[0]][1] if len(hits) == 1 else ""
 
     def remember(self, text: str, scope: str = "project", replaces: str = "") -> bool:
         """Adds an entry, or puts it in the place of the one that contains `replaces`. An empty text removes that one. False when it is there already. ValueError with the reason when it cannot be kept."""
         path = self._file(scope)
-        text = " ".join(_INVISIBLE.sub(" ", text).split())
+        text = " ".join(tame(text).split())
         if path is None:
             raise ValueError("홈 폴더가 없거나 쓸 수 없어 저장할 곳이 없다")
-        if len(text) > MAX_ENTRY:
-            raise ValueError(f"한 항목은 {MAX_ENTRY}자까지다({len(text)}자). 핵심만 한 문장으로 줄여라")
         if redact(text)[1]:
             raise ValueError("비밀값처럼 보이는 것이 들어 있어 저장하지 않는다")
-        with changing(path):
+        with _changing(path):
             entries = self.entries(scope)
-            before = sum(len(t) + 14 for _, t in entries)
-            if replaces.strip():
-                hits = [i for i, (_, t) in enumerate(entries) if " ".join(replaces.split()) in t]
+            part, hits = _find(entries, replaces)
+            if part:
                 if len(hits) != 1:
-                    raise ValueError(f"'{replaces}' 이(가) 들어 있는 항목이 {len(hits)}개다. 하나만 가리키게 적어라. 지금 항목:\n" + self._list(entries))
-                entries.pop(hits[0])
+                    raise ValueError(f"'{replaces}' 이(가) 들어 있는 항목이 {len(hits)}개다. 하나만 가리키게 적어라. 지금 항목:\n" + _lines(entries))
+                day, old = entries.pop(hits[0])
+                text = text.removeprefix(f"{day} ")         # copied along from the list
+                if _loses(old, part, text):
+                    raise WouldLose("항목은 통째로 바뀐다. 이 항목에서 text 에 없는 내용도 함께 사라지니, 남길 것은 text 에 같이 적어 다시 불러라. "
+                                    f"모두 버릴 것이면 replaces 에 항목 전체를 적는다. 지금 항목:\n- {old}")
             elif not text:
                 raise ValueError("저장할 내용이 비어 있다")
-            if text and _same(text) in [_same(t) for _, t in entries]:
-                if not replaces.strip():
-                    return False
-            elif text:
+            known = text.casefold() in [t.casefold() for _, t in entries]
+            if known and not part:
+                return False
+            if text and not known:
                 entries.append((date.today().isoformat(), text))
-            if text and sum(len(t) + 14 for _, t in entries) > max(LIMITS[scope], before * bool(replaces.strip())):      # an older koda allowed more, and a full memory must still take a correction
-                raise MemoryFull(f"기억이 가득 찼다({LIMITS[scope]}자). 낡거나 덜 중요한 항목 하나를 replaces 로 가리켜 바꾸어라. 지금 항목:\n" + self._list(entries[:-1]))
+                if len(_lines(entries)) > (room := load_model_settings().koda_memory_max_chars):
+                    raise MemoryFull(f"기억이 가득 찼다({room}자). 낡거나 덜 중요한 항목 하나를 replaces 로 가리켜 바꾸어라. 지금 항목:\n" + _lines(entries[:-1]))
             if path.is_file():
                 path.with_suffix(".bak").write_bytes(path.read_bytes())
             tmp = path.with_suffix(".tmp")
-            tmp.write_text("".join(f"- {day + ' ' if day else ''}{t}\n" for day, t in entries), encoding="utf-8")
+            tmp.write_text(_lines(entries) + "\n" * bool(entries), encoding="utf-8")
             tmp.replace(path)
         if scope == "project":
             mark(self.project)
@@ -163,9 +190,7 @@ class Memory:
     def refused(self, e: Exception) -> str:
         """Why an entry was not kept, for the user."""
         if isinstance(e, MemoryFull):
-            return f"기억이 가득 찼습니다. 필요 없는 줄을 지우고 다시 하세요: {' 또는 '.join(str(p) for p in self._files.values() if p.is_file())}\n에이전트에게 말로 시켜도 됩니다. 예: \"기억에서 낡은 항목을 정리해줘\""
+            files = " 또는 ".join(str(p) for p in self._files.values() if p.is_file())
+            return (f"기억이 가득 찼습니다. 필요 없는 줄을 지우고 다시 하세요: {files}\n"
+                    "에이전트에게 말로 시켜도 됩니다. 예: \"기억에서 낡은 항목을 정리해줘\". 자리를 늘리려면 KODA_MEMORY_MAX_CHARS 를 정하세요.")
         return f"기억하지 못했습니다: {e}"
-
-    @staticmethod
-    def _list(entries) -> str:
-        return "\n".join(f"- {t}" for _, t in entries) or "(없음)"

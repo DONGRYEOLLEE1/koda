@@ -6,7 +6,7 @@ _PROMPTS = Path(__file__).resolve().parents[1] / "src" / "koda" / "prompts"
 
 
 def _all_prompt_text() -> str:
-    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(_PROMPTS.glob("*.md")))
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(_PROMPTS.rglob("*.md")))
 
 
 def test_no_stale_argv_contract():
@@ -20,36 +20,43 @@ def test_no_workspace_prefixed_tool_names():
         assert name not in text
 
 
-def test_agent_and_verifier_know_the_screen_tools():
-    for name in ("koda", "verifier"):
-        text = (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
-        for tool in ("render_page",) if name == "koda" else ("parse_screen", "render_page", "screen_diff"):       # what render_page returns names the others
-            assert tool in text, (name, tool)
-    assert "소스 동일" in (_PROMPTS / "verifier.md").read_text(encoding="utf-8")
-
-
 def test_every_prompt_is_used():
     source = "\n".join(p.read_text(encoding="utf-8") for p in (_PROMPTS.parent).rglob("*.py"))
-    unused = [p.stem for p in _PROMPTS.glob("*.md") if f'"{p.stem}"' not in source]
+    names = [str(p.relative_to(_PROMPTS).with_suffix("")) for p in _PROMPTS.rglob("*.md")]
+    unused = [name for name in names if f'"{name}"' not in source]
     assert unused == []
 
 
 def test_tools_named_in_the_prompt_exist():
     import re
 
-    from koda.tools import OWN_TOOLS
+    from koda.toolnames import OWN_TOOLS
     named = set(re.findall(r"`([a-z]+_[a-z_]+)`", (_PROMPTS / "koda.md").read_text(encoding="utf-8")))
     assert named - OWN_TOOLS <= {"replace_all", "full_page"}, named - OWN_TOOLS
 
 
-def test_system_prompt_ends_with_today_kst_date():
-    # 날짜가 없으면 웹검색 결과의 '최근'을 학습 시점 기준으로 해석한다. 분 단위 시각은 캐시 prefix 를 깨므로 넣지 않는다.
+def test_system_prompt_ends_with_today_where_the_user_is(monkeypatch):
+    import time
     from datetime import datetime
-    from zoneinfo import ZoneInfo
 
     from koda.agent.run import system_prompt
-    text = system_prompt("koda", memory_text="- 기억")
-    today = datetime.now(ZoneInfo("Asia/Seoul"))
-    assert f"오늘은 {today:%Y-%m-%d}" in text and "KST" in text
-    assert text.rstrip().endswith("판단한다.")
-    assert f"{today:%H:%M}" not in text
+    text = system_prompt("koda")
+    for zone, offset in (("Asia/Seoul", "+0900"), ("America/Sao_Paulo", "-0300")):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+        assert f"오늘은 {datetime.now():%Y-%m-%d} ({datetime.now():%A}, UTC{offset})" in system_prompt("koda").rpartition("## ")[2]
+    monkeypatch.undo()
+    time.tzset()
+    assert text.index("## 현재 날짜") > text.index("## 답")
+
+
+def test_every_short_text_is_used_and_can_be_filled_in():
+    import re
+
+    from koda.prompts import _sections, note_text, section
+    source = "\n".join(p.read_text(encoding="utf-8") for p in _PROMPTS.parent.rglob("*.py"))
+    for file in ("notes", "gate", "command"):
+        for name, text in _sections(file).items():
+            assert re.search(rf"[\"']{name}[\"']", source), name
+            assert section(file, name, **dict.fromkeys(re.findall(r"\{(\w+)", text), 1)), name
+    assert note_text("empty").startswith("(koda: ")

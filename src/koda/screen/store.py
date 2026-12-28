@@ -252,7 +252,7 @@ def load_dom(path: str | Path) -> DomDoc:
 class RenderMeta(BaseModel):
     """What a render was made from, so screen_diff can tell a real before/after from two renders of one source.
 
-    source_digest hashes the whole workspace tree (diffscan.snapshot, so .koda, .git, .venv and
+    source_digest hashes the whole workspace tree (render.source_digest: .koda, .git, .venv and
     node_modules are left out), not the target file alone: a refactor that touches only CSS or JS
     must not look like an unchanged source, and a localhost target has no single file to hash.
     """

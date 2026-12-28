@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from harness import ScriptedModel
+from harness import fails
 
-from koda.agent.run import Agent, system_prompt
+from koda.agent.run import system_prompt, tools_of
 from koda.project import load_project
+from koda.session import Session
 from koda.skills import Skill, load_skills
-from koda.tools import SAFE_TOOLS
+from koda.toolnames import SAFE_TOOLS
 from koda.tools.skill import make_skill_tools
 from koda.workspace import Workspace
 
@@ -16,8 +17,6 @@ def _write_skill(root, name, frontmatter, body="본문 지침."):
     (d / "SKILL.md").write_text(f"---\n{frontmatter}\n---\n{body}\n", encoding="utf-8")
     return d
 
-
-# --- 발견 + frontmatter 파싱 ---
 
 def test_load_skills_parses_frontmatter(tmp_path):
     _write_skill(tmp_path, "frontend-design",
@@ -30,54 +29,46 @@ def test_load_skills_parses_frontmatter(tmp_path):
 
 
 def test_load_skills_missing_dir_is_empty(tmp_path):
-    # skills/ 없음 = 정상(스킬은 선택 기능) → 무회귀
     assert load_skills(str(tmp_path)) == []
 
 
-def test_load_skills_minimal_parser_fallback_when_no_yaml(tmp_path, monkeypatch):
-    # yaml 미설치 상황을 강제해 최소 파서 폴백 경로를 직접 검증
-    import sys
-    monkeypatch.setitem(sys.modules, "yaml", None)  # import yaml → ImportError
-    _write_skill(tmp_path, "s1", "name: s1\ndescription: 단일 줄 설명")
+def test_a_description_with_a_colon_and_no_quotes_is_read(tmp_path):
+    _write_skill(tmp_path, "s1", "name: s1\ndescription: Use this: always")
     skills = load_skills(str(tmp_path))
-    assert skills[0].name == "s1" and skills[0].description == "단일 줄 설명"
+    assert skills[0].name == "s1" and skills[0].description == "Use this: always"
 
-
-# --- 본문 조회 도구 ---
 
 def test_skill_tool_returns_body_and_guides_on_unknown(tmp_path):
     _write_skill(tmp_path, "s1", "name: s1\ndescription: d", body="# 지침\n따라 하라.")
     skills = load_skills(str(tmp_path))
     (tool,) = make_skill_tools(skills)
     out = tool.invoke({"name": "s1"})
-    assert "따라 하라" in out and "---" not in out.split("\n")[0]  # frontmatter 제외 본문
-    miss = tool.invoke({"name": "없는스킬"})
-    assert "없습니다" in miss and "s1" in miss  # 에러 아닌 안내 + 사용 가능 목록
+    assert "따라 하라" in out and "---" not in out.split("\n")[0]
+    miss = fails(tool, name="없는스킬")
+    assert "없습니다" in miss and "s1" in miss
 
 
 def test_make_skill_tools_empty_when_no_skills():
     assert make_skill_tools([]) == []
 
 
-# --- 안전: skill 은 읽기 전용 SAFE ---
-
 def test_skill_is_safe_tool():
-    assert "skill" in SAFE_TOOLS  # 승인 게이트 없이 통과(본문 반환만)
+    assert "skill" in SAFE_TOOLS
 
-
-# --- 프롬프트 주입 ---
 
 def test_skill_list_stands_before_what_changes_more_often(tmp_path):
-    skills = [Skill("frontend-design", "뚜렷한 시각 디자인 지침", "", "")]
+    skills = [Skill("frontend-design", "뚜렷한 시각 디자인 지침", "")]
     text = system_prompt("koda", skills, None, "- 기억된 사실")
     assert "frontend-design: 뚜렷한 시각 디자인 지침" in text
-    assert text.index("사용 가능한 스킬") < text.index("## 기억 (")      # 정적인 것이 앞에 있어야 서버 캐시가 오래 산다
+    assert text.index("사용 가능한 스킬") < text.index("## 기억 (")      # what stays the same comes first, for the cache of the server
     assert "사용 가능한 스킬" not in system_prompt("koda")
 
 
 def test_agent_gets_the_skill_tool_only_with_skills(tmp_path):
-    tools = lambda skills: set(Agent(ScriptedModel(steps=[]), None, Workspace(tmp_path), None, None, None, skills=skills).loop.calls.tools)
-    assert "skill" in tools([Skill("a", "b", "", "")]) and "skill" not in tools([])
+    names = lambda: {t.name for t in tools_of(Session(tmp_path), Workspace(tmp_path))}
+    assert "skill" not in names()
+    _write_skill(tmp_path, "a", "name: a\ndescription: b")
+    assert "skill" in names()
 
 
 def test_a_link_out_of_the_repository_is_no_rule_and_no_skill(tmp_path):
@@ -91,4 +82,15 @@ def test_a_link_out_of_the_repository_is_no_rule_and_no_skill(tmp_path):
     assert not load_project(root).rules and not load_skills(str(root))
     (root / "AGENTS.md").unlink()
     (root / "AGENTS.md").write_text("테스트는 pytest 로 돌린다")
-    assert "pytest" in load_project(root).rules
+    assert "pytest" in load_project(root).rules and "pytest" in load_project(root).prompt()
+
+
+def test_the_closest_rules_come_last_and_have_the_first_claim_on_the_space(tmp_path):
+    root = tmp_path / "repo" / "app"
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    root.mkdir()
+    (tmp_path / "repo" / "AGENTS.md").write_text("top " * 10)
+    (root / "CLAUDE.md").write_text("near " * 10)
+    whole, cut = load_project(root).rules, load_project(root, max_rules=60).rules
+    assert whole.index("top") < whole.index("near") and "…(" not in whole
+    assert cut.count("near") == 10 and cut.count("top ") < 5 and "…(11/39)" in cut

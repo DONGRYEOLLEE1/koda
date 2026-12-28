@@ -8,7 +8,7 @@ flowchart TD
         M["<b>model</b><br/>system prompt + tool schemas<br/>+ the conversation"]
         G["<b>every call</b><br/>names and limits<br/>① deny gate · ② approval"]
         T["<b>tool runs</b><br/>③ workspace, bwrap or sandbox-exec<br/>④ credentials masked, output cut"]
-        K["<b>checks on the result</b>, in order<br/>1 empty? · 2 another language? · 3 a command still runs?<br/>4 stopped short? · 5 no work done? · 6 does the evidence agree?"]
+        K["<b>checks on the result</b>, in order<br/>1 empty? · 2 another language? · 3 a command still runs?<br/>4 no tool called? · 5 does the evidence agree?"]
         M -- calls --> G --> T -- results --> M
         M -- "no call" --> K
         K -. "a note into the same conversation" .-> M
@@ -19,13 +19,13 @@ flowchart TD
     X["<b>explore</b> and <b>delegate</b> · sub-agents<br/>each with a conversation of its own, only a report back"]
 
     IN --> M
-    K -- "6, when something was changed or run" --> V --> K
+    K -- "5, when something was changed or run" --> V --> K
     K -- "no objection left" --> E
     T -. "a question, or a piece of the work" .-> X
 
     subgraph CTX["when the window is nearly full"]
         direction LR
-        C1["1 the agent writes<br/>a memo"] --> C2["2 old results shortened,<br/>the older the more"] --> C3["3 a record in place<br/>of the oldest part"]
+        C1["1 the agent writes<br/>a memo"] --> C2["2 old results keep<br/>their two ends"] --> C3["or 3 a summary in place<br/>of the oldest part"]
     end
     E ~~~ CTX
 

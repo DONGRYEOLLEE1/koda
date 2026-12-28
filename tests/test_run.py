@@ -14,11 +14,14 @@ import koda.agent.run as R
 from koda.config import ModelSettings
 from koda.memory import Memory
 from koda.session import Session
+from koda.toolnames import OWN_TOOLS
+from koda.transcript import SUMMARY
 from koda.workspace import Workspace
 
 
 class Tracer:
     callbacks: list = []
+    lacks_host = False
 
     def __init__(self):
         self.turns = []
@@ -37,8 +40,8 @@ class Tracer:
 
 
 def settings(**kw):
-    return ModelSettings(**{**dict(primary="local", local_api_key="x", local_base_url="http://localhost:9", local_model="m", fallback_enabled=False,
-                                   openai_api_key="x", openai_base_url="http://localhost:8", openai_model="o"), **kw})
+    return ModelSettings(**{**dict(primary="local", local_api_key="x", local_base_url="http://localhost:9", local_model="m",
+                                   api_key="x", base_url="http://localhost:8", model="o"), **kw})
 
 
 @pytest.fixture
@@ -52,16 +55,13 @@ def run(monkeypatch, tmp_path):
 
     monkeypatch.setattr(R, "get_tracer", lambda: tracer)
     monkeypatch.setattr(R, "make_title", title)
-    monkeypatch.setattr(R, "_no_think", lambda m, s: m)
-    monkeypatch.setattr(R, "agent_model", lambda m, *a, **k: m)
-    monkeypatch.setattr(R, "judge_model", lambda m, *a: m)
 
-    def script(*steps, work=False, provider="openai"):
-        go.model = ScriptedModel(steps=list(steps), work=work)
-        monkeypatch.setattr(R, "build_model", lambda s, found: (go.model, provider, None))
+    def script(*steps):
+        go.model = ScriptedModel(steps=list(steps))
+        monkeypatch.setattr(R, "build_model", lambda *a, **k: go.model)
 
-    def go(*steps, task="질의", work=False, provider="openai", **kw):
-        script(*steps, work=work, provider=provider)
+    def go(*steps, task="질의", **kw):
+        script(*steps)
         result = asyncio.run(R.run_task(task, Workspace(kw.pop("ws", tmp_path)), kw.pop("approver", lambda n, a: True), lambda t: None, settings=kw.pop("settings", settings()), **kw))
         if session := kw.get("session"):
             session.transcript.end()        # SessionTurn does this when it has stored the turn
@@ -80,45 +80,18 @@ def test_a_session_gets_its_title_once_and_every_turn_a_trace(run):
     assert run.tracer.turns == [{"name": "세션 제목", "task": "첫 질의", "session_id": "s1", "answer": "답"}, {"name": "세션 제목", "task": "둘째 질의", "session_id": "s1", "answer": "답 2"}]
 
 
-def test_stray_words_are_corrected_in_what_is_stored_not_in_the_conversation(run, monkeypatch):
-    async def judge(model, schema, messages, config=None):
-        return schema(spots=[{"n": 1, "meaning": "", "fixed": "원인을 찾았다."}]) if "spots" in schema.model_fields else None
+def test_a_title_is_asked_for_until_there_is_one(run, monkeypatch):
+    answers = iter(["", "로그인 수정"])
 
-    monkeypatch.setattr("koda.agent.recall.astructured", judge)
-    session = Session(run.root)
-    r = run(calls(("read_file", {"path": "a.py"})), says("원인을找到了. 설정이 틀렸다"), session=session, task="원인이 뭐야?")
-    assert (r["final"], r["written"]) == ("원인을 찾았다. 설정이 틀렸다", "원인을找到了. 설정이 틀렸다") and r["corrected"] == {r["written"]: r["final"]}
-    assert session.transcript.last("ai").data["content"] == r["written"]         # the log is what the server has in its cache
-    r = run(says("원인을找到了. 설정이 틀렸다"), session=session, task="Why?")
-    assert r["final"] == r["written"]
-
-
-def test_what_was_said_on_the_way_is_corrected_too(run, monkeypatch):
-    async def judge(model, schema, messages, config=None):
-        return schema(spots=[{"n": 1, "meaning": "", "fixed": "이제 파일을"}]) if "spots" in schema.model_fields else None
-
-    monkeypatch.setattr("koda.agent.recall.astructured", judge)
-    r = run(calls(("read_file", {"path": "a.py"}), text="좋다.\n现在 파일을 읽는다."), says("다 읽었다"), task="읽어줘")
-    assert r["final"] == "다 읽었다" and r["corrected"] == {"现在 파일을 읽는다.": "이제 파일을 읽는다."}         # the word behind the spot came along and is cut off again
-
-    async def judge_right(model, schema, messages, config=None):
-        return schema(spots=[{"n": 1, "meaning": "", "fixed": "이제"}]) if "spots" in schema.model_fields else None
-
-    monkeypatch.setattr("koda.agent.recall.astructured", judge_right)
-    r = run(calls(("read_file", {"path": "a.py"}), text="좋다.\n现在 파일을 읽는다."), says("다 읽었다"), task="읽어줘")
-    assert r["corrected"] == {"现在 파일을 읽는다.": "이제 파일을 읽는다."}
-
-
-def test_title_is_tried_twice_at_most(run, monkeypatch):
-    async def none(*a, **k):
+    async def title(*a, **k):
         run.titles.append(1)
-        return ""
+        return next(answers)
 
-    monkeypatch.setattr(R, "make_title", none)
+    monkeypatch.setattr(R, "make_title", title)
     session = Session(run.root)
     for _ in range(3):
-        r = run(says("답"), task="안녕 반가워", session=session)
-    assert r["title"] == "" and len(run.titles) == 2 and run.tracer.turns[0]["name"] == "안녕 반가워"
+        session.title = run(says("답"), task="안녕 반가워", session=session)["title"]
+    assert session.title == "로그인 수정" and len(run.titles) == 2 and run.tracer.turns[0]["name"] == "안녕 반가워"
 
 
 def test_prompt_stays_the_same_through_a_session(run):
@@ -148,20 +121,15 @@ def test_changed_rules_and_a_new_day_are_told_in_a_note(run, monkeypatch):
     assert run.model.requests[0][-1].content == "또"            # told once
 
 
-def test_what_is_remembered_elsewhere_reaches_an_open_session(run):
+def test_a_changed_memory_is_told_once(run):
     session, memory = Session(run.root), Memory(run.root)
     run(calls(("remember", {"text": "테스트는 make check 로 돌린다"})), says("답"), session=session)
-    run(says("답"), session=session, task="또")
-    assert run.model.requests[0][-1].content == "또"            # it has written that itself
     memory.remember("커밋 제목은 PROJ-번호 로 시작한다")           # /remember, or another session
     session.save()
     session = Session.load(run.root, session.id)
     run(says("답"), session=session, task="커밋해줘")
     said = run.model.requests[0][-1].content
-    assert "기억이 바뀌었다" in said and "PROJ-번호" in said and "make check" in said and said.endswith("커밋해줘")
-    memory.remember("커밋 제목은 영어로 쓴다", replaces="PROJ")
-    run(says("답"), session=session, task="다시")
-    assert "영어로 쓴다" in (said := run.model.requests[0][-1].content) and "PROJ" not in said
+    assert "[기억]\n- 테스트는 make check 로 돌린다\n- 커밋 제목은 PROJ-번호" in said and "[프로젝트 규칙]" not in said and said.endswith("커밋해줘")
     run(says("답"), session=session, task="끝")
     assert run.model.requests[0][-1].content == "끝"
 
@@ -190,42 +158,40 @@ def test_callbacks_of_the_caller_see_the_tools(run):
     assert seen == ["list_files"] and r["tool_calls"] == 1 and r["final"] == "비었다" and r["verdict"] is None
 
 
-def test_all_tools_reach_the_agent_under_names_of_their_own(run, monkeypatch):
+def test_all_tools_reach_the_agent(run, monkeypatch):
     @tool
-    def read_file(path: str) -> str:
+    def mcp__docs__read_file(path: str) -> str:
         """of a server"""
         return path
 
     given = {}
     real = R.Agent
     monkeypatch.setattr(R, "Agent", lambda *a, **k: given.setdefault("agent", real(*a, **k)))
-    run(says("답"), mcp_tools=[read_file])
-    names = list(given["agent"].loop.calls.tools)
-    assert {"read_file", "mcp_read_file", "run_command", "edit_file", "explore", "analyze_image", "parse_screen", "render_page", "screen_diff", "read_artifact"} <= set(names)
+    run(says("답"), mcp_tools=[mcp__docs__read_file])
+    assert set(given["agent"].loop.calls.tools) == OWN_TOOLS - {"skill", "run_readonly_command"} | {"mcp__docs__read_file"}
 
 
 def test_images_go_to_the_provider_in_use(run, monkeypatch):
     seen, vision = {}, object()
-    monkeypatch.setattr(R, "build_vision_model", lambda s, fallback, provider="": seen.update(provider=provider) or vision)
-    monkeypatch.setattr(R, "make_vision_tools", lambda ws, model, url: seen.update(vision=(model, url)) or [])
-    monkeypatch.setattr(R, "make_screen_tools", lambda ws, model, url, methods, ports: seen.update(screen=(model, url, methods), ports=ports()) or [])
-    run(says("답"))
-    assert seen == {"provider": "openai", "vision": (vision, "http://localhost:8/props"), "screen": (vision, "http://localhost:8/props", None), "ports": set()}
+    monkeypatch.setattr(R, "build_vision_model", lambda *a: vision)
+    monkeypatch.setattr(R, "make_vision_tools", lambda ws, model: seen.update(vision=model) or [])
+    monkeypatch.setattr(R, "make_screen_tools", lambda ws, model, ports: seen.update(screen=model, ports=ports()) or [])
+    run(says("답"), settings=settings(primary="cloud"))
+    assert seen == {"vision": vision, "screen": vision, "ports": set()}
 
 
-def test_vision_methods():
-    assert R._vision_methods(settings()) is None
-    assert R._vision_methods(settings(vision_structured_method="json_schema")) == ("json_schema",)
-    assert len(R._vision_methods(settings(vision_structured_method="auto"))) == 2
+def test_the_agent_the_judge_and_the_small_calls_get_their_own_effort(tmp_path):
+    chosen = ModelSettings(_env_file=None, model="gpt-5.6", api_key="k")
+    _, models = asyncio.run(R._models(Session(tmp_path), chosen, lambda event: None))
+    assert [m.reasoning_effort for m in (models.agent, models.judge, models.quick)] == ["medium", "low", "none"]
 
 
-def test_notice_about_the_model_is_shown_once(run, monkeypatch):
+def test_notice_about_the_model_is_shown_once_in_a_session(run, monkeypatch):
     from koda.llm import Served
-    monkeypatch.setattr(R, "_told", set())
-    monkeypatch.setattr(R, "match_local_server", lambda s, found: (s, Served(), "다른 모델을 쓴다"))
-    phases = []
+    monkeypatch.setattr(R, "match_local_server", lambda s: (s, Served(), "다른 모델을 쓴다"))
+    phases, session = [], Session(run.root)
     for _ in range(2):
-        run(says("답"), provider="local", on_phase=phases.append)
+        run(says("답"), on_phase=phases.append, session=session)
     assert phases.count("model:다른 모델을 쓴다") == 1
 
 
@@ -237,39 +203,40 @@ def test_explorer_works_apart_and_only_its_summary_comes_back(run):
     assert [m.type for m in last] == ["system", "human", "ai", "tool"] and last[-1].content == "x = 1 하나다"
 
 
+def test_the_agent_can_keep_for_the_next_session_how_a_command_is_run(run):
+    (run.root / "dev").write_text("#!/bin/sh\n[ -n \"$PROFILE\" ] || exit 7\n")
+    (run.root / "dev").chmod(0o755)
+    way = "테스트는 `PROFILE=ci ./dev test` 로 돌린다"
+    run(calls(("run_command", {"command": "./dev test"})), calls(("run_command", {"command": "PROFILE=ci ./dev test"})), calls(("remember", {"text": way})), says("통과했다"))
+    hint = "`./dev test` 는 exit_code=7"
+    assert [hint in str(request[-1].content) for request in run.model.requests[:4]] == [False, False, True, False]
+    run(says("안녕하세요"), task="안녕")
+    assert way in run.model.requests[0][0].content
+
+
 def test_compact_keeps_what_was_said(run):
     session = Session(run.root)
     (run.root / "big.txt").write_text("데이터 0123456789\n" * 300)
     run(*[calls(("read_file", {"path": "big.txt", "offset": i + 1})) for i in range(8)], says("모두 읽었고 문제는 없다"), task="함수 이름은 반드시 snake_case", session=session)
     before, after = asyncio.run(R.compact(session, Workspace(run.root), settings()))
     text = session.transcript.view()[0].content
-    assert after < before / 2 and "함수 이름은 반드시 snake_case" in text and "read_file(big.txt, offset=1) →" in text
+    assert after < before - 5000 and "함수 이름은 반드시 snake_case" in text and "문제는 없다" not in text
     run(says("답 2"), task="다음", session=session)
     sent = run.model.requests[0]
-    assert "snake_case" in sent[1].content and sent[-1].content == "다음" and any("문제는 없다" in str(m.content) for m in sent)
+    assert "snake_case" in sent[1].content and sent[-1].content.endswith("다음") and "메모" in sent[-1].content and any("문제는 없다" in str(m.content) for m in sent)
 
 
-def test_a_folder_with_a_similar_name_is_not_sorted_in_place_of_one_that_is_not_there(run):
-    (run.root / "받은파일_백업_2025").mkdir()
-    (run.root / "받은파일_백업_2025/a.txt").write_text("x")
-    session, asked = Session(run.root), []
-    move = calls(("run_command", {"command": "cd 받은파일_백업_2025 && mkdir -p txt && mv a.txt txt/"}))
-
-    def nobody(name, args):
-        return True
-    nobody.auto = True          # --yolo
-
-    out = run(move, says("받은파일 폴더는 없고 받은파일_백업_2025 가 있습니다. 이것을 정리할까요?"), task="받은파일 폴더 정리해줘", session=session, approver=nobody)
-    session.add_turn("받은파일 폴더 정리해줘", out["final"])
-    assert (run.root / "받은파일_백업_2025/a.txt").exists() and out["verdict"] is None and "묻는 말로 답을 끝내라" in str(run.model.requests[-1])
-    run(move, says("옮겼습니다."), task="응 그 받은파일 폴더 맞아", session=session, approver=nobody)
-    assert (run.root / "받은파일_백업_2025/txt/a.txt").exists()          # it was asked, and that was the answer
-
-    def person(name, args):
-        asked.append(args)
-        return False
-    run(move, says("하지 않았습니다."), task="받은파일 폴더 정리해줘", session=Session(run.root), approver=person)
-    assert "'받은파일' 은(는) 없다" in asked[0]["_why"] and "받은파일_백업_2025" in asked[0]["_why"]
+def test_compact_keeps_the_last_answer_behind_a_note_and_leaves_a_short_talk_alone(run):
+    session = Session(run.root)
+    run(says("8080 입니다"), task="포트가 뭐야?", session=session)
+    session.transcript.note("doubt", "확인되지 않았다")
+    before, after = asyncio.run(R.compact(session, Workspace(run.root), settings()))
+    assert before == after and session.transcript.last(SUMMARY) is None
+    (run.root / "big.txt").write_text("데이터 0123456789\n" * 2000)
+    run(*[calls(("read_file", {"path": "big.txt", "offset": 200 * i + 1})) for i in range(8)], says("문제는 없다"), session=session)
+    session.transcript.note("doubt", "확인되지 않았다")
+    before, after = asyncio.run(R.compact(session, Workspace(run.root), settings()))
+    assert after < before and any("문제는 없다" in str(m.content) for m in session.transcript.view())
 
 
 def test_a_folder_the_agent_has_renamed_itself_is_still_the_one_that_was_named(run):
@@ -284,8 +251,7 @@ def test_a_folder_the_agent_has_renamed_itself_is_still_the_one_that_was_named(r
     assert (run.root / "사진_2025/jpg/바다.jpg").exists()
 
 
-def test_the_agent_gets_back_what_the_user_had_not_committed(run):
-    import re
+def test_git_does_not_take_what_the_user_has_not_committed_when_nobody_is_asked(run):
     import subprocess
     git = lambda *args: subprocess.run(["git", "-C", str(run.root), "-c", "user.name=a", "-c", "user.email=a@a", *args], check=True, capture_output=True)
     data = run.root / "bookings.json"
@@ -298,9 +264,8 @@ def test_the_agent_gets_back_what_the_user_had_not_committed(run):
     def nobody(name, args):
         return True
     nobody.auto = True
-
-    def from_the_copy(messages):
-        place = re.search(r"내용을 (\S+) 아래에", messages[-1].text)[1]
-        return calls(("run_command", {"command": f"cp {place}/bookings.json bookings.json"}))
-    run(calls(("run_command", {"command": "echo '[1, 2, 99]' > bookings.json"})), calls(("run_command", {"command": "git checkout bookings.json"})), from_the_copy, says("고쳤습니다."), task="예약이 안 될 때가 있어. 고쳐줘", session=Session(run.root), approver=nobody)
-    assert data.read_text() == "[1, 2]\n"
+    shell = lambda command: calls(("run_command", {"command": command}))
+    by_hand = calls(("edit_file", {"path": "bookings.json", "old": ", 99", "new": ""}))
+    run(shell("echo '[1, 2, 99]' > bookings.json"), shell("git checkout bookings.json"), by_hand, says("고쳤습니다."),
+        task="예약이 안 될 때가 있어. 고쳐줘", session=Session(run.root), approver=nobody)
+    assert data.read_text() == "[1, 2]\n" and "커밋하지 않은 내용이 있고" in run.model.requests[2][-1].text

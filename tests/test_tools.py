@@ -1,38 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
-import time
 import unicodedata
-from pathlib import Path
 
 import pytest
+from harness import fails, invoke
 
-from koda.tools import DANGEROUS_TOOLS, SAFE_TOOLS, make_all_tools, make_editor_tools
+from koda.agent.run import tools_of
+from koda.session import Session
+from koda.toolnames import OWN_TOOLS
+from koda.tools import make_editor_tools
 from koda.tools.filesystem import make_filesystem_tools
 from koda.tools.shell import make_shell_tools
 from koda.workspace import SandboxError, Workspace
 
 
-def test_tool_names_are_namespaced(make_workspace):
-    names = {t.name for t in make_all_tools(make_workspace({"a.txt": "x"}))}
-    assert names == {
-        "read_file", "search_text", "list_files",
-        "run_command", "job",
-        "write_file", "edit_file", "multi_edit", "patch_file",
-        "create_dir", "delete_path",
-    }
-    # 승인 게이트 대상: 셸 + 편집 도구
-    assert DANGEROUS_TOOLS == {
-        "run_command", "write_file", "edit_file", "multi_edit", "patch_file",
-        "create_dir", "delete_path", "undo",
-    }
-
-
-def test_screen_tools_are_safe_and_not_dangerous():
-    # The screen tools only read the workspace and write under .koda/renders/, so they pass the approval gate.
-    assert {"parse_screen", "render_page", "screen_diff"} <= SAFE_TOOLS
-    assert not {"parse_screen", "render_page", "screen_diff"} & DANGEROUS_TOOLS
+def test_every_tool_is_in_the_table_of_names(make_workspace):
+    # A gate that has never heard of a tool cannot tell it from one of a server.
+    ws = make_workspace({"skills/x/SKILL.md": "---\nname: x\ndescription: x\n---\n"})
+    assert {t.name for t in tools_of(Session(ws.root), ws)} | {"run_readonly_command"} == OWN_TOOLS       # that one belongs to the explorer
 
 
 def test_read_and_search_tools(make_workspace):
@@ -65,20 +53,19 @@ def test_read_file_offset_limit_range(make_workspace):
     assert "총 20줄 중 5–7" in out                                 # 더 있음 안내
 
 
-def test_read_file_hard_cap_notes_more(make_workspace):
-    src = "\n".join(f"L{i}" for i in range(1, 501)) + "\n"         # 500줄
-    tools = {t.name: t for t in make_filesystem_tools(make_workspace({"huge.py": src}))}
-    out = tools["read_file"].invoke({"path": "huge.py"})
-    assert "1| L1" in out
-    assert "401| L401" not in out                                 # 400줄 hard cap
-    assert "offset=401" in out                                    # 이어 읽기 안내
+def test_what_the_agent_asks_for_counts(make_workspace):
+    t = {t.name: t for t in make_filesystem_tools(make_workspace({"huge.py": "".join(f"L{i}\n" for i in range(1, 1501))}))}
+    page = t["read_file"].invoke({"path": "huge.py"})
+    assert "\n400| L400\n" in page and "401| L401" not in page and "offset=401" in page
+    assert "1200| L1200" in t["read_file"].invoke({"path": "huge.py", "limit": 1200})
+    assert t["search_text"].invoke({"query": "L", "max_hits": 1000}).count("huge.py:") == 1000
 
 
 def test_read_file_rejects_binary(make_workspace):
     ws = make_workspace({})
     (ws.root / "bin.dat").write_bytes(b"PK\x03\x04\x00\x00binary")
     tools = {t.name: t for t in make_filesystem_tools(ws)}
-    assert "바이너리" in tools["read_file"].invoke({"path": "bin.dat"})
+    assert "바이너리" in fails(tools["read_file"], path="bin.dat")
 
 
 def test_list_files_tool_and_truncation(make_workspace):
@@ -92,33 +79,13 @@ def test_list_files_tool_and_truncation(make_workspace):
 def test_read_tool_sandbox_escape_blocked(make_workspace):
     # 샌드박스 위반은 실행되지 않고, 에이전트가 경로를 고칠 수 있게 오류 메시지로 반환된다
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"a.txt": "x"}))}
-    out = tools["read_file"].invoke({"path": "../../etc/passwd"})
-    assert "오류" in out and "워크스페이스 밖" in out
+    assert "워크스페이스 밖" in fails(tools["read_file"], path="../../etc/passwd")
 
 
-def test_read_missing_file_single_candidate_returns_content(make_workspace):
-    # 파일명 오질의(agent.py ↔ agents.py) + 유일 후보 → 그 파일 내용까지 한 번에 반환한다(재탐색에서 빈 응답으로 죽는 것을 막는다).
-    tools = {t.name: t for t in make_filesystem_tools(make_workspace({"agents.py": "REAL_CODE"}))}
-    out = tools["read_file"].invoke({"path": "agent.py"})
-    assert "없다" in out and "agents.py" in out and "REAL_CODE" in out
-
-
-def test_run_command_tool_executes(make_workspace):
-    tools = {t.name: t for t in make_shell_tools(make_workspace())}
-    out = tools["run_command"].invoke({"command": "echo hi"})
-    assert "exit_code=0" in out and "hi" in out
-
-
-def test_run_command_prefers_workspace_venv(make_workspace):
-    # 워크스페이스에 자체 .venv 가 있으면 그 bin 이 PATH 최우선 — 부모(koda) 환경에서 테스트가 돌아 거짓 성공 증거를 만드는 것을 방지한다.
-    ws = make_workspace({})
-    shim = ws.root / ".venv" / "bin" / "python"
-    shim.parent.mkdir(parents=True)
-    shim.write_text("#!/bin/sh\necho FROM_WORKSPACE_VENV\n", encoding="utf-8")
-    shim.chmod(0o755)
-    tools = {t.name: t for t in make_shell_tools(ws)}
-    out = tools["run_command"].invoke({"command": "python --version"})
-    assert "FROM_WORKSPACE_VENV" in out
+def test_a_missing_file_is_named_with_those_that_have_a_similar_name(make_workspace):
+    read = make_filesystem_tools(make_workspace({"agents.py": "REAL_CODE"}))[0]
+    assert fails(read, path="agent.py") == "파일이 없음: agent.py. 이름이 비슷한 파일: agents.py"
+    assert fails(read, path="zzz") == "파일이 없음: zzz."
 
 
 def test_reader_tools_include_readonly_shell(make_workspace):
@@ -136,7 +103,7 @@ def test_long_command_output_keeps_both_ends(make_workspace):
     from koda.agent.calls import Output
     from koda.artifacts import ArtifactStore
     ws = make_workspace()
-    out = {t.name: t for t in make_shell_tools(ws)}["run_command"].invoke({"command": "seq 1 20000"})
+    out = invoke(make_shell_tools(ws)[0], command="seq 1 20000")
     assert "\n10000\n" in out
     cut = Output(ArtifactStore(ws.root, "r")).fit(ToolMessage(content=out, tool_call_id="1", name="run_command")).content
     assert cut.startswith("exit_code=0\n1\n2\n3\n") and "\n20000\n" in cut
@@ -160,8 +127,7 @@ def test_editor_edit_unique_match(make_workspace):
 def test_editor_edit_rejects_nonunique(make_workspace):
     ws = make_workspace({"a.py": "v\nv\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["edit_file"].invoke({"path": "a.py", "old": "v", "new": "w"})
-    assert "실패" in out                                    # 2회 일치 → 거부
+    assert "2회 일치" in fails(tools["edit_file"], path="a.py", old="v", new="w")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "v\nv\n"
 
 
@@ -170,34 +136,32 @@ def test_editor_delete_and_sandbox(make_workspace):
     tools = {t.name: t for t in make_editor_tools(ws)}
     tools["delete_path"].invoke({"path": "gone.txt"})
     assert not (ws.root / "gone.txt").exists()
-    with pytest.raises(SandboxError):
-        tools["write_file"].invoke({"path": "../evil.txt", "content": "x"})
+    assert "워크스페이스 밖" in fails(tools["write_file"], path="../evil.txt", content="x")
 
 
 @pytest.fixture
 def temp(tmp_path_factory, monkeypatch):
-    """/tmp as the commands of a sandbox see it, which koda itself finds elsewhere."""
-    folder = tmp_path_factory.mktemp("temp")
-    monkeypatch.setattr("koda.tools.sandbox._temp_folders", lambda: [("/tmp", str(folder))])
+    """The temp folder of the system."""
+    folder = tmp_path_factory.mktemp("temp").resolve()
+    monkeypatch.setattr("koda.tools.sandbox._temp_folders", lambda: [folder])
     return folder
 
 
 def test_helper_scripts_may_lie_in_the_temp_folder(make_workspace, temp):
     # Commands can write there anyway. Refused, a model writes the whole script a second time, as a command.
-    ws = make_workspace({"check.py": "in the project"})
+    ws = make_workspace({})
     t = {x.name: x for x in [*make_filesystem_tools(ws), *make_editor_tools(ws)]}
-    assert t["write_file"].invoke({"path": "/tmp/new/check.py", "content": "one\n"}).startswith("생성함: /tmp/new/check.py")
-    assert t["edit_file"].invoke({"path": "/tmp/new/check.py", "old": "one", "new": "two"}).startswith("수정함")
-    assert "two" in t["read_file"].invoke({"path": "/tmp/new/check.py"}) and (temp / "new/check.py").read_text() == "two\n"
-    assert t["read_file"].invoke({"path": "/tmp/check.py"}) == "오류: 파일이 없음: /tmp/check.py"       # and not a word of the one in the project
+    script = f"{temp}/new/check.py"
+    assert t["write_file"].invoke({"path": script, "content": "one\n"}).startswith(f"생성함: {script}")
+    assert t["edit_file"].invoke({"path": script, "old": "one", "new": "two"}).startswith("수정함")
+    assert "two" in t["read_file"].invoke({"path": script}) and (temp / "new/check.py").read_text() == "two\n"
 
 
-@pytest.mark.parametrize("path", ["/tmp", "/tmp/", "/tmp/../etc/passwd", "/tmp/link/x", "/etc/passwd", "/tmpfile", "../x", "/tmp/project/.koda/sessions/a.json", "/tmp/clone/.git/config"])
+@pytest.mark.parametrize("path", ["{temp}", "{temp}/", "{temp}/../passwd", "{temp}/link/x", "/etc/passwd", "{temp}file", "../x", "{temp}/project/.koda/sessions/a.json", "{temp}/clone/.git/config"])
 def test_the_way_out_of_the_temp_folder_is_closed(temp, tmp_path, path):
     (temp / "project").mkdir()
     (temp / "link").symlink_to(tmp_path)
-    with pytest.raises((SandboxError, PermissionError)):
-        _editors(Workspace(temp / "project"))["write_file"].invoke({"path": path, "content": "x"})
+    assert fails(_editors(Workspace(temp / "project"))["write_file"], path=path.format(temp=temp), content="x")
 
 
 def test_atomic_write_preserves_exec_bit(make_workspace):
@@ -232,14 +196,13 @@ def test_edit_replace_all(make_workspace):
     tools = {t.name: t for t in make_editor_tools(ws)}
     out = tools["edit_file"].invoke({"path": "a.py", "old": "v", "new": "w", "replace_all": True})
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "w\nw\nw\n"
-    assert "replace_all 3회" in out
+    assert out.startswith("수정함: a.py, 3곳")
 
 
 def test_edit_no_match_suggests_line(make_workspace):
     ws = make_workspace({"a.py": "def hello():\n    return 1\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["edit_file"].invoke({"path": "a.py", "old": "def helo():", "new": "x"})
-    assert "실패" in out and "비슷한 줄" in out                  # 근접 후보 안내
+    assert "비슷한 줄" in fails(tools["edit_file"], path="a.py", old="def helo():", new="x")                  # 근접 후보 안내
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "def hello():\n    return 1\n"  # 무변경
 
 
@@ -254,144 +217,28 @@ def test_multi_edit_applies_all(make_workspace):
 def test_multi_edit_rolls_back_on_failure(make_workspace):
     ws = make_workspace({"a.py": "x = 1\ny = 2\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["multi_edit"].invoke({"path": "a.py", "edits": [
-        {"old": "x = 1", "new": "x = 10"}, {"old": "NOPE", "new": "z"}]})
-    assert "실패" in out and "롤백" in out
+    assert "롤백" in fails(tools["multi_edit"], path="a.py", edits=[{"old": "x = 1", "new": "x = 10"}, {"old": "NOPE", "new": "z"}])
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 2\n"  # 전부 롤백
 
 
-def _diff_body(out: str) -> str:
-    return out.split("\n", 1)[1] if "\n" in out else ""
+def test_an_edit_tells_the_agent_one_line_and_the_screen_the_whole_diff(make_workspace):
+    from koda.tui.tool_handler import ToolActivityHandler
+    lines = [f"line {i}" for i in range(200)]
+    ws, shown = make_workspace({"a.py": "\n".join(lines) + "\n"}), []
+    t, screen = _editors(ws), ToolActivityHandler(shown.append)
 
+    def play(name, **args):
+        result = t[name].invoke({"name": name, "args": {"path": "a.py", **args}, "id": "1", "type": "tool_call"})
+        screen._names["1"] = name
+        screen.on_tool_end(result, run_id="1")
+        return result.content, shown[-1].output.splitlines()
 
-def test_edit_success_emits_mixed_hunk(make_workspace):
-    # 교체 → unified 훅에 -/+ 둘 다, 요약에 +1/-1
-    ws = make_workspace({"a.py": "x = 1\ny = 2\n"})
-    tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["edit_file"].invoke({"path": "a.py", "old": "x = 1", "new": "x = 10"})
-    assert out.startswith("수정함: a.py") and "+1/-1" in out
-    body = _diff_body(out)
-    assert body.startswith("@@") and "-x = 1" in body and "+x = 10" in body
-
-
-def test_patch_insert_is_add_only(make_workspace):
-    # 삽입 → +줄만, -줄 없음(순수 추가)
-    ws = make_workspace({"a.py": "a\nb\n"})
-    tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 1, "replacement": "NEW", "expected_head": "b"})
-    assert "+1/-0" in out
-    body = _diff_body(out)
-    assert "+NEW" in body and not any(ln.startswith("-") for ln in body.splitlines())
-
-
-def test_patch_delete_is_remove_only(make_workspace):
-    # 삭제 → -줄만, +줄 없음(순수 삭제)
-    ws = make_workspace({"a.py": "a\nb\nc\n"})
-    tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 2, "replacement": "", "expected_head": "b"})
-    assert "+0/-1" in out
-    body = _diff_body(out)
-    assert "-b" in body and not any(ln.startswith("+") for ln in body.splitlines())
-
-
-def test_multi_edit_emits_hunk(make_workspace):
-    ws = make_workspace({"a.py": "x = 1\ny = 2\n"})
-    tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["multi_edit"].invoke({"path": "a.py", "edits": [{"old": "x = 1", "new": "x = 10"}]})
-    assert _diff_body(out).startswith("@@") and "+x = 10" in out
-
-
-def test_large_edit_counts_accurate_despite_truncation(make_workspace):
-    # 40줄 초과 대형 편집: diff 본문은 절단돼도 요약 +N/-M 은 절단 전 전체 기준이라 정확해야 한다.
-    before = "\n".join(f"old{i}" for i in range(100)) + "\n"
-    after = "\n".join(f"new{i}" for i in range(100)) + "\n"
-    ws = make_workspace({"big.py": before})
-    tools = {t.name: t for t in make_editor_tools(ws)}
-    out = tools["edit_file"].invoke({"path": "big.py", "old": before, "new": after})
-    assert "+100/-100" in out          # 절단돼도 수치는 정확(방향 뒤집힘·과소집계 없음)
-    assert "줄 더" in out               # 본문은 실제로 절단됨
-
-
-@pytest.mark.parametrize("platform, tools, warned, guard", [
-    ("linux", {}, True, "없음"), ("linux", {"bwrap"}, False, "bubblewrap"), ("darwin", {"sandbox-exec"}, False, "sandbox-exec"),
-])
-def test_a_missing_sandbox_is_a_warning_only_where_one_can_be_installed(monkeypatch, tmp_path, capsys, platform, tools, warned, guard):
-    from koda.tools import sandbox
-    monkeypatch.setattr(sandbox, "_no_sandbox_warned", False)
-    monkeypatch.setattr(sandbox.sys, "platform", platform)
-    monkeypatch.setattr(sandbox, "_has_bwrap", lambda: "bwrap" in tools)
-    monkeypatch.setattr(sandbox, "_has_seatbelt", lambda: "sandbox-exec" in tools)
-    for _ in range(2):
-        sandbox._bwrap_prefix(Workspace(tmp_path))
-    assert capsys.readouterr().err.count("bubblewrap") == int(warned) and guard in sandbox.guard()
-
-
-def test_bwrap_prefix_disabled_paths(monkeypatch, tmp_path):
-    # 미설치/BH_SANDBOX=off 면 빈 접두 — 기존 실행 경로와 동일(비활성 smoke)
-    import shutil as _shutil
-
-    from koda.tools import shell
-    from koda.workspace import Workspace
-
-    ws = Workspace(tmp_path)
-    monkeypatch.setattr(_shutil, "which", lambda name: None)
-    assert shell._bwrap_prefix(ws) == []
-
-    monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/bwrap")
-    monkeypatch.setenv("BH_SANDBOX", "off")
-    assert shell._bwrap_prefix(ws) == []
-
-
-def test_bwrap_prefix_shape_when_available(monkeypatch, tmp_path):
-    import shutil as _shutil
-
-    from koda.tools import shell
-    from koda.workspace import Workspace
-
-    ws = Workspace(tmp_path)
-    monkeypatch.delenv("BH_SANDBOX", raising=False)
-    monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/bwrap")
-    monkeypatch.setattr("koda.tools.sandbox._bwrap_refuses", lambda *apart: "")
-    prefix = shell._bwrap_prefix(ws)
-    assert prefix[0] == "bwrap" and prefix[-1] == "--"
-    assert "--ro-bind" in prefix                       # 루트 read-only
-    ws_idx = prefix.index("--bind")
-    assert prefix[ws_idx + 1] == str(tmp_path)          # 워크스페이스만 쓰기 바인드
-
-
-def test_workspace_below_tmp_has_its_place_in_the_tmp_of_the_sandbox(tmp_path, monkeypatch):
-    # bwrap would have to make the folder itself, and cannot where that /tmp is read-only.
-    from types import SimpleNamespace
-
-    from koda.tools import sandbox
-    monkeypatch.setattr(sandbox, "_has_bwrap", lambda: True)
-    monkeypatch.setattr(sandbox, "_shared_tmp", lambda: str(tmp_path))
-    prefix = sandbox._bwrap_prefix(SimpleNamespace(root=Path("/tmp/clone/koda")), writable=False)
-    assert (tmp_path / "clone/koda").is_dir() and prefix.index("/tmp") < prefix.index("/tmp/clone/koda", prefix.index("/tmp"))
-
-
-def test_run_command_reports_failure_through_pipe(make_workspace):
-    # `pytest … | tail` 꼴에서 exit_code 가 tail 의 0 으로 덮이면 실패가 성공으로 보고된다 (pipefail).
-    from koda.tools.shell import make_shell_tools
-    run = make_shell_tools(make_workspace())[0]
-    out = run.invoke({"command": "sh -c 'exit 3' | tail -1"})
-    assert out.startswith("exit_code=3")
-    assert run.invoke({"command": "true | tail -1"}).startswith("exit_code=0")
-
-
-def test_head_does_not_end_a_line_that_reads(make_workspace):
-    ws = make_workspace({"long.log": "x\n" * 200_000})
-    run = make_shell_tools(ws)[0]
-    out = run.invoke({"command": "cat long.log | head -1 && echo next"})
-    assert out.startswith("exit_code=0") and "next" in out
-    out = run.invoke({"command": "yes | head -1 && echo next"})
-    assert out.startswith("exit_code=141") and "next" not in out and "실행되지 않았다" in out
-
-
-def test_readonly_command_reports_failure_through_pipe(make_workspace):
-    from koda.tools.readonly_shell import make_readonly_shell_tools
-    run = make_readonly_shell_tools(make_workspace())[0]
-    assert run.invoke({"command": "sh -c 'exit 3' | cat"}).startswith("exit_code=3")
+    said, seen = play("edit_file", old="line 3\n", new="line 3\nmore\n")
+    assert said == seen[0] == "수정함: a.py:4 (+1/-0)" and seen[1].startswith("@@") and "+more" in seen
+    said, seen = play("multi_edit", edits=[{"old": "more\n", "new": ""}, {"old": "line 9\n", "new": "nine\n"}])
+    assert said == seen[0] == "수정함: a.py, 2건 (+1/-2)" and {"-more", "-line 9", "+nine"} <= set(seen)
+    said, seen = play("patch_file", start_line=1, end_line=200, replacement="\n".join(f"new {i}" for i in range(200)), expected_head="line 0")
+    assert said == seen[0] == "패치함: a.py, 1-200줄 (+200/-200)" and "+new 199" in seen
 
 
 # --- the format of a file survives an edit ---
@@ -421,8 +268,7 @@ def test_character_the_encoding_cannot_hold_changes_nothing(make_workspace):
     ws = make_workspace()
     data = "이름 = 서버\n".encode("cp949")
     (ws.root / "kr.ini").write_bytes(data)
-    out = _editors(ws)["edit_file"].invoke({"path": "kr.ini", "old": "서버", "new": "서버 🚀"})
-    assert out.startswith("실패") and "cp949" in out
+    assert "cp949" in fails(_editors(ws)["edit_file"], path="kr.ini", old="서버", new="서버 🚀")
     assert (ws.root / "kr.ini").read_bytes() == data
 
 
@@ -449,11 +295,10 @@ def test_mask_is_never_written_into_a_file(make_workspace):
     assert "9f8e" not in key and "sk-proj" not in client
     for name, args in (("edit_file", {"old": "port = 1", "new": key}), ("write_file", {"content": shown}), ("patch_file", {"start_line": 1, "end_line": 1, "replacement": key, "expected_head": key}),
                        ("multi_edit", {"edits": [{"old": "port = 1", "new": client}]})):
-        assert t[name].invoke({"path": "env.sample", **args}).startswith("실패"), name
-    assert "가린 표시" in t["edit_file"].invoke({"path": "env.sample", "old": key, "new": "KEY=1"})         # copied exactly, and still not in the file
-    # Moving such a line into a new file would lose the value for good.
-    for line in (key, client):
-        assert "셸 명령으로" in t["write_file"].invoke({"path": "new.conf", "content": line})
+        assert "가린 표시이지 파일의 내용이 아니다" in fails(t[name], path="env.sample", **args), name
+    assert "가린 표시" in fails(t["edit_file"], path="env.sample", old=key, new="KEY=1")         # copied exactly, and still not in the file
+    for line in (key, client):          # in a new file the value would be lost for good
+        assert "가린 표시" in fails(t["write_file"], path="new.conf", content=line)
     assert (ws.root / "env.sample").read_text() == secret and not (ws.root / "new.conf").exists()
     assert t["patch_file"].invoke({"path": "env.sample", "start_line": 3, "end_line": 3, "replacement": "", "expected_head": client}).startswith("패치함")      # taking the line out needs no value
     # The plain word is the user's own, also next to a secret: a log filter may print it.
@@ -475,9 +320,9 @@ def test_other_marks_of_koda_are_never_written_into_a_file(make_workspace):
         page = Output().fit(ToolMessage(t["read_file"].invoke({"path": name}), tool_call_id="1", name="read_file")).content
         first, second, third = (line.split("| ", 1)[1] for line in page.splitlines())
         for tool, args in (("write_file", {"content": f"{first}\n{second}\nnew\n"}), ("patch_file", {"start_line": 2, "end_line": 3, "replacement": f"{second}\nnew", "expected_head": second}), ("edit_file", {"old": third, "new": second})):
-            assert "표시이지 파일의 실제 내용이 아니다" in t[tool].invoke({"path": name, **args}), (name, tool)
-        assert "표시라" in t["edit_file"].invoke({"path": name, "old": second, "new": "x"}) and (ws.root / name).read_bytes() == before
-        assert t["write_file"].invoke({"path": "moved.txt", "content": second}).startswith("실패")
+            assert "표시이지 파일의 내용이 아니다" in fails(t[tool], path=name, **args), (name, tool)
+        assert "표시이지" in fails(t["edit_file"], path=name, old=second, new="x") and (ws.root / name).read_bytes() == before
+        assert fails(t["write_file"], path="moved.txt", content=second)
         assert t["patch_file"].invoke({"path": name, "start_line": 2, "end_line": 2, "replacement": "new", "expected_head": second}).startswith("패치함")
     ws.root.joinpath("doc.md").write_text("a \ufffd b\n")
     assert t["edit_file"].invoke({"path": "doc.md", "old": "a \ufffd", "new": "c \ufffd"}).startswith("수정함")       # it is really in this file
@@ -487,8 +332,7 @@ def test_git_directory_and_root_cannot_be_changed(make_workspace):
     ws = make_workspace({".git/config": "[core]\n", "a.txt": "x"})
     t = _editors(ws)
     for name, args in (("delete_path", {"path": ".git"}), ("delete_path", {"path": "."}), ("write_file", {"path": ".git/config", "content": ""})):
-        with pytest.raises(PermissionError):
-            t[name].invoke(args)
+        assert fails(t[name], **args)
     assert (ws.root / ".git/config").read_text() == "[core]\n" and (ws.root / "a.txt").exists()
 
 
@@ -498,16 +342,15 @@ def test_kodas_own_folder_cannot_be_deleted(make_workspace, monkeypatch, path):
     ws = make_workspace({".koda/sessions/a.json": "{}", "sub/a.txt": "x"})
     (ws.root / "here").symlink_to(".")
     monkeypatch.setattr("koda.tools.edit.shutil.rmtree", lambda p: pytest.fail(f"would delete {p}"))
-    with pytest.raises((PermissionError, SandboxError)):
-        _editors(ws)["delete_path"].invoke({"path": path})
+    assert fails(_editors(ws)["delete_path"], path=path)
 
 
 def test_degenerate_edits_are_explained(make_workspace):
     ws = make_workspace({"a.py": "def total(items):\n    return sum(items)\n"})
     t = _editors(ws)
-    assert "비어 있다" in t["edit_file"].invoke({"path": "a.py", "old": "", "new": "x"})
-    assert "같다" in t["edit_file"].invoke({"path": "a.py", "old": "sum", "new": "sum"})
-    assert "이미" in t["edit_file"].invoke({"path": "a.py", "old": "return add(items)", "new": "    return sum(items)"})
+    assert "비어 있다" in fails(t["edit_file"], path="a.py", old="", new="x")
+    assert "같다" in fails(t["edit_file"], path="a.py", old="sum", new="sum")
+    assert "2|     return sum(items)" in fails(t["edit_file"], path="a.py", old="return add(items)", new="    return sum(items)")       # made before: its own line is the nearest
 
 
 # --- search and paging ---
@@ -520,7 +363,7 @@ def test_search_takes_a_file_and_a_regex(make_workspace):
     assert "src/a.py:2:" in search.invoke({"query": "Path(path)"})              # also a valid regex, still found as plain text
     assert "총 2 히트" in search.invoke({"query": "load"})                        # lower case ignores case
     assert "총 1 히트" in search.invoke({"query": "LOAD"})
-    assert search.invoke({"query": "x", "path": "nope"}).startswith("오류")
+    assert "nope" in fails(search, query="x", path="nope")
 
 
 def test_search_follows_gitignore(make_workspace):
@@ -531,14 +374,11 @@ def test_search_follows_gitignore(make_workspace):
 
 
 def test_long_read_ends_with_the_real_length_and_next_offset(make_workspace):
-    from langchain_core.messages import ToolMessage
-
-    from koda.agent.calls import Output
+    from koda.agent.calls import Calls, Gate, Limits, Output
     ws = make_workspace({"big.py": "\n".join(f"value_{i} = {i}  # {'x' * 60}" for i in range(1, 1501)) + "\n"})
-    read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
-    output, seen, offset = Output(), [], 1
+    calls, seen, offset = Calls(make_filesystem_tools(ws), Gate(None), Limits(99), Output()), [], 1
     for _ in range(12):
-        out = output.fit(ToolMessage(content=read.invoke({"path": "big.py", "offset": offset}), tool_call_id="1", name="read_file")).content
+        out = asyncio.run(calls.one({"name": "read_file", "args": {"path": "big.py", "offset": offset}, "id": "1"})).content
         seen += [int(n) for n in __import__("re").findall(r"^\s*(\d+)\| ", out, __import__("re").M)]
         if "더 보려면" not in out:
             break
@@ -566,13 +406,12 @@ def test_no_repository_can_be_changed(make_workspace, path):
     ws = make_workspace({"sub/.git/config": "[core]\n", ".git/config": "[core]\n"})
     t = _editors(ws)
     for name, args in (("write_file", {"content": "x"}), ("delete_path", {})):
-        with pytest.raises(PermissionError):
-            t[name].invoke({"path": path, **args})
+        assert "git 저장소" in fails(t[name], path=path, **args)
 
 
 @pytest.mark.parametrize("glob, found", [
     ("*.ts", ["src/a.ts"]), ("*.{ts,tsx}", ["src/a.ts", "src/deep/b.tsx"]), ("*.ts, *.tsx", ["src/a.ts", "src/deep/b.tsx"]), ("**/*.py", ["src/deep/c.py", "top.py"]),
-    ("src/**/*.ts*", ["src/a.ts", "src/deep/b.tsx"]), ("src/*.py", ["src/deep/c.py"]), ("src/", ["src/a.ts", "src/deep/b.tsx", "src/deep/c.py"]), ("/src/a.ts", ["src/a.ts"]), ("*.rs", []), ("./top.py", ["top.py"]), ("보고서.*", ["보고서.md"]), (".github/*", [".github/w.yml"]),
+    ("src/**/*.ts*", ["src/a.ts", "src/deep/b.tsx"]), ("src/*.ts", ["src/a.ts"]), ("src/", ["src/a.ts", "src/deep/b.tsx", "src/deep/c.py"]), ("/src/a.ts", ["src/a.ts"]), ("*.rs", []), ("./top.py", ["top.py"]), ("보고서.*", ["보고서.md"]), (".github/*", [".github/w.yml"]),
 ])
 def test_search_takes_globs_as_models_write_them(make_workspace, glob, found):
     names = ["src/a.ts", "src/deep/b.tsx", "src/deep/c.py", "top.py", ".github/w.yml", unicodedata.normalize("NFD", "보고서.md")]
@@ -580,13 +419,12 @@ def test_search_takes_globs_as_models_write_them(make_workspace, glob, found):
     assert [unicodedata.normalize("NFC", h.split(":")[0]) for h in ws.search_text("needle", glob=glob).hits] == found
 
 
-def test_search_says_what_it_did_not_look_at(make_workspace, monkeypatch):
-    monkeypatch.setattr("koda.workspace._SEARCH_MAX_BYTES", 100)
-    search = {t.name: t for t in make_filesystem_tools(make_workspace({"a.py": "x\n", "big.json": "needle" * 100}))}["search_text"]
-    assert "찾아볼 파일이 하나도 없었다" in search.invoke({"query": "x", "glob": "*.rs"})
-    assert "찾아보지 않은 파일 1개: big.json" in search.invoke({"query": "needle"}) and "찾아보지" not in search.invoke({"query": "x", "glob": "*.py"})
-    assert "[1-1/총 1 히트]" in search.invoke({"query": "needle", "path": "big.json"})        # asked for by name
-    assert "a.py:1:x" in search.invoke({"query": "nothing\\|x"})        # as grep writes it
+def test_search_says_what_it_could_not_do(make_workspace):
+    search = {t.name: t for t in make_filesystem_tools(make_workspace({"a.py": "x\n"}))}["search_text"]
+    assert "UTF-8 이 아닌 파일" in search.invoke({"query": "예약"}) and "UTF-8" not in search.invoke({"query": "x"})
+    assert "[0 히트]" in (out := search.invoke({"query": "foo(|bar("})) and "parenthes" in out or "regex" in out       # in the words of the program
+    said = search.invoke({"query": "nothing\\|x", "glob": "*.py"})        # as grep writes it
+    assert said.startswith("[0 히트]") and "'또는' 은 | 로 쓴다" in said and "'또는'" not in search.invoke({"query": "nothing"})
 
 
 def test_listing_shows_the_project_and_not_what_it_builds(make_workspace):
@@ -598,14 +436,6 @@ def test_listing_shows_the_project_and_not_what_it_builds(make_workspace):
     assert look.invoke({"path": ".next"}) == ".next/cache/1.js" and look.invoke({"path": "src/deep", "max_depth": 1}) == "src/deep/er/b.ts"
 
 
-def test_search_ends(make_workspace, monkeypatch):
-    ws = make_workspace({"one.json": ",".join('{"user":"u%d"}' % i for i in range(60_000)), "evil.txt": "a" * 5000 + "!\n", "z.py": "needle a!\n"})
-    start = time.monotonic()
-    assert ws.search_text("user.*login")[1:3] == (3, True) and time.monotonic() - start < 3       # the time for this grows with the square of the length
-    assert ws.search_text("(a|aa)+$|needle") [0] == ["z.py:1:needle a!"] and not ws.search_text("(a|aa)+$").whole
-    assert time.monotonic() - start < 8
-
-
 def test_paths_as_people_and_models_write_them(tmp_path, monkeypatch, home):
     root = home / unicodedata.normalize("NFD", "작업")
     (root / "src").mkdir(parents=True)
@@ -613,12 +443,12 @@ def test_paths_as_people_and_models_write_them(tmp_path, monkeypatch, home):
     ws = Workspace(root)
     composed = str(home / unicodedata.normalize("NFC", "작업") / "src/a.py")
     if os.path.exists(composed):        # a file system that does not tell the two apart
-        assert ws.read_file(composed) == "x = 1\n"
-    assert ws.read_file(f"~/{root.name}/src/a.py") == ws.read_file(str(root / "src/a.py")) == ws.read_file("src/a.py") == "x = 1\n"
+        assert ws.resolve(composed).read_text() == "x = 1\n"
+    assert all(ws.resolve(path).read_text() == "x = 1\n" for path in (f"~/{root.name}/src/a.py", str(root / "src/a.py"), "src/a.py"))
     with pytest.raises(SandboxError):
         ws.resolve("~/elsewhere.py")
     read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
-    assert "폴더다" in read.invoke({"path": "src"})
+    assert "폴더다" in fails(read, path="src")
 
 
 def test_search_does_not_follow_a_link_out_of_the_workspace(tmp_path):
@@ -658,18 +488,12 @@ def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
         assert (ws.root / "o.txt").read_bytes() == other + b"x\n"
 
 
-def test_model_hears_that_an_unusual_format_is_kept(make_workspace):
-    # Told nothing, a model looked at the bytes of such a file nine times and patched it with a script of its own.
-    ws = make_workspace({"plain.py": "x = 1\n"})
-    (ws.root / "win.py").write_bytes("# 환불\r\nx = 1\r\ny = 1\r\n".encode("cp949"))
-    t = {x.name: x for x in [*make_filesystem_tools(ws), *make_editor_tools(ws)]}
-    told, first, *_ = t["read_file"].invoke({"path": "win.py"}).splitlines()
-    assert "CP949·CRLF" in told and first == "1| # 환불"
-    for name, args in (("edit_file", {"old": "x = 1", "new": "x = 2"}), ("multi_edit", {"edits": [{"old": "x = 2", "new": "x = 3"}]}),
-                       ("patch_file", {"start_line": 2, "end_line": 2, "replacement": "x = 4", "expected_head": "x = 3"}), ("write_file", {"content": "# 환불\nx = 5\n"})):
-        assert t[name].invoke({"path": "win.py", **args}).splitlines()[0].endswith("형식 유지(CP949·CRLF)")
-    assert (ws.root / "win.py").read_bytes() == "# 환불\r\nx = 5\r\n".encode("cp949")
-    assert "koda:" not in t["read_file"].invoke({"path": "plain.py"}) and "형식" not in t["edit_file"].invoke({"path": "plain.py", "old": "1", "new": "2"})
+def test_read_file_names_the_format_it_does_not_show(make_workspace):
+    # The first column of such a CSV has a BOM in its name, and the page looks right.
+    ws = make_workspace({"plain.csv": "id,name\n"})
+    (ws.root / "excel.csv").write_bytes(b"\xef\xbb\xbfid,name\r\n")
+    read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
+    assert read.invoke({"path": "excel.csv"}) == "(형식: UTF-8(BOM)·CRLF)\n1| id,name" and read.invoke({"path": "plain.csv"}) == "1| id,name"
 
 
 def test_stray_bytes_never_reach_a_request():

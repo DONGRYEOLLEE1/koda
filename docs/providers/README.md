@@ -13,27 +13,29 @@
 
 ## 동작 원리
 
-koda 는 `MODEL` 의 접두로 provider 프로필을 유추해 base_url·reasoning 방식·구조화 출력 방식·API 형태를 채운다(`src/koda/config.py` 의 `PROVIDER_PROFILES`). 그래서 provider 전환은 **`MODEL` 과 그 provider 의 키를 바꾸는 것**이 전부다. 어떤 값이든 같은 이름의 환경변수를 주면 프로필보다 우선하므로, 다른 provider 에서 쓰던 `OPENAI_BASE_URL`·`REASONING_STYLE`·`STRUCTURED_METHOD` 가 셸에 남아 있으면 `unset` 한다 — 401·400 의 흔한 원인이 이 잔재다.
+어디에 물을지는 주소가 정한다. `OPENAI_BASE_URL` 을 주지 않았을 때만 `MODEL` 의 접두로 provider 를 알아본다. 그래서 provider 전환은 **`MODEL` 과 그 provider 의 키를 바꾸는 것**이 전부이고, 다른 provider 에서 쓰던 `OPENAI_BASE_URL` 이 남아 있으면 지워야 한다. 401·404 의 흔한 원인이 이 잔재다.
+
+provider 마다 koda 가 알아야 하는 것(API 형태, 형식이 정해진 답을 받는 방식)은 `src/koda/config.py` 의 `PROVIDER_PROFILES` 에 한 행씩 있다. 같은 일을 하는 환경변수를 주면 그 값이 이긴다. 자기 서버에는 행이 없고, 아무것도 가정하지 않는다.
+
+서버가 요청을 400 이나 422 로 거절하면 koda 는 온도, 사고 강도, 사고 상한 같은 선택 항목을 하나씩 빼며 다시 보내고, 마지막에는 모델, 메시지, 도구처럼 꼭 필요한 것만 담는다. 통한 방법은 끝날 때까지 그런 요청에 쓰고, 무엇을 뺐는지 화면에 한 번 보인다.
 
 환경변수 대신 파일을 쓰려면 같은 내용을 `CWD/.env` 나 `~/.koda/.env` 에 둔다(환경변수가 파일보다 우선). 전체 항목은 `.env.example`.
 
-각 provider 가 무엇을 받고 거절하는지(실측)는 아래 [엔드포인트 호환](#엔드포인트-호환) 표에 요약돼 있다.
-
 ## 엔드포인트 호환
 
-모델명 접두로 프로필을 골라 아래 값을 채운다. 어느 칸이든 같은 이름의 환경변수를 주면 그 값이 우선한다. 실측 기준(2026-08). provider 별 환경변수 블록·문제 해결은 위 표의 각 문서에 있다.
+provider 별 환경변수 블록·문제 해결은 위 표의 각 문서에 있다.
 
-| provider | 모델명 (`MODEL`) | base_url | 키 | API 형태 | reasoning (`REASONING_STYLE`) | 구조화 출력 (`STRUCTURED_METHOD`) | 비고 |
-|---|---|---|---|---|---|---|---|
-| **OpenAI** | `gpt-*`, `o1/o3/o4*`, `chatgpt-*` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | Responses | `effort` → `reasoning_effort` | `json_schema` | Chat Completions 는 도구 + `reasoning_effort≠none` 을 400 으로 거절해 Responses API 로 보낸다. reasoning 파라미터를 모르는 gpt-4o 류는 `REASONING_STYLE=off` |
-| **DeepSeek** (기본) | `deepseek-*` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | Chat Completions | `effort` → `reasoning_effort` | `function_calling` | `json_schema` 거절. reasoning 파라미터를 안 보내면 thinking 이 켜진 채라 강제 `tool_choice` 를 거절하므로 `off` 로 두지 말 것. `/anthropic` 경로는 Anthropic SDK 용이라 쓰지 않는다 |
-| **llama.cpp** (로컬) | 임의 (`LOCAL_MODEL_NAME`) | `LOCAL_OPENAI_BASE_URL` (기본 `http://localhost:8080/v1`) | `LOCAL_API_KEY` | Chat Completions | `qwen` → `chat_template_kwargs.enable_thinking` + `thinking_budget_tokens` | `json_schema` (문법 강제) | `PRIMARY=local` 로 쓴다. 죽어 있어도 `FALLBACK_ENABLED=true` 가 아니면 API 로 넘어가지 않는다. 서버는 `--reasoning-budget` 없이 띄워야 요청별 예산이 먹는다 |
-| **자체 호스팅·기타 OpenAI 호환** (vLLM 등) | 임의 | `OPENAI_BASE_URL` 명시 | `OPENAI_API_KEY` | Chat Completions | 명시 (기본 `effort`) | 명시 (기본 `function_calling`, 탐색은 `auto`) | 유추되지 않는 모델명은 이 행으로 떨어진다. 파라미터를 거절하면 `off`·`auto` 로 조정 |
-| **Anthropic** | `claude-*` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | Messages (자체 API) | `effort` → `output_config.effort` | `json_schema` → `output_config.format` | `claude` extra 의 공식 SDK 로 보낸다(`src/koda/claude.py`). 사고를 끌 수 없어 판정 같은 짧은 호출은 `low` 로 묻는다. temperature 와 강제 `tool_choice` 는 거절하므로 보내지 않는다. 실측 2026-12 |
+| provider | 모델명 (`MODEL`) | base_url | 키 | API 형태 | 형식이 정해진 답 (`STRUCTURED_METHOD`) | 비고 |
+|---|---|---|---|---|---|---|
+| **OpenAI** | `gpt-*`, `o1/o3/o4*`, `chatgpt-*`, `ft:*` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | Responses | `json_schema` | Chat Completions 는 도구 + `reasoning_effort≠none` 을 400 으로 거절해 Responses API 로 보낸다. 사고는 암호화된 채 요청에 실려 가고(`include=reasoning.encrypted_content`), 서버에는 저장하지 않는다(`store=false`) |
+| **DeepSeek** (기본) | `deepseek-*` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | Chat Completions | `function_calling` | `json_schema` 거절. 사고하는 동안에는 강제 `tool_choice` 도 거절하므로 판정은 사고를 끄고 묻는다. 앞선 답 하나라도 `reasoning_content` 가 없으면 대화 전체를 거절해, 빈 것이라도 늘 싣는다. `/anthropic` 경로는 Anthropic SDK 용이라 쓰지 않는다 |
+| **Anthropic** | `claude-*` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | Messages (자체 API) | `output_config.format` | `claude` extra 의 공식 SDK 로 보낸다(`src/koda/claude.py`). 사고 강도는 `output_config.effort` 이고, 사고를 끌 수 없어 `none` 은 `low` 로 보낸다. temperature 와 강제 `tool_choice` 는 거절하므로 보내지 않는다 |
+| **로컬 서버** (llama.cpp, vLLM …) | 임의 (`LOCAL_MODEL_NAME`) | `LOCAL_OPENAI_BASE_URL` (기본 `http://localhost:8080/v1`) | `LOCAL_API_KEY` | Chat Completions | `json_schema` | `PRIMARY=local` 로 쓴다. 사고는 4,096토큰까지다(`THINKING_BUDGET`). 사고를 끄는 방법이 서버마다 달라 `THINKING_OFF` 에 적는다 |
+| **자체 호스팅·기타 OpenAI 호환** | 임의 | `OPENAI_BASE_URL` 명시 | `OPENAI_API_KEY` | Chat Completions | `function_calling` | 사고에 대해서는 아무것도 보내지 않는다. 필요한 것은 `REASONING_EFFORT`·`THINKING_BUDGET`·`THINKING_OFF` 에 적는다 |
 
 ## 새 provider 추가
 
 1. 실측한다: 도구 × reasoning 조합, `json_schema`/`function_calling` 구조화 출력, Chat Completions/Responses 중 무엇이 되는지.
-2. `src/koda/config.py` 의 `PROVIDER_PROFILES` 에 행을 추가하고 `infer_provider` 에 모델명 접두를 등록한다.
+2. `src/koda/config.py` 의 `PROVIDER_PROFILES` 에 행을 추가한다. 모델명 접두는 그 행의 `models` 에 적는다.
 3. `docs/providers/<이름>.md` 를 위 형식으로 쓰고, 위 [엔드포인트 호환](#엔드포인트-호환) 표에 행을 추가한다.
 4. 설정 파일 없는 워크스페이스에서 실제 질의를 돌려 langfuse trace 에 400 이 없는지 확인한다.

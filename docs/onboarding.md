@@ -21,7 +21,7 @@ koda 는 워크스페이스(작업 디렉터리) 안에서 파일을 읽고 고�
 ## 2. 준비물
 
 - Python 3.13 이상, [uv](https://docs.astral.sh/uv/)
-- OpenAI 호환 엔드포인트 하나와 그 키. 기본은 DeepSeek(`deepseek-flash`)이고, OpenAI·로컬 llama.cpp·자체 호스팅 서버도 쓸 수 있다
+- 모델 서비스 하나와 그 키. 기본은 DeepSeek(`deepseek-flash`)이고, OpenAI·Anthropic·로컬 llama.cpp·자체 호스팅 서버도 쓸 수 있다
 - (선택) Docker. langfuse 추적 스택에 쓴다
 - (선택, Linux) bubblewrap. 셸 명령을 OS 수준으로 격리한다. macOS 에는 없어서 묻지 않고 돌리는 명령만 `sandbox-exec` 로 막고, 나머지 셸 명령에는 정적 차단 목록과 승인만 적용된다
 
@@ -101,24 +101,22 @@ koda                               # TUI 진입 (= koda tui)
 
 키처럼 어디서나 쓰는 값은 `~/.koda/.env` 에 두고, 프로젝트마다 다른 값만 그 디렉터리의 `.env` 에 둔다. 전체 항목은 저장소의 [`.env.example`](../.env.example) 에 있다.
 
-koda 는 모델명으로 provider 를 유추해 base_url·reasoning 방식·구조화 출력 방식을 채운다. 그래서 provider 를 바꿀 때는 `MODEL` 과 그 provider 의 키만 바꾸면 된다.
+주소를 주지 않으면 koda 는 모델명으로 provider 를 정하고, API 형태처럼 그곳에 맞는 것을 스스로 채운다. 그래서 provider 를 바꿀 때는 `MODEL` 과 그 provider 의 키만 바꾸면 된다.
 
 | `MODEL` 접두 | provider | 키 |
 |---|---|---|
 | `deepseek-*` (기본 `deepseek-flash`) | DeepSeek | `DEEPSEEK_API_KEY` |
 | `gpt-*` · `o1` · `o3` · `o4` · `chatgpt-*` | OpenAI | `OPENAI_API_KEY` |
 | `claude-*` | Anthropic (`claude` extra 필요) | `ANTHROPIC_API_KEY` |
-| 그 밖의 이름 | 자체 호스팅 | `OPENAI_BASE_URL` 을 직접 준다 |
+| 그 밖의 이름 | 자체 호스팅, 프록시 | `OPENAI_BASE_URL` 을 함께 준다. `OPENAI_API_KEY` 는 그곳의 키가 된다 |
 
-로컬 llama.cpp 를 주로 쓰려면 `PRIMARY=local` 로 바꾼다. 로컬 서버가 꺼져 있으면 koda 가 시작할 때 알리고, `FALLBACK_ENABLED=true` 를 준 경우에만 API 로 넘어간다. provider 별 환경변수 블록과 문제 해결은 [providers/](providers/README.md) 에 있다.
+로컬 llama.cpp 를 주로 쓰려면 `PRIMARY=local` 로 바꾼다. 로컬 서버가 꺼져 있으면 koda 가 시작할 때 알린다. 스스로 API 로 넘어가지는 않는다. provider 별 환경변수 블록과 문제 해결은 [providers/](providers/README.md) 에 있다.
 
-> **셸에 남은 변수를 조심한다.** 환경변수가 파일을 이기므로, 다른 provider 를 쓰던 셸에 `OPENAI_BASE_URL`·`REASONING_STYLE`·`STRUCTURED_METHOD` 가 남아 있으면 `.env` 를 아무리 고쳐도 반영되지 않고 401·400 이 난다. 먼저 이렇게 확인한다.
+> **남아 있는 변수를 조심한다.** 환경변수가 파일을 이기므로, 다른 provider 를 쓰던 셸에 `OPENAI_BASE_URL`·`REASONING_EFFORT`·`STRUCTURED_METHOD` 가 남아 있으면 `.env` 를 아무리 고쳐도 반영되지 않고 401·404 가 난다. `OPENAI_BASE_URL` 이 있으면 모델명이 무엇이든 그리로 간다. 먼저 이렇게 확인한다.
 >
 > ```bash
-> env | grep -E '^(MODEL|PRIMARY|OPENAI_|DEEPSEEK_|LOCAL_|REASONING_|STRUCTURED_)'
+> env | grep -E '^(MODEL|PRIMARY|OPENAI_|DEEPSEEK_|ANTHROPIC_|LOCAL_|REASONING_|THINKING_|EXTRA_|STRUCTURED_)'
 > ```
-
-`MODEL` 만 환경변수로 바꿨는데 `.env` 에 다른 provider 의 공식 주소(예: `https://api.deepseek.com`)가 남아 있으면, koda 가 그 주소와 파생 설정을 새 모델의 것으로 바꿔 쓴다. 어느 provider 에도 속하지 않는 주소(자체 호스팅)는 그대로 둔다.
 
 ## 6. 쓰는 방법 세 가지
 
@@ -140,7 +138,7 @@ koda 는 모델명으로 provider 를 유추해 base_url·reasoning 방식·구�
 | `--resume <세션ID>` | 저장된 세션을 이어서 연다 |
 | `--version` | 설치된 버전 |
 
-`koda run` 의 종료 코드로 결과를 가를 수 있다. 턴을 마치면 0(바꾼 것이 있으면 검증 통과), 판정이 fail 이거나 최종 응답이 비면 1, 설정 오류·없는 세션·꺼진 모델 서버·예외면 2, verifier 가 확인하지 못한 변경이면 3, 중단하면 130 이다. 파이프로 넘긴 `koda chat` 은 도중에 끊긴 요청에서 멈추고, 실행하지 않은 요청을 알린 뒤 2(사용자가 중단했으면 130)로 끝난다. 끝까지 돌면 가장 나쁜 결과를 따른다. 판정이 fail 이거나 응답이 비면 1, 확인하지 못한 변경이면 3, 그 밖에는 0 이다.
+`koda run` 의 종료 코드로 결과를 가를 수 있다. 턴을 마치면 0(바꾼 것이 있으면 검증 통과), 판정이 fail 이거나 최종 응답이 비면 1, 설정 오류·없는 세션·꺼진 모델 서버·예외면 2, verifier 가 확인하지 못한 변경이면 3, 중단하면 130 이다. 파이프로 넘긴 `koda chat` 은 도중에 끊긴 요청에서 멈추고 2(사용자가 중단했으면 130)로 끝난다. 끝까지 돌면 가장 나쁜 결과를 따른다. 판정이 fail 이거나 응답이 비면 1, 확인하지 못한 변경이면 3, 그 밖에는 0 이다.
 
 ```bash
 koda run "calc.py 에 sub 함수를 추가해줘" --workspace . --yolo
@@ -168,8 +166,8 @@ koda run --continue "테스트도 추가해줘" --yolo      # 같은 세션에�
 | `/model` | 세션 중 모델 전환 |
 | `/mcp` | MCP 서버 상태·도구 목록, 추가·삭제·재연결 |
 | `/resume` · `/rename <이름>` · `/clear` | 세션 재개 · 이름 바꾸기 · 새 스레드 |
-| `/compact` | 최근 단계만 남기고 앞부분을 기록으로 바꿔 자리를 만든다 |
-| `/undo` | 마지막 턴이 바꾼 파일을 확인을 받아 되돌린다. 한 번 더 쓰면 그 앞 턴이다. 되돌릴 수 없는 턴은 `/undo skip` 으로 건너뛴다 (`koda chat` 에도 있다) |
+| `/compact` | 마지막 답만 남기고 앞부분을 요약으로 바꿔 자리를 만든다 |
+| `/undo` | 마지막 턴에서 편집 도구가 바꾼 파일을 확인을 받아 되돌린다. 명령이나 다른 곳에서 바뀐 파일은 따로 묻는다. 한 번 더 쓰면 그 앞 턴이다. 되돌릴 수 없는 턴은 `/undo skip` 으로 건너뛴다 (`koda chat` 에도 있다) |
 | `/remember [user\|project] <내용>` · `/memory` | 메모리에 넣기 · 보기 |
 | `/thinking [show\|hide]` · `/theme [이름]` | 사고 줄 표시 전환 · 테마 전환 |
 | `/exit` | 끝내기 |
@@ -190,33 +188,32 @@ koda 의 파일은 홈 디렉터리의 `~/.koda/` 에 있다. 워크스페이스
        ├─ sessions/<id>.jsonl   대화. 일어나는 대로 한 줄씩 덧붙는다. 강제로 꺼져도 여기서 이어 간다
        ├─ sessions/<id>.json    제목과 턴마다의 요청·답·판정. 세션 목록과 화면이 쓴다
        ├─ artifacts/<세션>/      잘린 도구 출력의 원문. 에이전트가 read_artifact 로 다시 읽는다
-       ├─ checkpoints/          턴이 바꾸기 전과 뒤의 스냅샷(koda 전용 git 저장소). 검증과 /undo 가 쓴다. 비밀값 파일은 넣지 않는다
-       ├─ undone/               /undo 가 밀어낸 파일. 최근 열 번은 늘, 나머지는 60일 동안 남긴다
-       ├─ edits/                편집 도구가 바꾼 것의 목록. 같은 폴더에서 일하는 다른 koda 가 누구의 변경인지 가릴 때 본다
+       ├─ checkpoints/          턴이 바꾸기 전과 뒤의 스냅샷(koda 전용 git 저장소). 검증과 /undo 가 쓰고 일주일 동안 남긴다. 비밀값 파일은 넣지 않는다
+       ├─ undone/               /undo 가 밀어낸 파일. 60일 동안 남긴다
        ├─ logs/mcp.log          stdio MCP 서버의 stderr
        └─ memory.md             프로젝트에 대한 기억. 한 저장소의 worktree 가 모두 함께 쓴다
 ```
 
 워크스페이스 안에 두지 않는 까닭은 셋이다. `grep -r` 이 대화를 에이전트에게 다시 읽어 주고, `git clean` 이 지워 버리고, 받아 온 저장소가 자기 기억을 들여올 수 있기 때문이다. 화면 도구가 만든 렌더와 비교 결과만 워크스페이스의 `.koda/renders/` 에 남고, koda 가 `.koda/` 에 `.gitignore` 를 두어 git 에 잡히지 않게 한다. 도는 명령의 출력은 임시 폴더에 있다가 koda 와 함께 사라진다.
 
-예전 koda 가 워크스페이스의 `.koda/sessions/` 에 남긴 세션은 허용하면 그 자리에서 읽고, 이어서 쓰면 새 위치에 저장한다. 프로젝트를 지웠으면 `~/.koda/projects/` 에서 그 폴더도 지워도 된다.
+예전 koda 가 워크스페이스의 `.koda/sessions/` 에 남긴 세션은 허용하면 이 폴더로 옮긴다. 프로젝트를 지웠으면 `~/.koda/projects/` 에서 그 폴더도 지워도 된다.
 
-`~/.koda/` 가 없고 예전 위치 `~/.config/koda/` 만 있으면 그쪽을 쓴다.
+`~/.koda/` 가 없고 예전 위치 `~/.config/koda/` 만 있으면 koda 가 한 번 그 이름으로 옮긴다.
 
 ## 9. 안전 모델
 
 네 겹으로 막는다. 계층마다의 한계까지는 [안전 모델](safety.ko.md) 에 있다.
 
-1. **정적 차단.** 명령줄을 셸처럼 읽고 판정한다. `sudo`, 원격 스크립트 파이프 실행, 워크스페이스 밖이나 트리 전체·`.git` 을 지우는 `rm -rf`, `git reset --hard`·`git clean -f`, `chmod 777`, 디스크 파괴 명령은 어떤 모드에서도 실행되지 않는다. 자격증명(`.ssh`·`.aws`·키 파일)과 `.env` 를 적은 명령, `git push --force`, `git checkout .`, `find -exec`, `xargs rm`, 워크스페이스 밖에 쓰거나 지우는 `cp`·`mv`·`rm` 과 `>` 등은 사람이 직접 승인해야 한다. `--yolo` 의 자동 승인으로는 실행되지 않는다. 스크립트나 `make` 가 실행된 뒤에 하는 일은 판정하지 못한다
-2. **승인.** 바꿀 수 있는 도구(쓰기·삭제·명령 실행·MCP)는 먼저 묻고, 기본값이 거부다. 워크스페이스 안을 보기만 하는 명령은 묻지 않고, 승인할 때 파일 편집이나 `pytest` 같은 확인 명령을 이번 세션 동안 허용할 수 있다. 1번에서 사람이 승인해야 하는 명령은 매번 묻는다
+1. **정적 차단.** 명령줄을 셸처럼 읽고 판정한다. `sudo`, 원격 스크립트 파이프 실행, 워크스페이스 밖이나 트리 전체·`.git` 을 지우는 `rm -rf`, `git reset --hard`·`git clean -f`, 디스크 파괴 명령은 어떤 모드에서도 실행되지 않는다. 자격증명(`.ssh`·`.aws`·키 파일)과 `.env` 를 적은 명령, `git push --force`, `git checkout .`, `xargs rm`, 워크스페이스 밖에 쓰거나 지우는 `cp`·`mv`·`rm` 과 `>` 등은 사람이 직접 승인해야 한다. `--yolo` 의 자동 승인으로는 실행되지 않는다. 스크립트나 `make` 가 실행된 뒤에 하는 일은 판정하지 못한다
+2. **승인.** 바꿀 수 있는 도구(쓰기·삭제·명령 실행·MCP)는 먼저 묻고, 기본값이 거부다. 워크스페이스 안을 보기만 하는 명령은 묻지 않고, 승인할 때 파일 편집이나 `pytest` 같은 명령을 이번 세션 동안 허용할 수 있다. 1번에서 사람이 승인해야 하는 명령은 매번 묻는다
 3. **샌드박스.** 파일 도구는 워크스페이스와 임시 폴더(`/tmp`) 밖으로 나가지 못한다. 묻지 않고 돌리는 명령은 사용자의 파일에 쓸 수 없는 곳에서 돈다(Linux 는 bubblewrap, macOS 는 네트워크까지 막는 `sandbox-exec`). 승인받은 명령은 Linux 에 bubblewrap 이 있을 때만 격리되고, macOS 에서는 격리 없이 돈다
 4. **시크릿 가림.** 모든 도구 출력과 verifier 가 읽는 diff 에서 API 키·토큰·개인키처럼 실제 자격증명 형식인 것을 `[REDACTED]-by-koda` 로 바꾼다
 
-탐색 에이전트(`explore`)의 셸은 승인 없이 돈다. 대신 1번의 두 등급을 모두 차단하고, 읽기 말고 다른 일을 하는 명령은 쓰기와 네트워크가 막힌 곳에서 돌린다. 그런 샌드박스가 없는 시스템이면 그 명령을 먼저 묻는다. 사용자의 `PATH`·`HOME` 을 그대로 쓰므로 터미널에서 보이는 도구는 그 셸에서도 보인다.
+탐색 에이전트(`explore`)의 셸은 승인 없이 돈다. 대신 1번의 두 등급을 모두 차단하고, 읽기 말고 다른 일을 하는 명령은 쓰기와 네트워크가 막힌 곳에서 돌린다. 그런 샌드박스가 없는 시스템이면 그 명령을 먼저 묻는다. 사용자의 `PATH`·`HOME`·언어·시간대만 넘겨받고, `PATH` 에서 워크스페이스 안의 폴더는 뺀다.
 
 ## 10. 확장하기
 
-- **MCP.** 웹 검색·최신 문서 조회 같은 외부 도구를 붙인다. `koda mcp add --url …` 한 줄이면 된다. → [mcp/](mcp/README.md)
+- **MCP.** 웹 검색·최신 문서 조회 같은 외부 도구를 붙인다. `koda mcp add <이름> --url …` 한 줄이면 된다. → [mcp/](mcp/README.md)
 - **프로젝트 규칙.** 저장소 루트나 워크스페이스에 `AGENTS.md`(없으면 `CLAUDE.md`)를 두면 에이전트와 verifier 가 요청과 함께 지킨다
 - **스킬.** `<workspace>/skills/<이름>/SKILL.md` 를 두면 에이전트가 목록을 보고 필요할 때 본문을 읽는다
 - **메모리.** 에이전트가 계속 지킬 규칙이나 다시 알아내기 어려운 사실을 적어 두고, 조용할 때 새 턴들을 한 번 더 훑는다. 적을 때마다 화면에 알린다. 직접 넣으려면 `/remember [user|project] <내용>` (범위를 빼면 project)
@@ -246,7 +243,7 @@ uv run python -m pytest --ignore=tests/test_live_llm.py -q
 - `uv run pytest` 는 콘솔 스크립트를 찾지 못해 `Failed to spawn: pytest` 를 내는 경우가 있다. `python -m pytest` 로 부른다
 - `tests/test_live_llm.py` 는 실제 LLM 엔드포인트를 호출하므로 평소에는 뺀다
 - 테스트는 셸에 export 된 koda 설정 변수(`MODEL`·`PRIMARY`·`OPENAI_*`·`LOCAL_*` 등)를 자동으로 걷어낸다(`tests/conftest.py`). 셸 상태와 무관하게 같은 결과가 나와야 하기 때문이다
-- push 와 PR 마다 `.github/workflows/test.yml` 이 같은 테스트를 돌린다
+- `main` push 와 PR 마다 `.github/workflows/test.yml` 이 빠른 테스트만 돌린다. `tests/slow.txt` 에 있는 것과 페이지 렌더는 자기 컴퓨터에서만 도니, 병합하기 전에 [development.ko.md](development.ko.md) 의 명령으로 모두 돌린다
 
 추적이 필요하면 langfuse 를 띄운다.
 
@@ -254,7 +251,7 @@ uv run python -m pytest --ignore=tests/test_live_llm.py -q
 docker compose up -d        # 웹 UI: http://localhost:28900
 ```
 
-`.env` 에 `LANGFUSE_PUBLIC_KEY`·`LANGFUSE_SECRET_KEY` 를 넣으면 턴마다 trace 가 남는다. 턴 하나가 trace 하나이고, 같은 세션의 턴은 langfuse Sessions 뷰에서 한 대화로 묶인다. 키가 없으면 추적을 끈다.
+`.env` 에 `LANGFUSE_HOST=http://localhost:28900` 과 `LANGFUSE_PUBLIC_KEY`·`LANGFUSE_SECRET_KEY` 를 넣으면 턴마다 trace 가 남는다. 턴 하나가 trace 하나이고, 같은 세션의 턴은 langfuse Sessions 뷰에서 한 대화로 묶인다. 하나라도 없으면 추적하지 않는다.
 
 ## 12. 문제 해결
 
@@ -263,11 +260,11 @@ docker compose up -d        # 웹 UI: http://localhost:28900
 | 코드를 고쳤는데 `koda` 에 반영되지 않는다 | `-e` 없이 설치해 복사본이 돈다 → `uv tool install --python 3.13 -e ".[tui]" --force` (3절) |
 | `.env` 를 고쳤는데 값이 바뀌지 않는다 | 셸에 export 된 같은 이름의 변수가 이긴다 → 5절의 `env \| grep` 으로 찾아 `unset` |
 | 시작하자마자 "API 키가 없습니다" 로 끝난다 | 쓸 수 있는 엔드포인트가 없다 → `DEEPSEEK_API_KEY`, 또는 `MODEL` 과 그 provider 의 키 |
-| 401 · 400 | 다른 provider 의 base_url·reasoning·구조화 방식이 남아 있다 → [providers/](providers/README.md) 의 해당 provider 문제 해결 표 |
+| 401 · 404 | 다른 provider 의 `OPENAI_BASE_URL` 이 남아 있다 → 5절의 `env \| grep` 과 `.env` 에서 찾아 지운다. 그 밖은 [providers/](providers/README.md) 의 해당 provider 문제 해결 표 |
 | `textual 미설치` 로 끝난다 | TUI extra 없이 설치했다 → `uv tool install --python 3.13 ".[tui]" --force` |
 | `uv run pytest` → `Failed to spawn: pytest` | `uv run python -m pytest` 로 부른다 |
-| TUI 테스트가 `No module named 'textual'` | `uv sync` 가 extra 를 지웠다 → `uv sync --extra tui` |
-| `로컬 모델 서버가 응답하지 않습니다` | 서버가 꺼졌거나 주소가 다르다 → 서버를 켜거나 `LOCAL_OPENAI_BASE_URL` 을 고친다. 클라우드 모델로 넘어가게 하려면 `FALLBACK_ENABLED=true` |
+| 테스트가 `No module named 'textual'` | `uv sync` 가 extra 를 지웠다 → `uv sync --extra tui` |
+| `로컬 모델 서버가 응답하지 않습니다` | 서버가 꺼졌거나 주소가 다르다 → 서버를 켜거나 `LOCAL_OPENAI_BASE_URL` 을 고친다. 클라우드 모델을 쓰려면 `PRIMARY` 를 지운다 |
 | `서버의 컨텍스트 창이 …토큰뿐이라` 알림 | 로컬 서버의 창이 32,000 토큰보다 작다 → 서버를 더 큰 창으로 띄운다(llama.cpp 는 `-c`) |
 | `OS 샌드박스(bubblewrap) 비활성` 경고 | Linux 에서만 나온다. `run_command` 에 정적 차단과 승인만 적용된다 → `apt install bubblewrap`. `이 시스템이 허용하지 않는다` 고 나오면 설치는 됐지만 네임스페이스를 만들 권한이 없는 것이다(컨테이너, Ubuntu 24.04 의 AppArmor 제한 등). 명령은 그대로 돌고 정적 차단과 승인은 적용된다. 지금 어떤 보호가 걸려 있는지는 `/status` 의 `OS 샌드박스` 에 나온다 |
 | `세션 … 은(는) 다른 koda 창에서 작업 중입니다` | 같은 세션을 다른 창이 쓰고 있다 → 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 한다 |

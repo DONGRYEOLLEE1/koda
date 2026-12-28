@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import codecs
 import os
+import shutil
 import subprocess
 import time
 import unicodedata
@@ -27,7 +27,7 @@ def test_list_and_read(make_workspace):
     ws = make_workspace({"pkg/m.py": "print(1)\n", "top.txt": "hi\n"})
     files = ws.list_files()
     assert "pkg/m.py" in files and "top.txt" in files
-    assert ws.read_file("top.txt") == "hi\n"
+    assert ws.resolve("top.txt").read_text() == "hi\n"
 
 
 def test_search_text(make_workspace):
@@ -57,19 +57,6 @@ def test_ignored_folder_is_one_entry_of_the_listing(tmp_path):
     found = list_project(tmp_path)
     assert set(found.files) == {".gitignore", "src/a.py"}
     assert found.left_out == {"node_modules/", "out/", "logs/a.log", "logs/b.log", "src/__pycache__/"}
-
-
-def test_folders_without_files_are_named(tmp_path):
-    for name in ("tmp/deep", "logs/x", "src/none", "a/b/c", "node_modules/m", "nested/none", "nested/out/none"):
-        (tmp_path / name).mkdir(parents=True)
-    (tmp_path / "src/a.py").write_text("x")
-    (tmp_path / "nested/.gitignore").write_text("out/\n")
-    assert list_project(tmp_path).empty == {"tmp/deep/", "logs/x/", "src/none/", "a/b/c/", "nested/none/", "nested/out/none/"}
-    (tmp_path / ".gitignore").write_text("tmp/\nlogs/*\n")
-    for folder in (tmp_path, tmp_path / "nested"):
-        subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
-    found = list_project(tmp_path)
-    assert found.empty == {"src/none/", "a/b/c/", "nested/none/"} and set(found.files) == {".gitignore", "src/a.py", "nested/.gitignore"}
 
 
 _MONITOR = "[core]\n\tfsmonitor = {program}\n"
@@ -114,48 +101,47 @@ def test_ignored_build_output_inside_packages_does_not_bring_the_packages_in(tmp
     assert set(project_files(tmp_path)) == {".gitignore", "server.py"}
 
 
-@pytest.mark.parametrize("query, hits", [("Error: {e}", ["a.py:2"]), ("${i}", ["a.py:3"]), ("x{2}", ["a.py:4"]), (r"count\{", ["a.py:5"]), (r"\p{Lu}rr", ["a.py:1", "a.py:2"])])
-def test_braces_in_a_query_are_no_fuzzy_match(make_workspace, query, hits):
-    ws = make_workspace({"a.py": 'log("Error: code 0")\nexit(f"Error: {e}")\n`row-${i}`\nxx\ncount{s}\n'})
-    assert [":".join(h.split(":")[:2]) for h in ws.search_text(query).hits] == hits
+@pytest.fixture(params=["rg", "git"])
+def program(request, monkeypatch):
+    """The search with each of the programs that can do it, as far as this machine has them."""
+    if not (found := shutil.which(request.param)):
+        pytest.skip(f"no {request.param} here")
+    monkeypatch.setattr("koda.workspace.shutil.which", lambda name: found if name == request.param else None)
 
 
-def test_search_of_one_large_file_keeps_to_the_time_and_to_the_lines(make_workspace, monkeypatch):
-    import koda.workspace as W
-    monkeypatch.setattr(W, "_SEARCH_MAX_BYTES", 2000)
-    ws = make_workspace({"log.txt": "".join(f"{i} 서버\n" for i in range(3000)) + "x" * 5000 + " needle\nlast needle"})
-    assert [h.split(":")[1] for h in ws.search_text("needle", "log.txt").hits] == ["3001", "3002"] and ws.search_text("2999 서버", "log.txt").hits == ["log.txt:3000:2999 서버"]
-    monkeypatch.setattr(W, "_SEARCH_S", 0.5)
-    monkeypatch.setattr(W, "_LINE_S", 0.2)
-    (ws.root / "slow.csv").write_text(("a," * 40 + "b\n") * 200)
+@pytest.mark.parametrize("query, lines", [("items[0]", [1]), ("arr[i+1]", [2]), ("user?.name", [3]), ("$state.count", [4]), ("Error: {e}", [5]), ("x{2}", [6]), (r"^b = \w+\[", [2]), ("open(", [7]), ("예약", [8])])
+def test_a_query_is_found_as_it_stands_and_as_a_regular_expression(make_workspace, program, query, lines):
+    ws = make_workspace({"a.py": 'a = items[0]\nb = arr[i+1]\nc = user?.name\nd = $state.count\nexit(f"Error: {e}")\nxx\nopen(path)\n예약 취소\n'})
+    assert [int(h.split(":")[1]) for h in ws.search_text(query).hits] == lines
+
+
+def test_search_looks_at_what_belongs_to_the_project(tmp_path, program):
+    own = [".github/ci.yml", "app/[id]/page.tsx", "nested/n.txt", "src/a.py"]
+    for name in (*own, "node_modules/x/i.js", "out/gen.py", "a.log"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("needle\n")
+    (tmp_path / ".gitignore").write_text("out/\n*.log\n")
+    for folder in (tmp_path, tmp_path / "nested"):
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    files = lambda *where: [h.split(":")[0] for h in Workspace(tmp_path).search_text("needle", *where).hits]
+    assert files() == own and files("app/[id]", "*.tsx") == files(".", "app/**/*.tsx") == ["app/[id]/page.tsx"]
+    assert files("out") == ["out/gen.py"] and files("a.log") == ["a.log"] and files("node_modules/x") == ["node_modules/x/i.js"]          # somebody has asked for these
+    (tmp_path / ".gitignore").write_text("*\n")          # a home folder that is a repository
+    assert [h.split(":")[0] for h in Workspace(tmp_path / "src").search_text("needle").hits] == ["a.py"]
+
+
+def test_a_search_ends(make_workspace, monkeypatch, tmp_path_factory):
+    ws = make_workspace({"a.txt": "x\n" * 50})
+    monkeypatch.setattr("koda.workspace._MOST_HITS", 10)
+    found = ws.search_text("x")
+    assert len(found.hits) == 10 and not found.whole
+    slow = tmp_path_factory.mktemp("bin") / "rg"
+    slow.write_text("#!/bin/sh\nexec sleep 60\n")
+    slow.chmod(0o755)
+    monkeypatch.setattr("koda.workspace.shutil.which", lambda name: str(slow))
+    monkeypatch.setattr("koda.workspace._SEARCH_S", 0.2)
     start = time.monotonic()
-    assert not ws.search_text("^(.*?,)+(.*?,)+(.*?,)+P", "slow.csv").whole and time.monotonic() - start < 3
-
-
-@pytest.mark.parametrize("raw", [
-    codecs.BOM_UTF16_LE + ("행 1\r\n" * 400 + "지점 needle\r\n").encode("utf-16-le"),     # what PowerShell writes for >
-    ("row\n" * 20_000 + "카트\n지점 needle\n").encode("cp949"),            # Korean that begins late. The bytes of 카트 are valid UTF-8 too
-    ("이름 값\n" + "row\n" * 20_000 + "카트\n지점 needle").encode("cp949"),
-    b"\xff\n" + ("row\n" * 20_000 + "지점 needle\n").encode(),           # one stray byte
-    codecs.BOM_UTF8 + ("\r".join(f"{i}%" for i in range(900)) + "\n지점 needle\n").encode(),         # a progress bar
-], ids=["utf-16", "cp949 behind ascii", "cp949", "stray byte", "progress bar"])
-def test_a_large_file_has_the_lines_that_read_file_shows(make_workspace, monkeypatch, raw):
-    import koda.workspace as W
-    monkeypatch.setattr(W, "_SEARCH_MAX_BYTES", 2000)
-    ws = make_workspace()
-    (ws.root / "x.log").write_bytes(raw)
-    lines = ws.read_file("x.log").splitlines()
-    assert ws.search_text("^지점", "x.log").hits == [f"x.log:{lines.index('지점 needle') + 1}:지점 needle"]
-    assert len(ws.search_text("카트", "x.log").hits) == lines.count("카트")
-
-
-def test_korean_text_in_one_long_line_can_be_searched(make_workspace, monkeypatch):
-    import koda.workspace as W
-    monkeypatch.setattr(W, "_SEARCH_MAX_BYTES", 2000)
-    ws = make_workspace()
-    for shift in range(4):          # wherever the cuts fall, also in the middle of a letter
-        (ws.root / "x.json").write_bytes((" " * shift + "가나다 라마바 " * 400 + "끝").encode("cp949"))
-        assert ws.search_text("라마바", "x.json").hits and ws.search_text("끝", "x.json").hits[0].startswith("x.json:1:")
+    assert not ws.search_text("x").whole and time.monotonic() - start < 10
 
 
 def test_a_pipe_does_not_hold_up_a_search(make_workspace):
@@ -175,12 +161,10 @@ def test_list_files_max_depth(make_workspace):
     ws = make_workspace({"a.txt": "1", "d1/b.txt": "2", "d1/d2/c.txt": "3"})
     shallow = ws.list_files(".", max_depth=1)
     assert "a.txt" in shallow and "d1/b.txt" in shallow
-    assert "d1/d2/c.txt" not in shallow          # 깊이 상한으로 제외
-    assert "d1/d2/c.txt" in ws.list_files(".")   # 무제한이면 포함
+    assert "d1/d2/c.txt" not in shallow and "d1/d2/c.txt" in ws.list_files(".")
 
 
 def test_list_files_ignores_heavy_dirs(make_workspace):
-    # .venv/.git/__pycache__ 등은 나열에서 제외돼야 한다 (컨텍스트 폭증 방지)
     ws = make_workspace({
         "src/main.py": "x",
         ".venv/lib/pkg.py": "y",
@@ -193,7 +177,7 @@ def test_list_files_ignores_heavy_dirs(make_workspace):
 
 
 def test_a_name_that_a_mac_has_taken_apart_is_found(tmp_path):
-    # As in an archive made on a Mac. Its own disks take both ways of writing 보고서 for one name, others do not.
+    # As in an archive made on a Mac. Its own disks take both ways of writing it for one name, others do not.
     apart = unicodedata.normalize("NFD", "보고서.md")
     (tmp_path / apart).write_text("x")
     found = Workspace(tmp_path).resolve("보고서.md")

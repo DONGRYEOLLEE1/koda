@@ -51,7 +51,7 @@ def test_input_belongs_to_the_command_that_asks_for_it():
 
 def test_a_group_and_what_goes_to_the_background_are_text_for_another_shell():
     assert [(list(c.words), c.nested, c.after) for c in read_line("a && (b; c) && d").commands] == [(["a"], [], ""), ([], ["b; c"], "&&"), (["d"], [], "&&")]
-    assert [(c.nested, c.background) for c in read_line("a && b & c").commands] == [(["a && b "], True), ([], False)]
+    assert [c.nested for c in read_line("a && b & c").commands] == [["a && b "], []]
     loop, after = read_line("for x in 1; do a; done & b").commands
     assert loop.nested == ["for x in 1; do a; done "] and after.words == ["b"]
     assert [c.braces for c in read_line("{ a; b; } | c").commands] == [True, False] and words("f() { a; }")[0][0] == words("f () { a; }")[0][0] == "function"
@@ -67,20 +67,21 @@ def test_the_program_behind_other_words(text, expected):
     assert program(read_line(text).commands[0].words)[0] == expected
 
 
-def places(text, there=("a", "b")):
-    """The folders each `x` can run in, for a shell in w where only `there` can be entered for sure."""
+def places(text):
+    """The folders each `x` can run in, for a shell in w where only a can be entered for sure."""
     walk, out = Walk({"w"}), []
     for c in read_line(text).commands:
         here, own = walk.enter(c), program(c.words)[0]
         if own == ["x"]:
             out.append("".join(sorted(here)))
-        walk.leave(c, *(({own[1]}, set() if own[1] in there else here) if own[:1] == ["cd"] else (here, here)))
+        walk.leave(c, {own[1]} if own[:1] == ["cd"] else None, sure=own[1:] == ["a"])
     return out
 
 
 @pytest.mark.parametrize("text, expected", [
-    ("cd a; x", ["a"]), ("cd n; x", ["nw"]), ("cd n && x; x", ["n", "nw"]), ("cd n || x", ["w"]), ("cd n && cd m && x\nx", ["m", "mnw"]), ("! cd n && x", ["w"]), ("cd a | x; x", ["w", "w"]),
-    ("if t; then cd a; x; else x; fi; x", ["a", "w", "aw"]), ("for i in 1; do cd a; done; x", ["aw"]), ("t | while u; do cd a; x; done; x", ["a", "w"]), ("while t; do cd a; done | x; x", ["w", "w"]), ("case $c in 1) cd a;; 2) x;; esac; x", ["aw", "aw"]),
+    ("cd a; x", ["a"]), ("cd n; x", ["nw"]), ("cd n && x; x", ["n", "nw"]), ("cd n || x", ["nw"]), ("cd n && cd m && x\nx", ["m", "mnw"]), ("! cd a && x", ["aw"]), ("cd a | x; x", ["w", "w"]), ("t && cd a; x", ["aw"]), ("t || cd a; x", ["aw"]),
+    ("cd n || exit 1; x", ["n"]), ("cd n || { t; exit 1; }; x", ["n"]), ("cd n && t || exit; x", ["n"]), ("cd n || return; x", ["nw"]), ("cd n || exit | t; x", ["nw"]), ("t || cd n || exit; x", ["nw"]), ("if t; then cd n || exit; fi; x", ["nw"]),
+    ("if t; then cd a; x; else x; fi; x", ["aw", "aw", "aw"]), ("for i in 1; do cd a; done; x", ["aw"]), ("case $c in 1) cd a;; 2) x;; esac; x", ["aw", "aw"]),
 ])
 def test_where_a_command_runs(text, expected):
     assert places(text) == expected

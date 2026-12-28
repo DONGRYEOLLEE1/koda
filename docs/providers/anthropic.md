@@ -32,8 +32,8 @@ koda
 
 - 실제로 써 본 모델은 `claude-sonnet-5-6` 과 `claude-haiku-5-5` 다(2026-12). 버그 고치기, 이미지 읽기, 테스트 만들어 돌리기, 앞 내용 묻기로 이어지는 대화와 작은 과제 26개로 확인했다. 이미지 읽기는 Sonnet 으로만 해 봤다.
 - 빠르고 싼 쪽은 `claude-haiku-5-5` 다. 작은 과제 26개를 두 번씩 돌려 52번 중 50번 풀었고, 모두 합쳐 1달러가 들지 않았다. 요청 14개가 이어지는 대화 하나에 14분쯤, 0.2달러쯤 든다. 프롬프트가 10만 토큰을 넘는 요청은 값이 다섯 배인데, 기본 창에서는 1,100번 중 3번뿐이었다. 그것도 피하려면 `CONTEXT_BUDGET_TOKENS` 를 115000 쯤으로 낮춘다.
-- 사고 강도는 `REASONING_EFFORT`(`medium`)나 `/model effort=high` 로 바꾼다. koda 는 Claude 의 사고를 끄지 않고, `off` 는 `low` 로 보낸다.
-- 예전 모델이 모르는 것(지금 방식의 사고, `xhigh` 같은 강도)은 koda 가 첫 거절을 보고 그것만 빼거나 가까운 강도로 바꿔 다시 묻는다.
+- 사고 강도는 `medium` 이고, 판정은 `low` 로 묻는다. `REASONING_EFFORT` 나 `/model effort=high` 로 둘 다 바꾸고, `default` 면 Anthropic 의 기본값이다. Claude 의 사고는 끌 수 없어서 `none` 은 `low` 로 보낸다.
+- 예전 모델이 모르는 것(지금 방식의 사고, `xhigh` 같은 강도) 때문에 거절되면 koda 가 사고와 강도를 모두 빼고 다시 묻고, 끝날 때까지 그렇게 묻는다.
 
 ## 알아둘 것
 
@@ -49,4 +49,4 @@ koda
 | `Claude 를 쓰려면 anthropic 패키지가 필요합니다` | `claude` extra 없이 설치했다 → 위 설치 명령을 다시 실행한다 |
 | `401 invalid x-api-key` | 키가 틀렸거나 지워졌다 → `ANTHROPIC_API_KEY` 를 확인한다 |
 | `400 Your credit balance is too low` | API 크레딧이 없다 → 콘솔의 Billing 에서 채운다 |
-| `529 Overloaded` | 서비스가 붐빈다 → koda 가 다시 묻는다. 일하던 중이면 최대 30분, 첫 물음이면 30초까지다. 그래도 안 되면 잠시 뒤 이어서 한다 |
+| `529 Overloaded` | 서비스가 붐빈다 → koda 가 5분 동안(`KODA_RETRY_S`) 다시 묻는다. 그래도 안 되면 잠시 뒤 이어서 한다 |

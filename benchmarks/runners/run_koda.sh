@@ -40,11 +40,11 @@ bench_isolate
 export PRIMARY=openai MODEL="$BENCH_MODEL" OPENAI_BASE_URL="$BENCH_BASE_URL" REASONING_EFFORT="$BENCH_EFFORT"
 export LANGFUSE_HOST= LANGFUSE_PUBLIC_KEY= LANGFUSE_SECRET_KEY=
 export KODA_BENCH_RESULT="$OUT/koda_result.json"   # read and removed from os.environ by koda_entry.py
-unset OPENAI_API_KEY  # use the DeepSeek key only (koda prefers DEEPSEEK_API_KEY for deepseek-* models)
+export OPENAI_API_KEY="$DEEPSEEK_API_KEY"  # the key of BENCH_BASE_URL: koda sends DEEPSEEK_API_KEY to DeepSeek's own address alone
 # VISION_* (from the environment or the env file, see load_key.sh) select the model koda's parse_screen and
 # analyze_image use; empty means the main model, which for DeepSeek rejects images.
 export VISION_MODEL VISION_BASE_URL VISION_API_KEY VISION_STRUCTURED_METHOD
-BENCH_TOOL_ENV="PRIMARY MODEL OPENAI_BASE_URL REASONING_EFFORT LANGFUSE_HOST LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY KODA_BENCH_RESULT \
+BENCH_TOOL_ENV="PRIMARY MODEL OPENAI_BASE_URL OPENAI_API_KEY REASONING_EFFORT LANGFUSE_HOST LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY KODA_BENCH_RESULT \
 VISION_MODEL VISION_BASE_URL VISION_API_KEY VISION_STRUCTURED_METHOD"
 "$BENCH_PY" -c 'import json, sys; print(json.dumps({"vision_model": sys.argv[1] or None, "vision_base_url": sys.argv[2] or None, "vision_structured_method": sys.argv[3] or None, "playwright_browsers_path": sys.argv[4]}))' \
   "$VISION_MODEL" "$VISION_BASE_URL" "$VISION_STRUCTURED_METHOD" "$PLAYWRIGHT_BROWSERS_PATH" > "$OUT/.koda_extra.json"

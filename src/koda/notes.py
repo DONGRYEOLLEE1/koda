@@ -7,9 +7,7 @@ from contextvars import ContextVar
 from langchain_core.messages import HumanMessage
 
 _KEY = "koda_note"
-DECLINED = "사용자가 거부"   # why a call did not run: a person said no
 ASIDE = "koda:aside"        # tag of the model calls beside the conversation, such as those of a judge: what they write is no answer
-MEMOS = ("jot", "merge")    # kinds of the notes that ask the agent to write down what it knows, before old results go out of sight
 
 SUB_AGENTS = {"explore": "question", "delegate": "task"}        # a tool that sets another agent to work: the argument that tells it what to do
 AT_WORK: ContextVar[str] = ContextVar("at_work", default="")    # the sub-agent whose calls these are, see agent_key(). "" for the agent the user talks to

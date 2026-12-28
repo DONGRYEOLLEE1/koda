@@ -5,7 +5,13 @@ import re
 
 import pytest
 
+import koda.cli
 from koda.cli import MarkdownStreamRenderer, PlainRenderer, TerminalAsk
+
+
+@pytest.fixture(autouse=True)
+def _every_piece_is_drawn(monkeypatch):
+    monkeypatch.setattr(koda.cli, "_FRAME_S", 0)
 
 
 class _FakeLive:
@@ -20,11 +26,8 @@ class _FakeLive:
     def stop(self):
         self.stopped += 1
 
-    def update(self, renderable):
+    def update(self, renderable, refresh=False):
         self.updates.append(renderable)
-
-    def refresh(self):
-        pass
 
 
 class _FakeConsole:
@@ -158,7 +161,7 @@ def test_the_window_shows_what_happens_now_however_long_the_turn_is():
     assert sum("도구 실행: read_file" in row for row in [*window.above, *window.rows]) == 40
 
 
-@pytest.mark.parametrize("sent, kept", [("retry:RemoteProtocolError", "앞의 답"), ("tool:read_file", "앞의 답\n\n절반만 온")])
+@pytest.mark.parametrize("sent, kept", [("lost:RemoteProtocolError", "앞의 답"), ("tool:read_file", "앞의 답\n\n절반만 온")])
 def test_a_retry_takes_back_one_reply_and_not_the_turn(sent, kept):
     r = _rich_renderer()
     with r:
@@ -178,7 +181,7 @@ def test_retry_phase_resets_buffer():
     r = _rich_renderer()
     with r:
         r.on_token("1차 시도 부분 출력")
-        r.on_phase("retry:no_content")
+        r.on_phase("sent_back:empty")
         r.on_token("2차 최종 답변")
         r.finalize(None)  # answer 미제공 → 버퍼가 정본
     assert _md_prints(r)[0][0].markup == "2차 최종 답변"  # 1차 부분 출력이 남지 않음
@@ -191,7 +194,7 @@ def test_replies_stay_apart_in_plain_output(capsys):
             r.on_token(text)
             r.on_phase("tool:read_file")
         r.on_reply()
-        r.on_phase("retry:APIConnectionError")      # nothing of this reply is on the screen yet, so nothing is taken back
+        r.on_phase("lost:APIConnectionError")      # nothing of this reply is on the screen yet, so nothing is taken back
         r.on_reply()
         r.on_token("## 결과\n\n값은 1")
         r.on_reply()                                # it was cut by the output limit and goes on in the middle of the number
@@ -204,24 +207,12 @@ def test_answer_koda_falls_back_on_is_written_again_in_plain_output(capsys):
     with PlainRenderer() as r:
         r.on_reply()
         r.on_token("테스트를 돌리고 있습니다.")
-        r.on_phase("retry:job")                     # and then the server is gone, so there is no other answer
+        r.on_phase("sent_back:job")                     # and then the server is gone, so there is no other answer
         r.finalize("테스트를 돌리고 있습니다.")
     assert capsys.readouterr().out == "테스트를 돌리고 있습니다.\n"
 
 
-def test_plain_output_has_the_corrected_words(capsys):
-    with PlainRenderer() as r:
-        r.on_token("먼저 읽습니다.")
-        r.on_phase("tool:read_file")
-        assert capsys.readouterr() == ("", "")          # the connection may still break in the middle of the call
-        r.on_call()
-        assert capsys.readouterr() == ("먼저 읽습니다.\n\n", "  · 도구 실행: read_file\n")
-        r.on_token("원인을找到了")
-        r.finalize("원인을 찾았다", "원인을找到了")
-    assert capsys.readouterr().out == "원인을 찾았다\n"
-
-
-def _played(capsys, *events, answer=None, written=None) -> str:
+def _played(capsys, *events, answer=None) -> str:
     """What a pipe gets. An event is a phase, or a reply as the list of its pieces and phases."""
     with PlainRenderer() as r:
         for event in events:
@@ -233,19 +224,19 @@ def _played(capsys, *events, answer=None, written=None) -> str:
                 r.on_phase(text) if text.startswith("tool:") else r.on_token(text)
             if any(text.startswith("tool:") for text in event) and event[-1] != "tool:write_file":
                 r.on_call()
-        r.finalize(answer, written)
+        r.finalize(answer)
     return capsys.readouterr().out
 
 
 @pytest.mark.parametrize("events, answer, out", [
     # the connection broke while the call was written, and the next try says the same sentence
-    ([["이제 파일을 씁니다.", "tool:write_file"], "retry:ReadError", ["이제 파일을 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
+    ([["이제 파일을 씁니다.", "tool:write_file"], "lost:ReadError", ["이제 파일을 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
     # a call that never ran, because it was cut
     ([["이제 파일을 씁니다.", "tool:write_file"], ["나눠서 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n나눠서 씁니다.\n\n짧은 답\n"),
     # an answer in two pieces, and an objection to all of it
-    ([["테스트가 모두 통"], ["과했습니다."], "retry:도구 미사용", ["돌려 보겠습니다.", "tool:run_command"], ["하나가 실패합니다."]], "하나가 실패합니다.", "돌려 보겠습니다.\n\n하나가 실패합니다.\n"),
+    ([["테스트가 모두 통"], ["과했습니다."], "sent_back:no_work", ["돌려 보겠습니다.", "tool:run_command"], ["하나가 실패합니다."]], "하나가 실패합니다.", "돌려 보겠습니다.\n\n하나가 실패합니다.\n"),
     # ... of which only the second attempt broke
-    ([["값은 1"], ["0 입"], "retry:ReadError", ["0 입니다."]], "값은 10 입니다.", "값은 10 입니다.\n"),
+    ([["값은 1"], ["0 입"], "lost:ReadError", ["0 입니다."]], "값은 10 입니다.", "값은 10 입니다.\n"),
     # sent back by the verifier, and then the server was gone in the middle of the next answer
     ([["한도는 10 입니다."], "edit", ["지적하신 부분을 고쳤습니다. 이제 한도는"]], "한도는 10 입니다.", "한도는 10 입니다.\n"),
     # words behind a call
@@ -255,10 +246,6 @@ def _played(capsys, *events, answer=None, written=None) -> str:
 ])
 def test_nothing_is_lost_or_stands_twice_in_plain_output(capsys, events, answer, out):
     assert _played(capsys, *events, answer=answer) == out
-
-
-def test_a_word_corrected_in_a_repeated_answer(capsys):
-    assert _played(capsys, ["값을返回합니다.", "tool:job"], ["값을返回합니다."], answer="값을 돌려줍니다.", written="값을返回합니다.") == "값을返回합니다.\n\n값을 돌려줍니다.\n"
 
 
 def test_plain_output_of_a_turn_that_breaks_off_has_what_was_written(capsys):
@@ -291,8 +278,8 @@ def test_words_before_a_question_stand_apart_from_what_follows(capsys):
 def test_an_objection_leaves_nothing_of_a_refuted_answer_in_the_window():
     window = _Window()
     with window.renderer as r:
-        for event in ("먼저 읽습니다.", "tool:read_file", None, "이제 파일을 고치겠습니다. 그리고", "tool:write_file", "retry:ReadError", None, "모든 테스트가 통과했습니다.", "retry:도구 미사용", None, "테스트를 돌려 보겠습니다."):
-            r.on_reply() if event is None else r.on_phase(event) if event.startswith(("tool:", "retry:")) else r.on_token(event)
+        for event in ("먼저 읽습니다.", "tool:read_file", None, "이제 파일을 고치겠습니다. 그리고", "tool:write_file", "lost:ReadError", None, "모든 테스트가 통과했습니다.", "sent_back:no_work", None, "테스트를 돌려 보겠습니다."):
+            r.on_reply() if event is None else r.on_phase(event) if event.startswith(("tool:", "lost:", "sent_back:")) else r.on_token(event)
         assert r._buffer == "먼저 읽습니다.\n\n테스트를 돌려 보겠습니다."
 
 
@@ -303,7 +290,7 @@ def test_plain_phase_goes_to_stderr_not_stdout(capsys):
         r.on_phase("heartbeat:30s")
     cap = capsys.readouterr()
     assert cap.out == ""
-    assert "[🔍 검증 중…]" in cap.err
+    assert "[🔍 결과를 검증하는 중…]" in cap.err
     assert "· 도구 실행: read_file" in cap.err
     assert "· 진행 중… (30s 경과)" in cap.err
 

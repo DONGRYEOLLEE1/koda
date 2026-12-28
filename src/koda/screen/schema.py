@@ -107,7 +107,7 @@ class ElementOut(BaseModel):
 class ScreenParseOut(BaseModel):
     """Structured output schema for the parse_screen vision call."""
 
-    summary: str = Field(description="화면 전체를 한 문장으로 요약 (한국어)")
+    summary: str = Field(description="화면 전체를 한 문장으로 요약")
     kind: str = Field(description="장면 종류: page, dialog, form, list, card_grid, error, other 중 하나")
     elements: list[ElementOut] = Field(default_factory=list, description="보이는 UI 요소 전부")
 

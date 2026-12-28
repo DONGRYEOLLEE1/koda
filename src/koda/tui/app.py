@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from dataclasses import dataclass, field
 from functools import partial
 
 from rich.cells import cell_len
+from rich.table import Table
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
@@ -17,27 +19,25 @@ from textual.theme import Theme
 from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from ..cli import _err, farewell, open_session, retry_text, server_lost, tests_text
+from ..cli import _err, farewell, open_session
 from .. import claude
-from ..tools import todo
-from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
+from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, switch_model
 from ..gitinfo import git_ref
 from ..proc import still_up
-from ..llm import EFFORTS, asks_local_server, coder_thinks, effort_of, match_local_server, select_provider, window_of
-from ..mcp import (check_server, child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
+from ..llm import match_local_server, window_of
+from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    mcp_dirs, remove_config, set_enabled, write_config)
-from ..agent import says_a_rule
 from ..memory import SCOPES, Memory, parse_remember
+from ..says import says
 from ..session import Session, SessionBusy
-from ..session_turn import UNDO_MARKS, Undo
 from ..textfile import tame
 from ..tools.sandbox import guard
+from ..tools.undo import OTHERS, Undo, few, listed, places
 from ..workspace import Workspace
 from .paths import index_paths, match_paths
 from .model import (
     DIFF_TOOLS,
     ApprovalRequest,
-    UsageUpdate,
     CompactDone,
     Delivered,
     McpLoaded,
@@ -56,7 +56,7 @@ from .model import (
     tamed,
 )
 from .runner import TuiTurnRunner
-from .tool_handler import tool_title
+from .tool_handler import title_of
 from .widgets import (
     AgentStep,
     ApprovalModal,
@@ -76,58 +76,51 @@ from .widgets import (
     WorkLine,
     elapsed_text,
     in_short,
-    tally,
+    line_for,
     todo_text,
 )
 
 _HINT = "요청 입력…  (Alt+Enter·Ctrl+J 줄바꿈 · /help 명령 · Ctrl+Q 종료)"
 _BUSY_HINT = "작업 중에도 입력할 수 있습니다. 보낸 말은 다음 단계에서 바로 전달됩니다"
-_IDLE_ONLY = ("/compact", "/undo")      # 진행 중인 턴과 같은 이력·파일을 건드리는 명령
-_TYPING_PAUSE_S = 1.0   # 이만큼 손을 멈춘 뒤에 승인 창을 띄운다. 치던 글자가 승인 키로 들어가면 안 된다
-_REVIEW_AFTER_S = 20.0  # 이만큼 조용하면 세션에서 기억할 것을 훑는다. 모델 서버를 다음 요청과 다투지 않게 쉬는 동안에만 한다
-_CTRL_C_WINDOW_S = 2.0  # 이 안에 Ctrl+C 를 한 번 더 누르면 종료
-_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  # rich 'dots' 프레임 — toad/Claude Code 계열 표준 스피너
-_GAUGE_CELLS = 10  # 상태줄 컨텍스트 게이지 칸 수
-_GRID_COLS, _GRID_ROWS = 10, 5   # /context 격자. Claude Code 의 20x10 은 koda 예산 규모에 과하다
+_WORKING = "작업 중"
+_IDLE_ONLY = ("/compact", "/undo")      # they touch the history and the files that a running turn is at work on
+_TYPING_PAUSE_S = 1.0       # without a key before a question comes up, or letters meant for the prompt would answer it
+_REVIEW_AFTER_S = 20.0      # of quiet before a session is looked through for things to remember. The next request would share a local server with that
+_AGAIN_S = 2.0              # in which a second Ctrl+C or Esc belongs to the first
+_WARNING_S = 8.0            # how long a warning or an error stays. Textual's own time is for a word in passing
+_ON_SCREEN = 50             # requests a conversation shows. Textual arranges every widget anew for every piece of an answer
+_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_GAUGE_CELLS = 10
+_GRID_COLS = 10
+_GRID_ROWS = 5
 _GRID_CELLS = _GRID_COLS * _GRID_ROWS
-_ON_SCREEN = 50     # requests a conversation shows. Textual arranges every widget anew for every piece of an answer
-
-
-def _pad(s: str, width: int) -> str:
-    """표시 폭 기준 좌측 정렬. 한글은 두 칸을 차지해 파이썬 문자열 폭 지정으로는 열이 어긋난다."""
-    return s + " " * max(0, width - cell_len(s))
-# /context 범주 색 — 테마 변수라 라이트·다크에 함께 적응한다. 범주 순서와 같은 순서로 쓴다.
+# Of the parts of /context, in their order.
 _CTX_COLORS = ("text-primary", "text-secondary", "text-accent", "text-success", "primary", "text-error", "warning")
 
-# TUI 전용 단계 라벨 (CLI 의 대괄호 라벨보다 자연스러운 동사형).
-# 색상은 theme_variables 키 (self._theme_color 로 라이트/다크 적응 조회).
-_PHASE_TUI = {
-    "verify": ("결과 검증", "success"),
-}
-# What the activity bar says of a turn when no step has a name of its own.
-_WORKING, _AWAY, _STOPPING = "작업 중", "모델 서버를 기다리는 중", "중단 중"
-
-# koda 브랜드 다크 테마 (toad 참조: 다크 네이비 배경 · 보라 accent · 민트 그린 성공 · 골드 · 로즈).
-# 색은 Textual 시맨틱 토큰으로만 참조한다(_theme_color) — /theme 로 내장 테마 교체 가능.
-_VERDICTS = {"": ("✓", "success", ""), "pass": ("✓", "success", "검증 통과"), "unverified": ("?", "warning", "확인하지 못함"), "fail": ("✗", "error", "검증을 통과하지 못함")}         # mark, color and words below an answer
+# Colors are named by what they are for and never by their value, see _theme_color(), so that any other theme will do as well.
 KODA_DARK = Theme(
     name="koda-dark",
-    primary="#7c74f4",     # 보라 — 브랜딩·강조
-    secondary="#bb9af7",   # 밝은 보라
-    accent="#bb9af7",      # accent 는 아껴 쓴다 (toad 원칙)
-    success="#7ee787",     # 민트 그린 — 성공·셸
-    warning="#e0af68",     # 골드
-    error="#f7768e",       # 로즈 — 경고/실패
+    primary="#7c74f4",
+    secondary="#bb9af7",
+    accent="#bb9af7",
+    success="#7ee787",
+    warning="#e0af68",
+    error="#f7768e",
     foreground="#c0caf5",
-    background="#191a24",   # 다크 네이비
+    background="#191a24",
     surface="#22242f",
     panel="#2a2d3e",
     dark=True,
 )
 
 
+def _pad(s: str, width: int) -> str:
+    """By the columns it takes on the screen, of which a Korean letter has two."""
+    return s + " " * max(0, width - cell_len(s))
+
+
 class KodaScreen(Screen):
-    """기본 화면. 스트리밍 재렌더로 이미 떼어진 문단을 클릭하면 textual 8.2 의 선택 시작 코드가 parent=None 으로 죽으므로(컴포지터 맵이 한 프레임 늦다) 그 클릭만 버린다."""
+    """An answer that is being written replaces its paragraphs, and Textual 8.2 breaks when somebody clicks on one that has just gone."""
 
     def _forward_event(self, event) -> None:
         if isinstance(event, MouseDown) and not self.app.mouse_captured:
@@ -138,43 +131,66 @@ class KodaScreen(Screen):
         super()._forward_event(event)
 
 
+@dataclass
+class TurnView:
+    """What the screen keeps of one turn. The next one begins with a new one."""
+
+    # for the activity bar
+    began: float = field(default_factory=time.monotonic)
+    label: str = _WORKING
+    detail: str = ""            # the call that is written or runs
+    thinking: int = 0           # pieces of the thought that goes on
+    away: bool = False          # the model server is gone, and koda waits for it
+    stopping: bool = False      # the user has stopped it
+    failed: bool = False
+
+    # what stands in the conversation, without the question
+    widgets: list = field(default_factory=list)
+    answer_from: int = 0                        # where in it the answer begins
+    called: bool = False                        # the running reply has asked for a tool, so its words are no answer
+    prose_md: Markdown | None = None            # the paragraph that is being written
+    prose_text: str = ""
+    prose_stream: object = None
+    reply_md: Markdown | None = None            # the paragraph the running reply has begun in, and where. A retry takes back what came since
+    reply_at: int = 0
+
+    # steps
+    group: ProcessGroup | None = None           # takes the next one
+    prose_group: ProcessGroup | None = None     # in front of the paragraph. It takes a thought that arrives while that is written
+    steps: dict[str, StepLine] = field(default_factory=dict)            # of the calls that run, by their id
+    agents: dict[str, AgentStep] = field(default_factory=dict)          # sub-agents by their key, see notes
+    todos: list[dict] = field(default_factory=list)
+
+    def goes_on(self) -> None:
+        """The model writes or a tool begins, so what the bar said of the time before is over."""
+        self.thinking, self.away = 0, False
+        if not self.stopping:
+            self.label = _WORKING
+
+    def answer_starts(self) -> None:
+        """Whatever is said from here on belongs to the next answer: a call or words of the user stand in front of it."""
+        self.answer_from = len(self.widgets)
+
+    @property
+    def said_something(self) -> bool:
+        return any(isinstance(w, Markdown) and w.source.strip() for w in self.widgets)
+
+
 class SessionRun:
-    """세션 하나의 실행·표시 상태. 세션들이 동시에 돌아도 대화 영역·스트림·과정 그룹·토큰이 섞이지 않도록 한곳에 모은다."""
+    """An open session: who plays its turns, and its part of the screen. Several can be at work side by side."""
 
     def __init__(self, app, ws, session, memory, auto_yes: bool, run_task_fn):
         self.runner = TuiTurnRunner(app, ws, session, memory, auto_yes, run_task_fn=run_task_fn)
         self.conv = VerticalScroll(classes="conversation")
-        self.conv.display = False        # 활성 세션만 보인다. 배경 세션은 자기 컨테이너에 계속 그린다
-        if not session.branch:   # 브랜치·기준 커밋을 세션에 새긴다(저장소가 아니면 빈 값)
-            session.branch, base = git_ref(ws.root)
-            session.base_commit = session.base_commit or base
+        self.conv.display = False        # until the session is the active one. In the background it is written on all the same
+        session.branch = session.branch or git_ref(ws.root)
         self.busy = False
-        self.failed = False       # 마지막 턴이 실패했는지 (패널의 ✕ 표시)
-        self.approval: ApprovalRequest | None = None   # 대기 중인 승인 요청 — 이 세션으로 전환할 때 모달을 띄운다
-        self.unsent = ""                 # 보고 있지 않은 세션의 입력창 글. 처리하지 못해 돌려줄 요청도 여기 쌓였다가 그 세션을 열 때 나온다
-        self.draft = ""                  # 이번 턴 스트림 누적 — retry 리셋·finalize 폴백 판단용
-        self.reply_md = None             # 지금 모델 응답 하나가 쓴 산문과 그 시작 위치. 재시도하면 여기부터 지운다
-        self.reply_at = self.reply_draft_at = 0
-        self.answer_from = self.answer_draft_at = 0     # and where the answer began that it may be a part of
-        self.called = self.listed = False   # the running reply has asked for a tool, or for nothing but a new list of what there is to do
-        self.prose_text = ""             # 열려 있는 산문 세그먼트의 원문
-        self.prose_stream = None
-        self.prose_md = None             # 현재 산문 세그먼트. 열려 있는 동안 도착한 사고는 그 앞 그룹으로 간다
-        self.turn_widgets: list = []     # 이번 턴 mount 위젯(질의 Static 제외) — retry 폐기용
-        self.cur_group: ProcessGroup | None = None
-        self.prose_group: ProcessGroup | None = None
-        self.cur_explore: ExploreStep | None = None
-        self.tool_steps: dict = {}       # run_id → StepLine (ToolStart↔ToolEnd 매칭)
-        self.agents: dict[str, AgentStep] = {}      # sub-agents of this turn, by their key, see notes
-        self.todos: list[dict] = []
-        self.work: WorkLine | None = None           # of the last turn that is over
-        self.turn_t0 = 0.0
-        self.review_timer = None         # 조용해지면 기억할 것을 훑는 타이머
-        self.think_tok = 0               # reasoning 진행 (think:N) — 토큰 도착 시 해제
-        self.label = ""                  # 활동바 단계 라벨
-        self.detail = ""                 # 현재 실행 중인 도구명
-        self.tokens = [0, 0]             # 세션 누적 입력/출력 토큰 (/status)
-        self.left_out = 0                # requests that are not on the screen any more
+        self.turn = TurnView()
+        self.work: WorkLine | None = None               # of the last turn that is over
+        self.approval: ApprovalRequest | None = None    # waits until the session is on the screen
+        self.unsent = ""                                # the text of the prompt while another session is on the screen, and requests that come back
+        self.review_timer = None
+        self.left_out = 0                               # requests that are not on the screen any more
 
     @property
     def session(self):
@@ -182,7 +198,7 @@ class SessionRun:
 
     @property
     def queue(self) -> list[str]:
-        """작업 중에 보낸 말. 에이전트가 다음 단계에서 가져가고, 답이 이미 나왔으면 다음 턴이 된다."""
+        """What was sent during the work. The agent takes it at its next step, and what comes after the answer is the next turn."""
         return self.runner.queue
 
     @property
@@ -191,18 +207,15 @@ class SessionRun:
             return "approval"
         if self.busy:
             return "running"
-        return "failed" if self.failed else "idle"
+        return "failed" if self.turn.failed else "idle"
 
 
 class KodaTui(App):
     TITLE = "koda"
-    # 텍스트 선택은 켜 둔다. 드래그로 고른 뒤 놓으면 클립보드(OSC 52)로 복사되고, Ctrl+C 도 선택이 있으면 복사다.
-    # 과거 표 셀 클릭 크래시(textual 8.2.8) 회피용으로 꺼 두었으나 스트리밍 재렌더 중 클릭·드래그 반복으로도 재현되지 않아 되살렸다.
     BINDINGS = [
         ("ctrl+q", "graceful_quit", "종료"),
         ("ctrl+b", "toggle_panel", "세션 패널"),
-        # Ctrl+C 는 단계형: 답변 중이면 중단, 2초 안에 한 번 더 누르면 종료. 입력창(TextArea) focus 시 기본은 copy 라 priority 로 이긴다.
-        Binding("ctrl+c", "ctrl_c", "중단/종료", priority=True, show=False),
+        Binding("ctrl+c", "ctrl_c", "중단/종료", priority=True, show=False),        # the prompt would take it for a copy
         Binding("escape", "esc", "중단", show=False),
     ]
     CSS = """
@@ -211,16 +224,17 @@ class KodaTui(App):
     #conv_stack { width: 1fr; height: 1fr; }
     #session_panel { width: 30; height: 1fr; background: $panel; padding: 0 1; }
     #session_panel.-hidden { display: none; }
+    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line { text-wrap: nowrap; text-overflow: ellipsis; }
     #sp_title { height: 1; text-style: bold; color: $accent; margin-bottom: 1; }
     #sp_list { height: 1fr; border: none; background: transparent; padding: 0; }
     #sp_list > .option-list--option { padding: 0 0 1 0; }
     #sp_hint { height: auto; color: $text-muted; }
     Question { align: center middle; }
-    #question { width: 100%; max-width: 90; height: auto; max-height: 100%; border: thick $error; background: $surface; padding: 1 2; }
-    #question_title { dock: top; height: auto; padding-bottom: 1; }
+    #question { width: 100%; max-width: 90; height: auto; max-height: 100%; border: thick $error; background: $surface; padding: 0 2; }
+    #question_title { dock: top; height: auto; }
     #question VerticalScroll { height: auto; max-height: 100%; }
     #question_body { color: $text; background: $boost; padding: 0 1; }
-    #question_answers { dock: bottom; height: auto; padding-top: 1; }
+    #question_answers { dock: bottom; height: auto; }
     #question_keys { color: $text-muted; }
     #question_answers Horizontal { height: auto; align-horizontal: center; }
     #question_answers Button { min-width: 8; margin: 0 1 0 0; }
@@ -262,60 +276,59 @@ class KodaTui(App):
     #info_scroll { height: auto; max-height: 100%; }
     #info_body { color: $text-muted; height: auto; }
     ProcessGroup, StepLine { border: none; background: transparent; padding: 0; margin: 0; }
-    ProcessGroup CollapsibleTitle, StepLine CollapsibleTitle { color: $text-muted; padding: 0; }
+    ProcessGroup CollapsibleTitle, StepLine CollapsibleTitle { width: 1fr; color: $text-muted; padding: 0; }
     ProcessGroup > Contents { padding: 0 0 0 2; }
     StepLine > Contents { padding: 0 0 0 2; }
     .work-line { color: $text-muted; height: 1; }
     .work-line:hover, .work-line:focus { color: $text; }
-    #todo { height: auto; max-height: 8; text-wrap: nowrap; text-overflow: ellipsis; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
+    #todo { height: auto; max-height: 8; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
     StepLine Static { color: $text-muted; }
     StepLine.-run CollapsibleTitle { color: $text-disabled; }
     StepLine.-fail CollapsibleTitle { color: $error; }
     ReasoningStep CollapsibleTitle { text-style: italic; }
     """
 
-    def __init__(self, ws, session, memory, mcp_dirs: list | None, auto_yes: bool,
-                 run_task_fn=None, model_name: str = "", settings=None, notice: str = "", window: int = 0, effort: str = ""):
+    def __init__(self, ws, session, memory, mcp_dirs: list | None, auto_yes: bool, run_task_fn=None,
+                 model_name: str = "", settings=None, notice: str = "", window: int = 0):
+        """mcp_dirs: None for no servers. notice: what the user hears first."""
         super().__init__()
-        self._notice = notice          # 화면이 뜨자마자 알릴 것 (꺼져 있는 로컬 서버 등)
-        self._effort = effort           # of thinking, by the name the model in use has for it
-        self._window = window          # of the model in use, as its server says. The settings keep what is configured, because the next model can have more
         self._ws = ws
         self._memory = memory
-        self._settings = settings      # /model 이 교체한다. 모든 세션이 공유(runner.settings 로 접근)
-        self._mcp_tools: list = []     # 연결된 MCP 도구 — 모든 세션이 공유(runner.mcp_tools 로 접근)
+        self._notice = notice
         self._auto_yes = auto_yes
+        self._mode = "yolo" if auto_yes else "manual"
         self._run_task_fn = run_task_fn
-        # 세션 하나 = SessionRun 하나. 여러 세션이 동시에 턴을 돌 수 있고, 화면 전환은 활성 세션 교체다.
-        self._runs: dict[str, SessionRun] = {}
-        self._active_id = session.id
-        self._new_run(session)
-        self._model_name = model_name
-        self._mode = "yolo" if auto_yes else "manual"   # 승인 모드 뱃지(statusline) — --yolo 자동 승인
-        self._ctrl_c_at = self._esc_at = 0.0           # 마지막 Ctrl+C·Esc 시각(연타 판정)
-        self._last_key: Key | None = None
-        self.last_key_at = 0.0         # when the last key was pressed, wherever it went. Every key is told the time of the one before it: letters of a text are no answer to a question that comes up meanwhile
-        # MCP 는 화면이 뜬 뒤 백그라운드로 붙는다(None 이면 --no-mcp). 결과는 /mcp 화면과 상태줄에 보인다.
+
+        # Settings, model and servers hold for all sessions. /model and /mcp change them.
+        self._settings = settings
+        self._model_name = model_name         # the one that answers, which can be another than the settings name
+        self._window = window                 # ... and its window, as the server says
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
+        self._mcp_tools: list = []
         self._mcp_left: list = []             # servers that a change in /mcp has replaced while a turn was at work
         self._mcp_connecting = bool(mcp_dirs)
         self._mcp_lock = asyncio.Lock()       # changes in a row come one after the other, or each would start servers the other knows nothing of
+
+        self._runs: dict[str, SessionRun] = {}
+        self._active_id = session.id
+        self._new_run(session)
+
+        self._ctrl_c_at = 0.0
+        self._esc_at = 0.0
+        self._last_key_at = 0.0               # wherever it went
         self._gauged = -1                     # what the server had counted when the gauge was drawn
-        self._baseline: list | None = None    # 고정 몫(시스템·도구·스킬·메모리)의 범주별 토큰 추정 (MCP 변경 시 무효화)
-        self._path_index: list[str] = []      # @경로 후보용 워크스페이스 색인 (3초마다 갱신)
+        self._baseline: list | None = None    # tokens of what stands in front of every conversation, see _static_rows()
+        self._path_index: list[str] = []
         self._path_index_at = 0.0
-        self._picker_dismissed: str | None = None  # Esc 로 닫은 토큰(@경로·/명령). 같은 토큰이면 다시 띄우지 않는다
-        self._picker_start = (0, 0)               # 선택 시 바꿀 구간의 시작
-        # 이름 주의: _closing 은 textual MessagePump 내부 플래그라 덮어쓰면 post_message 가
-        # 조용히 드롭된다 — 쓰지 말 것.
-        self._close_requested = False
+        self._picker_dismissed: str | None = None       # what stood there when the user closed the list
+        self._picker_start = (0, 0)
+        self._close_requested = False         # not _closing, which is Textual's
         self._thinking_visible = True
         self._spin_i = 0
-        # 슬래시 커맨드 레지스트리 — /help 목록·placeholder 의 단일 출처.
         self._commands: dict[str, tuple[str, object]] = {
             "/help": ("사용 가능한 명령 목록", self._cmd_help),
-            "/compact": ("대화 앞부분을 기록으로 줄이기", self._cmd_compact),
+            "/compact": ("대화 앞부분을 요약으로 줄이기", self._cmd_compact),
             "/undo": ("마지막 턴이 바꾼 파일 되돌리기 (한 번 더 쓰면 그 앞 턴, /undo skip 은 그 턴을 건너뛰기)", self._cmd_undo),
             "/clear": ("새 스레드 시작(대화 맥락 초기화)", self._cmd_clear),
             "/resume": ("저장된 세션 열기: /resume [session-id] (인자 없으면 목록에서 선택)", self._cmd_resume),
@@ -332,7 +345,7 @@ class KodaTui(App):
             "/quit": ("저장 후 종료", self._cmd_exit),
         }
 
-    # --- 세션 실행 단위 ---
+    # --- sessions ---
 
     @property
     def _active(self) -> SessionRun:
@@ -340,13 +353,7 @@ class KodaTui(App):
 
     @property
     def runner(self) -> TuiTurnRunner:
-        """활성 세션의 runner. 세션마다 하나씩 있고 설정·MCP 도구는 앱이 공유한다."""
         return self._active.runner
-
-    @property
-    def conv(self) -> VerticalScroll:
-        """활성 세션의 대화 컨테이너."""
-        return self._active.conv
 
     @property
     def _at_work(self) -> bool:
@@ -359,16 +366,14 @@ class KodaTui(App):
         return run
 
     def _run_of(self, msg) -> SessionRun:
-        """메시지를 낸 세션의 실행 단위. 표시가 없거나(직접 post) 이미 닫힌 세션이면 활성 세션으로 본다."""
         return self._runs.get(getattr(msg, "session_id", "") or "", self._active)
 
     async def on_event(self, event) -> None:
-        if isinstance(event, Key) and event is not self._last_key:      # a key that nobody took bubbles up here a second time
-            self._last_key = event
-            event.before, self.last_key_at = self.last_key_at, event.time
+        if isinstance(event, Key):
+            self._last_key_at = event.time
         await super().on_event(event)
 
-    # --- 레이아웃 ---
+    # --- the window ---
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="body"):
@@ -387,37 +392,35 @@ class KodaTui(App):
         return KodaScreen(id="_default")
 
     def notify(self, message: str, *, title: str = "", severity="information", timeout=None, markup: bool = False) -> None:
-        # 알림 본문엔 명령 안내의 [provider=…] 나 메모리 내용처럼 대괄호가 흔하다. Rich 마크업으로 해석하면 MarkupError 로 앱이 죽는다.
+        """Without markup: a message can hold brackets of its own, such as [provider=…], and Rich would end koda over them."""
+        if severity != "information":
+            timeout = timeout or _WARNING_S
         super().notify(message, title=title, severity=severity, timeout=timeout, markup=markup)
 
     def on_mount(self) -> None:
         self.register_theme(KODA_DARK)
-        self.theme = "koda-dark"
+        chosen = self._settings.koda_theme if self._settings is not None else ""
+        self.theme = chosen if chosen in self.available_themes else KODA_DARK.name
         self._active.conv.display = True
-        self.query_one("#activity", Static).display = self.query_one("#todo", Static).display = False
-        self.query_one("#path_picker", OptionList).display = False
+        for part in ("#activity", "#todo", "#path_picker"):
+            self.query_one(part).display = False
         self._activity_timer = self.set_interval(0.125, self._tick_activity, pause=True)
-        if self.size.width < 100:
-            self.query_one(SessionPanel).add_class("-hidden")   # 좁은 화면은 접힌 채 시작 (Ctrl+B 로 펼침)
+        if self.size.width < 100:       # there is no room for both. Ctrl+B opens it
+            self.query_one(SessionPanel).add_class("-hidden")
         self.refresh_panel()
         self.query_one("#prompt", PromptArea).focus()
         if self._active.session.history:        # koda --resume or --continue
             self.call_later(self._replay_history, self._active, self._active.session.history)
         if self._notice:
-            self.notify(self._notice, severity="warning", timeout=10)
+            self.notify(self._notice, severity="warning")
         if self._mcp_dirs:
             self._mcp_work(self._connect_all_mcp)
 
     def get_system_commands(self, screen):
-        # maximize 는 한 위젯으로 화면을 덮어 대화·입력·상태줄을 가린다. koda 는 이 넷이 한 화면에
-        # 공존하는 단일 뷰라, 어떤 위젯(입력창·툴 블록 등)을 최대화해도 답변이 안 보이는 깨진 상태가
-        # 된다. 그래서 커맨드 팔레트에서 maximize 명령을 통째로 뺀다(#21). maximize 의 유일한 트리거다.
-        for command in super().get_system_commands(screen):
-            if command.callback == screen.action_maximize:
-                continue
-            yield command
+        """Without Maximize: one widget over the whole window would hide the answer or the prompt."""
+        return [c for c in super().get_system_commands(screen) if c.callback != screen.action_maximize]
 
-    # --- statusline: 모델 · 승인 모드 · MCP · 컨텍스트 잔량 · 상태 ---
+    # --- the status line and what takes up the window of the model ---
 
     @property
     def _ctx_budget(self) -> int:
@@ -432,8 +435,7 @@ class KodaTui(App):
         return f"{n / 1000:.1f}k" if n < 10_000 else f"{n // 1000}k"
 
     def _static_rows(self) -> list[tuple[str, int, str, str]]:
-        """요청마다 앞에 실리는 몫의 범주별 내역 (이름, 토큰, 부가, 연결 커맨드). 토큰은 추정이다.
-        시스템 프롬프트를 세 번 조립해 차분으로 스킬·메모리 몫을 가른다(조립 로직을 복제하지 않으려는 것)."""
+        """What stands in front of every conversation: (name, tokens as koda estimates them, note, command for it)."""
         if self._baseline is not None:
             return self._baseline
         try:
@@ -447,7 +449,7 @@ class KodaTui(App):
                 return count_tokens([SystemMessage(system_prompt("koda", *parts))])
 
             skills, builtin = load_skills(self._ws.root), tools_of(self.runner.session, self._ws)
-            base, with_skills = size(), size(skills)
+            base, with_skills = size(), size(skills)            # the differences are what the skills and the memory take
             with_memory = size(skills, None, self._memory.read())
             items = sum(len(self._memory.items(k)) for k in SCOPES)
             self._baseline = [
@@ -458,18 +460,19 @@ class KodaTui(App):
                 ("메모리", with_memory - with_skills, f"{items}개 항목", "/memory"),
             ]
         except Exception:
-            self._baseline = []   # 추정 실패는 게이지를 막지 않는다. 관측된 토큰만으로 보인다
+            self._baseline = []         # the gauge does without
         return self._baseline
 
     def _context_rows(self, run: SessionRun) -> list[tuple[str, int, str, str]]:
-        """/context 의 범주 목록. 합계가 _ctx_tokens 와 같아 상태줄 게이지와 어긋나지 않는다."""
+        """The parts of /context. Together they are _ctx_tokens(), as the gauge has it."""
         rows = self._static_rows()
         talk = max(0, self._ctx_tokens(run) - sum(tok for _, tok, _, _ in rows))
-        left = max(0, self._ctx_budget - OUTPUT_ROOM - self._ctx_tokens(run))
+        from ..agent.context import full_from
+        left = max(0, full_from(self._ctx_budget) - self._ctx_tokens(run))
         return [*rows, ("대화", talk, f"압축까지 {self._k(left)}", "/compact")]
 
     def _grid_cells(self, rows: list) -> list[int]:
-        """범주별 격자 칸 수. 토큰이 있으면 최소 한 칸을 주고, 반올림 누적 초과분은 큰 범주부터 깎는다."""
+        """Cells of the picture for each part, one at least. What that is too many the largest gives up."""
         per = (self._ctx_budget / _GRID_CELLS) or 1
         cells = [max(1, round(tok / per)) if tok > 0 else 0 for _, tok, _, _ in rows]
         while sum(cells) > _GRID_CELLS:
@@ -477,18 +480,18 @@ class KodaTui(App):
         return cells
 
     def _ctx_tokens(self, run: SessionRun) -> int:
-        """다음 요청에 실릴 토큰. 서버가 마지막 답에서 센 값이고, 아직 없으면 추정이다."""
+        """Of the next prompt: what the server counted last, or an estimate before the first answer."""
         from ..agent.context import count_tokens
         transcript = run.session.transcript
         return transcript.counted or sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())
 
     def _statusline_text(self) -> Text:
-        """모델 · 승인 모드 · 브랜치 · MCP · 컨텍스트 게이지. 진행 상태는 바로 위 활동바가 말하므로 문구로 중복하지 않는다."""
         run = self._active
         waiting = sum(r.approval is not None for r in self._runs.values() if r is not run)
         t = Text()
-        if waiting:     # it waits for as long as it takes, and a narrow window has no panel. The branch and the servers make room for it
-            t.append(f"◐ 다른 세션 승인 대기{f' {waiting}' if waiting > 1 else ''} ^B", style=f"bold {self._theme_color('warning')}")
+        if waiting:     # a narrow window has no panel to say so. The branch and the servers make room for it
+            how_many = f" {waiting}" if waiting > 1 else ""
+            t.append(f"◐ 다른 세션 승인 대기{how_many} ^B", style=f"bold {self._theme_color('warning')}")
             t.append(" · ", style="dim")
         t.append(self._model_name or "모델 미정", style="bold")
         t.append(f" · {self._mode}", style="dim")
@@ -496,11 +499,10 @@ class KodaTui(App):
             t.append(f" · ⎇ {branch}", style="dim")
         if self._mcp_dirs and not waiting:
             t.append(f" · {self._mcp_text()}", style="dim")
-        # 게이지는 프롬프트에 실제로 실리는 전부(시스템·메모리·스킬·도구 스키마·히스토리·도구 출력)를 모델 예산과 견준다.
         self._gauged = run.session.transcript.counted
         used, budget = self._ctx_tokens(run), self._ctx_budget
         ratio = min(1.0, used / budget) if budget else 0.0
-        color = self._theme_color("success") if ratio < 0.5 else self._theme_color("warning") if ratio < 0.8 else self._theme_color("error")
+        color = self._theme_color("success" if ratio < 0.5 else "warning" if ratio < 0.8 else "error")
         filled = round(ratio * _GAUGE_CELLS)
         t.append("  컨텍스트 ", style="dim")
         t.append("█" * filled + "░" * (_GAUGE_CELLS - filled), style=color)
@@ -516,25 +518,17 @@ class KodaTui(App):
     def _refresh_statusline(self) -> None:
         self.query_one("#statusline", Static).update(self._statusline_text())
 
-    @on(UsageUpdate)
-    def _on_usage(self, msg: UsageUpdate) -> None:
-        run = self._run_of(msg)
-        run.tokens[0] += msg.input_tokens
-        run.tokens[1] += msg.output_tokens
-
-    # --- /status · /model ---
+    # --- /status, /context and /model ---
 
     def _active_model(self) -> tuple[str, str, str]:
-        """(provider, 모델명, base_url). 설정이 없으면 표시용 이름만."""
+        """(provider, name, address)"""
         st = self._settings
         if st is None:
             return "", self._model_name, ""
-        if st.primary == "local" and self._model_name != st.openai_model:       # the name of the cloud model means that koda has fallen back on it
-            return "local", self._model_name or st.local_model, st.local_base_url
-        return st.provider_name, st.openai_model, st.openai_base_url
+        name, base_url, _ = st.in_use
+        return st.provider, self._model_name or name, base_url
 
     def _section_text(self, sections: list, footer: str = "") -> Text:
-        """구획 제목·레이블·값으로 나눈 모달 본문. 제목은 강조, 레이블은 흐리게 준다."""
         muted, accent = "dim", self._theme_color("text-accent")
         t = Text()
         for i, (head, rows) in enumerate(sections):
@@ -558,14 +552,13 @@ class KodaTui(App):
             ("세션", [
                 ("ID", f"{s.id} · {len(s.turns)}턴"),
                 ("제목", s.title or "(아직 없음)"),
-                ("브랜치", (s.branch or "(git 저장소 아님)") + (f" · 기준 {s.base_commit}" if s.base_commit else "")),
+                ("브랜치", s.branch or "(없음)"),
                 ("열린 세션", f"{len(self._runs)}개 · {open_ids}"),
             ]),
             ("모델", [
                 ("모델", f"{model} ({provider or '?'})"),
                 ("엔드포인트", base_url or "(미설정)"),
-                ("추론", f"{self._thinking()} · style={getattr(st, 'reasoning_style', '?')}"
-                         f" · 구조화={getattr(st, 'structured_method', '?')}"
+                ("추론", f"{self._thinking()} · 구조화={getattr(st, 'structured_method', '?')}"
                          + (" · Responses API" if provider == "openai" and getattr(st, "use_responses_api", False) else "")),
             ]),
             ("환경", [
@@ -577,21 +570,19 @@ class KodaTui(App):
                 ("메모리", f"{items}개 항목"),
             ]),
         ]
-        self.push_screen(InfoScreen("상태  (ESC 닫기)",
-                                    self._section_text(sections, "컨텍스트 사용량은 /context 로 본다.")))
+        self.push_screen(InfoScreen("상태  (ESC 닫기)", self._section_text(sections, "컨텍스트 사용량은 /context 로 본다.")))
 
     def _granted_text(self) -> str:
         grants = getattr(self.runner.approver, "grants", None)
         return " · 이번 세션 허용: " + ", ".join(s.label for s in grants.scopes) if grants and grants.scopes else ""
 
     async def _cmd_context(self, arg: str) -> None:
-        """컨텍스트 예산이 어디에 쓰이는지 범주별로 보여준다. 도구를 가장 많이 쥔 coder 기준이다."""
         run, budget = self._active, self._ctx_budget
         rows = self._context_rows(run)
         cells = self._grid_cells(rows)
         used = sum(tok for _, tok, _, _ in rows)
         colors = [self._theme_color(c) for c in _CTX_COLORS]
-        dim = muted = "dim"   # 테마의 text-muted 는 "auto 60%" 라 rich Text 스타일로 못 쓴다
+        dim = muted = "dim"         # Rich does not know the text-muted of a theme
 
         t = Text()
         t.append(f"  {self._model_name or '모델 미정'}  ", style="bold")
@@ -627,37 +618,20 @@ class KodaTui(App):
         self.push_screen(InfoScreen("컨텍스트  (ESC 닫기)", t))
 
     def _thinking(self) -> str:
-        """Whether and how hard the agent thinks with the model in use."""
-        if (st := self._settings) is None:
-            return "effort=?"
-        if st.reasoning_style == "off":
-            return "모델이 정한 대로"
-        if not coder_thinks(st, "openai" if self._model_name == st.openai_model else "local"):
-            return "사고 끔(켜기: /model effort=medium)"
-        return "사고 켬" if st.reasoning_style == "qwen" else f"effort={effort_of(self._model_name, self._effort or st.reasoning_effort)}"
+        """How hard the agent is asked to think."""
+        effort = self._settings.effort if self._settings else ""
+        return {"": "모델이 정한 대로", "none": "사고 끔(켜기: /model effort=medium)"}.get(effort, f"effort={effort}")
 
     def _set_effort(self, effort: str) -> None:
-        """Whoever names an effort wants the agent to think, which it does not by itself with a cloud model."""
-        st = self._settings
-        if st.reasoning_style == "off":
-            self.notify("REASONING_STYLE=off 라 사고에 대한 설정을 모델에 보내지 않습니다. 바꾸려면 .env 에서 qwen 이나 effort 로 정하세요.", severity="warning", timeout=8)
-            return
-        self._settings, self._effort = st.model_copy(update={"reasoning_coder": "off"} if effort == "off" else {"reasoning_coder": "on", "reasoning_effort": effort}), ""
-        if effort == "off":
-            said = "사고를 끈다. 다음 요청부터 쓴다"
-        elif st.reasoning_style == "qwen":
-            said = "사고를 켠다. 다음 요청부터 쓴다. 이 서버에는 강도가 없어 켜고 끄기만 한다"
-        else:
-            said = f"사고 강도: {effort}. 다음 요청부터 쓴다. 모델에 없는 이름이면 가까운 것으로 바뀐다(/status)"
-        self.notify(said, timeout=6)
-        if asks_local_server(self._settings):
-            self._look_at_model()
+        self._settings = self._settings.model_copy(update={"reasoning_effort": "none" if effort == "off" else effort})
+        self.notify("사고를 끈다. 다음 요청부터 쓴다" if effort == "off" else f"사고 강도: {effort}. 다음 요청부터 쓴다")
 
     async def _cmd_model(self, arg: str) -> None:
-        # 인자 없음: provider 선택 → 모델명·base_url·키 입력 창. 인자 있음: 한 줄 단축 문법.
-        usage = f"사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|anthropic|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort={'|'.join(EFFORTS)}|off"
+        """Without an argument it asks for provider, name, address and key one after the other."""
+        usage = ("사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|anthropic|deepseek] [base_url=…] [key=…], "
+                 "사고 강도만 바꾸려면 /model effort=<강도>|off")
         if self._settings is None:
-            self.notify("설정을 읽지 못해 전환할 수 없습니다(.env 확인).", severity="warning", timeout=5)
+            self.notify("설정을 읽지 못해 전환할 수 없습니다(.env 확인).", severity="warning")
             return
         if not arg:
             self.push_screen(ModelScreen(self._settings), self._apply_model_form)
@@ -665,11 +639,11 @@ class KodaTui(App):
         words = arg.split()
         opts = dict(w.split("=", 1) for w in words if "=" in w)
         names = [w for w in words if "=" not in w]
-        if (effort := opts.pop("effort", "")) in (*EFFORTS, "off") and not names and not opts:
+        if (effort := opts.pop("effort", "")) and not names and not opts:
             self._set_effort(effort)
             return
         if len(names) != 1 or effort:
-            self.notify(usage, severity="warning", timeout=5)
+            self.notify(usage, severity="warning")
             return
         self._switch_model(names[0], opts.get("provider", ""), opts.get("base_url", ""), opts.get("key", ""))
 
@@ -681,21 +655,27 @@ class KodaTui(App):
         try:
             new = switch_model(self._settings, model, provider=provider, base_url=base_url, api_key=api_key)
         except Exception as e:
-            self.notify(f"전환 실패: {e}", severity="error", timeout=6)
+            self.notify(f"전환 실패: {e}", severity="error")
             return
-        if new.primary == "openai" and new.cloud != "custom" and not new.cloud_key:
-            self.notify(f"{new.openai_base_url} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다.", severity="warning", timeout=10)
+        if new.provider not in ("local", "custom") and not new.cloud_key:
+            said = f"{new.base_url} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다."
+            self.notify(said, severity="warning")
             return
-        if new.primary == "openai" and new.cloud == "anthropic" and (said := claude.missing()):
-            self.notify(said, severity="warning", timeout=10)
+        if new.provider == "anthropic" and (said := claude.missing()):
+            self.notify(said, severity="warning")
             return
         self._settings = new
-        self._model_name, self._window = new.local_model if new.primary == "local" else new.openai_model, 0
+        self._model_name, self._window = new.in_use[0], 0
         self._refresh_statusline()
         self._look_at_model(switched=True)
 
+    def _ask_local_server(self) -> None:
+        """It may have been started, stopped or given another model since the last look, and the status line names the model that answers."""
+        if self._settings is not None and self._settings.primary == "local":
+            self._look_at_model()
+
     def _look_at_model(self, switched: bool = False) -> None:
-        """Asks the server in use for its model and its window. switched: the user waits for a word about it. Otherwise a turn is over, and a local server may have been started or changed since the last look. No worker, because koda would have to wait for a server that is busy when it closes."""
+        """switched: the user waits for a word about it. No worker, because koda would have to wait for a busy server when it closes."""
         def look(settings) -> None:
             try:
                 self._check_model(settings, switched)
@@ -705,40 +685,34 @@ class KodaTui(App):
         threading.Thread(target=look, args=(self._settings,), daemon=True, name="koda-model").start()
 
     def _check_model(self, settings, switched: bool) -> None:
-        said = ""
+        tell = partial(self.call_from_thread, self.notify)
         try:
-            provider, reason = select_provider(settings)       # as the agent asks at every turn, so a fallback on the cloud model shows too
-            if provider == "local":
-                fitted, served, said = match_local_server(settings)
-                name, base, window, effort = fitted.local_model, settings.local_base_url, fitted.context_budget_tokens, fitted.reasoning_effort
-                if not switched and not served.id:
-                    return          # it is away, so what is known of it stays
-            else:
-                name, base, window, effort = settings.openai_model, settings.openai_base_url, 0, ""
+            fitted, served, said = match_local_server(settings)
         except Exception as e:      # an address that is none, for one
             if switched:
-                self.call_from_thread(self.notify, f"모델 서버를 확인하지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
+                tell(f"모델 서버를 확인하지 못했습니다: {type(e).__name__}: {e}", severity="error")
             return
-        self.call_from_thread(self._model_is, settings, name, window, effort)
-        if switched and provider != settings.primary:
-            self.call_from_thread(self.notify, f"전환한 서버가 응답하지 않아 폴백 사용: {name} · {base} ({reason})", severity="warning", timeout=8)
-        elif switched:
-            self.call_from_thread(self.notify, f"모델 전환: {name} · {base}" + (f"\n{said}" if said else ""), severity="warning" if said else "information", timeout=8 if said else 5)
+        if settings.primary == "local" and not served.id and not switched:         # it is away, and what is known of it stays
+            return
+        name, url, _ = fitted.in_use
+        self.call_from_thread(self._model_is, settings, name, fitted.context_budget_tokens)
+        if switched:
+            tell(f"모델 전환: {name} · {url}" + (f"\n{said}" if said else ""), severity="warning" if said else "information")
 
-    def _model_is(self, settings, name: str, window: int, effort: str = "") -> None:
+    def _model_is(self, settings, name: str, window: int) -> None:
         if settings is self._settings:      # not after yet another /model
-            self._model_name, self._window, self._effort = name, window, effort
+            self._model_name, self._window = name, window
             self._refresh_statusline()
 
-    # --- MCP: connecting in the background and the /mcp screen. Workers on the app's own loop, because koda would have to wait for a thread when it closes ---
+    # --- MCP servers. Workers on the app's own loop, because koda would have to wait for a thread when it closes ---
 
     def _mcp_work(self, work, *args) -> None:
-        """What /mcp does goes on in the background. Whatever is wrong with the settings, it must not end koda and with it the turns of all sessions."""
+        """Goes on in the background. Whatever is wrong with the settings, it must not end koda and with it the turns of all sessions."""
         async def go() -> None:
             try:
                 await work(*args)
             except Exception as e:
-                self.notify(f"MCP 작업을 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
+                self.notify(f"MCP 작업을 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error")
 
         self.run_worker(go(), group="mcp")
 
@@ -748,7 +722,7 @@ class KodaTui(App):
             try:
                 self._mcp = await connect_mcp(self._mcp_dirs, cwd=self._ws.root, before=before, in_use=self._at_work)
             except Exception as e:  # the adapter is not installed, for one. koda goes on with its own tools
-                self.notify(f"MCP 사용 불가: {e}", severity="warning", timeout=6)
+                self.notify(f"MCP 사용 불가: {e}", severity="warning")
             self._mcp_left += [s for s in before if s not in self._mcp or not s.enabled]
             self.post_message(McpLoaded(self._mcp))
         await self._close_left()
@@ -771,14 +745,6 @@ class KodaTui(App):
         await disconnect_server(server)
         self.post_message(McpLoaded(self._mcp))
 
-    async def _check_mcp(self) -> None:
-        """A server can end while nobody calls it, so /mcp asks before it says that all is well."""
-        servers = self._mcp
-        seen = [(s.ended, s.error) for s in servers]
-        await asyncio.gather(*(check_server(s) for s in servers if s.enabled))
-        if seen != [(s.ended, s.error) for s in servers]:
-            self.post_message(McpLoaded(self._mcp))
-
     @on(McpLoaded)
     def _on_mcp_loaded(self, msg: McpLoaded) -> None:
         self._mcp = msg.servers
@@ -786,21 +752,21 @@ class KodaTui(App):
         self._apply_mcp()
         failed = [s.name for s in self._mcp if s.error and s.enabled]
         if failed:
-            self.notify(f"MCP 연결 실패: {', '.join(failed)} (/mcp 로 확인)", severity="warning", timeout=6)
+            self.notify(f"MCP 연결 실패: {', '.join(failed)} (/mcp 로 확인)", severity="warning")
         for screen in self.screen_stack:        # also below the dialog that adds a server
             if isinstance(screen, McpScreen):
                 screen.refresh_servers(connecting=False, servers=self._mcp)
 
     def _apply_mcp(self) -> None:
-        """켜져 있고 연결된 서버의 도구만 다음 턴부터 쓴다(모든 세션 공통)."""
+        """The tools hold from the next turn on."""
         self._mcp_tools = [t for s in self._mcp for t in s.active_tools]
-        self._baseline = None   # 도구 목록이 바뀌면 고정 몫도 바뀐다
+        self._baseline = None
         self._refresh_statusline()
 
     async def _cmd_mcp(self, arg: str) -> None:
         def reconnect(server) -> None:
             server.enabled = True
-            self.notify(f"MCP '{server.name}' 재연결 중…", timeout=3)
+            self.notify(f"MCP '{server.name}' 재연결 중…")
             self._mcp_work(self._reconnect_mcp, server)
 
         def toggle(server) -> None:
@@ -813,9 +779,9 @@ class KodaTui(App):
                 reconnect(server)
 
         def add() -> None:
-            def added(text) -> None:
-                if text:
-                    self._mcp_work(self._add_mcp, text)
+            def added(given) -> None:
+                if given:
+                    self._mcp_work(self._add_mcp, *given)
 
             self.push_screen(McpAddScreen(), added)
 
@@ -831,31 +797,22 @@ class KodaTui(App):
 
         self.push_screen(McpScreen(self._mcp, list(self._mcp_dirs or []), self._mcp_connecting,
                                    toggle, reconnect, add, delete, persist))
-        self._mcp_work(self._check_mcp)
 
     # --- what /mcp adds, deletes and switches for good: the settings file is written, then what has changed is connected or closed ---
 
     async def _reload_mcp(self, note: str) -> None:
-        self.notify(note, timeout=4)
+        self.notify(note)
         if self._mcp_dirs:
             await self._connect_all_mcp()
 
-    async def _add_mcp(self, text: str) -> None:
+    async def _add_mcp(self, text: str, name: str) -> None:
         from ..mcpcli import spec_from_text
 
-        parsed, why = None, ""
         try:
-            parsed = spec_from_text(text)
-        except ValueError as e:         # a quote that is not closed, or no address
-            why = f" ({e})"
-        if parsed is None:
-            self.notify(f"설정을 읽지 못했습니다{why}. JSON 스니펫·URL·실행 명령 중 하나여야 합니다.", severity="warning", timeout=6)
-            return
-        name, spec = parsed
-        try:
+            name, spec = spec_from_text(text, name)
             path = write_config(config_path(name, "user", self._ws.root), name, spec)
-        except OSError as e:
-            self.notify(f"저장 실패: {e}", severity="error", timeout=6)
+        except (OSError, ValueError) as e:
+            self.notify(f"추가하지 못했습니다: {e}", severity="error", timeout=6)
             return
         await self._reload_mcp(f"MCP '{name}' 추가됨 · {path}")
 
@@ -863,10 +820,10 @@ class KodaTui(App):
         try:
             path = remove_config(server.name, self._ws.root)
         except (OSError, ValueError) as e:
-            self.notify(f"삭제 실패: {e}", severity="error", timeout=6)
+            self.notify(f"삭제 실패: {e}", severity="error")
             return
         if path is None:
-            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
+            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning")
             return
         await self._reload_mcp(f"MCP '{server.name}' 삭제됨")
 
@@ -874,46 +831,46 @@ class KodaTui(App):
         """On or off in the settings file, for later runs too. d only switches this session."""
         path = find_config(server.name, self._ws.root)
         if path is None:
-            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning", timeout=5)
+            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning")
             return
         on = not server.enabled
         try:
             set_enabled(path, server.name, on)
         except (OSError, ValueError) as e:
-            self.notify(f"저장 실패: {e}", severity="error", timeout=6)
+            self.notify(f"저장 실패: {e}", severity="error")
             return
         server.enabled = on
         await self._reload_mcp(f"MCP '{server.name}' {'켬' if on else '끔'} (설정에 기록)")
 
     def _theme_color(self, name: str) -> str:
-        """테마 색상 hex 조회. 라이트/다크 자동 적응. The ANSI themes name colors of the terminal, which Rich knows without the prefix."""
+        """The color a theme has for something. The ANSI themes name colors of the terminal, which Rich knows without the prefix."""
         return self.theme_variables.get(name, name).removeprefix("ansi_")
 
-    # --- 세션 패널: 목록 · 세션별 상태 표시 · 전환/새로/삭제 ---
+    # --- the panel of the sessions ---
 
     def _states(self) -> dict[str, str]:
         return {sid: run.state for sid, run in self._runs.items()}
 
     def _open_rows(self) -> list[dict]:
-        """열려 있는 세션의 패널 행. 디스크를 읽지 않아 스피너 틱마다 써도 된다."""
+        """As Session.summaries() has them, but without a look at the disk."""
         rows = []
-        for sid, run in self._runs.items():
+        for run in self._runs.values():
             s = run.session
-            rows.append({"id": sid, "title": s.title, "turns": len(s.turns),
-                         "first_task": s.turns[0]["task"] if s.turns else "", "branch": s.branch,
-                         "answered": s.updated_at, "updated": s.updated_at or s.created_at})
+            rows.append({
+                "id": s.id, "title": s.title, "branch": s.branch, "turns": len(s.turns), "first_task": s.turns[0]["task"] if s.turns else "",
+                "answered": s.updated_at, "updated": s.updated_at or s.created_at,
+            })
         return rows
 
     def _panel_rows(self) -> list[dict]:
-        """저장된 세션 목록에 열려 있는(아직 저장 전일 수 있는) 세션을 얹는다. 정렬은 마지막 답변 시각순이라 세션을 오가도 순서가 흔들리지 않는다."""
+        """The stored sessions and the open ones, which may not be stored yet, by the time of their last answer."""
         rows = {r["id"]: tamed(r) for r in Session.summaries(self._ws.root)}
         for row in self._open_rows():
             rows[row["id"]] = tamed(row)
         return sorted(rows.values(), key=lambda r: r["updated"], reverse=True)
 
     def refresh_panel(self) -> None:
-        self.query_one(SessionPanel).refresh_sessions(
-            self._panel_rows(), self._active_id, self._states(), self._spin())
+        self.query_one(SessionPanel).refresh_sessions(self._panel_rows(), self._active_id, self._states(), self._spin())
 
     def action_toggle_panel(self) -> None:
         panel = self.query_one(SessionPanel)
@@ -933,33 +890,34 @@ class KodaTui(App):
     def _on_panel_delete(self, msg: SessionPanel.Delete) -> None:
         run = self._runs.get(msg.session_id)
         if msg.session_id == self._active_id:
-            self.notify("현재 보고 있는 세션은 삭제할 수 없습니다 (다른 세션으로 옮긴 뒤 지우세요).", severity="warning", timeout=5)
+            self.notify("현재 보고 있는 세션은 삭제할 수 없습니다 (다른 세션으로 옮긴 뒤 지우세요).", severity="warning")
             return
         if run is not None and run.busy:
-            self.notify("답변 중인 세션은 삭제할 수 없습니다.", severity="warning", timeout=4)
+            self.notify("답변 중인 세션은 삭제할 수 없습니다.", severity="warning")
             return
 
         def done(ok) -> None:
             if not ok:
                 return
-            if run is not None:     # it is open, so its screen goes as well, and a review, which would write the file anew, and what it has running
+            if run is not None:     # what it has running ends, and a review, which would write the file anew
                 self.run_worker(run.session.jobs.end())
                 self._runs.pop(msg.session_id, None)
                 run.runner.cancel_review()
                 run.conv.remove()
             try:
                 if Session.delete(self._ws.root, msg.session_id):
-                    self.notify(f"세션 삭제됨: {msg.session_id}", timeout=3)
+                    self.notify(f"세션 삭제됨: {msg.session_id}")
             except SessionBusy as e:
-                self.notify(str(e), severity="warning", timeout=6)
+                self.notify(str(e), severity="warning")
             except OSError as e:
-                self.notify(f"지우지 못했습니다: {e}", severity="error", timeout=6)
+                self.notify(f"지우지 못했습니다: {e}", severity="error")
             self.refresh_panel()
 
-        self.push_screen(ConfirmScreen("세션 삭제", f"세션 {msg.session_id} 의 저장 파일을 삭제합니다. 되돌릴 수 없습니다.", yes="삭제"), done)
+        body = f"세션 {msg.session_id} 의 저장 파일을 삭제합니다. 되돌릴 수 없습니다."
+        self.push_screen(ConfirmScreen("세션 삭제", body, yes="삭제"), done)
 
     async def _switch_to(self, session_id: str) -> None:
-        """세션 전환. 이미 열려 있으면 표시만 바꾸고(진행 중인 답변은 그대로 계속된다), 아니면 불러와 이력을 재생한다."""
+        """An open session goes on as it is, any other is loaded and written on the screen."""
         if session_id == self._active_id:
             self.query_one("#prompt", PromptArea).focus()
             return
@@ -969,17 +927,15 @@ class KodaTui(App):
                 session = Session.load(self._ws.root, session_id)
             except FileNotFoundError:
                 ids = ", ".join(Session.list_ids(self._ws.root)) or "없음"
-                self.notify(f"세션 없음: {session_id} (목록: {ids})", severity="warning", timeout=6)
+                self.notify(f"세션 없음: {session_id} (목록: {ids})", severity="warning")
                 return
             except Exception as e:      # a file that is broken or not koda's
-                self.notify(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})", severity="error", timeout=8)
+                self.notify(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})", severity="error")
                 return
             run = await self._mount_run(session)
         await self._activate(run)
         s = run.session
-        self.notify(f"세션 전환 · {s.id} ({len(s.turns)}턴)" + (" · 답변 중" if run.busy else ""), timeout=3)
-        if s.elsewhere:
-            self.notify(f"예전 버전의 koda 로도 이 세션을 이어 썼습니다. 거기서 나눈 대화는 여기에 없고 {s.elsewhere} 에 있습니다.", severity="warning", timeout=15)
+        self.notify(f"세션 전환 · {s.id} ({len(s.turns)}턴)" + (" · 답변 중" if run.busy else ""))
 
     async def _mount_run(self, session) -> SessionRun:
         run = self._new_run(session)
@@ -1002,37 +958,28 @@ class KodaTui(App):
         self._sync_activity()
         self.refresh_panel()
         if run.approval is not None:
-            self._show_approval(run)        # 배경에서 밀린 승인 요청은 그 세션을 열 때 묻는다
+            self._show_approval(run)
         else:
             prompt.focus()
 
-    # --- 활동바: 스피너 + 단계 + 경과 초 (+ reasoning 토큰) ---
+    # --- the activity bar: what goes on, and for how long ---
 
-    @staticmethod
-    def _goes_on(run: SessionRun) -> None:
-        """The model writes or a tool begins, so what the bar said of the time before is over."""
-        run.think_tok = 0
-        if run.label != _STOPPING:
-            run.label = _WORKING
-
-    def _activity_on(self, run: SessionRun, label: str) -> None:
-        run.turn_t0 = time.monotonic()
-        run.think_tok = 0
-        run.label = label
-        run.detail = ""
+    def _begin(self, run: SessionRun, label: str = _WORKING) -> None:
+        """The session has something to do. What is sent to it from now on waits."""
+        run.busy, run.turn = True, TurnView(label=label)
         self._sync_activity()
         self._tick_activity()
 
     def _sync_activity(self) -> None:
-        """활동바 표시와 타이머를 활성 세션·전체 실행 상태에 맞춘다. 배경 세션이 돌면 타이머는 계속 돈다(패널 스피너)."""
-        self.query_one("#activity", Static).display = self._active.busy
+        """The bar belongs to the session on the screen. Its clock runs while any session is at work, for the panel."""
+        busy = self._active.busy
+        self.query_one("#activity", Static).display = busy
+        self.query_one("#prompt", PromptArea).placeholder = _BUSY_HINT if busy else _HINT
         self._show_todos()
-        self.query_one("#prompt", PromptArea).placeholder = _BUSY_HINT if self._active.busy else _HINT
         if self._at_work:
             self._activity_timer.resume()
         else:
             self._activity_timer.pause()
-
 
     def _tick_activity(self) -> None:
         if not self.is_running:     # closing takes the widgets away one after the other
@@ -1040,32 +987,27 @@ class KodaTui(App):
         self._spin_i = (self._spin_i + 1) % len(_SPINNER)
         run = self._active
         if run.busy:
-            elapsed = int(time.monotonic() - run.turn_t0)
-            # 경과시간 3단계 색상 — 로컬 LLM 추론이 원래 느릴 수 있으므로 실패 신호가 아니라 '오래 걸리고 있다'는 표시다.
-            if elapsed < 10:
-                time_color = self._theme_color("success")
-            elif elapsed <= 30:
-                time_color = self._theme_color("warning")
-            else:
-                time_color = self._theme_color("error")
-            t = Text()
-            accent = self._theme_color("accent")
-            t.append(self._spin() + " ", style=f"bold {accent}")
-            t.append("승인 대기" if run.approval is not None else run.label or _WORKING, style="bold")
-            if run.detail:
-                t.append(f" · {' '.join(run.detail.split())[:60]}" + (f" 외 {len(run.tool_steps) - 1}" if len(run.tool_steps) > 1 else ""), style="dim")
-            t.append(f" · {elapsed_text(elapsed)}", style=f"bold {time_color}")
-            if run.think_tok:
-                t.append(f" · 생각 중 ~{run.think_tok} tok", style="dim italic")
-            if run.queue:
-                t.append(f" · 대기 중인 요청 {len(run.queue)}건", style="bold")
-            self.query_one("#activity", Static).update(t)
-            for agent in run.agents.values():
+            self.query_one("#activity", Static).update(self._activity_text(run))
+            for agent in run.turn.agents.values():
                 agent.tick()
-        if self._active.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
+        if run.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
             self._refresh_statusline()
-        # 패널의 세션별 상태(스피너·승인 대기)도 같은 주기로 갱신한다.
         self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._states(), self._spin())
+
+    def _activity_text(self, run: SessionRun) -> Text:
+        """What goes on. The call comes last, because it is what a narrow window can do without."""
+        turn, t = run.turn, Text()
+        t.append(f"{self._spin()} ", style=f"bold {self._theme_color('accent')}")
+        t.append("승인 대기" if run.approval is not None else turn.label, style="bold")
+        t.append(f" · {elapsed_text(int(time.monotonic() - turn.began))}", style="dim")
+        if turn.thinking:
+            t.append(f" · 생각 중 ~{turn.thinking} tok", style="dim italic")
+        if run.queue:
+            t.append(f" · 대기 중인 요청 {len(run.queue)}건", style="bold")
+        if turn.detail:
+            others = f" 외 {len(turn.steps) - 1}" if len(turn.steps) > 1 else ""
+            t.append(f" · {turn.detail}{others}", style="dim")
+        return t
 
     def on_unmount(self) -> None:
         self._activity_timer.stop()
@@ -1076,7 +1018,7 @@ class KodaTui(App):
     def _spin(self) -> str:
         return _SPINNER[self._spin_i]
 
-    # --- 자동완성: 커서 앞 @토큰(파일·폴더)이나 첫 단어 /명령에 맞는 후보를 입력창 위에 띄운다 ---
+    # --- the list above the prompt: paths behind an @, commands behind a / ---
 
     def _paths(self) -> list[str]:
         if time.monotonic() - self._path_index_at > 3:
@@ -1085,14 +1027,18 @@ class KodaTui(App):
         return self._path_index
 
     def _candidates(self, prompt: PromptArea) -> tuple[str, list[Option], tuple[int, int]]:
-        """(토큰, 후보, 시작 위치). 후보의 id 는 선택 시 입력창에 들어갈 완성 텍스트다."""
+        """(what is typed, what it can become, where it begins). The id of an option is the text that goes into the prompt."""
         if token := prompt.at_token():
-            opts = [Option(p, id="@" + p + ("" if p.endswith("/") else " ")) for p in match_paths(token[0], self._paths())]
-            return token[0], opts, token[1]
+            typed, start = token
+            paths = match_paths(typed, self._paths())
+            return typed, [Option(p, id=f"@{p}" if p.endswith("/") else f"@{p} ") for p in paths], start
         if token := prompt.slash_token():
-            opts = [Option(Text.assemble((name, "bold"), "  ", (summary, "dim")), id=name + " ")
-                    for name, (summary, _fn) in self._commands.items() if name.startswith(token[0]) and name != token[0]]
-            return token[0], opts, token[1]
+            typed, start = token
+            options = [
+                Option(Text.assemble((name, "bold"), "  ", (summary, "dim")), id=f"{name} ")
+                for name, (summary, _) in self._commands.items() if name.startswith(typed) and name != typed
+            ]
+            return typed, options, start
         return "", [], (0, 0)
 
     @on(TextArea.Changed, "#prompt")
@@ -1125,7 +1071,7 @@ class KodaTui(App):
         elif picker.highlighted is not None:
             prompt.complete(self._picker_start, str(picker.get_option_at_index(picker.highlighted).id))
 
-    # --- 입력/명령 ---
+    # --- what is sent ---
 
     @on(PromptArea.Submitted)
     async def _on_submit(self, event: PromptArea.Submitted) -> None:
@@ -1136,16 +1082,16 @@ class KodaTui(App):
         if line.startswith("/") and "/" not in name[1:]:        # a request can begin with a path: a file dropped on the terminal arrives as one
             entry = self._commands.get(name)
             if entry is None:
-                self.notify(f"알 수 없는 명령: {name} (/help 로 목록 확인)", severity="warning", timeout=4)
+                self.notify(f"알 수 없는 명령: {name} (/help 로 목록 확인)", severity="warning")
                 self._put_back(run, event.value)
             elif run.busy and name in _IDLE_ONLY:
-                self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning", timeout=4)
+                self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning")
                 self._put_back(run, event.value)
             else:
                 try:
                     await entry[1]("".join(arg))
                 except Exception as e:      # a full disk or an odd file must not end koda, and with it the turns of all sessions
-                    self.notify(f"{name} 을(를) 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error", timeout=8)
+                    self.notify(f"{name} 을(를) 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error")
                     self._put_back(run, event.value)
             return
         if run.busy:
@@ -1159,11 +1105,11 @@ class KodaTui(App):
             await self._start_turn(run, run.queue.pop(0))
 
     def _give_back(self, run: SessionRun, left) -> None:
-        """A turn that was stopped or failed: what has no answer yet and what still waits go back to the prompt, instead of being sent into a changed situation."""
+        """After a turn that did not end well: what has no answer yet and what still waits, instead of being sent into a changed situation."""
         self._put_back(run, *left, *run.runner.take())
 
     def _put_back(self, run: SessionRun, *texts: str) -> None:
-        """Text that was not sent returns to the prompt of its session, in front of what has been typed there since. A session that is not on the screen keeps it until it is."""
+        """Text that was not sent returns to the prompt, in front of what has been typed since. A session that is not on the screen keeps it until it is."""
         run.unsent = "\n".join(filter(None, [*texts, run.unsent]))
         if run.unsent and run is self._active:
             prompt = self.query_one("#prompt", PromptArea)
@@ -1171,31 +1117,31 @@ class KodaTui(App):
             prompt.move_cursor(prompt.document.end)
             run.unsent = ""
 
-    # --- 슬래시 커맨드 핸들러 (레지스트리 self._commands 에서 디스패치) ---
+    # --- the commands ---
 
     async def _cmd_help(self, arg: str) -> None:
-        seen, lines = set(), []
+        seen, rows = set(), Table.grid(padding=(0, 2, 0, 0))
+        rows.add_column(style=f"bold {self._theme_color('text-accent')}", no_wrap=True)
+        rows.add_column()
         for name, (summary, fn) in self._commands.items():
-            if fn in seen:               # /exit·/quit 처럼 같은 핸들러는 한 번만
-                continue
-            seen.add(fn)
-            lines.append(f"{name} — {summary}")
-        self.push_screen(InfoScreen("사용 가능한 명령  (ESC 닫기)", "\n".join(lines)))
+            if fn not in seen:      # /quit is /exit
+                seen.add(fn)
+                rows.add_row(name, Text(summary))
+        self.push_screen(InfoScreen("사용 가능한 명령  (ESC 닫기)", rows))
 
     async def _cmd_clear(self, arg: str) -> None:
-        # The session before stays open, and the panel leads back to it.
+        """The session before stays open, and the panel leads back to it."""
         run = await self._mount_run(Session(self._ws.root))
         await self._activate(run)
-        self.notify(f"새 스레드 시작 · 세션 {run.session.id}", timeout=4)
+        self.notify(f"새 스레드 시작 · 세션 {run.session.id}")
 
     async def _cmd_resume(self, arg: str) -> None:
-        # 인자가 있으면 바로, 없으면 목록 modal 에서 고른다. 선택 결과는 콜백으로 받아 그 세션으로 전환한다.
         if arg:
             await self._switch_to(arg)
             return
         sessions = [s for s in self._panel_rows() if s["id"] != self._active_id]
         if not sessions:
-            self.notify("열 수 있는 다른 세션이 없습니다.", timeout=4)
+            self.notify("열 수 있는 다른 세션이 없습니다.")
             return
 
         def picked(session_id) -> None:
@@ -1211,38 +1157,40 @@ class KodaTui(App):
 
     async def _leave_out(self, run: SessionRun, more: int = 0) -> None:
         """The oldest requests go from the screen once there are many. The session keeps them. more: requests that were not even drawn."""
-        asked = [w for w in run.conv.children if w.has_class("user-turn")]
+        drawn = list(run.conv.children)
+        asked = [w for w in drawn if w.has_class("user-turn")]
         if len(asked) > _ON_SCREEN * 3 // 2:
             more += len(asked) - _ON_SCREEN
-            await run.conv.remove_children(list(run.conv.children)[:list(run.conv.children).index(asked[-_ON_SCREEN])])
+            await run.conv.remove_children(drawn[:drawn.index(asked[-_ON_SCREEN])])
         if more:
             run.left_out += more
+            said = f"(앞의 요청 {run.left_out}개는 화면에서 뺐습니다. 세션에는 그대로 있습니다: {run.session.path})"
             await run.conv.remove_children(".left-out")
-            await run.conv.mount(Static(f"(앞의 요청 {run.left_out}개는 화면에서 뺐습니다. 세션에는 그대로 있습니다: {run.session.path})", classes="turn-footer left-out", markup=False), before=0)
+            await run.conv.mount(Static(said, classes="turn-footer left-out", markup=False), before=0)
 
     async def _replay_history(self, run: SessionRun, history: list) -> None:
-        """저장된 user/assistant 이력을 그 세션의 대화 영역에 다시 그린다 — 이어서 대화할 맥락을 화면에도 보여준다."""
         more = max(0, len(history) // 2 - _ON_SCREEN)
         for m in history[2 * more:]:
-            content = tame(m.get("content") or "")
-            if m.get("role") == "user":
-                await run.conv.mount(self._question(content))
-            else:
-                await run.conv.mount(Markdown(content, classes="answer"))
+            text = tame(m["content"])
+            await run.conv.mount(self._question(text) if m["role"] == "user" else Markdown(text, classes="answer"))
         await self._leave_out(run, more)
         run.conv.anchor()
 
     async def _cmd_rename(self, arg: str) -> None:
         s = self.runner.session
         if not arg:
-            self.notify(f"현재 세션 이름: {s.title or '(없음)'} — /rename <이름> 으로 바꿉니다.", timeout=5)
+            self.notify(f"현재 세션 이름: {s.title or '(없음)'}. /rename <이름> 으로 바꿉니다.")
             return
-        s.title = " ".join(arg.split())[:60]
-        s.title_manual = True   # 수동 제목은 압축 갱신이 덮지 않는다
-        if s.history:
-            s.save()
+        try:
+            with s.working():
+                s.title, s.title_manual = " ".join(arg.split())[:60], True
+                if s.turns:
+                    s.save()
+        except (OSError, SessionBusy) as e:
+            self.notify(str(e), severity="warning")
+            return
         self.refresh_panel()
-        self.notify(f"세션 이름: {s.title}", timeout=3)
+        self.notify(f"세션 이름: {s.title}")
 
     async def _cmd_memory(self, arg: str) -> None:
         self.push_screen(InfoScreen("메모리  (ESC 닫기)", self._memory.read() or "(비어 있음)"))
@@ -1252,13 +1200,13 @@ class KodaTui(App):
         try:
             saved = self._memory.remember(note, scope)
         except ValueError as e:
-            self.notify(self._memory.refused(e), severity="warning", timeout=12)
+            self.notify(self._memory.refused(e), severity="warning")
             return
-        self.notify(f"기억함({'사용자' if scope == 'user' else '이 프로젝트'})." if saved else "이미 기억하고 있습니다.", timeout=3)
+        self.notify(f"기억함({'사용자' if scope == 'user' else '이 프로젝트'})." if saved else "이미 기억하고 있습니다.")
 
     @on(MemorySaved)
     def _on_memory_saved(self, msg: MemorySaved) -> None:
-        self.notify(msg.note, title="기억함 (/memory 로 보기)", timeout=5)
+        self.notify(msg.note, title="기억함 (/memory 로 보기)")
 
     def _review_when_quiet(self, run: SessionRun) -> None:
         """Looks once through the session for what later ones should know, when nothing has happened for a while after a turn."""
@@ -1266,354 +1214,316 @@ class KodaTui(App):
             run.review_timer.stop()
 
         def start() -> None:
-            if self._close_requested or run.session.id not in self._runs or self._at_work or len(run.session.turns) <= run.session.reviewed:
-                return
-            self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{run.session.id}")
+            session = run.session
+            something_new = session.id in self._runs and len(session.turns) > session.reviewed
+            if something_new and not self._at_work and not self._close_requested:
+                self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{session.id}")
 
-        run.review_timer = self.set_timer(2.0 if any(says_a_rule(t["task"]) for t in run.session.turns[run.session.reviewed:]) else _REVIEW_AFTER_S, start)
+        run.review_timer = self.set_timer(_REVIEW_AFTER_S, start)
 
     async def _cmd_theme(self, arg: str) -> None:
-        # 내장 테마 + koda-dark 중 선택 (opencode/codex /theme 관례).
+        """Without a name it lists them. The next koda begins with the one that was chosen."""
         if not arg:
-            self.notify(f"현재: {self.theme}\n사용 가능: {', '.join(sorted(self.available_themes))}",
-                        title="테마", timeout=8)
-            return
-        if arg not in self.available_themes:
-            self.notify(f"알 수 없는 테마: {arg} — /theme 로 목록 확인", severity="warning", timeout=4)
-            return
-        self.theme = arg
-        self.notify(f"테마: {arg}", timeout=3)
+            self.notify(f"현재: {self.theme}\n사용 가능: {', '.join(sorted(self.available_themes))}", title="테마")
+        elif arg not in self.available_themes:
+            self.notify(f"알 수 없는 테마: {arg} (/theme 로 목록 확인)", severity="warning")
+        else:
+            self.theme = arg
+            keep_setting("KODA_THEME", arg)
+            self.notify(f"테마: {arg}")
 
     async def _cmd_thinking(self, arg: str) -> None:
-        # 세션 내(프로세스) 설정. 이미 그려진 사고 줄도 같이 숨기거나 되살린다.
         if arg not in ("", "show", "hide"):
-            self.notify("사용법: /thinking [show|hide]", severity="warning", timeout=4)
+            self.notify("사용법: /thinking [show|hide]", severity="warning")
             return
         self._thinking_visible = (arg == "show") if arg else not self._thinking_visible
         for step in self.query(ReasoningStep):
             step.display = self._thinking_visible
-        self.notify(f"사고 표시: {'켬' if self._thinking_visible else '끔'}", timeout=3)
+        self.notify(f"사고 표시: {'켬' if self._thinking_visible else '끔'}")
 
     async def _cmd_exit(self, arg: str) -> None:
         self.action_graceful_quit()
 
     async def _cmd_undo(self, arg: str) -> None:
         if self._at_work:
-            self.notify("답변 중인 세션이 있습니다. 끝난 뒤에 되돌리세요.", severity="warning", timeout=4)
+            self.notify("답변 중인 세션이 있습니다. 끝난 뒤에 되돌리세요.", severity="warning")
             return
-        undo = Undo(self._active.session)
+        run = self._active
+        undo = Undo(run.session)
         if undo.turn is None:
-            self.notify("되돌릴 수정이 없습니다.", timeout=4)
+            self.notify("되돌릴 수정이 없습니다.")
             return
         if arg == "skip":
             try:
                 undo.skip()
-                self.notify("그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다.", timeout=5)
+                self.notify("그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다.")
             except (OSError, SessionBusy) as e:
-                self.notify(str(e), severity="warning", timeout=6)
+                self.notify(str(e), severity="warning")
             return
         try:
-            todo, skipped = await asyncio.to_thread(undo.plan)
+            plan = await asyncio.to_thread(undo.plan)
         except OSError as e:
-            todo, skipped = [], [str(e)]
-        if not todo:
-            self.notify(f"되돌릴 수 없는 턴입니다: {', '.join(skipped[:10])}\n이 턴을 건너뛰려면 /undo skip", severity="warning", timeout=10)
+            self.notify(f"되돌릴 수 없는 턴입니다: {e}\n이 턴을 건너뛰려면 /undo skip", severity="warning")
             return
-        lines = [f"요청: {' '.join(undo.turn['task'].split())[:80]}", "", *(f"{path} ({UNDO_MARKS[mark]})" for mark, path in todo[:20])]
-        if len(todo) > 20:
-            lines.append(f"외 {len(todo) - 20}개")
-        if skipped:
-            lines.append(f"그대로 두는 파일 (이 턴이 바꾼 것이 아니거나, 그 뒤에 또 바뀌었거나, 기록이 없음): {', '.join(skipped[:10])}" + (f" 외 {len(skipped) - 10}개" if len(skipped) > 10 else ""))
+        if not plan.own and not plan.others:
+            left = f" 그대로 둔 파일: {few(places(plan.stays))}" if plan.stays else ""
+            self.notify(f"되돌릴 수 있는 파일이 없는 턴입니다.{left}\n이 턴을 건너뛰려면 /undo skip", severity="warning")
+            return
 
-        run = self._active
+        def go(others: bool) -> None:
+            self._begin(run, "수정 되돌리는 중")        # a request sent meanwhile waits, or it would read files that are about to change
+            self.run_worker(partial(run.runner.undo, undo, others), thread=True, group=f"turn-{run.session.id}")
 
-        def done(ok) -> None:
-            if not ok:
-                return
-            run.busy = True     # a request sent meanwhile waits, or it would read files that are about to change
-            self._activity_on(run, "수정 되돌리는 중")
-            self.run_worker(partial(run.runner.undo, undo), thread=True, group=f"turn-{run.session.id}")
+        def ask_others(ok) -> None:
+            if ok and plan.others:
+                body = [f"요청: {undo.words}", "", OTHERS, "", *listed(plan.others, {} if plan.own else plan.stays)]
+                self.push_screen(ConfirmScreen("수정 되돌리기", "\n".join(body), yes="이것도 되돌리기"), lambda ok: go(bool(ok)) if ok or plan.own else None)
+            elif ok:
+                go(False)
 
-        self.push_screen(ConfirmScreen("수정 되돌리기", "\n".join(lines), yes="되돌리기"), done)
+        if plan.own:
+            body = [f"요청: {undo.words}", "", *listed(plan.own, plan.stays)]
+            self.push_screen(ConfirmScreen("수정 되돌리기", "\n".join(body), yes="되돌리기"), ask_others)
+        else:
+            ask_others(True)
 
     @on(UndoDone)
     async def _on_undo_done(self, msg: UndoDone) -> None:
         run = self._run_of(msg)
         self._end_turn(run)
-        self.notify(msg.note, severity="information" if msg.ok else "error", timeout=5)
+        self.notify(msg.note, severity="information" if msg.ok else "error")
         await self._start_queued(run)
 
     async def _cmd_compact(self, arg: str) -> None:
-        # The agent writes a memo first, so this can take as long as a reply. _on_submit has checked that nothing runs.
+        """The agent writes a memo first, so this can take as long as a reply."""
         run = self._active
-        run.busy = True
-        self._refresh_statusline()
-        self._activity_on(run, "문맥 압축")
+        self._begin(run, "문맥 압축")
         self.run_worker(run.runner.compact_now, thread=True, exclusive=True, group=f"turn-{run.session.id}")
 
     async def _start_turn(self, run: SessionRun, task: str) -> None:
         for other in self._runs.values():
-            other.runner.cancel_review()        # 로컬 서버는 한 번에 한 요청을 가장 빨리 처리한다
-        run.busy = True
-        run.failed = False
-        run.draft = run.prose_text = ""
-        run.reply_md, run.reply_at, run.reply_draft_at = None, 0, 0
-        run.answer_from = run.answer_draft_at = 0
-        run.called = run.listed = False
-        run.prose_stream = None
-        run.prose_md = None       # 이전 턴의 단락이 기준점으로 남으면 새 턴의 사고가 지난 턴에 끼어든다
-        run.cur_group = run.prose_group = run.cur_explore = None
-        run.agents, run.todos = {}, []
+            other.runner.cancel_review()        # a local server is at its fastest with one request at a time
         if run.work is not None and run.work.is_attached and not run.work.touched:
             run.work.show_way(False)        # the way to an answer that has been read makes room for the next one
         run.work = None
-        run.turn_widgets = []
-        # 질의 Static 은 turn_widgets 에 안 넣는다 — retry 시 산문/툴만 폐기하고 질의는 보존.
-        # 산문 세그먼트는 lazy mount(툴 직전 빈 세그먼트 방지).
+        self._begin(run)
         await self._leave_out(run)
         await run.conv.mount(self._question(tame(task)))
         run.conv.anchor()
-        self._refresh_statusline()
-        self._activity_on(run, _WORKING)
-        if self._settings is not None and self._settings.primary == "local" and self._model_name == self._settings.openai_model:
-            self._look_at_model()       # the last turn had to go to the cloud, and the server may be back
-        # 세션별 group — 다른 세션의 턴을 취소하지 않고 나란히 돈다.
-        self.run_worker(partial(run.runner.run_turn, task), thread=True,
-                        exclusive=True, group=f"turn-{run.session.id}")
+        self._ask_local_server()
+        self.run_worker(partial(run.runner.run_turn, task), thread=True, exclusive=True, group=f"turn-{run.session.id}")
         self.refresh_panel()
 
     def _fold(self, run: SessionRun) -> None:
         """What is left open when a turn ends. A call whose end never came was stopped with it."""
-        for run_id, step in run.tool_steps.items():
+        for run_id, step in run.turn.steps.items():
             self._finish_step(step, run_id, "(중단됨)", ok=False)
-        run.tool_steps = {}
-        for w in run.turn_widgets:
+            step.set_state(False)
+        run.turn.steps = {}
+        for w in run.turn.widgets:
             if isinstance(w, ProcessGroup):
                 w.summarize()
 
-    def _end_turn(self, run: SessionRun | None = None) -> None:
-        run = run or self._active
-        run.busy, run.todos = False, []
-        # 산문 세그먼트 스트림은 _on_turn_done/_on_turn_failed 가 _close_prose 로 이미 닫았다(여긴 방어).
-        run.prose_stream = None
-        # 턴 종료 시 미완 스텝 정리. worker 가 툴 도중 죽으면(ToolEnd 미도착) 진행 상태가 영구히
-        # 남는다. 성공 턴은 이미 비어 no-op.
+    def _end_turn(self, run: SessionRun) -> None:
+        run.busy, run.approval = False, None
         self._fold(run)
-        run.approval = None
         if not self.is_running:     # closing takes the widgets away one after the other
             return
         self._refresh_statusline()
         if run is self._active:
-            if isinstance(self.screen, ApprovalModal):
-                # approver timeout(=deny) 으로 응답 없이 턴이 끝난 고아 modal 정리 — 늦은 resolve 는
-                # 이미 반환된 worker 에 no-op.
+            if isinstance(self.screen, ApprovalModal):      # nobody waits for the answer any more
                 self.screen.dismiss(False)
             self.query_one("#prompt", PromptArea).focus()
         self._sync_activity()
-        self.refresh_panel()   # 턴 끝의 제목·마지막 답변 시각·상태를 패널에 반영
+        self.refresh_panel()
         if self._mcp_left:
             self._mcp_work(self._close_left)
-        if self._settings is not None and asks_local_server(self._settings):
-            self._look_at_model()
 
-    # --- worker 메시지 핸들러 ---
+    # --- what the workers tell ---
 
     @on(TokenChunk)
     async def _on_token(self, msg: TokenChunk) -> None:
         run = self._run_of(msg)
-        run.draft += msg.text
-        self._goes_on(run)  # 본문 생성 시작 → reasoning 카운터 해제
-        if run.prose_stream is None:
-            await self._open_prose(run)   # lazy — 턴 시작·툴 직후 첫 토큰에 새 산문 세그먼트
+        turn = run.turn
+        turn.goes_on()
+        if turn.prose_stream is None:
+            await self._open_prose(run)
         self._keep_up(run)
-        run.prose_text += msg.text
-        await run.prose_stream.write(msg.text)
+        turn.prose_text += msg.text
+        await turn.prose_stream.write(msg.text)
 
     @on(ReplyStart)
     async def _on_reply_start(self, msg: ReplyStart) -> None:
         run = self._run_of(msg)
-        if run.called or run.listed:        # a call that ran has closed the paragraph. One that was refused or cut has not
+        turn = run.turn
+        if turn.called:             # a call that ran has closed the paragraph. One that was refused or cut has not
             await self._close_prose(run)
-            if run.called:                  # words in front of a new list alone can be the report itself
-                self._answer_starts(run)
-            run.called = run.listed = False
-        run.detail = ""             # a call that was declined or refused never began, and nothing else says that it is over
-        run.reply_md, run.reply_at, run.reply_draft_at = run.prose_md, len(run.prose_text) if run.prose_md else 0, len(run.draft)
-        if run.label != _AWAY:      # the next try at a server that is away begins like any reply. The first word from it ends the wait
-            self._goes_on(run)
+            turn.answer_starts()
+            turn.called = False
+        turn.detail = ""            # a call that was declined or refused never began, and nothing else says that it is over
+        turn.reply_md, turn.reply_at = turn.prose_md, len(turn.prose_text)
+        if not turn.away:           # the next try at a server that is away begins like any reply. The first word from it ends the wait
+            turn.goes_on()
+
+    async def _put(self, run: SessionRun, widget, before=None):
+        """Into the conversation, as a part of this turn."""
+        self._keep_up(run)
+        await run.conv.mount(widget, before=before)
+        run.turn.widgets.append(widget)
+        return widget
 
     async def _open_prose(self, run: SessionRun) -> None:
-        """새 산문 세그먼트(Markdown)를 mount 하고 스트림을 연다. 첫 토큰에 lazy 호출."""
-        md = Markdown("", classes="answer")
-        self._keep_up(run)
-        await run.conv.mount(md)
-        run.turn_widgets.append(md)
-        run.prose_md = md
-        run.prose_text = ""
-        if run.reply_md is None:
-            run.reply_md, run.reply_at = md, 0
-        run.prose_stream = Markdown.get_stream(md)
-        # 본문이 시작되면 스텝 구간이 끊긴다. 이 단락 도중 도착하는 사고는 단락 앞 그룹(prose_group)에 들어간다.
-        run.prose_group = run.cur_group
+        """A new paragraph, once there is a word for it."""
+        turn = run.turn
+        md = await self._put(run, Markdown("", classes="answer"))
+        turn.prose_md, turn.prose_stream = md, Markdown.get_stream(md)
+        if turn.reply_md is None:
+            turn.reply_md, turn.reply_at = md, 0
+        turn.prose_group = turn.group
         self._group_ends(run)
 
     @staticmethod
     def _group_ends(run: SessionRun) -> None:
-        """What was done so far folds into one line, and the next step begins a group of its own. Not while something in it still runs: then it folds when the turn ends."""
-        if run.cur_group is not None and not run.tool_steps:
-            run.cur_group.summarize()
-        run.cur_group = run.cur_explore = None
+        """What was done so far folds into one line, and the next step begins a new group. One in which something still runs folds when the turn ends."""
+        turn = run.turn
+        if turn.group is not None and not turn.steps:
+            turn.group.summarize()
+        turn.group = None
 
     async def _close_prose(self, run: SessionRun) -> None:
-        """현재 산문 세그먼트 스트림을 닫는다(툴 블록 진입·턴 종료·retry 시)."""
-        if run.prose_stream is None:
+        turn = run.turn
+        if turn.prose_stream is None:
             return
         try:
-            await run.prose_stream.stop()
-        except asyncio.CancelledError:
-            pass  # 스트림 태스크가 기동 전에 취소된 극단 케이스 방어 — 핸들러 전파 시 앱이 죽는다
-        run.prose_stream = None
-        run.prose_md = run.prose_group = None   # 닫힌 단락은 기준점이 아니다. 다음 사고는 그 뒤의 새 그룹에 온다
+            await turn.prose_stream.stop()
+        except asyncio.CancelledError:      # its task never came to run
+            pass
+        turn.prose_stream = turn.prose_md = turn.prose_group = None
+        turn.prose_text = ""
 
     @on(PhaseEvent)
     async def _on_phase(self, msg: PhaseEvent) -> None:
         run = self._run_of(msg)
-        phase = msg.phase
-        if phase.startswith("think:"):
-            n = phase[6:]
-            self._goes_on(run)
-            run.think_tok = int(n) if n.isdigit() else 0  # 활동바 전용
-            return
-        if phase.startswith("heartbeat:"):
-            return  # 활동바 경과 초가 대체 — 로그·표시 불필요
-        if phase.startswith("retry:"):
-            await self._drop_prose(run, whole=not (server_lost(phase[6:]) or phase[6:] == "endless"))
-            before, run.label = run.label, _AWAY if server_lost(phase[6:]) else "이어서 진행"
-            if (before, run.label) != (_AWAY, _AWAY):       # the bar goes on saying it
-                self.notify(retry_text(phase[6:]), severity="information" if phase == "retry:job" else "warning", timeout=4)
-            return
-        if phase.startswith("model:"):
-            self.notify(phase[6:], severity="warning", timeout=8)
-            self._look_at_model()       # the agent works with another model than was known
-            return
-        if phase == "edit":
+        turn = run.turn
+        kind, _, which = msg.phase.partition(":")
+        if kind == "think":
+            turn.goes_on()
+            turn.thinking = int(which)
+        elif kind == "tool":
+            turn.goes_on()
+            turn.called = True
+            turn.detail = title_of(which)       # it is still being written. What it is about stands at its end
+        elif kind == "sent_back":
+            await self._drop_answer(run)
+            turn.label, turn.away = "이어서 진행", False
+            self.notify(says(msg.phase), severity="information" if which == "job" else "warning")
+        elif kind == "lost":
+            await self._drop_reply(run)
+            waited, turn.away = turn.away, which != "endless"
+            turn.label = says("wait:server") if turn.away else "이어서 진행"
+            if not (waited and turn.away):       # the bar goes on saying it
+                self.notify(says(msg.phase), severity="warning")
+        elif kind == "edit":
             await self._close_prose(run)        # what comes now is another answer
-            self._answer_starts(run)
-            self.notify("검증에서 걸린 것이 있어 이어서 고칩니다.", timeout=4)
-            return
-        if phase in _PHASE_TUI:
-            label, _theme = _PHASE_TUI[phase]
-            run.label = label
-            run.detail = ""
-            return
-        if phase.startswith("tool:"):
-            name = phase[5:]
-            self._goes_on(run)
-            run.detail = tool_title(name, {})       # it is still being written. What it is for stands at its end
-            run.called, run.listed = run.called or name != todo.NAME, True
-            return
-        if phase.startswith(("agent:", "todo:")):       # its line in the conversation says it, or the list
-            if phase.endswith(" · 시작") and (step := next((s for s in run.agents.values() if s.waits and f" · {s.given[:60]} · " in phase), None)):
-                step.start()
-            return
-        if phase.startswith("mcp:"):
-            self.notify(phase[4:], timeout=3)
-            return
-        if phase.startswith("memory:"):
-            self.notify(phase[7:], title="기억함 (/memory 로 보기)", timeout=5)
-            return
-        if phase.startswith("context:"):
-            if phase.endswith("중"):
-                run.label = phase[8:]
-            else:                       # it has happened, and the next step already says something else in the bar
-                self.notify(phase[8:], timeout=8)
-            return
-        # 자유 형식 (문맥 압축 중…, 메모리 갱신 중… 등)
-        run.label = phase
+            turn.answer_starts()
+            self.notify(says(msg.phase))
+        elif kind in ("verify", "wait"):
+            turn.label, turn.detail, turn.away = says(msg.phase), "", which == "server"
+        elif kind == "agent":           # its line in the conversation says the rest
+            key, state, *_ = which.split(":")
+            if state == "begins" and key in turn.agents:
+                turn.agents[key].start()
+        elif kind == "model":
+            self.notify(which, severity="warning")
+        elif kind == "memory":
+            self.notify(which, title="기억함 (/memory 로 보기)")
+        elif kind in ("mcp", "note"):
+            self.notify(says(msg.phase))
 
-    async def _drop_prose(self, run: SessionRun, whole: bool) -> None:
-        """The text that does not count goes away, and nothing else: of an attempt that failed the reply alone, of an answer koda sends back (whole) every reply it took. The steps stay, because the tools did run."""
-        group, run.called, run.listed = run.prose_group, False, False
+    async def _drop_answer(self, run: SessionRun) -> None:
+        """koda sends the answer back, so all of it goes. The steps stay, because the tools did run."""
+        turn = run.turn
         await self._close_prose(run)
-        md, run.reply_md = run.reply_md, None
-        if whole:
-            for w in [w for w in run.turn_widgets[run.answer_from:] if isinstance(w, Markdown)]:
-                run.turn_widgets.remove(w)
-                await w.remove()
-            run.draft = run.draft[:run.answer_draft_at]
-            return
-        run.draft = run.draft[:run.reply_draft_at]
-        if md is None or md not in run.turn_widgets:
-            return
-        if run.reply_at:        # the next try goes on in the middle of this sentence
-            run.prose_text = run.prose_text[:run.reply_at]
-            run.prose_md, run.prose_group = md, group
-            await md.update("")
-            run.prose_stream = Markdown.get_stream(md)          # by the way it came: what update() has set, the next piece would take for a single line
-            await run.prose_stream.write(run.prose_text)
-        else:
-            run.turn_widgets.remove(md)
+        turn.called, turn.reply_md = False, None
+        for md in [w for w in turn.widgets[turn.answer_from:] if isinstance(w, Markdown)]:
+            turn.widgets.remove(md)
             await md.remove()
+
+    async def _drop_reply(self, run: SessionRun) -> None:
+        """An attempt has failed, so what it has written goes and nothing else. The next one may go on in the middle of a sentence."""
+        turn = run.turn
+        md, group, kept = turn.reply_md, turn.prose_group, turn.prose_text[:turn.reply_at]
+        await self._close_prose(run)
+        turn.called, turn.reply_md = False, None
+        if md is None or md not in turn.widgets:
+            return
+        if not kept:
+            turn.widgets.remove(md)
+            await md.remove()
+            return
+        await md.update("")
+        turn.prose_md, turn.prose_group, turn.prose_text = md, group, kept
+        turn.prose_stream = Markdown.get_stream(md)
+        await turn.prose_stream.write(kept)         # the way it came: what update() has set, the next piece would take for a single line
+
+    # Mark, color and words below an answer.
+    _VERDICTS = {
+        "": ("✓", "success", ""),
+        "pass": ("✓", "success", "검증 통과"),
+        "unverified": ("?", "warning", "확인하지 못함"),
+        "fail": ("✗", "error", "검증을 통과하지 못함"),
+    }
 
     @on(TurnDone)
     async def _on_turn_done(self, msg: TurnDone) -> None:
-        run = self._run_of(msg)
-        result = msg.result
+        run, result = self._run_of(msg), msg.result
         final = (result.get("final") or "").strip()
         await self._close_prose(run)
         self._fold(run)
-        await self._sum_up(run, f"{result.get('written') or ''}\n{final}")
-        await self._correct(run, result.get("corrected") or {})
-        # 스트림 전면 유실일 때만 정본을 산문 세그먼트로 폴백 mount — 스트림된 세그먼트가 있으면
-        # 통째 교체 시 멀티툴 턴의 중간 산문이 소실되므로 그대로 둔다.
-        if final and (result.get("taken_back") or not run.draft.strip()):
-            md = Markdown(final, classes="answer")
-            await run.conv.mount(md)
-            run.turn_widgets.append(md)
-            run.conv.anchor()
-
-        verdict = result.get("verdict")
-        elapsed = int(time.monotonic() - run.turn_t0)
-        # 경로(route)와 trace 주소는 진단용이라 답변 아래에 남기지 않는다. 필요하면 /status 와 langfuse 에서 본다.
-        mark, color, judged = _VERDICTS.get(verdict or "", _VERDICTS["fail"])
-        footer = Text()         # quiet, so that the next question is what the eye finds, unless something is wrong
-        footer.append(mark, style=self._theme_color(color))
-        footer.append(f" 완료 · {elapsed}초", style="dim")
-        if judged:
-            footer.append(" · ", style="dim")
-            footer.append(judged, style=f"{'' if verdict == 'pass' else 'bold '}{self._theme_color(color)}")
-        if result.get("verify_detail"):   # 검증 상세는 우측 패널 대신 턴 footer 인라인 (패널 폐지)
-            footer.append(f"\n판정: {result['verify_detail']}", style="dim")
-        if result.get("old_tests"):
-            footer.append(f"\n{tests_text(result)}", style=self._theme_color("warning"))
-        if result.get("empty_final"):
-            reason = result.get("empty_reason") or "unknown"
-            hint = "출력 예산 소진(재시도 권장)" if reason == "length_truncation" else "재시도 권장"
-            kept = "실행한 도구는 히스토리에 남김" if result.get("tool_calls") else "히스토리에 저장하지 않음"
-            footer.append(f"\n빈 응답 — {hint} (사유: {reason}) · {kept}", style=self._theme_color("warning"))
-            self.notify(f"빈 응답: {reason} · {hint} · {kept}", severity="error", timeout=6)
-        if not run.turn_widgets:   # 산문·툴 세그먼트가 하나도 없는 빈 턴 — 시각적 공백 방지
+        await self._sum_up(run, final)
+        if final and (result.get("taken_back") or not run.turn.said_something):     # it is not on the screen
+            await self._put(run, Markdown(final, classes="answer"))
+        if not run.turn.widgets:
             await run.conv.mount(Static("(응답 없음)", classes="turn-footer", markup=False))
-        await run.conv.mount(Static(footer, classes="turn-footer"))
+        await run.conv.mount(Static(self._footer(run, result), classes="turn-footer"))
         run.conv.anchor()
+        if result.get("empty_final"):
+            self.notify(self._why_empty(result), severity="error")
         if run is not self._active:
-            self.notify(f"'{run.session.title or run.session.id}' 세션 답변 완료", timeout=4)
+            self.notify(f"'{run.session.title or run.session.id}' 세션 답변 완료")
         self._end_turn(run)
         await self._start_queued(run)
         if not run.busy:
             self._review_when_quiet(run)
 
-    async def _correct(self, run: SessionRun, changed: dict[str, str]) -> None:
-        """koda puts stray words of another language right after the answer was streamed. The screen says then what the session keeps."""
-        for md in run.turn_widgets if changed else ():
-            if isinstance(md, Markdown) and any(line in changed for line in md.source.split("\n")):
-                await md.update("\n".join(changed.get(line, line) for line in md.source.split("\n")))
+    def _footer(self, run: SessionRun, result: dict) -> Text:
+        """Below an answer. It is quiet, so that the next question is what the eye finds, unless something is wrong."""
+        verdict = result.get("verdict") or ""
+        mark, color, judged = self._VERDICTS[verdict]
+        color = self._theme_color(color)
+        t = Text()
+        t.append(mark, style=color)
+        t.append(f" 완료 · {int(time.monotonic() - run.turn.began)}초", style="dim")
+        if judged:
+            t.append(" · ", style="dim")
+            t.append(judged, style=color if verdict == "pass" else f"bold {color}")
+        if result.get("verify_detail"):
+            t.append(f"\n판정: {result['verify_detail']}", style="dim")
+        if result.get("empty_final"):
+            t.append(f"\n{self._why_empty(result)}", style=self._theme_color("warning"))
+        return t
+
+    @staticmethod
+    def _why_empty(result: dict) -> str:
+        reason = result.get("empty_reason") or "unknown"
+        hint = "출력 예산 소진(재시도 권장)" if reason == "length_truncation" else "재시도 권장"
+        kept = "실행한 도구는 히스토리에 남김" if result.get("tool_calls") else "히스토리에 저장하지 않음"
+        return f"빈 응답: {hint} (사유: {reason}) · {kept}"
 
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
         run = self._run_of(msg)
         await self._close_prose(run)
-        self._fold(run)
         kept = f"그때까지 한 일: {msg.did} (/undo 로 파일 수정을 되돌릴 수 있음)" if msg.did else "실행된 것은 없음"
         await run.conv.mount(Static(Text(f"⏹ 중단됨 · {kept}", style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
         run.conv.anchor()
@@ -1623,176 +1533,152 @@ class KodaTui(App):
     @on(TurnFailed)
     async def _on_turn_failed(self, msg: TurnFailed) -> None:
         run = self._run_of(msg)
-        run.failed = True   # 패널에 ✕ 로 남는다. 다음 턴을 시작하면 지워진다
+        run.turn.failed = True      # the panel says so until the next turn
         await self._close_prose(run)
-        self._fold(run)
-        err_color = f"bold {self._theme_color('error')}"
         did = f"\n그때까지 한 일: {msg.did}" if msg.did else ""
-        await run.conv.mount(Static(Text(f"턴 실패: {msg.error}{did}", style=err_color), classes="turn-footer"))
+        await run.conv.mount(Static(Text(f"턴 실패: {msg.error}{did}", style=f"bold {self._theme_color('error')}"), classes="turn-footer"))
         run.conv.anchor()
-        self.notify(f"턴 실패: {msg.error}", severity="error", timeout=8)
+        self.notify(f"턴 실패: {msg.error}", severity="error")
         self._end_turn(run)
         self._give_back(run, msg.unanswered)
 
     @on(CompactDone)
     async def _on_compact_done(self, msg: CompactDone) -> None:
-        # /compact worker 완료 — busy 해제·입력 재활성(턴과 동일 경로) 후 결과 안내
         run = self._run_of(msg)
         self._end_turn(run)
-        self.notify(msg.note, title="문맥 압축", timeout=5)
+        self.notify(msg.note, title="문맥 압축")
         await self._start_queued(run)
 
     @on(Delivered)
     async def _on_delivered(self, msg: Delivered) -> None:
-        """작업 중에 보낸 말이 에이전트에게 닿은 자리에 그 말을 보인다."""
+        """The words of the user stand where the agent has read them."""
         run = self._run_of(msg)
         await self._close_prose(run)
-        run.cur_group = run.cur_explore = None
+        run.turn.group = None
         self._keep_up(run)
         for text in msg.texts:
             await run.conv.mount(self._question(text))
-        self._answer_starts(run)
+        run.turn.answer_starts()
 
     @staticmethod
     def _keep_up(run: SessionRun) -> None:
-        """Whoever stands at the end goes on following. A key that asks for more than there is lets the view go, and only a change of place takes it back."""
+        """Whoever stands at the end goes on following. A key that asks for more than there is has let the view go."""
         conv = run.conv
-        if conv.is_vertical_scroll_end and conv.scroll_target_y >= conv.max_scroll_y and (not conv.is_anchored or getattr(conv, "_anchor_released", True)):       # not on its way up. Each anchor() scrolls, and an answer comes in hundreds of pieces
+        at_end = conv.is_vertical_scroll_end and conv.scroll_target_y >= conv.max_scroll_y          # and not on its way up
+        follows = conv.is_anchored and not getattr(conv, "_anchor_released", True)
+        if at_end and not follows:          # each anchor() scrolls, and an answer comes in hundreds of pieces
             conv.anchor()
 
-    # --- 과정 가시화 (ToolActivityHandler 콜백 → 그룹 안의 스텝 줄) ---
+    # --- steps ---
 
     async def _group(self, run: SessionRun) -> ProcessGroup:
-        """현재 스텝 구간의 그룹. 없으면 산문을 닫고 대화 끝에 새로 만든다."""
-        if run.cur_group is not None and run.cur_group.full and not run.tool_steps:       # the older steps of a long turn fold while it goes on, when none of them is still running
-            run.cur_group.summarize()
-            run.cur_group = run.cur_explore = None
-        if run.cur_group is None or not run.cur_group.is_attached:
+        """Where the next step goes: the open group, or a new one at the end of the conversation."""
+        turn = run.turn
+        if turn.group is not None and turn.group.full and not turn.steps:       # the older steps of a long turn fold while it goes on
+            self._group_ends(run)
+        if turn.group is None or not turn.group.is_attached:
             await self._close_prose(run)
-            run.cur_group = await self._mount_group(run)
-        return run.cur_group
-
-    async def _mount_group(self, run: SessionRun, before=None) -> ProcessGroup:
-        group = ProcessGroup()
-        self._keep_up(run)
-        await run.conv.mount(group, before=before)
-        run.turn_widgets.append(group)   # retry 폐기 대상(스텝은 그룹과 함께 제거된다)
-        return group
+            turn.group = await self._put(run, ProcessGroup())
+        return turn.group
 
     @on(TodoList)
     def _on_todos(self, msg: TodoList) -> None:
-        self._run_of(msg).todos = msg.todos
+        self._run_of(msg).turn.todos = msg.todos
         self._show_todos()
 
     def _show_todos(self) -> None:
         """While the agent works. Afterwards the answer says what became of it."""
-        todos, box = self._active.todos if self._active.busy else [], self.query_one("#todo", Static)
-        box.display = bool(todos)
-        if todos:
-            box.update(todo_text(todos))
+        run, box = self._active, self.query_one("#todo", Static)
+        box.display = run.busy and bool(run.turn.todos)
+        if box.display:
+            box.update(todo_text(run.turn.todos))
 
     async def _sum_up(self, run: SessionRun, answer: str) -> None:
-        """One line in front of a turn that took several steps, see WorkLine. Whatever is a part of the answer stays, wherever it stands: what was answered before the user added something, or an answer that koda has fallen back on."""
-        flat = lambda text: " ".join(text.split())
-        whole = flat(answer)
-        way = [w for w in run.turn_widgets[:run.answer_from] if not isinstance(w, DiffBlock) and w.is_attached and not (isinstance(w, Markdown) and flat(w.source.strip().rsplit("\n\n", 1)[-1]) in whole)]          # its end is what counts: a remark can stand in front of it in the same piece
-        steps = [s for w in way for s in (w.steps() if isinstance(w, ProcessGroup) else [w] if isinstance(w, AgentStep) else [])]
+        """One line in front of a turn that took several steps, see WorkLine."""
+        turn = run.turn
+        way = [w for w in turn.widgets[:turn.answer_from] if w.is_attached and not self._stays(w, answer)]
+        steps = [s for w in way if isinstance(w, ProcessGroup) for s in w.steps()] + [w for w in way if isinstance(w, AgentStep)]
         if len(way) < 2 or not steps:
             return
-        run.work = WorkLine(f"{elapsed_text(int(time.monotonic() - run.turn_t0))} 작업함 · {in_short(tally(steps))}", way)
-        await run.conv.mount(run.work, before=run.turn_widgets[0])
+        run.work = WorkLine(f"{elapsed_text(int(time.monotonic() - turn.began))} 작업함 · {in_short(steps)}", way)
+        await run.conv.mount(run.work, before=turn.widgets[0])
+
+    @staticmethod
+    def _stays(widget, answer: str) -> bool:
+        """A change stays, and so do words that the answer has too, because they were said before the user added something."""
+        if not isinstance(widget, Markdown):
+            return isinstance(widget, DiffBlock)
+        end = widget.source.strip().rsplit("\n\n", 1)[-1]         # a remark can stand in front of it in the same piece
+        return " ".join(end.split()) in " ".join(answer.split())
 
     @on(ToolStart)
     async def _on_tool_start(self, msg: ToolStart) -> None:
-        # 툴 진입 → 현재 산문 세그먼트를 닫아 다음 토큰이 새 세그먼트를 열게 한다(시간순 인터리브).
         run = self._run_of(msg)
-        self._goes_on(run)
+        turn = run.turn
+        turn.goes_on()
         self._keep_up(run)
-        run.detail = msg.title
-        if msg.agent:
-            if (agent := run.agents.get(msg.agent)) is not None and agent.is_attached:
-                run.tool_steps[msg.run_id] = await agent.begin(msg.run_id, msg.name, msg.title, msg.target, msg.command)
-            return
+        turn.detail = title_of(msg.name, msg.about)
         if msg.starts:
             await self._agent_starts(run, msg)
             return
-        group = await self._group(run)
-        self._answer_starts(run)
-        # mount(await) 전에 매핑에 넣는다. 그 사이 턴이 끝나면 _end_turn 의 미완 스텝 정리가 이 스텝을 놓친다.
-        if msg.target is None:
-            run.cur_explore = None      # 편집·실행 도구는 탐색 병합을 끊는다
-            step = StepLine(msg.title, msg.name, command=msg.command)
-            run.tool_steps[msg.run_id] = step
-            await group.add(step)
+        if msg.agent:
+            place = turn.agents.get(msg.agent)
+            if place is None or not place.is_attached:
+                return
+            place.does(turn.detail)
         else:
-            fresh = run.cur_explore is None or not run.cur_explore.is_attached or run.cur_explore.full
-            if fresh:
-                run.cur_explore = ExploreStep()
-            run.cur_explore.add(msg.run_id, *msg.target, msg.command)
-            run.tool_steps[msg.run_id] = run.cur_explore
-            if fresh:
-                await group.add(run.cur_explore)
+            place = await self._group(run)
+            turn.answer_starts()
+        line = turn.steps[msg.run_id] = line_for(msg, place.last)
+        if line is not place.last:
+            await place.add(line)
 
     async def _agent_starts(self, run: SessionRun, msg: ToolStart) -> None:
         """A sub-agent has a line of its own in the conversation, which stays when the steps around it fold."""
         await self._close_prose(run)
         self._group_ends(run)
-        step = run.tool_steps[msg.run_id] = run.agents[msg.starts] = AgentStep("탐색 에이전트", msg.title) if msg.name == "explore" else AgentStep("하위 에이전트", msg.title, waits=True)
-        await run.conv.mount(step)
-        run.turn_widgets.append(step)
-        self._answer_starts(run)
+        step = AgentStep(msg.name, msg.about, waits=msg.name == "delegate")
+        run.turn.steps[msg.run_id] = run.turn.agents[msg.starts] = step
+        await self._put(run, step)
+        run.turn.answer_starts()
 
     @on(ReasoningEnd)
     async def _on_reasoning_end(self, msg: ReasoningEnd) -> None:
-        # 사고는 그 호출의 본문보다 먼저 일어났으므로, 산문 세그먼트가 흐르는 중이면 그 앞 그룹에 넣는다.
         run = self._run_of(msg)
-        run.cur_explore = None      # 새 LLM 라운드. 다음 탐색이 이전 라운드의 줄에 섞이면 순서가 뒤틀린다
+        turn = run.turn
         if not self._thinking_visible:
             return
-        if run.prose_md is not None and run.prose_md.is_attached:
-            if run.prose_group is None or not run.prose_group.is_attached:
-                run.prose_group = await self._mount_group(run, before=run.prose_md)
-            group = run.prose_group
-        else:
+        if turn.prose_md is None or not turn.prose_md.is_attached:
             group = await self._group(run)
+            self._keep_up(run)
+            await group.add(ReasoningStep(msg.text))
+            return
+        # It was thought before the words that are being written, so it stands in front of them, and no step joins it any more.
+        if turn.prose_group is None or not turn.prose_group.is_attached:
+            turn.prose_group = await self._put(run, ProcessGroup(), before=turn.prose_md)
         self._keep_up(run)
-        await group.add(ReasoningStep(msg.text))
-        if group is not run.cur_group:      # it stands in front of words that are being written, and no step joins it any more
-            group.summarize()
+        await turn.prose_group.add(ReasoningStep(msg.text))
+        turn.prose_group.summarize()
 
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:
         run = self._run_of(msg)
-        step = run.tool_steps.pop(msg.run_id, None)
-        if not run.tool_steps:
-            run.detail = ""
+        turn = run.turn
+        step = turn.steps.pop(msg.run_id, None)
+        if not turn.steps:
+            turn.detail = ""
         if step is None:
             return
         self._finish_step(step, msg.run_id, msg.output, msg.ok)
         if msg.agent:           # its edits stand behind its line, and the answer says what came of them
             return
         if not msg.ok:
-            run.cur_explore = None      # 실패가 섞이면 다음 탐색은 새 줄
-            if [t for s in self._mcp for t in s.active_tools] != self._mcp_tools:       # the call has found out that a server has ended
-                self._apply_mcp()
+            self._refresh_statusline()       # the call may have found out that a server has ended
             return
-        if msg.name in DIFF_TOOLS:
-            summary, _, body = msg.output.partition("\n")
-            if body.startswith("@@"):
-                await self._mount_diff(run, summary, body)
-
-    @staticmethod
-    def _answer_starts(run: SessionRun) -> None:
-        """Whatever is said from here on belongs to the next answer: a call or words of the user stand in front of it."""
-        run.answer_from, run.answer_draft_at = len(run.turn_widgets), len(run.draft)
-
-    async def _mount_diff(self, run: SessionRun, title: str, diff: str) -> None:
-        """편집 diff 를 과정 그룹 밖 대화에 붙인다. 결과이므로 턴이 끝나 그룹이 접혀도 그대로 보여야 한다."""
-        block = DiffBlock(title, diff)
-        self._keep_up(run)
-        await run.conv.mount(block)
-        run.turn_widgets.append(block)
-        self._group_ends(run)   # 이후 스텝은 diff 아래 새 그룹으로 (시간순 유지)
+        summary, _, body = msg.output.partition("\n")
+        if msg.name in DIFF_TOOLS and body.startswith("@@"):        # what was changed is a result, so it stays when the steps fold
+            await self._put(run, DiffBlock(summary, body))
+            self._group_ends(run)
 
     @staticmethod
     def _finish_step(step, run_id: str, output: str, ok: bool) -> None:
@@ -1805,22 +1691,18 @@ class KodaTui(App):
     def _on_approval(self, msg: ApprovalRequest) -> None:
         run = self._run_of(msg)
         run.approval = msg
-        if run is self._active:
-            self._show_approval(run)
-        else:
-            # 배경 세션의 승인은 그 세션을 열 때 묻는다 — 보고 있던 대화 위로 모달이 튀어나오지 않게 한다. The status line says so until then.
-            self._refresh_statusline()
-            self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.",
-                        severity="warning", timeout=8)
+        self._refresh_statusline()
+        self._show_approval(run)
 
     def _show_approval(self, run: SessionRun) -> None:
+        """Of a session that is not on the screen only the status line and a word tell, until the user goes there."""
         msg = run.approval
         if msg is None or (isinstance(self.screen, ApprovalModal) and self.screen.request is msg):
             return
-        if run is not self._active:         # the user moved on while the question waited for a pause in typing
-            self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.", severity="warning", timeout=8)
+        if run is not self._active:
+            self.notify(f"'{run.session.title or run.session.id}' 세션이 '{msg.tool}' 승인을 기다립니다.", severity="warning")
             return
-        wait = self.last_key_at + _TYPING_PAUSE_S - time.monotonic()
+        wait = self._last_key_at + _TYPING_PAUSE_S - time.monotonic()
         if wait > 0:
             self.set_timer(wait, partial(self._show_approval, run))
             return
@@ -1831,25 +1713,23 @@ class KodaTui(App):
             if answer is not None:      # None: the turn was stopped. That is no refusal, and the turn's own end frees the question
                 msg.resolve(answer)
 
-        # modal 닫힘(ESC)·거부·승인 결과가 resolve 로 worker 의 threading.Event 를 깨운다
-        self.push_screen(ApprovalModal(msg.tool, msg.args, msg.offers, msg), resolve)
+        self.push_screen(ApprovalModal(msg), resolve)
 
-    # --- 텍스트 선택 → 복사 ---
+    # --- copying ---
 
     def on_mouse_up(self, event) -> None:
-        # 선택 구간은 mouse move 로 갱신되고 up 에서 확정된다. 렌더 뒤에 읽어야 마지막 구간까지 들어온다.
-        self.call_after_refresh(self._copy_selection)
+        self.call_after_refresh(self._copy_selection)       # its last piece is there after the next drawing
 
     def _copy_selection(self) -> bool:
-        """화면 선택 텍스트가 있으면 클립보드로 보내고 True. 없으면 False (호출자가 원래 동작을 이어간다)."""
+        """False when nothing is selected."""
         text = self.screen.get_selected_text()
         if not text:
             return False
         self.copy_to_clipboard(text)
-        self.notify(f"복사됨 · {len(text)}자", timeout=2)
+        self.notify(f"복사됨 · {len(text)}자")
         return True
 
-    # --- 종료 ---
+    # --- stopping and leaving ---
 
     def action_graceful_quit(self) -> None:
         busy = [r.session.id for r in self._runs.values() if r.busy]
@@ -1859,31 +1739,31 @@ class KodaTui(App):
         self._leave()
 
     def action_ctrl_c(self) -> None:
-        # A selection is copied. Otherwise the first press stops the answer on the screen, or says how to leave when there is none, and a second one within two seconds leaves.
+        """Copies a selection. Otherwise the first press stops the answer on the screen, and a second one leaves."""
         if self._copy_selection():
             self.screen.clear_selection()
             return
         now = time.monotonic()
-        again = now - self._ctrl_c_at < _CTRL_C_WINDOW_S
+        again = now - self._ctrl_c_at < _AGAIN_S
         self._ctrl_c_at = now
         if again:
             self._leave()
             return
         if self._stop(self._active):
-            self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=3)
+            self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=_AGAIN_S)
         else:
-            self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=2)
+            self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=_AGAIN_S)
 
     def action_esc(self) -> None:
-        # Other tools of this kind stop an answer with Esc, so people press it here as well. It takes two, because the first can be meant for a window that has just closed.
+        """Stops an answer, as in other tools of this kind. It takes two, because the first can be meant for a window that has just closed."""
         run, now = self._active, time.monotonic()
-        if not run.busy or run.label == _STOPPING:
+        if not run.busy or run.turn.stopping:
             return
-        again, self._esc_at = now - self._esc_at < _CTRL_C_WINDOW_S, now
+        again, self._esc_at = now - self._esc_at < _AGAIN_S, now
         if again and self._stop(run):
-            self.notify("답변을 중단합니다.", timeout=3)
+            self.notify("답변을 중단합니다.")
         else:
-            self.notify("한 번 더 Esc 를 누르면 답변을 중단합니다.", timeout=2)
+            self.notify("한 번 더 Esc 를 누르면 답변을 중단합니다.", timeout=_AGAIN_S)
 
     def _stop(self, run: SessionRun) -> bool:
         """Stops the answer that is being written. False when there is none."""
@@ -1893,9 +1773,8 @@ class KodaTui(App):
         if not run.runner.cancel_turn():
             return False
         if isinstance(self.screen, ApprovalModal):
-            self.set_timer(2.0, partial(self.screen.request.resolve, False))      # should the turn not notice that it was stopped
             self.screen.dismiss(None)
-        run.label = _STOPPING
+        run.turn.label, run.turn.stopping = "중단 중", True
         return True
 
     def _leave(self) -> None:
@@ -1907,42 +1786,35 @@ class KodaTui(App):
 
 
 def run_tui(args) -> int:
-    """`koda tui` 진입점. 세션/메모리/MCP 준비는 chat(_cmd_chat)과 동일 흐름."""
     ws = Workspace(args.workspace)
-    memory = Memory(ws.root)
-
     left = "" if args.resume or args.go_on else Session.unfinished(ws.root)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
 
-    # MCP 는 화면이 뜬 뒤 백그라운드로 세션당 1회 붙는다(로그는 stderr 가 아니라 /mcp 화면·상태줄).
-    dirs = None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir)
-
-    # 설정은 앱이 들고 다닌다(/model 이 교체). statusline 모델명은 PRIMARY 가 아니라 실제로 선택된 provider 기준.
-    settings, model_name, notice, window, effort = None, "", "", 0, ""
+    settings, model_name, window, said = None, "", 0, ""
     try:
         from ..config import load_model_settings
         settings = load_model_settings()
-        provider, _ = select_provider(settings)
-        if provider == "local":
-            fitted, _, notice = match_local_server(settings)        # for the screen. The agent looks for itself, and what is configured has to outlive a /model
-            model_name, window, effort = fitted.local_model, fitted.context_budget_tokens, fitted.reasoning_effort
-        else:
-            model_name = settings.openai_model
-    except Exception:
+        fitted, _, said = match_local_server(settings)
+        model_name, window = fitted.in_use[0], fitted.context_budget_tokens
+    except Exception:       # the screen comes up all the same, and says so when it is asked for something
         pass
 
+    notices = [said, gone_settings()]
     if left:
-        notice = f"{notice}\n지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록(Ctrl+B)에서 열면 이어서 할 수 있습니다.".strip()
-    notice = f"{notice}\n{Session.left_running(ws.root)}".strip()
-    app = KodaTui(ws, session, memory, dirs, auto_yes=args.yolo, model_name=model_name, settings=settings, notice=notice, window=window, effort=effort)
-    # Textual 은 stderr 에 화면을 그린다. fd 2 는 건드리지 않고, stdio MCP 서버의 로그만 파일로 간다(mcp._patch_stdio_errlog).
-    log = child_log_path(ws.root)
+        notices.append(f"지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록(Ctrl+B)에서 열면 이어서 할 수 있습니다.")
+    app = KodaTui(
+        ws, session, Memory(ws.root), None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), auto_yes=args.yolo, settings=settings,
+        model_name=model_name, window=window, notice="\n".join(filter(None, notices)),
+    )
+    log = child_log_path(ws.root)       # of the servers, whose stderr would end up in the middle of the screen
     before = log.stat().st_size if log.is_file() else 0
     app.run()
     final = app.runner.session      # the one on the screen at the end, not the one koda started with
-    if final.history:
-        _err(f"세션을 저장하지 못했습니다: {final.id}" if app.runner.unsaved else f"세션 저장됨: {final.id}  (재개: koda --resume {final.id})")
+    if app.runner.unsaved:
+        _err(f"세션을 저장하지 못했습니다: {final.id}")
+    elif final.history:
+        _err(f"세션 저장됨: {final.id}  (재개: koda --resume {final.id})")
     farewell()
     if log.is_file() and log.stat().st_size > before:
         _err(f"MCP 서버 로그: {log}")
