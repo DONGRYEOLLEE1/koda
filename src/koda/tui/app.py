@@ -109,6 +109,7 @@ _WORKING, _AWAY, _STOPPING = "작업 중", "모델 서버를 기다리는 중", 
 
 # koda 브랜드 다크 테마 (toad 참조: 다크 네이비 배경 · 보라 accent · 민트 그린 성공 · 골드 · 로즈).
 # 색은 Textual 시맨틱 토큰으로만 참조한다(_theme_color) — /theme 로 내장 테마 교체 가능.
+_VERDICTS = {"": ("✓", "success", ""), "pass": ("✓", "success", "검증 통과"), "unverified": ("?", "warning", "확인하지 못함"), "fail": ("✗", "error", "검증을 통과하지 못함")}         # mark, color and words below an answer
 KODA_DARK = Theme(
     name="koda-dark",
     primary="#7c74f4",     # 보라 — 브랜딩·강조
@@ -218,7 +219,7 @@ class KodaTui(App):
     #question { width: 100%; max-width: 90; height: auto; max-height: 100%; border: thick $error; background: $surface; padding: 1 2; }
     #question_title { dock: top; height: auto; padding-bottom: 1; }
     #question VerticalScroll { height: auto; max-height: 100%; }
-    #question_body { color: $text-muted; }
+    #question_body { color: $text; background: $boost; padding: 0 1; }
     #question_answers { dock: bottom; height: auto; padding-top: 1; }
     #question_keys { color: $text-muted; }
     #question_answers Horizontal { height: auto; align-horizontal: center; }
@@ -1574,13 +1575,13 @@ class KodaTui(App):
         verdict = result.get("verdict")
         elapsed = int(time.monotonic() - run.turn_t0)
         # 경로(route)와 trace 주소는 진단용이라 답변 아래에 남기지 않는다. 필요하면 /status 와 langfuse 에서 본다.
-        footer = Text()         # quiet, so that the next question is what the eye finds
-        footer.append("✓", style=self._theme_color("success"))
+        mark, color, judged = _VERDICTS.get(verdict or "", _VERDICTS["fail"])
+        footer = Text()         # quiet, so that the next question is what the eye finds, unless something is wrong
+        footer.append(mark, style=self._theme_color(color))
         footer.append(f" 완료 · {elapsed}초", style="dim")
-        if verdict:
-            footer.append("  ·  ", style="dim")
-            verdict_color = self._theme_color({"pass": "success", "unverified": "warning"}.get(verdict, "error"))
-            footer.append(f"verdict: {verdict}", style=verdict_color if verdict == "pass" else f"bold {verdict_color}")
+        if judged:
+            footer.append(" · ", style="dim")
+            footer.append(judged, style=f"{'' if verdict == 'pass' else 'bold '}{self._theme_color(color)}")
         if result.get("verify_detail"):   # 검증 상세는 우측 패널 대신 턴 footer 인라인 (패널 폐지)
             footer.append(f"\n판정: {result['verify_detail']}", style="dim")
         if result.get("old_tests"):

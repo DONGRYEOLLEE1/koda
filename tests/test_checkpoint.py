@@ -207,6 +207,16 @@ def test_a_test_that_only_got_another_place_was_not_changed(tmp_path):
 
 
 @pytest.mark.parametrize("git", [True, False])
+def test_whether_the_project_used_a_word_before(tmp_path, monkeypatch, git):
+    _write(tmp_path, {"cli.py": "sub.add_parser('daily_report')\nreportage = 1\ntotal = []\n", "docs/a.md": "GET /api/items\n"})
+    if not git:
+        monkeypatch.setattr(Checkpoints, "_ready", lambda self, first: (_ for _ in ()).throw(OSError("no git")))
+    turn = Turn(tmp_path).edit("cli.py", "sub.add_parser('summary')\n").end()
+    assert [turn.store.had(turn.before, word) for word in ("report", "daily", "docs", "api", "summary", "low", "repo", "total")] == [True] * 4 + [False] * 4        # total is only a variable
+    assert turn.store.had(turn.after, "summary") and not turn.store.had(turn.after, "report") and turn.store.had(TOO_SLOW, "low")
+
+
+@pytest.mark.parametrize("git", [True, False])
 def test_diff_of_a_file_in_another_encoding_can_be_read(tmp_path, monkeypatch, git):
     _write(tmp_path, {"설정.ini": "이름 = 서버\n포트 = 80\n".encode("cp949"), "a.md": "가나다\n"})
     if not git:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from koda.agent.verify import _parse_verdict_text
+import pytest
+
+from koda.agent.verify import Name, _parse_verdict_text, _parts, renamed
 
 
 def test_parse_verdict_text_only_when_exact():
@@ -101,3 +103,52 @@ def test_nothing_done_fails_without_asking_a_model():
 
     assert verdict("설정 파일이 두 개 있습니다. 어느 것을 고칠까요?") == "unverified"
     assert verdict("파일을 고쳤습니다.") == "fail"
+
+
+SAID = "보고는 세 가지. 첫째 low. 둘째 expiring DAYS. 할 일 주소는 GET /todos, 키는 total, 파일은 notes.md. index() 와 pop(3.0) 도"
+
+
+@pytest.mark.parametrize("said, made, word", [
+    ("low", "report low", "report"), ("low.", "report low [--json]", "report"), ("report low", "report low", "report"),       # the last one is no quote: nobody said report
+    ("expiring DAYS", "report expiring [DAYS]", "report"), ("GET /todos", "GET /api/todos", "api"), ("notes.md", "docs/notes.md", "docs"), ("total", "order.total", "order")])
+def test_a_word_in_front_of_the_name_the_user_gave_makes_another_name(said, made, word):
+    assert renamed([Name(said=said, made=made)], set(_parts(SAID))) == {made: word}
+
+
+@pytest.mark.parametrize("said, made", [
+    ("low", "low"), ("low", "low [--json]"), ("expiring DAYS", "expiring [days]"), ("expiring DAYS", "expiring source"), ("GET /todos", "GET /todos/<id>"), ("total", "total_price"),
+    ("low", "report low, low"), ("low", "report low / low"),               # it can be called by the user's name, too
+    ("notes.md", "./notes.md"), ("index()", "index"), ("7일까지는 0원", "days <= 7"), ("예약", "reservations.json"), ("", ""), ("low", ""),
+    ("low", "run 의 commands 'low' 서브파서"), ("low", "test_that_a_low_stock_is_found")])
+def test_what_is_no_other_name_or_not_for_code_to_judge(said, made):
+    assert renamed([Name(said=said, made=made)], set(_parts(SAID))) == {}
+
+
+def test_a_word_the_user_or_the_project_has_used_is_none_of_the_agents():
+    names = [Name(said="low", made="report low")]
+    assert renamed(names, set(_parts(SAID + " report 명령에 넣어줘"))) == {} and renamed(names, set(_parts(SAID)), lambda word: word == "report") == {}
+
+
+def test_another_name_sends_work_back_that_the_judge_would_have_passed():
+    import asyncio
+
+    from langchain_core.runnables import RunnableLambda
+
+    from koda.agent.toollog import ToolLog
+    from koda.agent.verify import Verdict, verify_edit
+
+    class Model:
+        def with_structured_output(self, schema, method=None):
+            return RunnableLambda(lambda _: Verdict(names=[Name(said="low", made="report low")], reasoning="됐다", verdict=self.verdict, missing=self.missing))
+
+        verdict, missing = "pass", ""
+
+    ask = lambda diff="+sub.add_parser('report')", **kw: asyncio.run(verify_edit(Model(), "회의록에서 정한 보고를 만들어줘", "했습니다", ToolLog(), ["M a.py"], diff, **kw))
+    verdict, why = ask(words=SAID)
+    assert verdict == "fail" and "`report low` 에서 앞의 `report` 는 사용자도 이 프로젝트도 쓴 적이 없는 말이다" in why
+    assert ask(words=SAID + "\nreport 밑에 넣자")[0] == "pass" and ask(words=SAID, had=lambda word: True)[0] == "pass"
+    Model.verdict, Model.missing = "fail", "번호가 틀렸다"
+    verdict, why = ask(words=SAID)
+    assert verdict == "fail" and "번호가 틀렸다" in why and "앞의 `report` 는" in why         # both at once, because the work goes back only once
+    Model.missing = " "
+    assert ask(words=SAID)[0] == "fail" and ask(words=SAID, had=lambda word: True)[0] == "unverified"
