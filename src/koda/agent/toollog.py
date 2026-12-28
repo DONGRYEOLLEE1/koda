@@ -198,7 +198,7 @@ class ToolLog(BaseCallbackHandler):
 
     def evidence(self, room: int = 10**9) -> str:
         """Every call in one line, in order. Behind it all that was typed and all that came back, as far as `room` characters reach, the newest first:
-        the last checks decide. What was only read keeps its line, and so does an edit, which stands in the diff."""
+        the last checks decide. What was only read keeps its line, see looked(), and so does an edit, which stands in the diff."""
         lines = [self._line(i) for i in range(len(self.calls))]
         left = room - sum(map(len, lines))
         for i in reversed(range(len(lines))):
@@ -212,6 +212,15 @@ class ToolLog(BaseCallbackHandler):
         blocks = [f"(앞선 호출 {gone}건은 길이 때문에 뺐다. 실행되지 않았다는 뜻이 아니다)"] if gone else []
         blocks += lines[gone:] + [f"- (실행되지 않음) {name}({short(args)}): {'사용자' if by_user else 'koda'}가 막음" for name, args, by_user in self.refused]
         return "\n".join(blocks) or "(없음)"
+
+    def looked(self, room: int = 10**9) -> str:
+        """What came back from reading and searching, the newest first as far as `room` characters reach. A table or a summary is right or wrong by this alone."""
+        out = {}
+        for i in reversed(range(len(self.calls))):
+            name, _, ok, said = self.calls[i]
+            if name in LOOK_TOOLS and ok and "\n" in said and len(block := self._line(i, whole=True)) <= room:
+                out[i], room = block, room - len(block)
+        return "\n".join(out[i] for i in sorted(out))
 
     def _line(self, i: int, whole: bool = False) -> str:
         """whole: set in, so that no output can pass for another line of the list."""

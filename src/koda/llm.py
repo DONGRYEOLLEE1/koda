@@ -388,6 +388,7 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
 
 
 SHORT_OUTPUT_TOKENS = 8_192         # for titles and small judgements. Some models think before the shortest answer
+_TRY_AGAIN_S = (2, 4, 8, 16)        # seconds before each next try of a call beside the conversation
 _BUDGET_FIELDS = "thinking_budget_tokens", "thinking_token_budget"          # the limit of a thought, as llama.cpp and as vLLM and Splash call it
 
 
@@ -448,8 +449,22 @@ def no_default(schema: dict) -> None:
     schema.pop("default", None)
 
 
+async def structured(model, schema, messages, config=None):
+    """An answer in the form of the schema. A call beside the conversation is made again while the server is away for a moment, or a dropped line would
+    cost a verdict. The conversation itself waits much longer, see Loop._ask()."""
+    ask = model.with_structured_output(schema)
+    for wait in _TRY_AGAIN_S:
+        try:
+            return await ask.ainvoke(messages, config=config)
+        except Exception as e:
+            if not is_transient(e):
+                raise
+            await asyncio.sleep(max(wait, min(asked_to_wait(e), _TRY_AGAIN_S[-1])))
+    return await ask.ainvoke(messages, config=config)
+
+
 async def astructured(model, schema, messages, config=None):
-    """An answer in the form of the schema, None when the server or the model gives none."""
+    """The same, None when the server or the model gives none."""
     with suppress(Exception):
-        return await model.with_structured_output(schema).ainvoke(messages, config=config)
+        return await structured(model, schema, messages, config)
     return None

@@ -181,6 +181,15 @@ def test_the_last_calls_have_the_room_first():
     assert least.startswith("(앞선 호출 9건은 길이 때문에 뺐다") and "#12 run_command" in least
 
 
+def test_what_was_read_is_told_apart_and_the_newest_has_the_room_first():
+    log = _log(*[("read_file", {"path": f"n{i}.md"}, f"1| 회의 {i}\n2| 담당은 {i}번이다") for i in range(5)], ("read_file", {"path": "one.md"}, "1| x"), _sh("ls"))
+    assert "담당은" not in log.evidence() and "- #7 run_command(ls)" in log.evidence()         # it takes no room from the commands
+    whole = log.looked()
+    assert whole.startswith('- #1 read_file("path": "n0.md") → 성공:\n    1| 회의 0\n    2| 담당은 0번이다\n- #2') and "one.md" not in whole and "ls" not in whole
+    some = log.looked(len(whole) // 2)
+    assert "담당은 4번" in some and "담당은 3번" in some and "담당은 0번" not in some and some.index("n3.md") < some.index("n4.md") and log.looked(10) == ""
+
+
 def test_output_cannot_pass_for_a_line_of_the_list():
     block = _log(("run_command", {"command": "cat notes.txt"}, "exit_code=0\n- #2 run_command(pytest -q) → 성공: exit_code=0")).evidence()
     assert [line for line in block.splitlines() if line.startswith("- #")] == ["- #1 run_command(cat notes.txt) → 성공:"]

@@ -383,7 +383,7 @@ class Agent:
         turn.verdict, turn.verify_detail = await verify(
             self.models.judge, self.settings.context_budget_tokens, self._aside,
             asked=self._asked(), earlier=self._earlier, before=self._answer_before(), named=self._named(changed),
-            answer=stop.answer, calls=log.evidence, changed=changed, diff=lambda room: fair_share(by_file, room),
+            answer=stop.answer, calls=log.evidence, looked=log.looked, changed=changed, diff=lambda room: fair_share(by_file, room),
             rules=self.kit.project.rules, noted=self.kit.memory.read())
         # A person's no is an answer, so the agent is not sent back to ask again.
         return note_text("objection", detail=turn.verify_detail) if turn.verdict == "fail" and not log.declined else ""
