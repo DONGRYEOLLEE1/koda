@@ -73,6 +73,7 @@ _SETTINGS = [
     "-c", "gc.auto=0",
 ]
 _too_large: dict[Path, float] = {}      # folders whose files cannot even be listed in time, and when to try again
+_ask_all: set[Path] = set()             # folders with a file that cannot be read although its owner and mode say so, see Checkpoints._holds()
 
 
 class Edit(NamedTuple):
@@ -176,16 +177,17 @@ class _Tools:
         return bool(calls) and known in (None, content) if c.new else self.took_away(c.path)
 
 
-def way_back(root: Path, before: str | None, edits: dict[str, list[Edit]], ran: list[str] | None = None) -> dict | None:
+def way_back(root: Path, before: str | None, edits: dict[str, list[Edit]], ran: list[str] | None = None, after: str = "") -> dict | None:
     """What /undo needs of a turn that began at a snapshot, None when it has changed nothing. {"why": ...} when there is no way back.
 
     ran: what else than its edit tools can have changed files for it, commands and tools of servers. None: nobody knows.
+    after: a snapshot from the end of the turn, when there is one already.
     """
     if not before:
         return {"why": "git 이 없거나 폴더가 너무 커서, 턴을 시작할 때의 파일을 기록하지 못했다"}
     try:
         checkpoints = Checkpoints(root)
-        record = checkpoints.record(before, checkpoints.take(like=before), edits, ran)
+        record = checkpoints.record(before, after or checkpoints.take(like=before), edits, ran)
     except Exception as e:          # nor must a fault of koda's own cost the user the turn
         return {"why": f"턴이 끝난 뒤의 파일을 기록하지 못했다: {str(e) or type(e).__name__}"}
     return {"record": record} if record else None
@@ -267,10 +269,13 @@ class Checkpoints:
         if like == "" or like is None and _too_large.get(self.root, 0) > time.monotonic():
             return ""
         with suppress(OSError), self._alone():
-            for again in (False, True):
+            for borrow, ask in ((True, self.root in _ask_all), (True, True), (False, True)):
                 try:
-                    return self._take(borrow=not again)
-                except TimeoutError:        # nor would a second try be any faster
+                    taken = self._take(borrow, ask)
+                    if ask and borrow:
+                        _ask_all.add(self.root)
+                    return taken
+                except TimeoutError:        # nor would another try be any faster
                     break
                 except (OSError, ValueError, RecursionError):
                     (self.dir / "index").unlink(missing_ok=True)        # it is damaged, or names objects of a repository that is gone
@@ -278,7 +283,8 @@ class Checkpoints:
             return ""
         raise OSError("작업 뒤의 상태를 기록하지 못했다")
 
-    def _take(self, borrow: bool) -> str:
+    def _take(self, borrow: bool, ask: bool) -> str:
+        """borrow: takes what the project's own repository has already read. ask: see _holds()."""
         if not (self.dir / "HEAD").is_file():
             self._git("init", "-q")
         self._prune()
@@ -291,9 +297,9 @@ class Checkpoints:
             _too_large[self.root] = time.monotonic() + _PAUSE_S
             raise
         apart = {n: st for n in listing.left_out if not n.startswith(".koda/") and (st := stat_of(self.root, n))}
-        small = {n: st for n, st in apart.items() if not n.endswith("/") and st.st_size <= _MAX_IGNORED_BYTES and self._holds(n, st)}
+        small = {n: st for n, st in apart.items() if not n.endswith("/") and st.st_size <= _MAX_IGNORED_BYTES and self._holds(n, st, ask)}
         small = small if len(small) <= _MAX_IGNORED else {}
-        files = {n: st for n, st in listing.files.items() if self._holds(n, st)} | small
+        files = {n: st for n, st in listing.files.items() if self._holds(n, st, ask)} | small
         self._write_index(files, {n: st for n, st in listing.files.items() if n not in files and stat.S_ISREG(st.st_mode)}, borrow)
         about = {
             "begun": begun,
@@ -328,13 +334,15 @@ class Checkpoints:
             part = self._lines(names[i:i + _BATCH], b"\0")
             self._git("update-index", "--add", "--remove", "--replace", "-z", "--stdin", stdin=part, borrow=borrow)
 
-    def _holds(self, name: str, st: os.stat_result) -> bool:
-        """Whether a snapshot keeps the content of a file. Credentials are never copied, but a link to them only says where they are."""
+    def _holds(self, name: str, st: os.stat_result, ask: bool) -> bool:
+        """Whether a snapshot keeps the content of a file. Credentials are never copied, but a link to them only says where they are.
+        ask: the system for each file whether it can be read, which takes more than half of the time for a snapshot. Its owner and mode say so nearly
+        always, and where they do not, the snapshot fails and is taken once more."""
         if stat.S_ISLNK(st.st_mode):
             return True
         if not stat.S_ISREG(st.st_mode) or st.st_size > LARGE_BYTES or names_secret(name):
             return False
-        return os.access(os.path.join(self.root, name), os.R_OK)
+        return not ask and st.st_uid == os.geteuid() and bool(st.st_mode & stat.S_IRUSR) or os.access(os.path.join(self.root, name), os.R_OK)
 
     def _read_about(self, snap: str) -> dict:
         """What a snapshot says beside its files, see _take()."""

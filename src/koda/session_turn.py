@@ -64,6 +64,6 @@ class SessionTurn:
         log, undo = self.log, None
         if log.checkpoint is not None:
             with self.session.moving:       # an undo that was cancelled still goes on in its thread
-                undo = way_back(self.session.root, log.checkpoint, log.edits, log.ran)
+                undo = way_back(self.session.root, log.checkpoint, log.edits, log.ran, log.after)
         self.session.add_turn(task, answer, verdict, record=log.digest(), undo=undo)
         self.session.save()

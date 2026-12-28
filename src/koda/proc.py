@@ -392,6 +392,11 @@ class Jobs:
             command.close()
         return list(self._left)
 
+    @property
+    def at_rest(self) -> bool:
+        """Whether nothing that the session has started can still change a file."""
+        return not self.running() and not self._behind()
+
     def ports(self) -> set[str]:
         """Where the servers of this session take connections."""
         groups = {command.pid for command in (*(j.command for j in self.all()), *self._left) if command.running or command.left_behind()}
