@@ -188,7 +188,7 @@ def test_events_routed(tmp_path):
             assert app._active.draft == "다시 쓴 본문"             # retry 가 1차 부분 스트림 폐기
             # 검증 결과·판정 근거·trace 는 우측 패널 폐지 후 턴 footer 에 인라인된다
             footer = "\n".join(_footers(app))
-            assert "verdict: pass" in footer and "테스트 근거" in footer and "기존 테스트에서 고치거나 지운 줄: tests/test_a.py 2줄" in footer
+            assert "✓ 완료" in footer and "검증 통과" in footer and "테스트 근거" in footer and "기존 테스트에서 고치거나 지운 줄: tests/test_a.py 2줄" in footer
             assert "trace:" not in footer and "route:" not in footer
     asyncio.run(go())
 
@@ -448,7 +448,7 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
             saved = session.history[1]["content"]
             assert saved.startswith("완료했습니다.") and "koda 검증: 실패" in saved
             footer = "\n".join(_footers(app))
-            assert "verdict: fail" in footer
+            assert "✗ 완료" in footer and "검증을 통과하지 못함" in footer
     asyncio.run(go())
 
 
