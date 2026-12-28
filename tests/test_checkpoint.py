@@ -355,6 +355,20 @@ def test_deletion_that_leaves_only_ignored_files_is_seen(tmp_path, ignore, track
 
 
 @pytest.mark.parametrize("git", [True, False])
+def test_folders_that_were_empty_before_are_there_again(tmp_path, git):
+    _write(tmp_path, {"a.py": "1\n", "new/b.py": "1\n", "node_modules/x/index.js": "1\n"})
+    for name in ("logs", "uploads/tmp", "new/cache", "node_modules/y"):
+        (tmp_path / name).mkdir(parents=True)
+    if git:
+        _git(tmp_path, "init", "-q")
+        _git(tmp_path, "add", "a.py")
+    turn = Turn(tmp_path).edit("a.py", "2\n").edit("logs/a.log", "x\n").edit("out/b.txt", "x\n")
+    turn.besides(lambda: [(tmp_path / name).rmdir() for name in ("uploads/tmp", "uploads", "new/cache")]).end()
+    assert turn.undo()[0] == ["a.py", "logs/a.log", "out/b.txt"] and not (tmp_path / "out").exists()
+    assert all((tmp_path / name).is_dir() and not os.listdir(tmp_path / name) for name in ("logs", "uploads/tmp", "new/cache"))
+
+
+@pytest.mark.parametrize("git", [True, False])
 def test_folder_that_could_not_be_opened_is_not_empty(tmp_path, git):
     _write(tmp_path, {"a.py": "1\n", "survey/answers.csv": "the only copy\n"})
     if git:
