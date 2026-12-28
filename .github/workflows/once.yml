@@ -8,6 +8,8 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /home/runner/browsers       # every test has a home of its own
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

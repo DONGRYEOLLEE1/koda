@@ -955,7 +955,8 @@ def test_a_file_that_was_cut_for_its_length_is_not_overwritten(ws, look):
     for name in "bcdefghi":
         (ws / f"{name}.py").write_text("".join(f"value_{i:03d} = '{'x' * (25 if len(look) > 1 else 60)}'\n" for i in range(300)))
     write = ("write_file", {"path": "b.py", "content": "new\n"})
-    run = Run(ws, [calls(*look), calls(write), calls(("read_file", {"path": "b.py", "offset": 200})), calls(write), says("썼다")], work=False)
+    rest = [calls(("read_file", {"path": "b.py", "offset": n})) for n in (40, 130, 200)]
+    run = Run(ws, [calls(*look), calls(write), *rest, calls(write), says("썼다")], work=False)
     run()
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
     first, last = results[len(look)], results[-1]
