@@ -31,7 +31,7 @@ from .artifacts import redact_diff
 from .denygate import names_secret
 from .config import store_of
 from .diffscan import diff_report, fair_share, snapshot
-from .files import LARGE_BYTES, above, behind_link, content_id, fold, inner, is_ignored_dir, list_project, readable, stat_of, trail
+from .files import LARGE_BYTES, above, behind_link, content_id, fold, inner, is_ignored_dir, is_test, list_project, readable, stat_of, trail
 from .moves import Found, Move, find, possible, take_back
 from .textfile import NotTextError, decode, decode_lines, printable, write_atomic
 
@@ -565,6 +565,25 @@ class Checkpoints:
         if len(lines) > _MAX_LISTED:
             lines = [*lines[:_MAX_LISTED], f"(외 {len(lines) - _MAX_LISTED}개)"]
         return list(map(readable, lines)), redact_diff(printable(diff))
+
+    def old_tests(self, before, after, log) -> list[tuple[str, int]]:
+        """(path, lines that were changed or taken out) of the tests that were there before the turn. Counted, not judged: whether a line held an expectation, and whether it had to change, is for the reader to see."""
+        if TOO_SLOW in (before, after):
+            return []
+        if isinstance(before, dict):
+            bare, (ours, _) = (lambda path, side: Counter("".join(line.split()) for line in ((side.get(path) or {}).get("text") or "").splitlines())), self._clock(log)
+            found = {path: sum((bare(path, before) - bare(path, after)).values()) for path in filter(is_test, before) if before[path]["sha"] != (after.get(path) or {}).get("sha") and (path not in after or fold(path) in map(fold, log.sights) or ours(path))}
+        else:
+            found, fields = {}, iter(self._git("diff-tree", "-r", "-z", "-M", "-l200", "-w", "--numstat", f"{before}:files", f"{after}:files").decode("utf-8", "surrogateescape").split("\0"))
+            for head in filter(None, fields):
+                _, gone, path = head.split("\t", 2)
+                path = path or (next(fields), next(fields))[0]       # renamed: the old name, then the new one
+                if gone not in ("-", "0") and is_test(path):
+                    found[path] = int(gone)
+            if found:
+                own = {c.path for c in self._work(before, after, log).own}
+                found = {path: n for path, n in found.items() if path in own}
+        return [(path, n) for path, n in sorted(found.items()) if n and path not in log.returned]
 
     # --- undo ---
 

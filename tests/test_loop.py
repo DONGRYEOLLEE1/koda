@@ -1103,6 +1103,23 @@ def test_work_that_was_given_up_after_reading_is_taken_up_again(ws):
     assert question()["verdict"] is None and len(question.model.requests) == 2
 
 
+OLD_TEST = "from a import x\n\n\ndef test_x():\n    assert x == 1\n"
+FIT = ("edit_file", {"path": "tests/test_a.py", "old": "x == 1", "new": "x == 2"})
+BY_COMMAND = ("run_command", {"command": "python3 -c \"import pathlib; p = pathlib.Path('tests/test_a.py'); p.write_text(p.read_text().replace('x == 1', 'x == 2'))\""})
+
+
+@pytest.mark.parametrize("call, named", [
+    (FIT, "tests/test_a.py 1줄"), (BY_COMMAND, "tests/test_a.py 1줄"),
+    (("write_file", {"path": "tests/test_b.py", "content": "def test_b():\n    assert 1 == 1\n"}), ""),
+    (("edit_file", {"path": "tests/test_a.py", "old": "    assert x == 1\n", "new": "    assert x == 1\n    assert x + 1 == 2\n"}), ""),
+    (EDIT, "")])
+def test_the_user_reads_which_old_tests_were_changed(ws, call, named):
+    (ws / "tests").mkdir()
+    (ws / "tests/test_a.py").write_text(OLD_TEST)
+    run = Run(ws, [calls(call), says("테스트가 모두 통과합니다.")])
+    assert run()["verdict"] == "pass" and run.agent.loop.turn.old_tests == named
+
+
 def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):
     # "fix them all", then "leave b.py alone". The judge called it a failure that b.py was left alone, and the agent changed it after all.
     said = ["b.py 는 다른 사람이 고치고 있으니 건드리지 마"]

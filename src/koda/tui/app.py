@@ -17,7 +17,7 @@ from textual.theme import Theme
 from textual.widgets import Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from ..cli import _err, farewell, open_session, retry_text, server_lost
+from ..cli import _err, farewell, open_session, retry_text, server_lost, tests_text
 from .. import claude
 from ..tools import todo
 from ..config import DEFAULT_CONTEXT_BUDGET, OUTPUT_ROOM, switch_model
@@ -1576,6 +1576,8 @@ class KodaTui(App):
             footer.append(f"verdict: {verdict}", style=f"bold {verdict_color}")
         if result.get("verify_detail"):   # 검증 상세는 우측 패널 대신 턴 footer 인라인 (패널 폐지)
             footer.append(f"\n판정: {result['verify_detail']}", style="dim")
+        if result.get("old_tests"):
+            footer.append(f"\n{tests_text(result)}", style=self._theme_color("warning"))
         if result.get("empty_final"):
             reason = result.get("empty_reason") or "unknown"
             hint = "출력 예산 소진(재시도 권장)" if reason == "length_truncation" else "재시도 권장"

@@ -33,6 +33,18 @@ def fold(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
+_CODE = re.compile(r"\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|java|kts?|scala|groovy|swift|rb|php|cs|fs|c|cc|cpp|cxx|h|hpp|mm?|exs?|erl|clj[sc]?|dart|lua|pl|r|jl|sh|bats|hs|ml|nim|zig)\Z", re.I)
+_TEST_NAME = re.compile(r"(?:^|[._-])(?:tests?|spec)[._-]|(?:Tests?|Spec)\.\w+\Z")
+_TESTS, _RESULTS = {"test", "tests", "__tests__", "spec", "specs"}, {"__snapshots__", "snapshots", "golden", "goldens", "testdata"}
+
+
+def is_test(path: str) -> bool:
+    """Whether a file of the project is a test, or a result that tests compare with. A CI workflow called test.yml and a spec.md are neither."""
+    *folders, name = path.split("/")
+    folders = {folder.lower() for folder in folders}
+    return bool(_CODE.search(name) and (_TEST_NAME.search(name) or folders & _TESTS) or name.endswith(".snap") or folders & _RESULTS)
+
+
 def readable(path: str) -> str:
     """A path for people and models: Korean composed, and bytes that are not UTF-8, which no request can carry, replaced."""
     return unicodedata.normalize("NFC", printable(path))

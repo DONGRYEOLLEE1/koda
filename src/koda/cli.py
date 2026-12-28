@@ -41,6 +41,11 @@ def server_lost(reason: str) -> bool:
     return reason.isascii() and reason[:1].isupper()
 
 
+def tests_text(result: dict) -> str:
+    """What the user should look at even if the answer does not speak of it. Green tests prove little when they were changed along with the code."""
+    return tame(f"기존 테스트에서 고치거나 지운 줄: {result['old_tests']}") if result.get("old_tests") else ""
+
+
 def _broke(phase: str) -> bool:
     """Whether a "retry:" is for one attempt at a reply that failed. Any other objects to the answer, however many replies it took."""
     return server_lost(phase[6:]) or phase[6:] == "endless"
@@ -558,6 +563,8 @@ def _cmd_run(args) -> int:
         print(f"\n--- 세션 {session.id}{f' | verdict: {verdict}' if verdict else ''} ---")
         if result.get("verify_detail"):
             print(f"판정 근거: {result['verify_detail']}")
+        if result.get("old_tests"):
+            print(tests_text(result))
         if result.get("trace_url"):
             print(f"langfuse trace: {result['trace_url']}")
     if result.get("empty_final"):
@@ -792,6 +799,8 @@ def _cmd_chat(args) -> int:
                 code = max(code, _exit_code(result), key=(0, _UNVERIFIED, 1).index)
             if verdict := result.get("verdict"):
                 _err(f"\n--- verdict: {verdict} ---" + (f"\n판정 근거: {result['verify_detail']}" if result.get("verify_detail") else ""))
+            if result.get("old_tests"):
+                _err(tests_text(result))
             if result.get("empty_final"):
                 _err(f"(빈 응답, 재시도 권장. 사유: {result.get('empty_reason') or 'unknown'})")
         if (stopped or result is None) and not interactive:     # the rest of a batch was written for a run that went well

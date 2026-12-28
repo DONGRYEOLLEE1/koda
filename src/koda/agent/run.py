@@ -39,6 +39,7 @@ from ..llm import (
 )
 from ..denygate import names_secret
 from ..diffscan import KEEP_TEXT_BYTES, MAX_TOTAL_CHARS
+from ..files import readable
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
 from ..notes import ASIDE, AT_WORK, agent_key
@@ -87,6 +88,7 @@ _NAMED = 6000       # ... and of the files a request names, together
 _SAID = 800         # ... and of the answer before this request, which "yes, that one" replies to
 _CLAIMS = re.compile(r"(고쳤|바꿨|바꾸었|만들었|추가했|추가하였|수정했|수정하였|변경했|삭제했|지웠|작성했|구현했|적용했|반영했|실행했|돌렸|통과했|통과합|커밋했|설치했|완료했|완료됐|완료되|끝냈|마쳤)")
 _LEFT = re.compile(r"(?:완료|작성|생성|진행|처리|반영|마무리)(?:하|되)?지(?:는)? ?(?:않|못)|(?:만들|고치|바꾸|끝내|마치|적|넣)지(?:는)? ?못|아직 (?:없|끝나지|남|하지|만들|작성)|미완료|(?:만들|고칠|작성할|완료할|진행할|이어갈|끝낼) 수(?:는|가)? ?없")     # the work was not done, and the answer says so
+_FILES = 3          # test files named to the user below an answer
 _LEAVE = re.compile(r"(?:실행|테스트|명령|호출|검증|빌드)[^.?!\n]{0,60}?(?:(?:승인|허가|허락|허용)해 ?(?:주[시세면실]|줘|줄|도)|(?:해|돌려)도 (?:될까|괜찮을까))")      # may I run this? In 22 of 1,423 recorded answers, and each time nobody had said no
 _ASK_FIRST = re.compile(r"물어|허락|허가|승인|확인(?:을)? ?받|(?:실행|돌리)[^.\n]{0,8}(?:마|말)|먼저 (?:알려|말해|보여)")          # the user wants to be asked, or nothing to be run
 _ENOUGH = re.compile(r"그만|여기까지|멈춰|멈추|중단")
@@ -529,6 +531,14 @@ class Agent:
         why = await in_korean(reason, f"{known}\n{own}", self.fast, self.aside)        # it may complain of the very word the agent has slipped into a file
         return {old: new for old, new in zip(f"{said}\n{reason}".split("\n"), f"{put}\n{why}".split("\n")) if old != new}
 
+    def _evidence(self, before) -> tuple[list[str], str]:
+        """(changed files, diff) for the verifier. For the user, which old tests were changed: green tests prove little then, and the answer does not always say it."""
+        after = self.checkpoints.take(like=before)
+        with suppress(Exception):       # a line for the user is not worth the verdict
+            tests = [f"{readable(path)} {lines}줄" for path, lines in self.checkpoints.old_tests(before, after, self.log)]
+            self.loop.turn.old_tests = ", ".join(tests[:_FILES]) + (f" 외 {len(tests) - _FILES}개 파일" if len(tests) > _FILES else "")
+        return self.checkpoints.evidence(before, after, self.log, min(MAX_TOTAL_CHARS, self.window))
+
     async def _verified(self, stop: Stop) -> str:
         turn, log, before = self.loop.turn, self.log, self.log.checkpoint
         if before is None and not self._work_wanted and not log.refused:
@@ -536,7 +546,7 @@ class Agent:
         self.on_phase("verify")
         try:
             listed, done = await asyncio.to_thread(self._done_before)
-            changed, diff = ([], "") if before is None else await asyncio.to_thread(lambda: self.checkpoints.evidence(before, self.checkpoints.take(like=before), log, min(MAX_TOTAL_CHARS, self.window)))
+            changed, diff = ([], "") if before is None else await asyncio.to_thread(self._evidence, before)
         except Exception as e:          # nor must a fault of koda's own cost the answer
             turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e if isinstance(e, OSError) else type(e).__name__}"
             return ""
@@ -687,6 +697,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         "title": title,
         "verdict": turn.verdict,
         "verify_detail": turn.verify_detail,
+        "old_tests": turn.old_tests,
         "taken_back": stop.taken_back,      # the answer is one koda fell back on, and the screen no longer shows it
         "empty_final": stop.empty,
         "empty_reason": stop.empty_reason,

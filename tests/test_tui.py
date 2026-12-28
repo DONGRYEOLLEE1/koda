@@ -158,7 +158,7 @@ def test_events_routed(tmp_path):
         on_phase("retry:length_truncation")
         on_token("다시 쓴 본문")
         return _result(final="다시 쓴 본문", route="edit", verdict="pass",
-                       verify_detail="테스트 근거", trace_url="http://lf/t/1")
+                       verify_detail="테스트 근거", trace_url="http://lf/t/1", old_tests="tests/test_a.py 2줄")
 
     async def go():
         app = _make_app(tmp_path, fake)
@@ -170,7 +170,7 @@ def test_events_routed(tmp_path):
             assert app._active.draft == "다시 쓴 본문"             # retry 가 1차 부분 스트림 폐기
             # 검증 결과·판정 근거·trace 는 우측 패널 폐지 후 턴 footer 에 인라인된다
             footer = "\n".join(_footers(app))
-            assert "verdict: pass" in footer and "테스트 근거" in footer
+            assert "verdict: pass" in footer and "테스트 근거" in footer and "기존 테스트에서 고치거나 지운 줄: tests/test_a.py 2줄" in footer
             assert "trace:" not in footer and "route:" not in footer
     asyncio.run(go())
 
