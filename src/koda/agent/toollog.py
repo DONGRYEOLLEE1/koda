@@ -218,7 +218,7 @@ class ToolLog(BaseCallbackHandler):
         out = {}
         for i in reversed(range(len(self.calls))):
             name, _, ok, said = self.calls[i]
-            if name in LOOK_TOOLS and ok and "\n" in said and len(block := self._line(i, whole=True)) <= room:
+            if name in LOOK_TOOLS and ok and ("\n" in said or len(said) > _SHORT) and len(block := self._line(i, whole=True)) <= room:
                 out[i], room = block, room - len(block)
         return "\n".join(out[i] for i in sorted(out))
 

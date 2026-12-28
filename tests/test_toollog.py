@@ -186,6 +186,7 @@ def test_what_was_read_is_told_apart_and_the_newest_has_the_room_first():
     assert "담당은" not in log.evidence() and "- #7 run_command(ls)" in log.evidence()         # it takes no room from the commands
     whole = log.looked()
     assert whole.startswith('- #1 read_file("path": "n0.md") → 성공:\n    1| 회의 0\n    2| 담당은 0번이다\n- #2') and "one.md" not in whole and "ls" not in whole
+    assert "3900원" in _log(("read_file", {"path": "memo.txt"}, "1| " + "안건은 이렇게 정했다. " * 60 + "3900원")).looked()        # a page can be one long line
     some = log.looked(len(whole) // 2)
     assert "담당은 4번" in some and "담당은 3번" in some and "담당은 0번" not in some and some.index("n3.md") < some.index("n4.md") and log.looked(10) == ""
 

@@ -38,7 +38,7 @@ def compose(transcript: Transcript, first: int, current: int, did: dict[int, str
     head, tail = note_text("summary"), [*_memos(transcript, first), facts]
     if current < first:
         tail.insert(-1, note_text("running", step=current, did=did.get(current) or "모름"))
-    left, kept, sizes = room - text_tokens("".join([head, *tail])), {}, {}
+    left, kept, sizes = max(room // 4, room - text_tokens("".join([head, *tail]))), {}, {}          # a long memo takes no request away
     starts = [n for n, *_ in transcript.requests(first)]
     steps = {n: transcript.entries[n:end] for n, end in zip(starts, [*starts[1:], first])}
 

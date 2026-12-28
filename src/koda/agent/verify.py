@@ -42,12 +42,22 @@ async def judge(model, text: str, config=None) -> tuple[str, str]:
 Part = str | Callable[[int], str]       # a text, or a function that gives it within so many characters
 
 
+def _fitting(way: Callable[[int], str], text: str, most: int) -> str:
+    """The text in so many tokens. What stays can weigh more for each letter than the whole did, as Korean notes behind pages of code, so it is weighed again."""
+    size = len(text)
+    for _ in range(5):
+        if (tokens := text_tokens(text)) <= most:
+            break
+        text = way(size := size * max(0, most) // tokens)
+    return text
+
+
 def case_file(parts: list[tuple[str, Part]], room: int) -> str:
     """The parts that say something, within so many tokens in all. One that is too long becomes shorter in its own way, a plain text by its middle."""
     ways = [(title, part if callable(part) else partial(both_ends, part)) for title, part in parts]
     whole = [(title, way, text, text_tokens(text)) for title, way in ways if (text := way(_ALL))]
     most = share([tokens for *_, tokens in whole], room)
-    cut = [(title, text if tokens <= most else way(max(0, len(text) * most // tokens))) for title, way, text, tokens in whole]
+    cut = [(title, _fitting(way, text, most)) for title, way, text, _ in whole]
     return "\n\n".join(f"[{title}]\n{text}" for title, text in cut if text)
 
 

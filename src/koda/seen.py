@@ -34,6 +34,11 @@ class Seen:
         if len(shown) >= total:
             self.note(file, content)
 
+    def forget(self, file: Path) -> None:
+        """What a tool has shown of it had no room in the window, so the agent does not know it."""
+        self._ids.pop(file, None)
+        self._pages.pop(file, None)
+
     def not_shown(self, file: Path) -> str:
         """The first lines the agent has not seen of a file it knows a part of, such as "401-800", "" where it knows none."""
         content, shown, total = self._pages.get(file, ("", set(), 0))

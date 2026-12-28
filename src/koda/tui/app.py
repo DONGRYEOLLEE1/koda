@@ -13,6 +13,7 @@ from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.events import Key, MouseDown
 from textual.screen import Screen
 from textual.theme import Theme
@@ -45,6 +46,7 @@ from .model import (
     MemorySaved,
     PhaseEvent,
     ReasoningEnd,
+    SessionMessage,
     ReplyStart,
     TokenChunk,
     TurnCancelled,
@@ -1158,14 +1160,15 @@ class KodaTui(App):
         self.push_screen(SessionPicker(sessions), picked)
 
     @staticmethod
-    def _question(text: str) -> Static:
-        """What the user has said, in a box of its own color. In the color of the text alone it was lost between long answers."""
-        return Static(text, classes="user-turn", markup=False)
+    def _question(text: str, added: bool = False) -> Static:
+        """What the user has said, in a box of its own color. In the color of the text alone it was lost between long answers.
+        added: during the work on another request, which it belongs to."""
+        return Static(text, classes="user-turn added" if added else "user-turn", markup=False)
 
     async def _leave_out(self, run: SessionRun, more: int = 0) -> None:
         """The oldest requests go from the screen when it holds much. The session keeps them. more: requests that were not even drawn."""
         drawn = list(run.conv.children)
-        begins = [i for i, w in enumerate(drawn) if w.has_class("user-turn")]
+        begins = [i for i, w in enumerate(drawn) if w.has_class("user-turn") and not w.has_class("added")]
         for w in drawn[:begins[-_WHOLE]] if len(begins) > _WHOLE else ():
             if isinstance(w, Steps):
                 await w.rest()
@@ -1187,7 +1190,7 @@ class KodaTui(App):
     async def _replay_history(self, run: SessionRun, history: list) -> None:
         shown, lines = 0, 0
         for m in reversed(history):         # a line of an answer is about two widgets, and what would be taken off again is not drawn at all
-            lines += m["content"].count("\n") + 2
+            lines += 1 if m["role"] == "user" else m["content"].count("\n") + 2
             if shown == 2 * _ON_SCREEN or shown >= 2 * _WHOLE and 2 * lines > _DRAWN:
                 break
             shown += 1
@@ -1581,7 +1584,7 @@ class KodaTui(App):
         run.turn.group = None
         self._keep_up(run)
         for text in msg.texts:
-            await run.conv.mount(self._question(text))
+            await run.conv.mount(self._question(text, added=True))
         run.turn.answer_starts()
 
     @staticmethod
@@ -1803,6 +1806,16 @@ class KodaTui(App):
             self.screen.dismiss(None)
         run.turn.label, run.turn.stopping = "중단 중", True
         return True
+
+    async def _on_message(self, message) -> None:
+        """Once koda closes, its widgets go one after the other, and nothing of a turn that still runs is drawn any more."""
+        if self._close_requested and isinstance(message, SessionMessage):
+            return
+        try:
+            await super()._on_message(message)
+        except NoMatches:           # they went in the middle of it
+            if not self._close_requested:
+                raise
 
     def _leave(self) -> None:
         """Closes koda. on_unmount stops what is still running, and a turn that is stopped writes itself down."""

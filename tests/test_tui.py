@@ -3704,6 +3704,86 @@ def test_steps_and_thoughts_of_a_sub_agent_come_back_in_their_places(tmp_path):
     asyncio.run(go())
 
 
+def test_what_was_added_during_the_work_is_no_request_of_its_own(tmp_path, monkeypatch):
+    # The screen was cut between a question and what the user had added to it, and the number of what had gone was wrong.
+    import koda.tui.app as A
+    from koda.tui.model import Delivered
+    monkeypatch.setattr(A, "_ON_SCREEN", 4)
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_token("보는 중입니다.")
+        kw["extra_callbacks"][0]._post(Delivered(["덧붙인 말 하나", "덧붙인 말 둘"]))
+        on_token("답")
+        return _result("답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test() as pilot:
+            for i in range(7):
+                await _submit(pilot, f"질문 {i}")
+                assert await _wait(pilot, _turn_done(app))
+            conv = app._active.conv
+            boxes = [str(w.content) for w in conv.query(".user-turn")]
+            asked = [text for text in boxes if text.startswith("질문")]
+            assert boxes[0] == asked[0] and len(boxes) == 3 * len(asked) and f"앞의 요청 {7 - len(asked)}개" in str(conv.query_one(".left-out").content)
+    asyncio.run(go())
+
+
+def test_a_log_pasted_into_a_question_leaves_the_others_on_the_screen(tmp_path):
+    async def go():
+        saved = Session(tmp_path, "long")
+        for i in range(12):
+            saved.add_turn(f"질문 {i}" + "\n2026-12-29 ERROR reset by peer" * (900 * (i == 11)), f"답 {i}")
+        saved.save()
+        app = _make_app(tmp_path, None)
+        async with app.run_test():
+            await app._switch_to("long")
+            assert len(app._active.conv.query(".user-turn")) == 12
+    asyncio.run(go())
+
+
+def test_steps_do_not_leave_while_one_of_them_runs(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.post_message(ToolStart("1", "run_command", "make"))
+            assert await _wait(pilot, lambda: app.query(StepLine))
+            group = app.query_one(ProcessGroup)
+            group.collapsed = True
+            await group.rest()
+            assert len(group.query(StepLine)) == 1
+            app.post_message(ToolEnd("1", "exit_code=2\nbroken", name="run_command"))
+            assert await _wait(pilot, lambda: group.query_one(StepLine).ended)
+            await group.rest()
+            assert not group.query(StepLine) and [s.failures for s in group.steps()] == [1]
+            group.collapsed = False
+            assert group.query_one(StepLine).has_class("-collapsed")         # from the start, or the view jumps by the height of what it hides
+    asyncio.run(go())
+
+
+def test_koda_can_be_closed_in_the_middle_of_a_step(tmp_path):
+    # Whoever left while a turn went on found a traceback in the terminal: the widgets go one after the other, and a step still looked for its group.
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        for i in range(40):
+            post(ToolStart(str(i), "run_command", f"make {i}"))
+            post(ToolEnd(str(i), "exit_code=0", name="run_command"))
+            post(ReasoningEnd("생각"))
+            await asyncio.sleep(0)
+        await asyncio.sleep(30)
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "만들어줘")
+            assert await _wait(pilot, lambda: len(app.query(StepLine)) > 2)
+            app._leave()
+            for i in range(30):
+                app.post_message(ToolStart(f"late{i}", "run_command", "ls"))
+        assert app._exception is None
+    asyncio.run(asyncio.wait_for(go(), 30))
+
+
 def test_a_screen_holds_as_many_requests_as_it_can_draw(tmp_path, monkeypatch):
     import koda.tui.app as A
     monkeypatch.setattr(A, "_DRAWN", 60)

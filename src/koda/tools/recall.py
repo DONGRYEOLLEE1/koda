@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from contextlib import suppress
 from datetime import datetime
 
 from langchain_core.tools import ToolException, tool
@@ -77,26 +78,24 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
     def here(words: list[str]) -> list[str]:
         hits = []
         for e in reversed(transcript.entries):
-            what, text = says(e)
+            what, text = _says(e)
             own = e.data.get("name") == "recall" or any(c["name"] == "recall" for c in e.data.get("calls") or [])
             if what and (e.kind != "note" or e.data["note"] in _FINDINGS) and not own and (fit := _find(text, words)):
-                hits.append((fit, f"[{e.n}] {what}: {_snippet(text, words)}"))
+                hits.append((fit, f"[{e.n}] {what}: {_snippet(says(e)[1], words)}"))
         return _best(hits)
 
     def before(words: list[str]) -> list[str]:
         files = sorted((p for p in sessions() if p.stem != own_id), key=lambda p: p.stat().st_mtime, reverse=True)
         hits = []
         for p in files:
-            try:
+            with suppress(OSError, ValueError, TypeError, AttributeError):          # a damaged file costs its own hits
                 data = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            day = datetime.fromtimestamp(data.get("updated_at") or p.stat().st_mtime).strftime("%Y-%m-%d")
-            for t in reversed(data.get("turns") or []):
-                text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"한 일: {t['record']}" if t.get("record") else ""]))
-                if fit := _find(text, words):
-                    doubt = " · 검증 실패" if t.get("verdict") == "fail" else ""
-                    hits.append((fit, f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}"))
+                day = datetime.fromtimestamp(data.get("updated_at") or p.stat().st_mtime).strftime("%Y-%m-%d")
+                for t in reversed(data.get("turns") or []):
+                    text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"한 일: {t['record']}" if t.get("record") else ""]))
+                    if fit := _find(text, words):
+                        doubt = " · 검증 실패" if t.get("verdict") == "fail" else ""
+                        hits.append((fit, f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}"))
         return _best(hits)
 
     @tool
@@ -123,7 +122,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
         if not (hits := look(words)) and (hits := look_there(words)):       # told only that it is not there, a model takes it for nowhere
             found = f"'{query}' 이(가) {asked}에는 없고 {other}에 있다.\n"
         if not hits:
-            return f"'{query}' 이(가) 이 대화에도 지난 세션에도 없다."
+            return f"'{query}' 이(가) 이 대화에{'도 지난 세션에도' if sessions() else ''} 없다."
         more = f"\n(전체 {len(hits)}건 중 최근 {_HITS}건. 단어를 더해 좁혀라)" if len(hits) > _HITS else ""
         return found + redact("\n".join(hits[:_HITS]))[0] + more
 

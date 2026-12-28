@@ -19,9 +19,9 @@ from ..llm import asked_to_wait, ends_well, is_overflow, is_transient, remember_
 from ..notes import ASIDE, note
 from ..prompts import note_text
 from ..toolnames import EDIT_TOOLS
-from ..transcript import SUMMARY, Transcript, text_of
+from ..transcript import SUMMARY, Entry, Transcript, text_of
 from .calls import Calls
-from .context import Context, first_tokens
+from .context import Context, count_tokens, first_tokens
 from .replies import broken_off, receive, sort_out, was_cut, went_round
 from .summary import compose
 
@@ -79,17 +79,17 @@ class Turn:
 class Loop:
     def __init__(self, model, system: str, transcript: Transcript, context: Context, calls: Calls, on_token, on_phase, callbacks=(),
                  inbox: Callable[[], list[str]] = list, facts: Callable[[], str] = str, did: Callable[[], dict[int, str]] = dict,
-                 new_head: Callable[[], str] | None = None, retry_s: float = RETRY_S):
+                 new_head: Callable[[], str] | None = None, unseen: Callable[[list[str]], None] = lambda files: None, retry_s: float = RETRY_S):
         """inbox: what the user has sent since the last look, while the agent is at work.
         facts, did: what a summary says of the state of things, and of what each request has done, by its entry in the transcript.
-        new_head: writes the system prompt anew once the conversation is cut."""
+        new_head: writes the system prompt anew once the conversation is cut. unseen: hears of files whose text the agent got only by its ends."""
         self.model, self.system = model, SystemMessage(system)
         self.transcript, self.context, self.calls = transcript, context, calls
         self.on_token, self.on_phase = on_token, on_phase
         self.config = {"callbacks": list(callbacks)}
         self._aside = {**self.config, "tags": [ASIDE]}
         self.inbox, self.facts, self.did, self._new_head = inbox, facts, did, new_head
-        self.retry_s = retry_s
+        self.unseen, self.retry_s = unseen, retry_s
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
         tools = list(calls.tools.values())
@@ -258,11 +258,13 @@ class Loop:
                 return
             self.on_phase("note:summary")
             self.start_over(context.recent())
-        if cut := cut or context.squeeze():
+        if cut or context.squeeze():
             self.calls.limits.forget()
             self.on_phase("note:cut")
-            if context.unread():        # of others the agent has seen the whole
-                self.transcript.note("portions", note_text("portions", cut=cut))
+            limits = self.transcript.limits
+            if half := [e for e in self.transcript.unread() if e.n in limits]:          # of all others the agent has seen the whole
+                self.unseen(list(filter(None, map(self._file, half))))
+                self.transcript.note("portions", note_text("portions", cut=len(half)))
 
     async def jot(self, first: int) -> None:
         """The agent writes down what it still needs of what goes out of sight, which is all in front of entry `first`. What a file has told it, it has
@@ -272,7 +274,7 @@ class Loop:
         room, again = self.context.memo_room, self._again()
         question = note("memo_wanted", "\n".join(filter(None, [note_text("memo_wanted", tokens=room), self._leaving(first), again])))
         try:
-            reply = await self._ask(self._no_calls, self.transcript.view(question), self.context.reply_limit(), aside=True)        # its thoughts count too
+            reply = await self._ask(self._no_calls, self.transcript.view(question), self.context.reply_limit(beside=count_tokens([question])), aside=True)
         except Exception as e:
             if is_transient(e):         # the server is gone, and the conversation would be cut for nothing
                 raise
@@ -284,32 +286,42 @@ class Loop:
     def _leaving(self, first: int) -> str:
         """The files the agent has in sight in front of entry `first`, by their names. Asked only for what it needs, a small model wrote down how it
         would judge them and not one of its findings, and read them all again."""
-        t, limits = self.transcript, self.transcript.limits
-        seen = [self._file(t.call_of(e)) for e in t.steps() if e.kind == "tool" and e.n < first and e.n not in limits]
-        files = dict.fromkeys(filter(None, seen))
+        limits = self.transcript.limits
+        files = dict.fromkeys(self._file(e) for e in self.transcript.steps() if e.kind == "tool" and e.n < first and e.n not in limits)
+        files.pop("", None)
         return note_text("leaving", files=", ".join(files)) if files else ""
 
-    def _file(self, call: dict) -> str:
-        """The file whose text a call has brought into sight, "" for any other call. One that was shortened can be looked up by its step."""
-        if call.get("name") == "recall":
-            call = next((self.transcript.call_of(e) for e in self.transcript.entries if e.kind == "tool" and e.n == call["args"].get("step")), {})
-        return str(call["args"].get("path")) if call.get("name") == "read_file" else ""
+    def _file(self, result: Entry) -> str:
+        """The file whose text a result has brought into sight, "" for any other result. One that was shortened can be looked up by its step."""
+        call = self.transcript.call_of(result)
+        while result.data.get("ok", True) and call.get("name") == "recall":
+            try:
+                step = int(call["args"].get("step"))
+            except (TypeError, ValueError):
+                return ""
+            if not 0 <= step < result.n or self.transcript.entries[step].kind != "tool":
+                return ""
+            call = self.transcript.call_of(result := self.transcript.entries[step])
+        return str(call["args"].get("path") or "") if result.data.get("ok", True) and call.get("name") == "read_file" else ""
 
     def _again(self) -> str:
         """What the agent has to know when the request goes round, "" when it does not. A job that needs more than the window holds is read, cut away
-        and read again, for as long as there are calls."""
-        parts, now = [], []
+        and read again, for as long as there are calls. Only what it has seen whole counts as read."""
+        before, now, came, cut, edited, times = set(), {}, [], {}, False, 1
         for e in self.transcript.entries[self.turn.start:]:
-            if e.kind == "note" and e.data["note"] == "memo":
-                parts.append(now)
-                now = []
+            if e.kind == "tool":
+                came.append(e)
+            elif e.kind == "short":
+                cut = {int(n) for n in e.data["limits"]}
             elif e.kind == "ai":
-                now += e.data["calls"]
-        before = {self._file(c) for part in parts for c in part}
-        twice = [path for path in dict.fromkeys(map(self._file, now)) if path and path in before]
-        if not twice or any(c["name"] in EDIT_TOOLS for c in now):
+                now |= dict.fromkeys(self._file(r) for r in came if r.n not in cut)
+                came, edited = [], edited or any(c["name"] in EDIT_TOOLS for c in e.data["calls"])
+            elif e.kind == "note" and e.data["note"] == "memo":
+                before, now, edited, times = before | now.keys(), {}, False, times + 1
+        twice = [path for path in now if path and path in before]
+        if not twice or edited:
             return ""
-        said = [note_text("again", times=len(parts) + 1, files=", ".join(twice[:_NAMED]))]
+        said = [note_text("again", times=times, files=", ".join(twice[:_NAMED]))]
         return "\n".join(said + [note_text("again_share")] * ("delegate" in self.calls.tools))
 
     def start_over(self, first: int) -> None:

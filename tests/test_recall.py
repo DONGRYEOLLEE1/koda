@@ -198,3 +198,11 @@ def test_recall_says_where_else_something_is(tmp_path):
     assert here.startswith("'회의록' 이(가) 지난 세션에는 없고 이 대화에 있다.\n[3] 사용자: 회의록을 붙일게")
     assert tool.invoke({"query": "만료 시간"}).startswith("'만료 시간' 이(가) 이 대화에는 없고 지난 세션에 있다.\n[2")
     assert tool.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에도 지난 세션에도 없다."
+    s.transcript.user("지난달 측정 결과는 37.5 였어")
+    assert tool.invoke({"query": "측정 결과"}).startswith("[4] 사용자") and "호출" not in tool.invoke({"query": "결과는"})
+    assert "run_command(command=make build)" not in tool.invoke({"query": "결과"})        # koda's own word beside a call is no hit
+    for damaged in ("[]", "null", '{"turns": 3}', '{"turns": [3]}', "{"):
+        (Session.files(tmp_path)[0].parent / "damaged.json").write_text(damaged)
+        assert "30분" in tool.invoke({"query": "만료 시간"}) and "없다" in tool.invoke({"query": "없는글자"})
+    [alone] = make_recall_tool(s.transcript)
+    assert alone.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에 없다."          # a sub-agent has no others to look in

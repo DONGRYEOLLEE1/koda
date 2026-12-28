@@ -133,7 +133,8 @@ class StepLine(Collapsible):
         self._state: bool | None = None
         self._said: tuple[str, bool] | None = None      # what came back, and whether it went well
         self._body = Static(f"$ {command}" if command else "실행 중…", markup=False)
-        super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run")
+        # Textual sets -collapsed when it mounts the widget. Until then the output would count, and the view jump by its height.
+        super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run -collapsed")
         self._refresh_title()
 
     @property
@@ -144,6 +145,10 @@ class StepLine(Collapsible):
     @property
     def failures(self) -> int:
         return int(self.failed)
+
+    @property
+    def ended(self) -> bool:
+        return self._state is not None
 
     def _refresh_title(self) -> None:
         text = f"{self._glyph} {self._label}"
@@ -275,7 +280,8 @@ class Steps(Collapsible):
         return [draw() for draw in self._away] or [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
 
     async def rest(self) -> None:
-        if self.collapsed and not self._away and (steps := self.steps()):
+        """Not while one of them runs: its end would find nobody."""
+        if self.collapsed and not self._away and (steps := self.steps()) and all(step.ended for step in steps):
             self._away = [step.again() for step in steps]
             await self.query_one(Collapsible.Contents).remove_children(steps)
 

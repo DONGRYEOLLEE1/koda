@@ -145,6 +145,7 @@ class Transcript:
         self._size = 0              # of the file, as far as this process has read or written it
         self._torn = False          # the file ends in the middle of a line, which koda was writing when it was killed
         self.writing = ""           # the reply that is on its way, as far as it stands on the screen
+        self.held: dict[int, int] = {}      # limits for a single request, see Context.room_for_a_memo(). The log does not hear of them
 
     # --- writing ---
 
@@ -305,6 +306,11 @@ class Transcript:
         reply = next((e for e in reversed(self.entries[:result.n]) if e.kind == "ai"), None)
         return next((c for c in reply.data["calls"] if c["id"] == result.data["call"]), {}) if reply else {}
 
+    def unread(self) -> list[Entry]:
+        """The results of the newest step, while the agent has not answered to them."""
+        last = self.last("ai")
+        return [e for e in self.entries[last.n:] if e.kind == "tool"] if last else []
+
     def last(self, *kinds: str) -> Entry | None:
         return next((e for e in reversed(self.entries) if e.kind in kinds), None)
 
@@ -318,7 +324,7 @@ class Transcript:
     def limits(self) -> dict[int, int]:
         """{entry: characters its result may still have} for the steps that have been shortened, 0 for a reply."""
         short = self.last("short")
-        return {int(n): limit for n, limit in short.data["limits"].items()} if short else {}
+        return ({int(n): limit for n, limit in short.data["limits"].items()} if short else {}) | self.held
 
     @property
     def changed_at(self) -> int:

@@ -155,7 +155,7 @@ def lengths(t: Transcript) -> list[int]:
 
 @pytest.mark.parametrize("sizes, whole", [
     ([30_000] * 6 + [400], [6]),                    # not one of the large ones fits, so they share the room
-    ([6_000] * 8 + [400], [0, 1, 2, 3, 4, 8]),      # as many as there is room for, in their order
+    ([6_000] * 8 + [400], [0, 1, 2, 3, 8]),         # as many as there is room for, in their order
     ([90_000, 6_000, 6_000, 400], [1, 2, 3]),       # one that fits nowhere takes nothing from the others, and has what they leave
 ])
 def test_files_read_at_once_stay_whole_as_far_as_there_is_room(sizes, whole):
@@ -174,22 +174,36 @@ def test_what_came_before_a_burst_of_results_stays_word_for_word():
     t = read_at_once(*[6_000] * 12, before=1_400)
     c = Context(t, "system", [], 32_000)
     assert c.full and c.burst() and not c.full and lengths(t)[0] == 1_400 and t.last(SUMMARY) is None
-    for more in (read_at_once(*[6_000] * 12, before=12_000), filled(20)):          # there is something to win in front of them, or they are not what is too much
+    small = filled(6, chars=8_000)
+    small.add(SUMMARY, text="요약 " * 5_000, keep=1)
+    for more in (read_at_once(*[6_000] * 12, before=12_000), filled(20), small):          # there is something to win in front of them, or they are not what is too much
         c = Context(more, "system", [], 32_000)
         assert c.full and not c.burst() and more.last("short") is None
 
 
 def test_unread_results_wait_while_the_agent_writes_its_memo():
-    t = read_at_once(*[6_000] * 12, before=12_000)
+    t = read_at_once(*[6_000] * 40, before=12_000)
     c = Context(t, "system", [], 32_000)
     assert c.reply_limit() < 2000
     with c.room_for_a_memo():
-        assert c.reply_limit() > 2 * c.memo_room and max(lengths(t)[1:]) <= 1_000 and lengths(t)[0] == 12_000
+        assert c.reply_limit() > c.memo_room and max(lengths(t)[1:]) <= 100 and lengths(t)[0] == 12_000
+        assert c.reply_limit(beside=1000) == c.reply_limit() - 1000
         t.note("memo", "적어 둔 것")
-    assert lengths(t) == [12_000] + [6_000] * 12
+    assert lengths(t) == [12_000] + [6_000] * 40 and t.last("short") is None         # nor does a koda that is killed meanwhile find them cut
     small = read_at_once(6_000, before=60_000)
     with Context(small, "system", [], 80_000).room_for_a_memo():        # there is room for a memo as it is
         assert small.last("short") is None
+
+
+def test_results_nobody_has_read_outlive_the_request_that_was_stopped():
+    t = read_at_once(*[6_000] * 3, before=30_000)
+    read = t.last("ai").n
+    t.note("stopped", "멈췄다")
+    c = Context(t, "system", [], 32_000)
+    c.request = t.user("계속해").n
+    assert c.recent() == read
+    t.ai(AIMessage("이어서 하겠다"))
+    assert c.recent() > read          # now it has
 
 
 def test_reply_gets_what_the_prompt_leaves():

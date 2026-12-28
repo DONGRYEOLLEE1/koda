@@ -93,6 +93,17 @@ def test_a_long_paste_pushes_no_older_request_out():
     assert rules in wide and wide.count("한 일: ") == 9 and "첫머리만" not in wide
 
 
+def test_a_long_memo_takes_no_request_away():
+    t = Transcript()
+    for words in ("커밋은 하지 말고", "입고 화면을 만들자", "출고 화면을 만들자"):
+        t.user(words)
+        t.end()
+    now = t.user("이제 나머지 파일도 봐줘").n
+    t.note("memo", "메모 " * 3000, cut=False)
+    text = summary(t, now, room=2500)
+    assert all(words in text for words in ("커밋은 하지 말고", "입고 화면", "출고 화면", "나머지 파일도")) and "오래된 요청" not in text
+
+
 def test_what_was_taken_back_is_marked():
     t = session_of(2)
     t.note("undone", "(koda: 사용자가 /undo 로 되돌린 파일: a.py.)")
