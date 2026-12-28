@@ -523,6 +523,22 @@ def test_slash_commands_do_not_trigger_turn(tmp_path):
     asyncio.run(go())
 
 
+def test_words_a_command_cannot_use_are_not_passed_over(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test() as pilot:
+            for line, why in (("/undo 최근 두 개", "skip 만"), ("/clear 하고 새로 만들어줘", "쓰지 않습니다"), ("/thinking on", "show 또는 hide 만")):
+                sessions = len(app._runs)
+                await _submit(pilot, line)
+                assert await _wait(pilot, lambda: any(why in n.message for n in app._notifications))
+                assert app.query_one("#prompt").text == line and len(app._runs) == sessions         # nothing was done, and nothing that was typed gets lost
+                app.query_one("#prompt").text = ""
+            await _submit(pilot, "/thinking hide")
+            assert await _wait(pilot, lambda: not app._thinking_visible)
+
+    asyncio.run(go())
+
+
 def test_request_that_begins_with_a_path_is_no_command(tmp_path):
     from textual.events import Paste
     seen = []

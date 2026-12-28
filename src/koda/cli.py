@@ -22,6 +22,7 @@ from . import __version__, proc, trust
 from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
 from . import claude
+from .commands import unusable
 from .config import ModelSettings, clear_out, gone_settings, known_as, load_model_settings, move_old_home, origin, take_store
 from .files import readable
 from .llm import explain
@@ -661,7 +662,9 @@ _CHAT_COMMANDS = "명령: /help /undo /compact /remember [user|project] <내용>
 def _chat_command(line: str, session: Session, ws: Workspace, memory: Memory, settings, mcp_tools: list) -> bool:
     """Whether the line was a command of the conversation. It has been carried out then."""
     name, _, arg = line.partition(" ")
-    if name == "/undo":
+    if why := unusable(name, arg.strip()):
+        _err(why)
+    elif name == "/undo":
         with _undisturbed():
             _undo(session, arg.strip())
     elif name == "/compact":

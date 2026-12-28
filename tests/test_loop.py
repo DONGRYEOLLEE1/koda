@@ -960,7 +960,7 @@ def test_a_file_that_was_cut_for_its_length_is_not_overwritten(ws, look):
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
     first, last = results[len(look)], results[-1]
     assert "300줄 중 1–" in results[0]
-    assert "끝까지 본 기록이 없다" in first and last.startswith("덮어씀")
+    assert "모두 본 기록이 없다" in first and last.startswith("덮어씀")
 
 
 def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(ws):
