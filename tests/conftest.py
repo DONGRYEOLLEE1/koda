@@ -18,7 +18,7 @@ _SETTINGS_ENV_NAMES = ("MODEL", "PRIMARY", "FALLBACK_ENABLED", "STRUCTURED_METHO
 
 
 def pytest_collection_modifyitems(items):
-    """The CI has a minute, so it leaves out what takes longer than 0.8 s, which `pytest --durations=0` tells."""
+    """The CI has a minute, so it leaves out what takes longer than 0.5 s, which `pytest --durations=0` tells."""
     slow = set((Path(__file__).parent / "slow.txt").read_text().split())
     for item in items:
         if f"{item.path.name}::{item.originalname}" in slow:
