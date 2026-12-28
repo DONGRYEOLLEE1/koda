@@ -400,7 +400,10 @@ class Agent:
         """(changed files, diff)"""
         if before is None:          # nothing has run that could change a file
             return [], ""
-        return self.checkpoints.evidence(before, self.checkpoints.take(like=before), self.log.edits, self.log.ran)
+        after = self.checkpoints.take(like=before)
+        if self.jobs.at_rest:
+            self.log.after = after
+        return self.checkpoints.evidence(before, after, self.log.edits, self.log.ran)
 
     def _earlier(self, room: int) -> str:
         """The requests before this one, for the judge: "that function" points to them, and the rules laid down there still hold.

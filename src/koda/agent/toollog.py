@@ -66,6 +66,7 @@ class ToolLog(BaseCallbackHandler):
         self.calls: list[tuple[str, str, bool, str]] = []       # (tool, what it was called with, whether it did its work, what came back) as they ended
         self.refused: list[tuple[str, str, bool]] = []       # (tool, argument, whether the user has said no and not koda); these calls never ran
         self.checkpoint: str | None = None      # the workspace before the turn (Checkpoints.take), None while nothing can have changed it
+        self.after = ""             # the same as the verifier has seen it, while no call has begun since
         self.ran: list[str] = []        # what else than the edit tools can have changed files: commands, and tools of servers
         self.on_edit = lambda path, edit: None      # hears of each change of an edit tool, so that it can outlive this koda
         self._pending: dict[str, tuple[str, str]] = {}          # calls at work: (tool, what it was called with)
@@ -77,6 +78,7 @@ class ToolLog(BaseCallbackHandler):
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
         name, call, args = (serialized or {}).get("name") or "tool", str(run_id), inputs if isinstance(inputs, dict) else {}
+        self.after = ""
         self._pending[call] = name, (said := arguments(name, args))
         if name in EDIT_TOOLS:
             if self.root and self._in_project(path := self._place(name, said)):

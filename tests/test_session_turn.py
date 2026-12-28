@@ -49,6 +49,25 @@ def play(session, task, steps, undo=False, **kw):
     return run
 
 
+@pytest.mark.parametrize("last, taken", [
+    ([says("고쳤다")], 2),                                                                      # before the first change, and for the verifier
+    ([says("고쳤다"), calls(edit("x = 2", "x = 3")), says("다시 고쳤다")], 3),                   # sent back, so what the verifier saw first is not the end
+    ([calls(shell("sleep 30", background=True)), says("고쳤고 서버도 띄웠다")], 3),              # what still runs can change files after the verdict
+])
+def test_the_end_of_a_turn_is_recorded_once(tmp_path, monkeypatch, last, taken):
+    # In a folder of 100,000 files a snapshot takes a second or two, and the end of every turn took two of them.
+    from koda.checkpoint import Checkpoints
+    times, plain = [], Checkpoints.take
+    monkeypatch.setattr(Checkpoints, "take", lambda self, like=None: times.append(like) or plain(self, like))
+    (tmp_path / "a.py").write_text("x = 1\n")
+    session = Session(tmp_path)
+    play(session, "고쳐줘", [calls(edit("x = 1", "x = 2")), *last], verdicts=["fail", "pass"] if len(last) == 3 else ["pass"])
+    assert len(times) == taken
+    (tmp_path / "mine.txt").write_text("그 뒤에 쓴 글")
+    Undo(session).run()
+    assert (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "mine.txt").exists()
+
+
 def stopped(session, task, steps, when, why="사용자가 중단함", **kw):
     """A turn that is cancelled as soon as when(run) holds."""
     turn = SessionTurn(session, task)
