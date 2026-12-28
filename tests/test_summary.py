@@ -52,7 +52,7 @@ def test_the_words_of_the_running_request_stay_whole():
     spec = "".join(f"- 요구 {i}: 모듈 {i} 를 옮긴다\n" for i in range(600))
     now = t.user(spec).n
     text = summary(t, now, room=5500)
-    assert text_tokens(spec) > 5500 and spec in text and "규칙 39:" in text and text_tokens(text) < 2 * 5500 + 100 and "오래된 요청" in text
+    assert text_tokens(spec) > 5500 and spec in text and all(f"규칙 {i}:" in text for i in range(40)) and text_tokens(text) < 2 * 5500 + 100
     assert "recall(step=" in summary(t, now, room=2000) and text_tokens(summary(t, now, room=2000)) < 4000         # more than half of the space
 
 
@@ -72,6 +72,25 @@ def test_the_oldest_requests_go_first_and_are_counted():
     text = summary(t, room=6000)
     left = sum(f"규칙 {i}:" in text for i in range(80))
     assert 5 < left < 80 and "규칙 79:" in text and "규칙 0:" not in text and f"오래된 요청 {80 - left}개" in text and text_tokens(text) <= 6500
+
+
+def test_a_long_paste_pushes_no_older_request_out():
+    # The rules for every command were in the first request, and seven of twenty-five summaries were without it. "Build the reports from the minutes" was
+    # answered with "there are no minutes", because a log of 15,000 characters had taken their place, too.
+    t = Transcript()
+    rules, minutes = "공통 규칙이야. 뒤에 나올 명령에도 전부 적용돼. " + "오류는 한 줄로 쓴다. " * 100, "회의록을 그대로 붙일게. " + "점심 먹고 이어서 하죠. " * 900
+    for words in (rules, "입고와 출고야. " * 20, minutes, *(f"{i}번째 명령을 만들자. " * 5 for i in range(4, 10))):
+        did = {e.n: "수정한 파일: " + "depot/items.py, " * 20 for e in t.entries if e.kind == "user"}
+        t.user(words)
+        t.end()
+    now = t.user("화면 기록이야. " + "[09:00] stock => SE|A-10|57 " * 550).n
+    text = summary(t, now, room=2600, did=did)
+    assert "공통 규칙이야" in text and "회의록을 그대로 붙일게" in text and "오래된 요청" not in text and text.count("[09:00]") == 550
+    assert all(f"{i}번째 명령을 만들자. " * 5 in text for i in range(4, 10)) and text_tokens(text) < 2.3 * 2600       # their words before what koda has seen them do
+    [beginning] = [line for line in summary(t, now, room=1100, did=did).splitlines() if "회의록을 그대로" in line]
+    assert len(beginning) < 200 and beginning.endswith("전문은 recall(step=4))")
+    wide = summary(t, now, room=20_000, did=did)
+    assert rules in wide and wide.count("한 일: ") == 9 and "첫머리만" not in wide
 
 
 def test_what_was_taken_back_is_marked():

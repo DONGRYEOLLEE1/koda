@@ -117,10 +117,14 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
         words = _folded(query).split()
         if not words:
             raise ToolException("query 나 step 중 하나를 주어라.")
-        hits = before(words) if past_sessions else here(words)
+        places = [("지난 세션", before), ("이 대화", here)]
+        (asked, look), (other, look_there) = places if past_sessions else reversed(places)
+        found = ""
+        if not (hits := look(words)) and (hits := look_there(words)):       # told only that it is not there, a model takes it for nowhere
+            found = f"'{query}' 이(가) {asked}에는 없고 {other}에 있다.\n"
         if not hits:
-            return f"'{query}' 이(가) {'지난 세션' if past_sessions else '이 대화'}에 없다."
+            return f"'{query}' 이(가) 이 대화에도 지난 세션에도 없다."
         more = f"\n(전체 {len(hits)}건 중 최근 {_HITS}건. 단어를 더해 좁혀라)" if len(hits) > _HITS else ""
-        return redact("\n".join(hits[:_HITS]))[0] + more
+        return found + redact("\n".join(hits[:_HITS]))[0] + more
 
     return [recall]

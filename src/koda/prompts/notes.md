@@ -29,6 +29,9 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 - 여기에 없는 값, 오류 문구, 파일 내용을 기억나는 것처럼 적지 마라. 필요하면 `recall(step=번호)` 로 그 단계의 전문을 보거나 `recall(query=...)` 로 찾아라.
 - 파일은 그 뒤에 바뀌었을 수 있으니 지금 내용은 파일에서 확인하라. 요구나 규칙이 적힌 파일로 일하던 중이면, 이어서 하기 전에 그 파일을 다시 읽어라.
 
+## beginning
+자리가 없어 첫머리만 남겼다. 전문은 recall(step={step})
+
 ## left_out
 이보다 오래된 요청 {count}개는 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다.
 

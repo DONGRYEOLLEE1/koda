@@ -184,3 +184,17 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
     assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session
+
+
+def test_recall_says_where_else_something_is(tmp_path):
+    # An agent looked for the minutes the user had pasted into this conversation among the earlier sessions, heard "not there", and asked the user for them.
+    old = Session(tmp_path, "old")
+    old.add_turn("로그인 버그를 고쳐줘", "세션 만료 시간을 30분으로 바꿨습니다.", "pass")
+    old.save()
+    s = conversation(tmp_path)
+    s.transcript.user("회의록을 붙일게. 유나: 예약부터 정합시다")
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
+    here = tool.invoke({"query": "회의록", "past_sessions": True})
+    assert here.startswith("'회의록' 이(가) 지난 세션에는 없고 이 대화에 있다.\n[3] 사용자: 회의록을 붙일게")
+    assert tool.invoke({"query": "만료 시간"}).startswith("'만료 시간' 이(가) 이 대화에는 없고 지난 세션에 있다.\n[2")
+    assert tool.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에도 지난 세션에도 없다."
