@@ -2544,8 +2544,7 @@ def test_non_diff_edit_output_stays_in_step(tmp_path):
         async with app.run_test(size=(120, 30)) as pilot:
             app.post_message(ToolStart("r1", "edit_file", "b.py"))
             app.post_message(ToolEnd("r1", "오류: old 를 찾지 못했다\n비슷한 줄:", ok=False, name="edit_file"))
-            assert await _wait(pilot, lambda: bool(app.query(StepLine)))
-            assert not app.query(DiffBlock) and app.query_one(StepLine).failures == 1
+            assert await _wait(pilot, lambda: bool(app.query(StepLine)) and app.query_one(StepLine).failures == 1) and not app.query(DiffBlock)
     asyncio.run(go())
 
 
