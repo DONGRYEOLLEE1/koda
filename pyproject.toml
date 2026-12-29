@@ -1,6 +1,6 @@
 [project]
 name = "koda"
-version = "0.3.4"
+version = "0.4.0"
 description = "A coding agent for the terminal: one agent in one conversation per session, with changes checked against the file diff and the tool log"
 readme = "README.md"
 requires-python = ">=3.13"

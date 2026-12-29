@@ -16,7 +16,7 @@ from ..files import content_id
 from ..notes import SUB_AGENTS
 from ..prompts import note_text
 from ..textfile import both_ends, printable
-from ..toolnames import DELETE_TOOLS, LOOK_TOOLS, OWN_TOOLS, SHELL_TOOLS
+from ..toolnames import DELETE_TOOLS, LOOK_TOOLS, OWN_TOOLS, SHELL_TOOLS, TALK_TOOLS
 from ..toolnames import EDIT_TOOLS as _EDITS
 from ..transcript import text_of
 from ..workspace import Workspace
@@ -55,6 +55,9 @@ def _first_line(text: str) -> str:
     return short(next((line for line in text.splitlines() if line.strip()), "(출력 없음)"))
 
 
+_STOPPED = {"koda": "koda가 막음", "declined": "사용자가 막음", "in_words": "사용자가 승인 대신 다른 말을 함"}      # why a call never ran
+
+
 class ToolLog(BaseCallbackHandler):
     """What has really run in this turn, sub-agents included: the evidence of the verifier, and what a record says of the turn."""
 
@@ -64,7 +67,7 @@ class ToolLog(BaseCallbackHandler):
         """root: the workspace. With it the log also sees what the edit tools do to their files."""
         self.root = Path(root).resolve() if root else None
         self.calls: list[tuple[str, str, bool, str]] = []       # (tool, what it was called with, whether it did its work, what came back) as they ended
-        self.refused: list[tuple[str, str, bool]] = []       # (tool, argument, whether the user has said no and not koda); these calls never ran
+        self.refused: list[tuple[str, str, str]] = []        # (tool, argument, one of _STOPPED); these calls never ran
         self.checkpoint: str | None = None      # the workspace before the turn (Checkpoints.take), None while nothing can have changed it
         self.after = ""             # the same as the verifier has seen it, while no call has begun since
         self.ran: list[str] = []        # what else than the edit tools can have changed files: commands, and tools of servers
@@ -155,18 +158,22 @@ class ToolLog(BaseCallbackHandler):
     def _record(self, name: str, args: str, ok: bool, text: str) -> None:
         self.calls.append((name, args, ok, both_ends(_shown(text).strip(), _LONG)))
 
-    def refuse(self, call: dict, by_user: bool) -> None:
+    def refuse(self, call: dict, why: str) -> None:
         """A gate stopped this call. Without a record a declined call looks like an agent that did not try."""
-        self.refused.append((call["name"], arguments(call["name"], call["args"]), by_user))
+        self.refused.append((call["name"], arguments(call["name"], call["args"]), why))
 
     @property
     def declined(self) -> bool:
-        return any(by_user for *_, by_user in self.refused)
+        return any(why == "declined" for *_, why in self.refused)
 
     @property
     def idle(self) -> bool:
-        """Whether no tool has run in this turn and none was kept from it. The end of a job that an earlier turn has started is no call."""
-        return not self.refused and all(self._since.get(i) == -1 for i in range(len(self.calls)))
+        """Whether nothing was done in this turn and nothing was kept from it. The end of a job that an earlier turn has started is no call."""
+        return not self.refused and all(self._since.get(i) == -1 or name in TALK_TOOLS for i, (name, *_) in enumerate(self.calls))
+
+    @property
+    def only_talked(self) -> bool:
+        return all(name in TALK_TOOLS for name, *_ in self.calls)
 
     def _edits(self) -> list[int]:
         """Positions in calls of the edit tools that changed the project."""
@@ -189,8 +196,8 @@ class ToolLog(BaseCallbackHandler):
     def digest(self) -> str:
         """What this turn has done, for the record of it. Written by koda, so it cannot claim work that did not happen."""
         ran = [(args, _first_line(said)) for name, args, _, said in self.calls if name == "run_command"]
-        halfway = [short(args) for name, args in self._pending.values() if name not in LOOK_TOOLS and name not in SUB_AGENTS]
-        others = sum(name != "run_command" and name not in EDIT_TOOLS for name, *_ in self.calls) - len(self._returns)
+        halfway = [short(args) for name, args in self._pending.values() if name not in LOOK_TOOLS | TALK_TOOLS and name not in SUB_AGENTS]
+        others = sum(name != "run_command" and name not in EDIT_TOOLS | TALK_TOOLS for name, *_ in self.calls) - len(self._returns)
         return " · ".join(filter(None, [
             f"수정한 파일: {short(', '.join(self.edited))}" if self.edited else "",
             *self.put_back,
@@ -212,7 +219,7 @@ class ToolLog(BaseCallbackHandler):
         while left < 0 and gone < len(lines) - 1:
             left, gone = left + len(lines[gone]), gone + 1
         blocks = [f"(앞선 호출 {gone}건은 길이 때문에 뺐다. 실행되지 않았다는 뜻이 아니다)"] if gone else []
-        blocks += lines[gone:] + [f"- (실행되지 않음) {name}({short(args)}): {'사용자' if by_user else 'koda'}가 막음" for name, args, by_user in self.refused]
+        blocks += lines[gone:] + [f"- (실행되지 않음) {name}({short(args)}): {_STOPPED[why]}" for name, args, why in self.refused]
         return "\n".join(blocks) or "(없음)"
 
     def looked(self, room: int = 10**9) -> str:

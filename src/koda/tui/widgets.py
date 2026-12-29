@@ -4,28 +4,30 @@ import datetime
 import re
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from dataclasses import dataclass
 from functools import partial
 from itertools import groupby
+from typing import Protocol
 
 from rich.console import Group, RenderableType
 from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
-from textual.events import Key, Paste
+from textual.events import Click, Paste
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, Collapsible, Input, OptionList, Static, TextArea
+from textual.widget import Widget
+from textual.widgets import Collapsible, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option, OptionDoesNotExist
 
-from ..approvals import preview as _args_preview
 from ..config import PROVIDER_PROFILES
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
-from .model import DIFF_TOOLS, ApprovalRequest, ToolStart
+from .model import DIFF_TOOLS, ToolStart
+from .question import Question, confirmation
 from .tool_handler import LOOKS, label_of, title_of
 
 
@@ -38,6 +40,7 @@ class PromptArea(TextArea):
     @dataclass
     class Submitted(Message):
         value: str
+        reply: bool = False         # written while a question was open, so it is the answer to that
 
     @dataclass
     class PickerNav(Message):
@@ -45,7 +48,10 @@ class PromptArea(TextArea):
 
         key: str
 
-    picker_open = False         # set by the app. The keys of the list go to it then
+    # Set by the app.
+    picker_open = False         # the keys of the list go to it then
+    commands: Container[str] = ()       # koda's own
+    question: Question | None = None        # what is asked above. With nothing written here it takes the keys
 
     def slash_token(self) -> tuple[str, tuple[int, int]] | None:
         """(the command that is being typed, where it begins)."""
@@ -67,6 +73,29 @@ class PromptArea(TextArea):
             return None
         return query, (row, i)
 
+    def _answers(self, question: Question, key: str) -> bool:
+        """Whether a key was for the question."""
+        if key == "enter":
+            if question.request is None and next(iter(self.text.split()), "") in self.commands:
+                return False        # the person asks koda for something else
+            if taken := question.takes(self.text):
+                self.clear()
+            return taken is not False
+        if key in ("pageup", "pagedown"):
+            return question.turn_page(-1 if key == "pageup" else 1)
+        if self.text or key not in ("up", "down"):
+            return False
+        question.action_move(-1 if key == "up" else 1)
+        return True
+
+    def on_focus(self) -> None:
+        if self.question is not None:
+            self.question.gets_keys(True)
+
+    def on_blur(self) -> None:
+        if self.question is not None:
+            self.question.gets_keys(False)
+
     def complete(self, start: tuple[int, int], text: str) -> None:
         """Puts what was picked in the place of what was typed."""
         self.replace(text, start, self.cursor_location)
@@ -77,12 +106,16 @@ class PromptArea(TextArea):
             event.prevent_default()
             self.post_message(self.PickerNav(event.key))
             return
+        if self.question is not None and self._answers(self.question, event.key):
+            event.stop()
+            event.prevent_default()
+            return
         if event.key == "enter":
             event.stop()
             event.prevent_default()
-            text = self.text
+            text, reply = self.text, self.question is not None and not self.question.older
             self.clear()        # here and not in the app: keys of the next request can already be waiting
-            self.post_message(self.Submitted(text))
+            self.post_message(self.Submitted(text, reply))
             return
         if event.key in self._NEWLINE_KEYS:
             event.stop()
@@ -159,8 +192,8 @@ class StepLine(Collapsible):
     def set_state(self, ok: bool | None) -> None:
         """None: it runs. False: it was cut off."""
         self._state = ok
-        self.remove_class("-run", "-ok", "-fail")
-        self.add_class("-run" if ok is None else ("-ok" if ok else "-fail"))
+        self.remove_class("-run", "-ok", "-fail", update=False)
+        self.add_class("-run" if ok is None else ("-ok" if ok else "-fail"), update=self.is_attached)        # styles cost more than all the rest of a step that nobody sees
 
     def again(self) -> Callable[[], StepLine]:
         """Draws it once more. A widget that has left the screen cannot come back."""
@@ -273,30 +306,66 @@ class Steps(Collapsible):
     """Something that holds steps. Folded, and with newer requests below it, it lets go of them until somebody opens it: each step is four widgets,
     and a day of work left 15,000 of them, 700 MB and twice the work for every piece of an answer."""
 
-    _away: list[Callable[[], StepLine]] = []
+    _away: Callable[[], list[StepLine]] | None = None       # draws them while it rests
 
     def steps(self) -> list[StepLine]:
-        """They are not on the screen while it rests."""
-        return [draw() for draw in self._away] or [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
+        return self._away() if self._away else [s for s in self.query_one(Collapsible.Contents).children if isinstance(s, StepLine)]
 
     async def rest(self) -> None:
         """Not while one of them runs: its end would find nobody."""
         if self.collapsed and not self._away and (steps := self.steps()) and all(step.ended for step in steps):
-            self._away = [step.again() for step in steps]
+            drawn = [step.again() for step in steps]
+            self._away = lambda: [draw() for draw in drawn]
             await self.query_one(Collapsible.Contents).remove_children(steps)
 
     def _watch_collapsed(self, collapsed: bool) -> None:
         super()._watch_collapsed(collapsed)
         if self._away and not collapsed:
-            drawn, self._away = [draw() for draw in self._away], []
+            drawn, self._away = self._away(), None
             self.query_one(Collapsible.Contents).mount_all(drawn, before=0 if self.query_one(Collapsible.Contents).children else None)
 
 
+def _in_place(widget: Widget, turn: Callable[[], None]) -> None:
+    """Folds something without moving what the reader has clicked on: what is above it gets longer or shorter."""
+    place = widget.query_ancestor(VerticalScroll)
+    row = lambda: widget.virtual_region.y - place.scroll_offset.y       # its region is that of the last drawing, which knows nothing of a shorter conversation yet
+    before = max(row(), 0)      # of a long one that is folded from its middle the title comes into sight
+
+    def back() -> None:
+        if moved := row() - before:
+            place.scroll_relative(y=moved, animate=False)
+    turn()
+    widget.call_after_refresh(back)
+
+
 class DiffBlock(Static):
-    """What an edit has changed. It is no step but a result, so it stays when the steps fold."""
+    """What an edit has changed. It is no step but a result, so it is seen without a click. A long one folds into its title once the answer has been read."""
+
+    SHORT = 12      # lines that never fold. Half of all changes are longer, and those of one request often fill several windows
+    BINDINGS = [("enter", "turn", "접기·펼치기")]
 
     def __init__(self, title: str, diff: str) -> None:
-        super().__init__(Group(Text(title, style="bold"), _diff(diff)), classes="diff-block", markup=False)
+        self._title, self._lines = title, diff
+        self._folds = diff.count("\n") >= self.SHORT
+        self._whole = True
+        super().__init__(self._drawn(), classes="diff-block", markup=False)
+        self.can_focus = self._folds
+
+    def _drawn(self) -> RenderableType:
+        title = Text(f"{'▾' if self._whole else '▸'} {self._title}" if self._folds else self._title, style="bold")
+        return Group(title, _diff(self._lines)) if self._whole else title
+
+    def show_whole(self, whole: bool) -> None:
+        if self._folds and whole != self._whole:
+            self._whole = whole
+            self.update(self._drawn())
+
+    def action_turn(self) -> None:
+        _in_place(self, partial(self.show_whole, not self._whole))
+
+    def on_click(self, event: Click) -> None:
+        if event.y == 0 or not self._whole:        # the title. Lines are clicked on to select them
+            self.action_turn()
 
 
 class AgentStep(StepLine, Steps):
@@ -351,7 +420,15 @@ class AgentStep(StepLine, Steps):
         self._body.update(f"보고\n{output or '(보고 없음)'}")
 
 
-def in_short(steps: list[StepLine]) -> str:
+class Step(Protocol):
+    """What the line of a group tells of the steps in it: StepLine, and what past.py knows of one that nobody has asked to see."""
+
+    title: object
+    labels: list[str]
+    failures: int
+
+
+def in_short(steps: list[Step]) -> str:
     """What was done in these steps: `읽기 6 · 검색 2 · 명령 10 · 실패 1`. Thoughts count when there is nothing else."""
     acts = [s for s in steps if not isinstance(s, ReasoningStep)] or steps
     done = Counter(what for s in acts for what in s.labels)
@@ -380,19 +457,25 @@ class ProcessGroup(Steps):
         self.last = step
         await self.query_one(Collapsible.Contents).mount(step)
 
-    def _what_was_done(self) -> str:
-        acts = [s for s in self.steps() if not isinstance(s, ReasoningStep)]
-        if len(acts) == 1 and len(acts[0].labels) == 1:       # a single one says more by itself
-            return str(acts[0].title)
-        return in_short(self.steps())
+    @classmethod
+    def of(cls, steps: list[Step], secs: int, draw: Callable[[], list[StepLine]]) -> ProcessGroup:
+        """One that is over. Nothing but its line is drawn until somebody opens it."""
+        group = cls()
+        group._tell(steps, secs)
+        group._away = draw
+        return group
+
+    def _tell(self, steps: list[Step], secs: int) -> None:
+        acts = [s for s in steps if not isinstance(s, ReasoningStep)]
+        done = str(acts[0].title) if len(acts) == 1 and len(acts[0].labels) == 1 else in_short(steps)        # a single one says more by itself
+        self.title = Content(f"{done} · {elapsed_text(secs)}")
+        self.told = self.collapsed = True
 
     def summarize(self) -> None:
         """Folds the group, once: whoever opens it again wants to read it."""
-        if self.told:
-            return
-        self.told = True
-        self.title = Content(f"{self._what_was_done()} · {elapsed_text(int(time.monotonic() - self._t0))}")
-        self._folding, self.collapsed = not self.collapsed, True
+        if not self.told:
+            self._folding = not self.collapsed
+            self._tell(self.steps(), int(time.monotonic() - self._t0))
 
     def scroll_visible(self, *args, **kwargs) -> None:
         """Textual moves the view to what was opened or folded. At the end of a turn it is koda that folds, and the user wants to see the answer."""
@@ -402,14 +485,15 @@ class ProcessGroup(Steps):
 
 
 class WorkLine(Static):
-    """Stands in front of all a turn did on its way to the answer, says how much that was, and folds it away. What was changed and the answer stay."""
+    """Stands between all a turn did on its way and the answer, which looks like the words before it, and says how much that was. A click folds it away.
+    What was changed stays."""
 
     can_focus = True
     BINDINGS = [("enter", "turn", "접기·펼치기")]
 
     def __init__(self, text: str, way: list) -> None:
         self._says, self._way = text, way
-        self.touched = False
+        self.by_hand = False        # somebody has opened or folded it, and it stays that way
         super().__init__(f"▾ {text}", classes="work-line", markup=False)
 
     def show_way(self, shown: bool) -> None:
@@ -418,8 +502,8 @@ class WorkLine(Static):
         self.update(f"{'▾' if shown else '▸'} {self._says}")
 
     def action_turn(self) -> None:
-        self.touched = True
-        self.show_way(not (self._way and self._way[0].display))
+        self.by_hand = True
+        _in_place(self, partial(self.show_way, not (self._way and self._way[0].display)))
 
     def on_click(self) -> None:
         self.action_turn()
@@ -436,103 +520,6 @@ def todo_text(todos: list[dict], rows: int = 6) -> Text:
     if len(todos) > rows:
         out.append(f"\n   외 {len(todos) - rows}개", style="dim")
     return out
-
-
-_A_MOMENT_S = 0.7
-
-
-class Question(ModalScreen[object]):
-    """A dialog that needs an answer: one letter alone or its number, and Enter. The mouse and Esc count at once. The numbers are for those whose keyboard writes no y.
-
-    It can come up while the user types. So its buttons never take the focus, or the Enter at the end of a request would press one, and what is
-    longer than an answer goes on to the prompt.
-    """
-
-    AUTO_FOCUS = "VerticalScroll"       # for the arrow keys
-    BINDINGS = [("escape", "dismiss(False)", "거부")]
-
-    def __init__(self, title: str, body: str, answers: list[tuple], note: str = "") -> None:
-        """answers: (letter, label, variant, id, value) per button. The last one is the no, which Esc gives as well."""
-        super().__init__()
-        self._title, self._body, self._note = title, body, note
-        self._answers = answers
-        self._letters = "·".join(letter for letter, *_ in answers)
-        self._line = ""         # typed since the last Enter
-        self._since, self._early = time.monotonic(), False
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="question"):
-            yield Static(f"{self._title}  (ESC {self._answers[-1][1]})", id="question_title", markup=False)
-            with VerticalScroll():
-                yield Static(self._body, id="question_body", markup=False)
-            with Vertical(id="question_answers"):
-                if self._note:
-                    yield Static(self._note, id="question_note", markup=False)
-                yield Static(f"번호나 글자({self._letters}) 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
-                with Horizontal():
-                    for n, (letter, words, variant, id, _) in enumerate(self._answers, 1):
-                        button = Button(f"{n}·{letter} {words}", variant=variant, id=id)
-                        button.can_focus = False
-                        yield button
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(next(value for *_, id, value in self._answers if id == event.button.id))
-
-    def on_paste(self, event: Paste) -> None:
-        self._line += event.text
-
-    def on_key(self, event: Key) -> None:
-        if event.key == "backspace":
-            self._line = self._line[:-1]
-        elif event.is_printable:
-            event.stop()
-            if not self._line:          # a number typed as this comes up was meant for the prompt: nobody can have read the question
-                self._early = time.monotonic() - self._since < _A_MOMENT_S
-            self._line += event.character
-        elif event.key == "enter" and self._line:
-            number = int(self._line) if len(self._line) == 1 and self._line.isdecimal() and not self._early else 0         # some keyboards have digits of their own
-            for n, (letter, *_, value) in enumerate(self._answers, 1):
-                if self._line.lower() == letter or number == n:
-                    self.dismiss(value)
-                    return
-            self._hand_on("\n")
-            # In the row of the hint: another one would push the question out of a small window.
-            self.query_one("#question_keys", Static).update(f"답이 아닙니다. 번호나 글자({self._letters}) 하나만 누르고 Enter")
-
-    def _hand_on(self, end: str = "") -> None:
-        """More than a letter was meant for the prompt behind this dialog. A dialog in between can have been asking for a key."""
-        if len(self._line) > 1 and len(self.app.screen_stack) == 2:
-            self.app.query_one("#prompt", PromptArea).insert(self._line + end)
-        self._line = ""
-
-    def dismiss(self, result=None):
-        self._hand_on()
-        return super().dismiss(result)
-
-
-class ApprovalModal(Question):
-    """Whether a tool may run: True for this once, an approvals.Scope for the session, False for no."""
-
-    def __init__(self, request: ApprovalRequest) -> None:
-        self.request = request
-        scopes = list(zip("as", request.offers))
-        for_all = [
-            (letter, "세션 허용", "warning" if letter == "s" else "primary", f"approve_session_{letter}", scope)
-            for letter, scope in scopes
-        ]
-        note = "\n".join(f"{letter}: 이번 세션 동안 {scope.label} 허용" for letter, scope in scopes)
-        super().__init__(
-            f"[승인 필요] 도구: {request.tool}", _args_preview(request.tool, request.args, request.why),
-            [("y", "승인", "success", "approve", True), *for_all, ("n", "거부", "error", "deny", False)],
-            note=note or "세션 동안 허용할 수 없는 호출입니다. 매번 묻습니다.",
-        )
-
-
-class ConfirmScreen(Question):
-    """A yes or no before something that cannot be taken back, such as deleting a session."""
-
-    def __init__(self, title: str, body: str, yes: str = "확인") -> None:
-        super().__init__(title, body, [("y", yes, "error", "confirm_yes", True), ("n", "취소", "default", "confirm_no", False)])
 
 
 _STATUS = {
@@ -654,8 +641,23 @@ class McpScreen(ModalScreen[None]):
         self._on_add()
 
     def action_delete(self) -> None:
-        if (s := self._current()) is not None:
-            self._on_delete(s)
+        s = self._current()
+        if s is None or self.query(Question):
+            return
+
+        dialog = self.query_one("#mcp_dialog")
+
+        def answered(yes) -> None:
+            dialog.remove_class("-asks")
+            self.query_one("#mcp_list").focus()
+            if yes:
+                self._on_delete(s)
+
+        question = confirmation("서버 삭제", f"'{s.name}' 을(를) 설정 파일에서 지웁니다.", "삭제", answered)
+        question.can_focus = True
+        dialog.add_class("-asks")       # the tools of a server alone can fill the window
+        dialog.mount(question)
+        self.call_after_refresh(question.focus)
 
     def action_persist(self) -> None:
         if (s := self._current()) is not None:
@@ -853,7 +855,7 @@ class SessionPanel(Vertical):
             t.append("\n  답변 중", style="yellow")
             return t
         if state == "approval":
-            t.append("\n  승인 대기", style="bold yellow")
+            t.append("\n  답을 기다림", style="bold yellow")
             return t
         t.append("\n  ")
         if state == "failed":

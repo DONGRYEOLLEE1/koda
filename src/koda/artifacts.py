@@ -1,4 +1,4 @@
-"""The outputs of tools that were too long for the conversation, kept as a whole for read_artifact."""
+"""What tools have given and the conversation has no place for: outputs that were too long, kept as a whole for read_artifact, and pictures, for the person."""
 from __future__ import annotations
 
 import hashlib
@@ -6,16 +6,30 @@ import re
 from contextvars import ContextVar
 from itertools import accumulate
 from pathlib import Path
+from typing import NamedTuple
 
 from langchain_core.tools import ToolException
 
 from .config import store_of
 from .credentials import redact
+from .textfile import write_atomic
 
 _LONGEST_LINE = 2000        # a page of an output is a range of lines, so one endless line could not be read on
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 파일당 hard cap
 ROOM: ContextVar[int] = ContextVar("room", default=10**9)       # characters the result of the running call may have
+_PICTURES = {"png": rb"\x89PNG\r\n\x1a\n", "jpg": rb"\xff\xd8\xff", "gif": rb"GIF8[79]a", "webp": rb"RIFF....WEBP"}      # by their first bytes
 _AROUND = 300       # of them for what stands around a page: where it is from, and where it goes on
+
+
+class Drawn(NamedTuple):
+    """What a tool has drawn or looked at, as it was at that moment: its file can be another one a second later."""
+
+    data: bytes
+    name: str
+
+
+class Kept(tuple):
+    """Files of the store with pictures, in place of what is in them."""
 
 
 def fitting(lines: list[str]) -> list[str]:
@@ -46,6 +60,17 @@ class ArtifactStore:
             (self.dir / f"{aid}.txt").write_bytes(data)
             self._saved[key] = {"id": aid, "lines": len(data.decode("utf-8", errors="replace").splitlines())}       # counted as read_range() does
         return self._saved[key]
+
+    def picture(self, data: bytes, name: str) -> Path:
+        """The file of a picture as it is now: the next render of the same name writes over the first. The same picture again is the same file.
+        ValueError when it is none. A click opens it, so its ending says what it is, and never what a server has called it: a Mac runs a .command."""
+        if (kind := next((kind for kind, begins in _PICTURES.items() if re.match(begins, data, re.S)), None)) is None:
+            raise ValueError("no picture")
+        name = "".join("_" if c in "/\\:" or not c.isprintable() else c for c in name)[:60].strip(". ")       # a person reads it, in any language
+        path = self.dir / hashlib.sha256(data).hexdigest()[:8] / f"{name or 'image'}.{kind}"
+        if not path.exists():
+            write_atomic(path, data)
+        return path
 
     def read_range(self, artifact_id: str, start: int = 1, end: int = 200) -> str:
         """Lines start to end, counted from 1. The id comes from the model and nobody is asked, so it is looked up and never becomes part of a path."""

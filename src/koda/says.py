@@ -28,6 +28,7 @@ _OF_A_KIND = {
     "heartbeat": "진행 중… ({} 경과)",
     "think": "생각 중… (~{} tok)",
     "memory": "기억: {}",
+    "picture": "이미지: {}",
 }
 
 

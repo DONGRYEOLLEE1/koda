@@ -168,7 +168,9 @@ def test_all_tools_reach_the_agent(run, monkeypatch):
     real = R.Agent
     monkeypatch.setattr(R, "Agent", lambda *a, **k: given.setdefault("agent", real(*a, **k)))
     run(says("답"), mcp_tools=[mcp__docs__read_file])
-    assert set(given["agent"].loop.calls.tools) == OWN_TOOLS - {"skill", "run_readonly_command"} | {"mcp__docs__read_file"}
+    assert set(given.pop("agent").loop.calls.tools) == OWN_TOOLS - {"skill", "run_readonly_command", "ask_user"} | {"mcp__docs__read_file"}
+    run(says("답"), ask=lambda question, options: None)         # there is somebody to ask
+    assert set(given["agent"].loop.calls.tools) == OWN_TOOLS - {"skill", "run_readonly_command"}
 
 
 def test_images_go_to_the_provider_in_use(run, monkeypatch):

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Container
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -197,8 +198,11 @@ class Transcript:
                         usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta)
 
     def tool(self, m: ToolMessage) -> Entry:
-        ok = m.status != "error"
-        return self.add("tool", call=m.tool_call_id, name=m.name, content=m.content if ok else f"{FAILED}{m.content}", ok=ok)
+        """For whoever opens the session again: pictures, their files among its artifacts, and fate, "never" for a call that has not run, "cut" for one whose end
+        nobody has seen."""
+        ok, pictures, fate = m.status != "error", m.additional_kwargs.get("pictures"), m.additional_kwargs.get("fate")
+        return self.add("tool", call=m.tool_call_id, name=m.name, content=m.content if ok else f"{FAILED}{m.content}", ok=ok,
+                        **({"pictures": ["/".join(Path(p).parts[-2:]) for p in pictures]} if pictures else {}), **({"fate": fate} if fate else {}))
 
     # --- reading ---
 
@@ -288,10 +292,12 @@ class Transcript:
         self.close_calls()
         self.note("stopped", note_text("killed"))
 
-    def close_calls(self) -> None:
-        """Calls without a result get one, because no server takes a call without it."""
+    def close_calls(self, begun: Container[str] | None = None) -> None:
+        """Calls without a result get one, because no server takes a call without it. begun: the ids of those that have run, None when nobody knows."""
         for call in self.open_calls():
-            self.tool(ToolMessage(note_text("interrupted"), tool_call_id=call["id"], name=call["name"], status="error"))
+            ran = begun is None or call["id"] in begun
+            self.tool(ToolMessage(note_text("interrupted" if ran else "not_begun"), tool_call_id=call["id"], name=call["name"], status="error",
+                                  additional_kwargs={"fate": "cut" if ran else "never"}))
 
     def open_calls(self) -> list[dict]:
         """Calls of the last reply without a result."""

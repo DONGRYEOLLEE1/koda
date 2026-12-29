@@ -142,7 +142,7 @@ def test_next_turn_does_not_begin_with_the_connections_of_the_last(tmp_path):
     settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema")
     session = Session(tmp_path)         # without a title, which is a call without a stream: such a connection stays open
     try:
-        answers = [asyncio.run(asyncio.wait_for(run_task("무슨 파일이 있어?", Workspace(tmp_path), lambda n, a: True, lambda t: None, seen.append, session=session, settings=settings), 20))["final"] for _ in range(3)]
+        answers = [asyncio.run(asyncio.wait_for(run_task("무슨 파일이 있어?", Workspace(tmp_path), lambda n, a: True, lambda t: None, seen.append, session=session, settings=settings, ask=print), 20))["final"] for _ in range(3)]
         assert [t["function"]["name"] for t in server.bodies[0]["tools"]] == [t.name for t in tools_of(session, Workspace(tmp_path))]         # what /context counts
     finally:
         server.http.shutdown()

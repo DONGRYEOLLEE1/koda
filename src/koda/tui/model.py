@@ -44,13 +44,23 @@ class PhaseEvent(SessionMessage):
 
 @dataclass
 class ApprovalRequest(SessionMessage):
-    """May this call run? resolve(True | Scope | False) lets the worker go on. offers: what can be allowed for the whole session. why: what koda knows about the call."""
+    """May this call run? resolve(True | Scope | False) lets the worker go on, None when the user has written something instead, which waits in the queue.
+    offers: what can be allowed for the whole session. why: what koda knows about the call."""
 
     tool: str
     args: object
     resolve: Callable[[object], None]
     offers: Sequence = ()
     why: str = ""
+
+
+@dataclass
+class UserQuestion(SessionMessage):
+    """What the agent wants to know. resolve(None) when the answer waits in the queue, False when the user passes it over."""
+
+    question: str
+    options: Sequence[tuple[str, str]]      # (label, what comes of it)
+    resolve: Callable[[object], None]
 
 
 @dataclass

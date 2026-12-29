@@ -86,5 +86,5 @@ Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280
 - WebKit draws as Safari does, so fonts and form controls look a little different from Chromium. It draws into a window that is never shown, with sound and speech off, and without your clipboard, camera or keyboard. A link that belongs to another app, such as `mailto:`, opens nothing and is named instead.
 - Pixel-identical renders prove equality, but a pixel difference is not evidence of a layout difference. Compare with `screen_diff`.
 - A design taller than the viewport is rendered with the viewport height set to the design height, not with `full_page`, so that the two sizes match.
-- The TUI shows the tool lines (`렌더 · ...`, `화면 분석 · ...`, `화면 비교 · ...`) but does not display images.
+- What the agent has rendered or looked at stands below its tool line in the TUI: drawn in Ghostty and kitty, where a click opens it large beside the conversation, and a line with its name in any other terminal, where a click opens it in the viewer of your system. `koda run` and `koda chat` print where the file is.
 - `parse_screen` and `screen_diff` read images in the workspace only; copy others into it first.
