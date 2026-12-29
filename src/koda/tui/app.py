@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -68,11 +69,11 @@ from .model import (
     UserQuestion,
     tamed,
 )
+from .crew import AgentRow, CrewGroup
 from .runner import TuiTurnRunner
 from .tool_handler import title_of
 from .viewer import Viewer
 from .widgets import (
-    AgentStep,
     DiffBlock,
     InfoScreen,
     McpAddScreen,
@@ -179,7 +180,8 @@ class TurnView:
     pictures: Pictures | None = None            # of the group
     pictured: dict[str, str] = field(default_factory=dict)      # the last one of each name, see is_new()
     steps: dict[str, StepLine] = field(default_factory=dict)            # of the calls that run, by their id
-    agents: dict[str, AgentStep] = field(default_factory=dict)          # sub-agents by their key, see notes
+    crew: CrewGroup | None = None               # takes the next sub-agent
+    agents: dict[str, AgentRow] = field(default_factory=dict)           # sub-agents by their key, see notes
     todos: list[dict] = field(default_factory=list)
 
     def goes_on(self) -> None:
@@ -251,7 +253,7 @@ class KodaTui(App):
     #conv_stack { width: 1fr; height: 1fr; }
     #session_panel { width: 30; height: 1fr; background: $panel; padding: 0 1; }
     #session_panel.-hidden { display: none; }
-    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line { text-wrap: nowrap; text-overflow: ellipsis; }
+    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line, .crew-line { text-wrap: nowrap; text-overflow: ellipsis; }
     #sp_title { height: 1; text-style: bold; color: $accent; margin-bottom: 1; }
     #sp_list { height: 1fr; border: none; background: transparent; padding: 0; }
     #sp_list > .option-list--option { padding: 0 0 1 0; }
@@ -319,6 +321,19 @@ class KodaTui(App):
     StepLine > Contents { padding: 0 0 0 2; }
     .work-line { color: $text-muted; height: 2; border-top: solid $foreground 20%; }
     .work-line:hover, .work-line:focus { color: $text; }
+    .crew, .crew-rows, .agent-row, .agent-body { height: auto; }
+    .crew-line, .agent-head { height: 1; }
+    .crew-line { color: $text-muted; }
+    .crew-line:hover, .crew-line:focus { color: $text; }
+    .crew.-several .crew-rows { border-left: solid $foreground 20%; padding: 0 0 0 1; }
+    .agent-head:hover, .agent-head:focus { background: $foreground 8%; }
+    .agent-body { margin: 0 0 0 2; }
+    .agent-task { color: $text-muted; }
+    .agent-head > .agent--works { color: $text-accent; }
+    .agent-head > .agent--done { color: $text-success; }
+    .agent-head > .agent--failed { color: $text-error; }
+    .agent-head > .agent--asks, .agent-head > .agent--stopped { color: $text-warning; }
+    .agent-head > .agent--waits, .agent-head > .agent--quiet { color: $text-muted; }
     #todo { height: auto; max-height: 8; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
     StepLine Static { color: $text-muted; }
     StepLine.-run CollapsibleTitle { color: $text-disabled; }
@@ -1045,8 +1060,8 @@ class KodaTui(App):
         run = self._active
         if run.busy:
             self.query_one("#activity", Static).update(self._activity_text(run))
-            for agent in run.turn.agents.values():
-                agent.tick()
+            for row in run.turn.agents.values():
+                row.tick(self._spin())
         if run.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
             self._refresh_statusline()
         self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._states(), self._spin())
@@ -1061,7 +1076,9 @@ class KodaTui(App):
             t.append(f" · {phrase('activity.thinking', tokens=turn.thinking)}", style="dim italic")
         if run.queue:
             t.append(f" · {phrase('activity.queued', n=len(run.queue))}", style="bold")
-        if turn.detail and not run.asked:
+        if at_work := sum(row.state == "works" for row in turn.agents.values()):
+            t.append(f" · {phrase('activity.sub_agents', n=at_work)}", style="dim")
+        elif turn.detail and not run.asked:
             step = phrase("activity.and_others", step=turn.detail, n=len(turn.steps) - 1) if len(turn.steps) > 1 else turn.detail
             t.append(f" · {step}", style="dim")
         return t
@@ -1074,7 +1091,7 @@ class KodaTui(App):
             run.runner.cancel_review()
 
     def _spin(self) -> str:
-        return _SPINNER[self._spin_i]
+        return _SPINNER[self._spin_i] if self.animation_level != "none" else "●"
 
     # --- the list above the prompt: paths behind an @, commands behind a / ---
 
@@ -1416,6 +1433,9 @@ class KodaTui(App):
         for run_id, step in run.turn.steps.items():
             cut_step(step, run_id)
         run.turn.steps = {}
+        for row in run.turn.agents.values():
+            row.stops()
+        self._crew_ends(run.turn)
         for w in run.turn.widgets:
             if isinstance(w, ProcessGroup):
                 w.summarize()
@@ -1457,6 +1477,7 @@ class KodaTui(App):
             turn.called = False
         turn.detail = ""            # a call that was declined or refused never began, and nothing else says that it is over
         turn.reply_md, turn.reply_at = turn.prose_md, len(turn.prose_text)
+        self._crew_ends(turn)
         if not turn.away:           # the next try at a server that is away begins like any reply. The first word from it ends the wait
             turn.goes_on()
 
@@ -1484,6 +1505,13 @@ class KodaTui(App):
         if turn.group is not None and not turn.steps:
             turn.group.summarize()
         turn.group = turn.pictures = None
+
+    @staticmethod
+    def _crew_ends(turn: TurnView) -> None:
+        """The sub-agents of one reply have reported, and those of the next one stand in a group of their own."""
+        if turn.crew is not None:
+            turn.crew.fold()
+        turn.crew = None
 
     async def _close_prose(self, run: SessionRun) -> None:
         turn = run.turn
@@ -1524,10 +1552,10 @@ class KodaTui(App):
             self.notify(says(msg.phase))
         elif kind in ("verify", "wait"):
             turn.label, turn.detail, turn.away = says(msg.phase), "", which == "server"
-        elif kind == "agent":           # its line in the conversation says the rest
-            key, state, *_ = which.split(":")
-            if state == "begins" and key in turn.agents:
-                turn.agents[key].start()
+        elif kind == "agent":
+            event = tamed(json.loads(which))
+            if row := turn.agents.get(event["key"]):
+                row.hears(event)
         elif kind == "picture":
             await self._show_picture(run, which)
         elif kind == "model":
@@ -1795,7 +1823,7 @@ class KodaTui(App):
         """One line in front of an answer that took several steps, see WorkLine."""
         turn = run.turn
         way = [w for w in turn.widgets[:turn.answer_from] if w.is_attached and not self._stays(w, answer)]
-        steps = [s for w in way if isinstance(w, ProcessGroup) for s in w.steps()] + [w for w in way if isinstance(w, AgentStep)]
+        steps = [s for w in way if isinstance(w, ProcessGroup) for s in w.steps()] + [row for w in way if isinstance(w, CrewGroup) for row in w.rows]
         if len(way) < 2 or not steps:
             return
         line = WorkLine(phrase("turn.worked", time=elapsed_text(int(time.monotonic() - turn.began)), steps=in_short(steps)), way)
@@ -1815,30 +1843,30 @@ class KodaTui(App):
         turn = run.turn
         turn.goes_on()
         self._keep_up(run)
-        turn.detail = title_of(msg.name, msg.about)
         if msg.starts:
             await self._agent_starts(run, msg)
             return
         if msg.agent:
-            place = turn.agents.get(msg.agent)
-            if place is None or not place.is_attached:
-                return
-            place.does(turn.detail)
-        else:
-            place = await self._group(run)
-            turn.answer_starts()
+            if row := turn.agents.get(msg.agent):
+                row.starts(msg)
+            return
+        turn.detail = title_of(msg.name, msg.about)
+        place = await self._group(run)
+        turn.answer_starts()
         line = turn.steps[msg.run_id] = line_for(msg, place.last)
         if line is not place.last:
             await place.add(line)
 
     async def _agent_starts(self, run: SessionRun, msg: ToolStart) -> None:
-        """A sub-agent has a line of its own in the conversation, which stays when the steps around it fold."""
+        """A sub-agent has a line of its own in the conversation, beside the others of the same reply."""
+        turn = run.turn
         await self._close_prose(run)
         self._group_ends(run)
-        step = AgentStep(msg.name, msg.about, waits=msg.name == "delegate")
-        run.turn.steps[msg.run_id] = run.turn.agents[msg.starts] = step
-        await self._put(run, step)
-        run.turn.answer_starts()
+        if turn.crew is None or not turn.crew.is_attached:
+            turn.crew = await self._put(run, CrewGroup())
+        row = turn.agents[msg.starts] = AgentRow(msg.name, msg.about, msg.task)
+        turn.crew.add(row)
+        turn.answer_starts()
 
     @on(ReasoningEnd)
     async def _on_reasoning_end(self, msg: ReasoningEnd) -> None:
@@ -1862,14 +1890,19 @@ class KodaTui(App):
     async def _on_tool_end(self, msg: ToolEnd) -> None:
         run = self._run_of(msg)
         turn = run.turn
+        if msg.agent:           # its edits stand behind its line, and the answer says what came of them
+            if row := turn.agents.get(msg.agent):
+                row.finishes(msg)
+            return
+        if row := turn.agents.get(msg.run_id):
+            row.finish(msg.output, msg.ok)
+            return
         step = turn.steps.pop(msg.run_id, None)
         if not turn.steps:
             turn.detail = ""
         if step is None:
             return
         finish_step(step, msg.run_id, msg.output, msg.ok)
-        if msg.agent:           # its edits stand behind its line, and the answer says what came of them
-            return
         if not msg.ok:
             self._refresh_statusline()       # the call may have found out that a server has ended
             return

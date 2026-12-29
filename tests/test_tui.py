@@ -1489,12 +1489,8 @@ def test_steps_fold_into_a_sentence_when_the_agent_speaks(tmp_path):
 
 
 def test_a_line_is_cut_where_the_window_ends(tmp_path):
-    from koda.tui.widgets import AgentStep
-
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        post = kw["extra_callbacks"][0]._post
-        post(ToolStart("ka", "delegate", "주소와 적립금 문의를 고치고 회귀 테스트를 더하기", starts="ka"))
-        post(ToolStart("1", "run_command", "주소 테스트 실행", agent="ka"))
+        kw["extra_callbacks"][0]._post(ToolStart("1", "run_command", "주소와 적립금 문의를 고친 뒤에 회귀 테스트까지 모두 다시 실행하기"))
         await asyncio.sleep(3)
         return _result(final="끝")
 
@@ -1502,17 +1498,16 @@ def test_a_line_is_cut_where_the_window_ends(tmp_path):
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(70, 30)) as pilot:
             await _submit(pilot, "고쳐줘")
-            assert await _wait(pilot, lambda: app.query(AgentStep) and "주소 테스트 실행" in str(app.query_one(AgentStep).title))
-            row = lambda: next((r for r in _drawn(app).splitlines() if "◆" in r), "")
-            assert await _wait(pilot, lambda: "일하는 중" in row() and row().endswith("…")) and app.query_one(AgentStep).size.height == 1
+            row = lambda: next((r for r in _drawn(app).splitlines() if "⏺" in r), "")
+            assert await _wait(pilot, lambda: "주소와" in row() and row().endswith("…")) and app.query_one(StepLine).size.height == 1
             await pilot.resize_terminal(170, 30)
-            assert await _wait(pilot, lambda: row().endswith("도구 1번 · 명령 · 주소 테스트 실행 · 주소와 적립금 문의를 고치고 회귀 테스트를 더하기"))
+            assert await _wait(pilot, lambda: row().endswith("명령 · 주소와 적립금 문의를 고친 뒤에 회귀 테스트까지 모두 다시 실행하기"))
     asyncio.run(go())
 
 
 def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
     from koda.tui.model import ToolEnd, ToolStart
-    from koda.tui.widgets import AgentStep, DiffBlock, WorkLine
+    from koda.tui.widgets import DiffBlock, WorkLine
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         post = kw["extra_callbacks"][0]._post
@@ -1523,7 +1518,7 @@ def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
         on_token("a.py 를 고치겠습니다.")
         post(ToolStart("2", "edit_file", "a.py"))
         post(ToolEnd("2", "수정함: a.py\n@@ -1 +1 @@\n-x\n+y", name="edit_file"))
-        post(ToolStart("3", "delegate", "화면 고치기", starts="k"))
+        post(ToolStart("3", "delegate", "화면 고치기", starts="3"))
         post(ToolEnd("3", "고쳤다", name="delegate"))
         on_token("모두 고쳤습니다.")
         return _result(final="모두 고쳤습니다.")
@@ -1535,17 +1530,17 @@ def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
             assert await _wait(pilot, _turn_done(app))
             line = app.query_one(WorkLine)
             assert "작업함 · 읽기 1 · 수정 1 · 일 맡기기 1" in _static_text(line)
-            assert _conv_types(app) == ["Static", "ProcessGroup", "Markdown", "ProcessGroup", "DiffBlock", "AgentStep", "WorkLine", "Markdown", "Static"]       # in front of the answer
+            assert _conv_types(app) == ["Static", "ProcessGroup", "Markdown", "ProcessGroup", "DiffBlock", "CrewGroup", "WorkLine", "Markdown", "Static"]       # in front of the answer
             hidden = lambda: [type(w).__name__ for w in app._active.conv.children if not w.display]
             assert not hidden()
             await _submit(pilot, "짧은 질문")
             assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
             assert not hidden() and len(app.query(WorkLine)) == 1       # the short one needs none
             line.on_click()
-            assert hidden() == ["ProcessGroup", "Markdown", "ProcessGroup", "AgentStep"]          # what it has changed and its answer stay
+            assert hidden() == ["ProcessGroup", "Markdown", "ProcessGroup", "CrewGroup"]          # what it has changed and its answer stay
             assert app.query_one(DiffBlock).display and _static_text(line).startswith("▸ ")
             line.on_click()
-            assert not hidden() and app.query_one(AgentStep).display
+            assert not hidden()
     asyncio.run(go())
 
 
@@ -1776,59 +1771,6 @@ def test_the_list_of_things_to_do_stands_there_while_the_agent_works(tmp_path):
     asyncio.run(go())
     long = [{"content": f"일 {i}", "status": "completed" if i < 7 else "in_progress" if i == 7 else "pending"} for i in range(20)]
     assert todo_text(long).plain.splitlines() == ["할 일 7/20", " ✓ 일 5", " ✓ 일 6", " ▸ 일 7", " ○ 일 8", " ○ 일 9", " ○ 일 10", "   외 14개"]
-
-
-def test_a_sub_agent_has_a_line_that_tells_what_it_does(tmp_path):
-    import threading
-
-    from koda.tui.model import ToolEnd, ToolStart
-    from koda.tui.widgets import AgentStep
-    begun, go_on = threading.Event(), threading.Event()
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        post = kw["extra_callbacks"][0]._post
-        post(ToolStart("1", "run_command", "git status"))
-        post(ToolEnd("1", "exit_code=0\n", name="run_command"))
-        for key, task in (("ka", "화면 고치기"), ("kb", "서버 고치기"), ("kc", "문서 고치기")):          # three, and two places
-            post(ToolStart(key, "delegate", task, starts=key))
-        on_phase("agent:kb:begins:0:0:서버 고치기")
-        await asyncio.to_thread(begun.wait)
-        post(ToolStart("2", "read_file", "a.py", agent="ka"))
-        post(ToolEnd("2", "1| x", name="read_file", agent="ka"))
-        post(ToolStart("3", "edit_file", "a.py", agent="ka"))
-        post(ToolEnd("3", "수정함: a.py\n@@ -1 +1 @@\n-x\n+y", name="edit_file", agent="ka"))
-        post(ToolStart("4", "run_command", "npm test", agent="kb"))
-        await asyncio.to_thread(go_on.wait)
-        post(ToolEnd("4", "exit_code=0\n", name="run_command", agent="kb"))
-        post(ToolEnd("ka", "a.py 를 고쳤다", name="delegate"))
-        post(ToolEnd("kc", "문서를 고쳤다", name="delegate"))
-        post(ToolEnd("kb", "오류: 하위 에이전트가 보고 없이 끝났다.", ok=False, name="delegate"))
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        try:
-            async with app.run_test(size=(140, 40)) as pilot:
-                await _submit(pilot, "둘 다 고쳐줘")
-                started = await _wait(pilot, lambda: len(app.query(AgentStep)) == 3 and "일하는 중 · 0s · 서버 고치기" in str(app.query(AgentStep)[1].title))
-                begun.set()             # or a failure would leave the work waiting for ever
-                assert started
-                assert await _wait(pilot, lambda: "npm test" in str(app.query(AgentStep)[1].title))
-                screen, server, docs = app.query(AgentStep)
-                assert str(docs.title) == "◆ 차례를 기다리는 중 · 문서 고치기"
-                assert str(screen.title).endswith("s · 도구 2번 · 수정 · a.py · 화면 고치기")
-                assert _conv_types(app)[-4:] == ["ProcessGroup", "AgentStep", "AgentStep", "AgentStep"] and app.query_one(ProcessGroup).collapsed and not app.query("DiffBlock")      # its own edits stay behind its line
-                assert len(screen.query(StepLine)) == 2
-                go_on.set()
-                assert await _wait(pilot, _turn_done(app))
-                assert str(screen.title).startswith("◆ 끝남 · ") and str(screen.title).endswith("s · 도구 2번 · 화면 고치기")
-                assert str(server.title).startswith("◆ 실패 · ") and screen.collapsed
-                screen.collapsed = False
-                await pilot.pause()
-                assert "a.py 를 고쳤다" in _static_text(screen._body)
-        finally:
-            begun.set(), go_on.set()
-    asyncio.run(go())
 
 
 def test_window_of_the_served_model_ends_with_that_model(tmp_path, monkeypatch):
@@ -3614,26 +3556,21 @@ def test_steps_of_older_requests_are_drawn_again_when_somebody_opens_them(tmp_pa
     asyncio.run(go())
 
 
-def test_steps_and_thoughts_of_a_sub_agent_come_back_in_their_places(tmp_path):
-    from koda.tui.widgets import AgentStep
-
+def test_thoughts_come_back_with_the_steps_they_stood_between(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 40)) as pilot:
-            for event in (ToolStart("ka", "delegate", "주소 고치기", starts="ka"), ToolStart("1", "run_command", "make", agent="ka"), ToolEnd("1", "exit_code=0\nok", name="run_command", agent="ka"),
-                          ToolEnd("ka", "고쳤다", name="delegate"), ReasoningEnd("생각"), ToolStart("2", "run_command", "ls"), ToolEnd("2", "exit_code=0", name="run_command")):
+            for event in (ReasoningEnd("생각"), ToolStart("2", "run_command", "ls"), ToolEnd("2", "exit_code=0", name="run_command")):
                 app.post_message(event)
-            assert await _wait(pilot, lambda: app.query(ReasoningStep) and len(app.query(StepLine)) == 4)
-            agent, group = app.query_one(AgentStep), app.query_one(ProcessGroup)
+            assert await _wait(pilot, lambda: app.query(ReasoningStep) and len(app.query(StepLine)) == 2)
+            group = app.query_one(ProcessGroup)
             group.summarize()
             await pilot.pause()
-            for holder in (agent, group):
-                before = _steps_of(holder)
-                await holder.rest()
-                assert before and not holder.query(StepLine)
-                holder.collapsed = False
-                assert await _wait(pilot, lambda: len(holder.query(StepLine)) == len(before)) and _steps_of(holder) == before
-            assert list(agent.query_one("Contents").children)[-1] is agent._body and "고쳤다" in _static_text(agent._body)       # the report below its steps
+            before = _steps_of(group)
+            await group.rest()
+            assert before and not group.query(StepLine)
+            group.collapsed = False
+            assert await _wait(pilot, lambda: len(group.query(StepLine)) == len(before)) and _steps_of(group) == before
             group.collapsed = True
             await group.rest()
             await _submit(pilot, "/thinking hide")

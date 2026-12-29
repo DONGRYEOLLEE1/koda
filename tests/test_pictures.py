@@ -580,7 +580,7 @@ def test_pictures_belong_to_the_steps_they_stand_below(tmp_path, ghostty):
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         post = kw["extra_callbacks"][0]._post
-        post(ToolStart("0", "delegate", "화면", starts="k"))
+        post(ToolStart("0", "delegate", "화면", starts="0"))
         post(ToolEnd("0", "다 됐다", name="delegate"))
         on_phase(f"picture:{theirs}")
         post(ToolStart("1", "render_page", "a.html"))
@@ -593,6 +593,6 @@ def test_pictures_belong_to_the_steps_they_stand_below(tmp_path, ghostty):
         async with app.run_test(size=(120, 40)) as pilot:
             await _submit(pilot, "해줘")
             assert await _wait(pilot, _turn_done(app))
-            drawn = [w for w in app._active.conv.children if type(w).__name__ in ("AgentStep", "ProcessGroup", "Pictures")]
-            assert [[p.path.stem for p in w.shown] if isinstance(w, Pictures) else type(w).__name__ for w in drawn] == ["AgentStep", ["theirs"], "ProcessGroup", ["own"]]
+            drawn = [w for w in app._active.conv.children if type(w).__name__ in ("CrewGroup", "ProcessGroup", "Pictures")]
+            assert [[p.path.stem for p in w.shown] if isinstance(w, Pictures) else type(w).__name__ for w in drawn] == ["CrewGroup", ["theirs"], "ProcessGroup", ["own"]]
     asyncio.run(go())

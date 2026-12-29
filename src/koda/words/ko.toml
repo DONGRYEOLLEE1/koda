@@ -146,6 +146,7 @@ compacting = "문맥 압축"
 thinking = "생각 중 ~{tokens} tok"
 queued = "대기 중인 요청 {n}건"
 and_others = "{step} 외 {n}"       # n others run at the same time
+sub_agents = "하위 에이전트 {n}개 진행"
 
 [event]      # what the agent tells the screen while it works, see says.py
 verify = "결과를 검증하는 중"
@@ -174,10 +175,11 @@ think = "생각 중… (~{which} tok)"
 memory = "기억: {which}"
 picture = "이미지: {which}"
 
-[event.agent]      # a sub-agent, by its state
+[event.agent]      # a sub-agent, by its state. Of the others only the screen shows something
 begins = "하위 에이전트 · {title} · 시작"
 ends = "하위 에이전트 · {title} · 끝남 · 도구 {calls}번 · {seconds}초"
-breaks = "하위 에이전트 · {title} · 멈춤 · 도구 {calls}번 · {seconds}초"
+breaks = "하위 에이전트 · {title} · 멈춤 · {why} · 도구 {calls}번 · {seconds}초"
+stopped = "하위 에이전트 · {title} · 중단됨 · 도구 {calls}번 · {seconds}초"
 
 [statusline]      # the line above the prompt with the model, the branch, the servers and how full the window of the model is. A narrow window cuts off its end
 another_waits = "◐ 다른 세션이 답을 기다림 ^B"       # ^B is the key that shows the sessions
@@ -441,15 +443,27 @@ failed = "실패"       # a call, in front of their number: `읽기 6 · 명령 
 group_running = "실행 중"       # above several steps, as long as they run
 fold = "접기·펼치기"       # what Enter does
 
-[agent]      # the line of a sub-agent in the conversation, and what a click on it opens
+[sub_agent]      # the line of a sub-agent in the conversation. What stands in it has to be short
+thinking = "생각하는 중"
 waits = "차례를 기다리는 중"
-works = "일하는 중"
+asks = "승인을 기다리는 중 · {what}"
 done = "끝남"
-failed = "실패"
-calls = "도구 {n}번"       # how often it has used a tool
-still_works = "일하는 중…"       # in place of its report, until there is one
-report = "보고"       # the heading of its report
-no_report = "(보고 없음)"
+limit = "호출 한도에 걸려 여기까지"
+circle = "같은 것만 되풀이해 여기까지"
+stopped = "중단됨"
+no_report = "보고를 남기지 않음"
+files = "파일 {n}개 수정"
+calls = "도구 {n}번"       # how often it has used one
+all = "하위 에이전트 {n}"       # above several of them. How many are in each state follows
+older = "앞의 {n}번은 여기 남기지 않았습니다"       # of its calls
+
+[sub_agent.count]
+works = "{n} 진행"
+asks = "{n} 승인 대기"
+waits = "{n} 대기"
+done = "{n} 완료"
+failed = "{n} 실패"
+stopped = "{n} 중단"
 
 [todo]      # the list of what there is to do, above the prompt
 title = "할 일 {done}/{all}"
@@ -496,6 +510,7 @@ lines = " ({first}~{last}줄)"
 described = "(에이전트의 설명: {text})"
 on_a_page = "{target} 를 열어 실행"
 mind = "주의: {why}"
+who = "하위 에이전트: {who}"       # that wants to make the call
 folder = "폴더와 그 안의 파일 {n:,}개를 지운다"
 edits = "파일 만들기와 고치기"
 tool = "{tool} 도구"

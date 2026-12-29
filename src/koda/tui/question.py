@@ -214,8 +214,8 @@ def approval(request: ApprovalRequest, then: Callable[[object], None]) -> Questi
     """May this call run? True for this once, an approvals.Scope for the session, False for no."""
     scopes = [Answer(phrase("approval.session"), scope.label, f"approve_session_{letter}", scope, letter) for letter, scope in zip("as", request.offers)]
     colors = {"+ ": "$text-success", "- ": "$text-error"} if request.tool in EDIT_TOOLS else {"$ ": "bold"}
-    lines = preview(request.tool, request.args, request.why).split("\n")
-    styles = [colors.get(line[:2], "") for line in lines]
+    lines = preview(request.tool, request.args, request.why, request.who).split("\n")
+    styles = [_MUTED if request.who and not n else colors.get(line[:2], "") for n, line in enumerate(lines)]
     if request.tool in SHELL_TOOLS and str(request.args.get("description") or "").split():
         styles[-1] = _MUTED         # what the agent says of its command, see preview()
     return Question(

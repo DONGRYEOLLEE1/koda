@@ -5,7 +5,7 @@ import asyncio
 from langchain_core.callbacks import BaseCallbackHandler
 
 from ..artifacts import redact
-from ..notes import ASIDE, AT_WORK, SUB_AGENTS, agent_key
+from ..notes import ASIDE, AT_WORK, SUB_AGENTS
 from ..tools import ask, todo
 from ..transcript import text_of
 from ..words import phrase
@@ -79,8 +79,8 @@ class ToolActivityHandler(BaseCallbackHandler):
             return
         if name == ask.NAME:            # nor for a question, which stands there itself
             return
-        starts = agent_key(args.get("title", ""), args.get(SUB_AGENTS[name])) if name in SUB_AGENTS else ""
-        self._post(ToolStart(str(run_id), name, about(name, args), shown(str(args.get("command") or "")), AT_WORK.get(), starts))
+        begins = (str(run_id), shown(str(args.get(SUB_AGENTS[name]) or ""))) if name in SUB_AGENTS else ()
+        self._post(ToolStart(str(run_id), name, about(name, args), shown(str(args.get("command") or "")), AT_WORK.get(), *begins))
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         self._ended(str(run_id), _to_text(output), getattr(output, "status", "") != "error")
