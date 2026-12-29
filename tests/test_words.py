@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import koda
 from koda.facts import again, fact, joined, said, stored
+from koda.notes import agent_event
 from koda.prompts import _sections
 from koda.says import says
 from koda.words import phrase, texts
@@ -80,4 +81,4 @@ def test_no_module_of_the_screen_holds_words_of_its_own(path):
 
 
 def test_events_that_are_not_known_are_shown_as_they_are():
-    assert says("job:x") == "x" and says("agent:k:ends:3:9:a: b") == "하위 에이전트 · a: b · 끝남 · 도구 3번 · 9초" and phrase("event.of.tool", which="{x}") == "도구 실행: {x}"
+    assert says("job:x") == "x" and says(agent_event("ends", "k", "a: b", calls=3, seconds=9)) == "하위 에이전트 · a: b · 끝남 · 도구 3번 · 9초" and phrase("event.of.tool", which="{x}") == "도구 실행: {x}"

@@ -14,16 +14,16 @@ from typing import Any, NamedTuple
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException, tool
 
-from ..artifacts import ArtifactStore, Kept
+from ..artifacts import ArtifactStore, Kept, redact
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
 from ..diffscan import fair_share
 from ..facts import fact
 from ..letters import strange
-from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, window_of
+from ..llm import build_judge, build_model, build_vision_model, close_connections, explain, match_local_server, window_of
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
-from ..notes import ASIDE, AT_WORK, agent_key
+from ..notes import ASIDE, AT_WORK, TITLE, agent_event, this_call
 from ..proc import servers_in
 from ..project import Project, load_project
 from ..prompts import load_prompt, note_text, section
@@ -57,6 +57,7 @@ from .toollog import ToolLog, arguments, short
 from .verify import lacks_grounds, verify
 
 _LAST_WORDS = 1500      # characters of what a sub-agent said before it broke off
+_SHOWN = 20_000         # ... of its report, or of these words, that the screen gets
 
 
 # --- the system prompt ---
@@ -259,14 +260,14 @@ class Agent:
         self.loop = self._loop(
             head.current(), session.transcript, tools, on_token, on_phase, self._ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
 
-    def _loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, seen: Seen, **more) -> Loop:
+    def _loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, seen: Seen, on_wait=lambda call: None, **more) -> Loop:
         def unseen(files: list[str]) -> None:
             for path in files:
                 with suppress(OSError, ToolException):
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away)
+        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away, on_wait)
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens)
@@ -276,7 +277,7 @@ class Agent:
     async def _hand_over(self, role: str, task: str, title: str) -> tuple[str, Kept]:
         """The report of a sub-agent, which works in a conversation of its own, and what koda itself knows of its work. role: its prompt.
         An explorer only reads, a worker has all tools for files and commands."""
-        key, shown, began, own, seen = agent_key(title, task), " ".join((title or task).split())[:60], time.monotonic(), Transcript(), Seen()
+        key, shown, began, own, seen = this_call(), " ".join((title or task).split())[:60], time.monotonic(), Transcript(), Seen()
         pictures: dict[str, None] = {}
         explores = role == "explore"
         changed = lambda: ", ".join(self.log.edited_by(key)) or "없음"
@@ -290,27 +291,34 @@ class Agent:
                 pictures.pop(what, None)        # one that comes again is as new as its last time
                 pictures[what] = None
 
+        told = lambda state, **more: self.on_phase(agent_event(state, key, shown, **more))
+        waits = lambda call: told("asks", what=short(arguments(call["name"], call["args"]))) if call else told("goes_on")
+        if self._places.locked():
+            told("waits")
         async with self._places:
-            self.on_phase(f"agent:{key}:begins:0:0:{shown}")
+            told("begins")
             AT_WORK.set(key)        # for this call alone: a tool runs in a context of its own
+            TITLE.set(shown)
             hands = make_readonly_tools(self.ws) if explores else make_all_tools(self.ws, self.jobs, seen)
             system = system_prompt(role, project=self.kit.project, memory_text=self.kit.memory.read())
             loop = self._loop(system, own, [*hands, *self.kit.shared, *make_recall_tool(own)], lambda text: None,
                               tell, self._ears.listener(), seen,
-                              did=lambda: {0: f"수정한 파일: {changed()}"})
-            report = broke = ""
+                              on_wait=waits, did=lambda: {0: f"수정한 파일: {changed()}"})
+            report = broke = why = ""
             limits, ended = loop.calls.limits, "stopped"
             try:
                 asked = task if explores else load_prompt("worker_task").format(request="\n".join(self._asked()), title=title, task=task)
                 report = (await loop.run(Turn(asked), [Check("empty", _answered)])).answer
                 ended = "silent" if not report else "limit" if limits.spent else "circle" if limits.over else "done"
             except Exception as e:
-                broke, ended = f"{type(e).__name__}: {str(e)[:300]}", "broken"
+                broke, why, ended = f"{type(e).__name__}: {str(e)[:300]}", explain(e, self.settings).splitlines()[0], "broken"
             finally:
-                self.session.transcript.add("agent", role=role, title=shown, ended=ended, calls=limits.used, files=self.log.edited_by(key), tokens=asdict(loop.tokens))
-        self.on_phase(f"agent:{key}:{'breaks' if broke else 'ends'}:{limits.used}:{time.monotonic() - began:.0f}:{shown}")
+                files, last = self.log.edited_by(key), report or next((text for e in reversed(own.entries) if e.kind == "ai" and (text := text_of(e.data["content"]).strip())), "")
+                self.session.transcript.add("agent", role=role, title=shown, ended=ended, calls=limits.used, files=files, tokens=asdict(loop.tokens))
+                told({"stopped": "stopped", "broken": "breaks", "silent": "breaks"}.get(ended, "ends"),
+                     calls=limits.used, seconds=round(time.monotonic() - began), files=len(files), how=ended,
+                     why=redact(why)[0] or phrase("sub_agent.no_report") * (ended == "silent"), words=redact(last[:_SHOWN])[0])
         if not report:
-            last = next((text for e in reversed(own.entries) if e.kind == "ai" and (text := text_of(e.data["content"]).strip())), "")
             raise ToolException("\n".join(filter(None, [
                 note_text("no_report", why=broke or "답이 비어 있다", calls=limits.used, files=changed()), last and note_text("last_words", text=both_ends(last, _LAST_WORDS))])))
         facts = [section("notes", f"piece_{ended}"), section("notes", "piece_calls", n=limits.used), "" if explores else section("notes", "piece_files", files=changed())]

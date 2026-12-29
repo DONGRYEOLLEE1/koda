@@ -1,6 +1,8 @@
 """Sub-agents that are given a piece of the work: a conversation of their own, the same rules, and only the report comes back."""
 from __future__ import annotations
 
+import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -10,6 +12,7 @@ from harness import PNG, Run, calls, says
 from langchain_core.tools import tool
 
 from koda.artifacts import ArtifactStore, Drawn
+from koda.notes import AT_WORK
 from koda.says import says as in_words
 
 
@@ -28,6 +31,12 @@ def edit(name, new="x = 2"):
     return calls(("edit_file", {"path": f"{name}.py", "old": "x = 1", "new": new}))
 
 
+def told(run, *states) -> list[dict]:
+    """What the screen has heard of the sub-agents."""
+    events = [json.loads(p.partition(":")[2]) for p in run.phases if p.startswith("agent:")]
+    return [e for e in events if not states or e["state"] in states]
+
+
 def piece(messages) -> str:
     """Which piece the sub-agent asked has, "" for the agent itself."""
     first = messages[1].text
@@ -42,7 +51,7 @@ def test_a_piece_of_work_is_done_and_only_its_report_comes_back(ws):
     assert "이름은 그대로" in of_it[1].text and "a.py 의 x 를 2 로 바꾼다" in of_it[1].text and "하위 에이전트다" in of_it[0].text
     assert main[-1].text == "a.py 를 고쳤고 확인했다\n\n(koda: 하위 에이전트가 끝까지 했다 · 도구 호출 1번 · 수정 도구로 바꾼 파일: a.py)" and not any("수정함" in m.text for m in main)
     assert "M a.py" in run.model.judged[0] and "edit_file" in run.model.judged[0]            # the verifier sees what it did
-    assert "delegate" in run.agent.loop.calls.tools and [in_words(p) for p in run.phases if p.startswith("agent:")] == ["하위 에이전트 · a 고치기 · 시작", "하위 에이전트 · a 고치기 · 끝남 · 도구 1번 · 0초"]
+    assert "delegate" in run.agent.loop.calls.tools and [said for p in run.phases if p.startswith("agent:") and (said := in_words(p))] == ["하위 에이전트 · a 고치기 · 시작", "하위 에이전트 · a 고치기 · 끝남 · 도구 1번 · 0초"]
 
 
 def test_a_sub_agent_cannot_set_others_to_work(ws):
@@ -123,7 +132,7 @@ def test_a_sub_agent_that_breaks_off_says_what_it_leaves(tmp_path):
     run = Run(tmp_path, [give("a"), edit("a"), ValueError("400 the prompt is no good"), says("a.py 까지 고쳤습니다.")])
     run()
     report = run.texts(3)[-1]
-    assert "보고를 남기지 못했다(ValueError: 400" in report and "바꾼 파일: a.py" in report and "남은 것만 이어서" in report and any(":breaks:" in p for p in run.phases)
+    assert "보고를 남기지 못했다(ValueError: 400" in report and "바꾼 파일: a.py" in report and "남은 것만 이어서" in report and told(run, "breaks")[0]["why"] == "ValueError: 400 the prompt is no good"
     assert "마지막으로 한 말" not in report
 
 
@@ -234,16 +243,55 @@ def test_the_pictures_of_a_sub_agent_come_with_its_report(ws):
     run()
     told = [Path(p.partition(":")[2]).read_bytes()[-1:] for p in run.phases if p.startswith("picture:")]
     report, = [e for e in run.transcript.entries if e.kind == "tool"]
-    assert told == [b"2", b"1"] and len(report.data["pictures"]) == 2 and run.phases.index(next(p for p in run.phases if p.startswith("picture:"))) > run.phases.index(next(p for p in run.phases if ":ends:" in p))
+    assert told == [b"2", b"1"] and len(report.data["pictures"]) == 2 and run.phases.index(next(p for p in run.phases if p.startswith("picture:"))) > run.phases.index(next(p for p in run.phases if '"ends"' in p))
+
+
+def test_the_screen_hears_what_becomes_of_each(ws):
+    answers = {"a.py": True, "b.py": False}
+    whose = []
+
+    def model(messages):
+        name, last = piece(messages), messages[-1]
+        if not name:
+            return says("끝") if last.type == "tool" else give("a", "b")
+        return says(f"{name} 끝") if last.type == "tool" else edit(name)
+
+    run = Run(ws, [model], lambda name, args, why="": whose.append(AT_WORK.get()) or answers[args["path"]], koda_agents_at_once=1)
+    run()
+    a, b = [[e for e in told(run) if e["title"] == f"{name} 고치기"] for name in "ab"]
+    assert [e["state"] for e in a] == ["begins", "asks", "goes_on", "ends"] and [e["state"] for e in b] == ["waits", "begins", "asks", "goes_on", "ends"]
+    assert a[1]["what"] == "a.py" and (a[-1]["files"], b[-1]["files"]) == (1, 0) and a[-1]["how"] == "done" and whose == [a[0]["key"], b[0]["key"]]       # the question can say who asks
+
+
+def test_one_that_is_stopped_has_not_failed(ws):
+    async def main():
+        run = Run(ws, [give("a"), calls(("run_command", {"command": "sleep 20"}))])
+        task = asyncio.create_task(run.go())
+        while not run.log._pending or not told(run, "begins"):
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return run
+    run = asyncio.run(main())
+    assert [e["state"] for e in told(run)][-1] == "stopped" and [e.data["ended"] for e in run.transcript.entries if e.kind == "agent"] == ["stopped"]
+
+
+def test_an_empty_report_is_a_failure_for_the_screen_too(ws):
+    run = Run(ws, [give("a"), says(""), says(""), says("끝")])
+    run()
+    assert told(run, "ends", "breaks")[0]["state"] == "breaks" and told(run, "breaks")[0]["why"] == "보고를 남기지 않음"
 
 
 def test_the_screen_can_tell_whose_call_it_is(ws):
-    from koda.notes import agent_key
     from koda.tui.tool_handler import ToolActivityHandler
     seen = []
-    run = Run(ws, [give("a"), edit("a"), says("끝"), says("다 했다")], callbacks=[ToolActivityHandler(seen.append)])
+    twice = calls(*[("delegate", {"title": "같은 일", "task": "a.py 를 본다"})] * 2)
+    look = lambda messages: says("끝") if messages[-1].type == "tool" else calls(("read_file", {"path": "a.py"}))
+    run = Run(ws, [twice, look, look, look, look, says("다 했다")], callbacks=[ToolActivityHandler(seen.append)])
     run()
-    key = agent_key("a 고치기", "a.py 의 x 를 2 로 바꾼다")
+    one, two = [e["key"] for e in told(run, "begins")]
     starts = [(m.name, m.about, m.agent, m.starts) for m in seen if type(m).__name__ == "ToolStart"]
-    assert starts == [("delegate", "a 고치기", "", key), ("edit_file", "a.py", key, "")]
+    assert sorted(starts) == sorted([("delegate", "같은 일", "", one), ("delegate", "같은 일", "", two), ("read_file", "a.py", one, ""), ("read_file", "a.py", two, "")]) and one != two
     assert [type(m).__name__ for m in seen].count("ReplyStart") == 2           # of the agent the user talks to, and of no other

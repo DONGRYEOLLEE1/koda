@@ -1,21 +1,29 @@
 """Messages koda itself puts into a conversation. They are marked, so trimming and the checks never mistake one for the user's request."""
 from __future__ import annotations
 
-import hashlib
+import json
+import uuid
 from contextvars import ContextVar
 
 from langchain_core.messages import HumanMessage
+from langchain_core.runnables import ensure_config
 
 _KEY = "koda_note"
 ASIDE = "koda:aside"        # tag of the model calls beside the conversation, such as those of a judge: what they write is no answer
 
 SUB_AGENTS = {"explore": "question", "delegate": "task"}        # a tool that sets another agent to work: the argument that tells it what to do
-AT_WORK: ContextVar[str] = ContextVar("at_work", default="")    # the sub-agent whose calls these are, see agent_key(). "" for the agent the user talks to
+AT_WORK: ContextVar[str] = ContextVar("at_work", default="")    # the sub-agent whose calls these are, see this_call(). "" for the agent the user talks to
+TITLE: ContextVar[str] = ContextVar("title", default="")        # ... and what it is called on the screen
 
 
-def agent_key(*given) -> str:
-    """The name of a sub-agent on the screen, made of its arguments: the call that starts it and the agent itself both know them."""
-    return hashlib.sha1("\n".join(map(str, given)).encode("utf-8", "replace")).hexdigest()[:12]
+def this_call() -> str:
+    """For a tool: the id under which every callback hears of the call that runs it. A sub-agent is known by the one that has set it to work."""
+    return str(getattr(ensure_config().get("callbacks"), "parent_run_id", None) or uuid.uuid4())
+
+
+def agent_event(state: str, key: str, title: str, **more) -> str:
+    """What becomes of a sub-agent, for the screen. state: "waits" for its turn, "begins", "asks" and waits for the answer, "goes_on" after it, "ends", "breaks" or is "stopped"."""
+    return "agent:" + json.dumps({"state": state, "key": key, "title": title, **more}, ensure_ascii=False)
 
 
 def note(kind: str, text: str) -> HumanMessage:

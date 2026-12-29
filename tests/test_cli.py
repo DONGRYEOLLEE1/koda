@@ -684,11 +684,13 @@ def test_a_folder_may_have_the_name_of_a_command(tmp_path, monkeypatch, home):
 
 def test_nothing_is_written_over_a_question(tmp_path):
     from types import SimpleNamespace
+
+    from koda.notes import agent_event
     shown, asks = [], SimpleNamespace(asking=True)
     phases = C._Quiet(shown.append, asks)
-    for p in ("tool:read_file", "agent:k:ends:3:12:화면"):          # a sub-agent works on beside the one that asks
+    for p in ("tool:read_file", agent_event("asks", "k", "화면", what="npm test"), agent_event("breaks", "k", "화면", calls=3, seconds=12, why="서버 연결이 끊김")):          # a sub-agent works on beside the one that asks
         phases(p)
     assert not shown
     asks.asking = False
     phases("tool:edit_file")
-    assert shown == ["tool:read_file", "agent:k:ends:3:12:화면", "tool:edit_file"]
+    assert [C._format_phase(p) for p in shown] == ["· 도구 실행: read_file", "◆ 하위 에이전트 · 화면 · 멈춤 · 서버 연결이 끊김 · 도구 3번 · 12초", "· 도구 실행: edit_file"]        # that one asks can be seen by the question

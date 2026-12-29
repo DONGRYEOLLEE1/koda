@@ -139,7 +139,7 @@ class Run:
 
     def __init__(self, root, steps, approver=lambda name, args, why="": True, verdicts=("pass",), task="고쳐줘", log=None, transcript=None, structured=True, work=True,
                  unseen=False, memo="메모", window=DEFAULT_CONTEXT_BUDGET, max_calls=1000, retry_s=RETRY_S, jobs=None, seen=None, turns=list, inbox=list,
-                 extra_tools=(), own_tools=(), about=None, store=None, callbacks=(), **settings):
+                 extra_tools=(), own_tools=(), about=None, store=None, callbacks=(), on_token=None, on_phase=None, **settings):
         """settings: of ModelSettings."""
         assert settings.keys() <= ModelSettings.model_fields.keys(), settings.keys() - ModelSettings.model_fields.keys()
         self.model = ScriptedModel(steps=list(steps), verdicts=list(verdicts), structured=structured, work=work, unseen=unseen, memo=memo)
@@ -153,7 +153,7 @@ class Run:
         rules = Project(rules=load_project(ws.root).rules)          # without the facts about this machine, so that a prompt is as long on every one
         kit = Kit(Memory(root), rules, store=store, shared=extra_tools, own=own_tools, about=about)
         models = Models("scripted", self.model, self.model, self.model)
-        self.agent = Agent(session, ws, wanted, models, kit, approver, self.tokens.append, self.phases.append, self.log, inbox, callbacks)
+        self.agent = Agent(session, ws, wanted, models, kit, approver, on_token or self.tokens.append, on_phase or self.phases.append, self.log, inbox, callbacks)
         self.transcript = self.agent.loop.transcript
         self.task = task
 

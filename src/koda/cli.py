@@ -29,7 +29,7 @@ from .files import readable
 from .llm import explain
 from .memory import Memory, parse_remember, project_of
 from .mcp import close_mcp, load_mcp_tools, mcp_dirs
-from .notes import ASIDE
+from .notes import ASIDE, TITLE
 from .session import Session, SessionBusy
 from .says import says
 from .session_turn import SessionTurn
@@ -290,7 +290,7 @@ class TerminalAsk:
         for_the_session = [phrase("approval.terminal.session", key=key, what=scope.label) for key, scope in scopes.items()]
         choices = " · ".join([phrase("approval.terminal.once"), *for_the_session, phrase("approval.terminal.no")])
         self._set_aside()
-        sys.stderr.write(f"\n{phrase('approval.terminal.title', tool=name)}\n{preview(name, args, why)}\n  {choices}: ")
+        sys.stderr.write(f"\n{phrase('approval.terminal.title', tool=name)}\n{preview(name, args, why, TITLE.get())}\n  {choices}: ")
         while True:
             sys.stderr.flush()
             answer = self._read(stop).strip().lower()
@@ -453,7 +453,7 @@ class _Quiet:
         self._held: list[str] = []
 
     def __call__(self, phase: str) -> None:
-        self._held.append(phase)
+        self._held += [phase] * bool(says(phase))           # some only the TUI has a place for
         if not getattr(self._approver, "asking", False):
             held, self._held = self._held, []
             for p in held:

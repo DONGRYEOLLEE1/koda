@@ -47,8 +47,9 @@ def _changes(args: dict) -> str:
     return "\n".join(lines)
 
 
-def preview(name: str, args: dict, why: str = "") -> str:
-    """What a person is asked to allow. All of it: nobody can agree to what is left out. why: what koda knows about the call and its words do not say."""
+def preview(name: str, args: dict, why: str = "", who: str = "") -> str:
+    """What a person is asked to allow. All of it: nobody can agree to what is left out. why: what koda knows about the call and its words do not say.
+    who: the title of the sub-agent that makes it, "" for the agent itself."""
     if name in SHELL_TOOLS:
         text = "$ " + command_text(args)
         if said := " ".join(str(args.get("description") or "").split()):        # below the command, because it only is what the agent says of it
@@ -61,7 +62,7 @@ def preview(name: str, args: dict, why: str = "") -> str:
         text = phrase("approval.on_a_page", target=args["target"]) + f"\n{args['script']}"
     else:
         text = redact(repr(args))[0]
-    return visible(phrase("approval.mind", why=why) + f"\n{text}" if why else text)
+    return visible("\n".join(filter(None, [who and phrase("approval.who", who=who), why and phrase("approval.mind", why=why), text])))
 
 
 # --- what only reads ---

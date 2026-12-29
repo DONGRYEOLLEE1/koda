@@ -47,13 +47,14 @@ class PhaseEvent(SessionMessage):
 @dataclass
 class ApprovalRequest(SessionMessage):
     """May this call run? resolve(True | Scope | False) lets the worker go on, None when the user has written something instead, which waits in the queue.
-    offers: what can be allowed for the whole session. why: what koda knows about the call."""
+    offers: what can be allowed for the whole session. why: what koda knows about the call. who: the title of the sub-agent that makes it, "" for the agent itself."""
 
     tool: str
     args: object
     resolve: Callable[[object], None]
     offers: Sequence = ()
     why: str = ""
+    who: str = ""
 
 
 @dataclass
@@ -114,6 +115,7 @@ class ToolStart(SessionMessage):
     command: str = ""       # what a shell is given, for whoever opens the line
     agent: str = ""         # the sub-agent that makes the call
     starts: str = ""        # ... and the one that begins to work with it
+    task: str = ""          # what that is given to do
 
 
 @dataclass

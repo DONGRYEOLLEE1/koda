@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextvars import copy_context
 
 
 async def in_thread(fn, *args):
@@ -25,5 +26,5 @@ async def in_thread(fn, *args):
         except RuntimeError:
             pass        # the turn is over and its loop is closed
 
-    threading.Thread(target=work, daemon=True, name="koda-approval").start()
+    threading.Thread(target=copy_context().run, args=(work,), daemon=True, name="koda-approval").start()
     return await future

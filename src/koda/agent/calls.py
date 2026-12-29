@@ -37,14 +37,16 @@ def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
 class Gate:
     """Which calls may run. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at a shell command before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None):
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None):
         """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, or None for other words: see SessionApprover.
         about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing.
-        takes_away(call): the files whose uncommitted content a call would throw away along with its own changes."""
+        takes_away(call): the files whose uncommitted content a call would throw away along with its own changes.
+        on_wait: hears of a call for which a person is asked, and with None that they have answered."""
         self._approver, self._about, self._takes_away = approver, about or {}, takes_away
         self.root, self._log = root, log
         self._auto = getattr(approver, "auto", False)                   # --yolo: nobody is there to be asked
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
+        self._on_wait = on_wait
         self._told: set[str] = set()                                    # files the agent has been warned about
         self._in_words = False      # the user has answered to a call of this reply with something else than yes or no
 
@@ -103,7 +105,10 @@ class Gate:
                 return True
             _, reason = call["name"] in SHELL_TOOLS and check_command(command_text(shown), self.root) or ("", "")
             why = said(joined(". ", filter(None, [gone, reason])))           # the user may not know what a command of git throws away
-            return await in_thread(self._approver, call["name"], shown, *filter(None, [why]))
+            self._on_wait(call)
+            answer = await in_thread(self._approver, call["name"], shown, *filter(None, [why]))
+            self._on_wait(None)
+            return answer
         except asyncio.CancelledError:
             if stop := getattr(self._approver, "cancel", None):
                 stop()

@@ -369,58 +369,6 @@ class DiffBlock(Static):
             self.action_turn()
 
 
-class AgentStep(StepLine, Steps):
-    """A sub-agent: its state, how long it has been at it, what it does now and what it was given to do. Behind the line stand its steps and its report."""
-
-    def __init__(self, name: str, task: str, waits: bool = False) -> None:
-        """waits: only so many work at a time, and its turn is yet to come. See start()."""
-        self.waits = waits
-        self._t0 = time.monotonic()
-        self._secs = 0
-        self._doing = ""
-        self._used = 0          # calls
-        self._ended = ""
-        self.last: StepLine | None = None
-        super().__init__(task, name, glyph="◆")
-        self._body.update(phrase("agent.still_works"))
-
-    def start(self) -> None:
-        self.waits, self._t0 = False, time.monotonic()
-        self._refresh_title()
-
-    def _refresh_title(self) -> None:
-        if not self._ended:
-            self._secs = int(time.monotonic() - self._t0)
-        state = self._ended or phrase("agent.waits" if self.waits else "agent.works")
-        took = "" if self.waits else elapsed_text(self._secs)
-        used = phrase("agent.calls", n=self._used) if self._used else ""
-        self.title = Content(" · ".join(filter(None, [f"{self._glyph} {state}", took, used, self._doing, self._label])))
-
-    def tick(self) -> None:
-        """Once a second while it works."""
-        if not self._ended and int(time.monotonic() - self._t0) != self._secs:
-            self._refresh_title()
-
-    def does(self, what: str) -> None:
-        """A call of the sub-agent begins."""
-        if self.waits:
-            self.start()
-        self._used, self._doing = self._used + 1, what
-        self._refresh_title()
-
-    async def add(self, step: StepLine) -> None:
-        self.last = step
-        await self.query_one(Collapsible.Contents).mount(step, before=self._body)
-
-    def finish(self, output: str, ok: bool) -> None:
-        self._refresh_title()
-        self.set_state(True)
-        self.failed = not ok
-        self._ended, self._doing = phrase("agent.failed" if self.failed else "agent.done"), ""
-        self._refresh_title()
-        self._body.update(f"{phrase('agent.report')}\n{output or phrase('agent.no_report')}")
-
-
 class Step(Protocol):
     """What the line of a group tells of the steps in it: StepLine, and what past.py knows of one that nobody has asked to see."""
 
@@ -465,10 +413,13 @@ class ProcessGroup(Steps):
         group._away = draw
         return group
 
-    def _tell(self, steps: list[Step], secs: int) -> None:
+    def sums_up(self, steps: list[Step], secs: int) -> None:
         acts = [s for s in steps if not isinstance(s, ReasoningStep)]
         done = str(acts[0].title) if len(acts) == 1 and len(acts[0].labels) == 1 else in_short(steps)        # a single one says more by itself
         self.title = Content(f"{done} · {elapsed_text(secs)}")
+
+    def _tell(self, steps: list[Step], secs: int) -> None:
+        self.sums_up(steps, secs)
         self.told = self.collapsed = True
 
     def summarize(self) -> None:

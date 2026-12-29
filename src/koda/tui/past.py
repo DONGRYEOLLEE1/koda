@@ -47,13 +47,17 @@ class Way(NamedTuple):
     lines: int                  # about so many will be drawn
 
 
-class _Call:
-    """A call that is over, and its line only when somebody wants to see it: a session has thousands."""
+class Call:
+    """A call, and its line only when somebody wants to see it: a session has thousands."""
 
-    def __init__(self, number: int, name: str, args: dict, result: Entry | None) -> None:
-        self.id, self.name, self._args = str(number), name, args
-        self._output, self._ok = (result.data["content"], result.data.get("ok", True)) if result else (STOPPED, False)
-        self._cut = result is None
+    def __init__(self, id: str, name: str) -> None:
+        self.id, self.name = id, name
+        self.runs = False
+        self.output, self.ok, self.cut = STOPPED, False, True           # until ends()
+        self.line: StepLine | None = None       # the one that was drawn last
+
+    def ends(self, output: str, ok: bool) -> None:
+        self.output, self.ok, self.runs, self.cut = output, ok, False, False
 
     @property
     def labels(self) -> list[str]:
@@ -61,22 +65,41 @@ class _Call:
 
     @property
     def failures(self) -> int:
-        return int(went_wrong(self._output, self._ok))
+        return int(not self.runs and went_wrong(self.output, self.ok))
 
     @property
     def title(self) -> object:
-        return _drawn([self])[0].title
+        return drawn([self])[0].title
+
+    def start(self) -> ToolStart:
+        raise NotImplementedError
 
     def draw(self, last: StepLine | None) -> StepLine:
-        line = line_for(ToolStart(self.id, self.name, about(self.name, self._args), shown(str(self._args.get("command") or ""))), last)
-        if self._cut:
-            cut_step(line, self.id)
-        else:
-            finish_step(line, self.id, shown(tame(self._output)), self._ok)
-        return line
+        """last: the line in front of it, which this call may join."""
+        self.line = line_for(self.start(), last)
+        self.finish()
+        return self.line
+
+    def finish(self) -> None:
+        """Its end, in the line that stands there."""
+        if self.cut and not self.runs:
+            cut_step(self.line, self.id)
+        elif not self.runs:
+            finish_step(self.line, self.id, shown(tame(self.output)), self.ok)
 
 
-def _drawn(calls: list[_Call]) -> list[StepLine]:
+class _Past(Call):
+    def __init__(self, number: int, name: str, args: dict, result: Entry | None) -> None:
+        super().__init__(str(number), name)
+        self._args = args
+        if result:
+            self.ends(result.data["content"], result.data.get("ok", True))
+
+    def start(self) -> ToolStart:
+        return ToolStart(self.id, self.name, about(self.name, self._args), shown(str(self._args.get("command") or "")))
+
+
+def drawn(calls: list[Call]) -> list[StepLine]:
     lines: list[StepLine] = []
     for call in calls:
         line = call.draw(lines[-1] if lines else None)
@@ -90,11 +113,11 @@ class _Stretch:
 
     def __init__(self, began: float) -> None:
         self.began = self.ended = began
-        self.calls: list[_Call] = []
+        self.calls: list[Call] = []
         self.lines = 0          # of them, about: looks share one
         self.pictures: list[str] = []
 
-    def add(self, call: _Call) -> None:
+    def add(self, call: Call) -> None:
         self.lines += not (self.calls and call.name in LOOKS and self.calls[-1].name in LOOKS)
         self.calls.append(call)
 
@@ -130,7 +153,7 @@ def way_of(session: Session, turn: dict) -> Way:
     def ends(at: float) -> None:
         nonlocal now, lines
         if now.calls:
-            out.append(ProcessGroup.of(now.calls, int(now.ended - now.began), partial(_drawn, now.calls)))
+            out.append(ProcessGroup.of(now.calls, int(now.ended - now.began), partial(drawn, now.calls)))
             calls.extend(now.calls)
         if pictures := [files / name for name in now.pictures if is_new(name, pictured) and (files / name).is_file()]:
             out.append(Pictures(pictures))
@@ -168,7 +191,7 @@ def way_of(session: Session, turn: dict) -> Way:
                     continue
                 if now.lines >= ProcessGroup.FULL:
                     ends(e.at)
-                now.add(_Call(len(calls) + len(now.calls), name, call["args"], None if fate == "cut" else result))
+                now.add(_Past(len(calls) + len(now.calls), name, call["args"], None if fate == "cut" else result))
                 if fate != "cut":
                     now.pictures += result.data.get("pictures", ())
                     now.ended = max(now.ended, result.at)

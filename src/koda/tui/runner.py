@@ -10,6 +10,7 @@ from ..cli import _auto_approver
 from ..facts import Fact, fact
 from ..gitinfo import git_ref
 from ..llm import explain
+from ..notes import TITLE
 from ..session import SessionBusy
 from ..session_turn import SessionTurn
 from ..tools.undo import few, places
@@ -67,7 +68,7 @@ class _Bridge:
 
 class ApprovalBridge(_Bridge):
     def __call__(self, name, args, offers, stop, why=""):
-        return self._ask(lambda resolve: ApprovalRequest(name, args, resolve, offers, why))
+        return self._ask(lambda resolve: ApprovalRequest(name, args, resolve, offers, why, TITLE.get()))
 
 
 class QuestionBridge(_Bridge):
