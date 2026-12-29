@@ -6,6 +6,7 @@ import os
 import re
 import time
 from contextlib import suppress
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -25,13 +26,12 @@ from ..memory import SCOPES, Memory
 from ..notes import ASIDE, AT_WORK, agent_key
 from ..proc import servers_in
 from ..project import Project, load_project
-from ..prompts import load_prompt, note_text
+from ..prompts import load_prompt, note_text, section
 from ..seen import Seen
 from ..session import Session
 from ..skills import load_skills
 from ..textfile import both_ends
 from ..threads import in_thread
-from ..toolnames import EDIT_TOOLS
 from ..tools import make_all_tools, make_readonly_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.ask import make_ask_tool
@@ -55,6 +55,9 @@ from .loop import Check, Loop, Stop, Turn
 from .title import make_title
 from .toollog import ToolLog, arguments, short
 from .verify import lacks_grounds, verify
+
+_LAST_WORDS = 1500      # characters of what a sub-agent said before it broke off
+
 
 # --- the system prompt ---
 
@@ -271,16 +274,12 @@ class Agent:
             self.models.agent, system, transcript, context, calls, on_token, on_phase, self.callbacks, inbox, unseen=unseen, retry_s=s.koda_retry_s, **more)
 
     async def _hand_over(self, role: str, task: str, title: str) -> tuple[str, Kept]:
-        """The report of a sub-agent, which works in a conversation of its own. role: its prompt.
+        """The report of a sub-agent, which works in a conversation of its own, and what koda itself knows of its work. role: its prompt.
         An explorer only reads, a worker has all tools for files and commands."""
         key, shown, began, own, seen = agent_key(title, task), " ".join((title or task).split())[:60], time.monotonic(), Transcript(), Seen()
         pictures: dict[str, None] = {}
         explores = role == "explore"
-
-        def changed() -> str:
-            """From its own conversation, because the log holds the work of all agents together."""
-            paths = (str(c["args"].get("path")) for e in own.entries if e.kind == "ai" for c in e.data["calls"] if c["name"] in EDIT_TOOLS)
-            return ", ".join(dict.fromkeys(paths))
+        changed = lambda: ", ".join(self.log.edited_by(key)) or "없음"
 
         def tell(event: str) -> None:
             """Its pictures come with its report: several agents at work side by side would mix theirs."""
@@ -298,17 +297,24 @@ class Agent:
             system = system_prompt(role, project=self.kit.project, memory_text=self.kit.memory.read())
             loop = self._loop(system, own, [*hands, *self.kit.shared, *make_recall_tool(own)], lambda text: None,
                               tell, self._ears.listener(), seen,
-                              did=lambda: {0: f"수정한 파일: {changed() or '없음'}"})
+                              did=lambda: {0: f"수정한 파일: {changed()}"})
             report = broke = ""
+            limits, ended = loop.calls.limits, "stopped"
             try:
                 asked = task if explores else load_prompt("worker_task").format(request="\n".join(self._asked()), title=title, task=task)
                 report = (await loop.run(Turn(asked), [Check("empty", _answered)])).answer
+                ended = "silent" if not report else "limit" if limits.spent else "circle" if limits.over else "done"
             except Exception as e:
-                broke = f"{type(e).__name__}: {str(e)[:300]}"
-        self.on_phase(f"agent:{key}:{'breaks' if broke else 'ends'}:{loop.calls.limits.used}:{time.monotonic() - began:.0f}:{shown}")
+                broke, ended = f"{type(e).__name__}: {str(e)[:300]}", "broken"
+            finally:
+                self.session.transcript.add("agent", role=role, title=shown, ended=ended, calls=limits.used, files=self.log.edited_by(key), tokens=asdict(loop.tokens))
+        self.on_phase(f"agent:{key}:{'breaks' if broke else 'ends'}:{limits.used}:{time.monotonic() - began:.0f}:{shown}")
         if not report:
-            raise ToolException(note_text("no_report", why=broke or "답이 비어 있다", files=changed() or "없음"))
-        return report, Kept(pictures)
+            last = next((text for e in reversed(own.entries) if e.kind == "ai" and (text := text_of(e.data["content"]).strip())), "")
+            raise ToolException("\n".join(filter(None, [
+                note_text("no_report", why=broke or "답이 비어 있다", calls=limits.used, files=changed()), last and note_text("last_words", text=both_ends(last, _LAST_WORDS))])))
+        facts = [section("notes", f"piece_{ended}"), section("notes", "piece_calls", n=limits.used), "" if explores else section("notes", "piece_files", files=changed())]
+        return f"{report}\n\n(koda: {' · '.join(filter(None, facts))})", Kept(pictures)
 
     # --- the state of things ---
 

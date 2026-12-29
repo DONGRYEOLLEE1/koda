@@ -62,6 +62,20 @@ class Check:
 
 
 @dataclass
+class Tokens:
+    """What a conversation has cost until now, the replies that write a memo included."""
+
+    input: int = 0          # what the server had to read
+    cached: int = 0         # what it still knew
+    output: int = 0
+
+    def count(self, usage: dict | None) -> None:
+        if usage:
+            known = (usage.get("input_token_details") or {}).get("cache_read") or 0
+            self.input, self.cached, self.output = self.input + usage["input_tokens"] - known, self.cached + known, self.output + usage["output_tokens"]
+
+
+@dataclass
 class Turn:
     """One request of the user, with everything that belongs to it alone."""
 
@@ -93,6 +107,7 @@ class Loop:
         self.unseen, self.retry_s = unseen, retry_s
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
+        self.tokens = Tokens()
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
         # The tools stay in the prompt, or the server would read everything again.
@@ -229,6 +244,7 @@ class Loop:
             try:
                 stream = model.astream([self.system, *messages], self._aside if aside else self.config, **options)
                 reply = await receive(stream, shown, self.on_phase, watch=watch)
+                self.tokens.count(reply.usage_metadata)
                 if broken_off(reply, ends_well.get(name, True) and not silent):
                     silent = True           # twice in a row it is the way of this server
                     raise ConnectionError("the server broke off in the middle of a reply")
