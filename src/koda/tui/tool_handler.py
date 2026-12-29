@@ -29,7 +29,6 @@ _TOOLS = {
     "undo": (),
     "explore": ("question",),
     "delegate": ("title",),
-    "follow_up": ("message",),
     "parse_screen": ("path",),
     "render_page": ("target",),
     "screen_diff": ("after",),

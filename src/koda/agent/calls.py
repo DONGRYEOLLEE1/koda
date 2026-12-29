@@ -268,7 +268,7 @@ class Ways:
 def _company(name: str) -> str:
     """Neighbouring calls with the same word run side by side, "" for one that runs alone.
     Sub-agents keep to themselves: one may change the file that is read beside it."""
-    return name if name in ("delegate", "follow_up") else "looks" if name in SIDE_BY_SIDE else ""
+    return name if name == "delegate" else "looks" if name in SIDE_BY_SIDE else ""
 
 
 def _wrong(tool, args: dict) -> str:
