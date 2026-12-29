@@ -4,9 +4,9 @@ from .filesystem import make_filesystem_tools
 from .shell import make_readonly_shell_tools, make_shell_tools
 
 
-def make_readonly_tools(ws: Workspace) -> list:
+def make_readonly_tools(ws: Workspace, seen=None) -> list:
     """What an explorer has: files and a shell, both only for reading."""
-    return make_filesystem_tools(ws) + make_readonly_shell_tools(ws)
+    return make_filesystem_tools(ws, seen) + make_readonly_shell_tools(ws)
 
 
 def make_all_tools(ws: Workspace, jobs=None, seen=None) -> list:

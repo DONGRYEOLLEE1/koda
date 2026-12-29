@@ -106,7 +106,7 @@ def take_store(was: str, root: Path) -> None:
 
 _UNUSED_S = 90 * 86400          # after which the bulk of a store goes
 _EVERY_S = 86400
-_BULKY = "checkpoints", "artifacts"         # nearly all of what koda keeps on the disk
+_BULKY = "checkpoints", "artifacts", "agents"           # nearly all of what koda keeps on the disk
 
 
 def clear_out(root: Path) -> None:

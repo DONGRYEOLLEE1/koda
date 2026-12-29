@@ -4,35 +4,33 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import time
 from contextlib import suppress
-from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import ToolException, tool
+from langchain_core.tools import ToolException
 
-from ..artifacts import ArtifactStore, Kept, redact
+from ..artifacts import ArtifactStore
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
 from ..diffscan import fair_share
 from ..facts import fact
 from ..letters import strange
-from ..llm import build_judge, build_model, build_vision_model, close_connections, explain, match_local_server, window_of
+from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, window_of
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
-from ..notes import ASIDE, AT_WORK, TITLE, agent_event, this_call
+from ..notes import ASIDE
 from ..proc import servers_in
 from ..project import Project, load_project
-from ..prompts import load_prompt, note_text, section
+from ..prompts import load_prompt, note_text
 from ..seen import Seen
 from ..session import Session
 from ..skills import load_skills
 from ..textfile import both_ends
 from ..threads import in_thread
-from ..tools import make_all_tools, make_readonly_tools
+from ..tools import make_all_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.ask import make_ask_tool
 from ..tools.memory import make_memory_tool
@@ -50,15 +48,12 @@ from ..words import phrase
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output
 from .context import Context
+from .crew import Crew, answered, make_crew_tools
 from .discards import discards
 from .loop import Check, Loop, Stop, Turn
 from .title import make_title
 from .toollog import ToolLog, arguments, short
 from .verify import lacks_grounds, verify
-
-_LAST_WORDS = 1500      # characters of what a sub-agent said before it broke off
-_SHOWN = 20_000         # ... of its report, or of these words, that the screen gets
-
 
 # --- the system prompt ---
 
@@ -94,8 +89,9 @@ class Head:
     """The system prompt of a conversation, written once and sent unchanged, also after a restart: a server that finds another beginning reads all of it again.
     What changes later is told in a note, and the prompt is written anew when the beginning of the conversation is cut."""
 
-    def __init__(self, transcript: Transcript, skills, project: Project, memory: Memory):
-        self._transcript, self._skills, self._project, self._memory = transcript, skills, project, memory
+    def __init__(self, transcript: Transcript, skills, project: Project, memory: Memory, role: str = "koda"):
+        """role: the prompt it begins with."""
+        self._transcript, self._skills, self._project, self._memory, self._role = transcript, skills, project, memory, role
 
     def _facts(self) -> dict[str, str]:
         return {
@@ -107,7 +103,7 @@ class Head:
         }
 
     def write(self) -> str:
-        text = system_prompt("koda", self._skills, self._project, self._memory.read())
+        text = system_prompt(self._role, self._skills, self._project, self._memory.read())
         self._transcript.add("head", system=text, **self._facts())
         return text
 
@@ -183,24 +179,11 @@ def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Model
     return Kit(memory, project, skills, store, shared, own, {"undo": undo.about, "delete_path": _what_goes(ws)})
 
 
-def _sub_agent_tools(hand_over) -> list:
-    """hand_over(role, task, title): sets another agent to work and returns its report, and the pictures it has made."""
-    @tool(description=load_prompt("explore_tool"), response_format="content_and_artifact")
-    async def explore(question: str) -> tuple[str, Kept]:
-        return await hand_over("explore", question, "")
-
-    @tool(description=load_prompt("delegate_tool"), response_format="content_and_artifact")
-    async def delegate(title: str, task: str) -> tuple[str, Kept]:
-        return await hand_over("worker", task, title)
-
-    return [explore, delegate]
-
-
-def _agent_tools(session: Session, ws: Workspace, kit: Kit, hand_over=None, on_phase=lambda event: None) -> list:
+def _agent_tools(session: Session, ws: Workspace, kit: Kit, crew=None, on_phase=lambda event: None) -> list:
     """All tools of the agent of a session, in the order in which they stand in every prompt."""
     listed = make_todo_tool(lambda todos: on_phase(f"todo:{in_words(todos)}"))
     recall = make_recall_tool(session.transcript, lambda: Session.files(ws.root), session.id)
-    return [*make_all_tools(ws, session.jobs, session.seen), *kit.shared, *_sub_agent_tools(hand_over), *listed, *recall, *kit.own]
+    return [*make_all_tools(ws, session.jobs, session.seen), *kit.shared, *make_crew_tools(crew), *listed, *recall, *kit.own]
 
 
 def tools_of(session: Session, ws: Workspace) -> list:
@@ -249,18 +232,22 @@ class Agent:
         self.jobs = session.jobs
         log.on_edit = lambda path, edit: session.transcript.add("edit", path=path, **edit._asdict())        # for the next koda, should this one be killed
         self.checkpoints = Checkpoints(ws.root)
-        self._ears = _Ears(inbox)
+        self.ears = _Ears(inbox)
         self._aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
         self._work_wanted = False           # see _grounded
-        self._places = asyncio.Semaphore(settings.koda_agents_at_once or (1 if settings.primary == "local" else 4))
         # What only one of several agents may do at a time.
         self._edits, self._first_change = asyncio.Lock(), asyncio.Lock()
+        self.crew = Crew(self)
         head = Head(session.transcript, kit.skills, kit.project, kit.memory)
-        tools = _agent_tools(session, ws, kit, self._hand_over, on_phase)
-        self.loop = self._loop(
-            head.current(), session.transcript, tools, on_token, on_phase, self._ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
+        tools = _agent_tools(session, ws, kit, self.crew, on_phase)
+        self.loop = self.new_loop(
+            head.current(), session.transcript, tools, on_token, on_phase, self.ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
 
-    def _loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, seen: Seen, on_wait=lambda call: None, **more) -> Loop:
+    def head(self, transcript: Transcript, role: str) -> Head:
+        """Of a sub-agent. It has no skills."""
+        return Head(transcript, (), self.kit.project, self.kit.memory, role)
+
+    def new_loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, seen: Seen, on_wait=lambda call: None, **more) -> Loop:
         def unseen(files: list[str]) -> None:
             for path in files:
                 with suppress(OSError, ToolException):
@@ -274,63 +261,15 @@ class Agent:
         return Loop(
             self.models.agent, system, transcript, context, calls, on_token, on_phase, self.callbacks, inbox, unseen=unseen, retry_s=s.koda_retry_s, **more)
 
-    async def _hand_over(self, role: str, task: str, title: str) -> tuple[str, Kept]:
-        """The report of a sub-agent, which works in a conversation of its own, and what koda itself knows of its work. role: its prompt.
-        An explorer only reads, a worker has all tools for files and commands."""
-        key, shown, began, own, seen = this_call(), " ".join((title or task).split())[:60], time.monotonic(), Transcript(), Seen()
-        pictures: dict[str, None] = {}
-        explores = role == "explore"
-        changed = lambda: ", ".join(self.log.edited_by(key)) or "없음"
-
-        def tell(event: str) -> None:
-            """Its pictures come with its report: several agents at work side by side would mix theirs."""
-            kind, _, what = event.partition(":")
-            if kind == "tool":
-                self.on_phase(event)
-            elif kind == "picture":
-                pictures.pop(what, None)        # one that comes again is as new as its last time
-                pictures[what] = None
-
-        told = lambda state, **more: self.on_phase(agent_event(state, key, shown, **more))
-        waits = lambda call: told("asks", what=short(arguments(call["name"], call["args"]))) if call else told("goes_on")
-        if self._places.locked():
-            told("waits")
-        async with self._places:
-            told("begins")
-            AT_WORK.set(key)        # for this call alone: a tool runs in a context of its own
-            TITLE.set(shown)
-            hands = make_readonly_tools(self.ws) if explores else make_all_tools(self.ws, self.jobs, seen)
-            system = system_prompt(role, project=self.kit.project, memory_text=self.kit.memory.read())
-            loop = self._loop(system, own, [*hands, *self.kit.shared, *make_recall_tool(own)], lambda text: None,
-                              tell, self._ears.listener(), seen,
-                              on_wait=waits, did=lambda: {0: f"수정한 파일: {changed()}"})
-            report = broke = why = ""
-            limits, ended = loop.calls.limits, "stopped"
-            try:
-                asked = task if explores else load_prompt("worker_task").format(request="\n".join(self._asked()), title=title, task=task)
-                report = (await loop.run(Turn(asked), [Check("empty", _answered)])).answer
-                ended = "silent" if not report else "limit" if limits.spent else "circle" if limits.over else "done"
-            except Exception as e:
-                broke, why, ended = f"{type(e).__name__}: {str(e)[:300]}", explain(e, self.settings).splitlines()[0], "broken"
-            finally:
-                files, last = self.log.edited_by(key), report or next((text for e in reversed(own.entries) if e.kind == "ai" and (text := text_of(e.data["content"]).strip())), "")
-                self.session.transcript.add("agent", role=role, title=shown, ended=ended, calls=limits.used, files=files, tokens=asdict(loop.tokens))
-                told({"stopped": "stopped", "broken": "breaks", "silent": "breaks"}.get(ended, "ends"),
-                     calls=limits.used, seconds=round(time.monotonic() - began), files=len(files), how=ended,
-                     why=redact(why)[0] or phrase("sub_agent.no_report") * (ended == "silent"), words=redact(last[:_SHOWN])[0])
-        if not report:
-            raise ToolException("\n".join(filter(None, [
-                note_text("no_report", why=broke or "답이 비어 있다", calls=limits.used, files=changed()), last and note_text("last_words", text=both_ends(last, _LAST_WORDS))])))
-        facts = [section("notes", f"piece_{ended}"), section("notes", "piece_calls", n=limits.used), "" if explores else section("notes", "piece_files", files=changed())]
-        return f"{report}\n\n(koda: {' · '.join(filter(None, facts))})", Kept(pictures)
-
     # --- the state of things ---
 
     def _running(self) -> str:
-        """For a summary: what goes on in the background, and what there is to do."""
+        """For a summary: what goes on in the background, what there is to do, and who can be given more of it."""
         jobs = "\n".join(f"- {j}" for j in self.jobs.all())
         todos = last_list(self.loop.transcript.entries[self.loop.turn.start:]) if self.loop.turn.task else []
-        return "\n\n".join(filter(None, [jobs and note_text("jobs_now", jobs=jobs), todos and note_text("list_now", todos=as_list(todos))]))
+        crew = self.crew.listed()
+        return "\n\n".join(filter(None, [
+            jobs and note_text("jobs_now", jobs=jobs), crew and note_text("crew_now", agents=crew), todos and note_text("list_now", todos=as_list(todos))]))
 
     def _did(self) -> dict[int, str]:
         """For a summary: what koda has seen each request do, by its entry in the log."""
@@ -338,7 +277,7 @@ class Agent:
         before = {t.get("request", t.get("cut_off")): undone * bool(t.get("undone")) + (t.get("record") or "") for t in self.session.turns}
         return before | {self.loop.turn.start: self.log.digest()}
 
-    def _asked(self) -> list[str]:
+    def asked(self) -> list[str]:
         """The request, and what the user has added during the work."""
         return [self.loop.turn.task, *self.loop.turn.added]
 
@@ -365,7 +304,11 @@ class Agent:
         for _, ended in reports:
             if ended:
                 self.log.job_done(*ended)
-        return "\n\n".join(text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name="run_command")).content) for text, _ in reports)
+        return "\n\n".join(self.fitted(text, "run_command") for text, _ in reports)
+
+    def fitted(self, text: str, name: str = "delegate") -> str:
+        """A result that reaches the agent in a note, made fit for the conversation as if the tool had returned it."""
+        return text_of(self.loop.calls.output.fit(ToolMessage(text, tool_call_id="", name=name)).content)
 
     # --- checks at a stop ---
 
@@ -395,7 +338,7 @@ class Agent:
         before = self.loop.transcript.entries[:self.loop.turn.start]
         seen = dict.fromkeys(f"- {c['name']}({short(arguments(c['name'], c['args']))})" for e in before if e.kind == "ai" for c in e.data["calls"])
         grounds = await lacks_grounds(
-            self.models.quick, self._aside, asked=self._asked(), before=self._answer_before(), answer=stop.answer, seen="\n".join(seen))
+            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen="\n".join(seen))
         self._work_wanted = grounds.work
         return note_text("no_work") if grounds.work or grounds.unseen else ""
 
@@ -418,7 +361,7 @@ class Agent:
         by_file = re.split(r"(?m)^(?=diff --git )", diff)
         turn.verdict, turn.verify_detail = await verify(
             self.models.judge, self.settings.context_budget_tokens, self._aside,
-            asked=self._asked(), earlier=self._earlier, before=self._answer_before(), named=self._named(changed),
+            asked=self.asked(), earlier=self._earlier, before=self._answer_before(), named=self._named(changed),
             answer=stop.answer, calls=log.evidence, looked=log.looked, changed=changed, diff=lambda room: fair_share(by_file, room),
             rules=self.kit.project.rules, noted=self.kit.memory.read())
         # A person's no is an answer, so the agent is not sent back to ask again.
@@ -455,7 +398,7 @@ class Agent:
     def _named(self, changed: list[str]) -> str:
         """What the agent has read of the files the request names: "fix what is in BUGS.md" asks for what stands there.
         What the turn has changed is in the diff."""
-        asked, told, open_calls, pages = "\n".join(self._asked()), "\n".join(changed), {}, {}
+        asked, told, open_calls, pages = "\n".join(self.asked()), "\n".join(changed), {}, {}
         for e in self.loop.transcript.entries:
             if e.kind == "ai":
                 open_calls = {c["id"]: c["args"] for c in e.data["calls"] if c["name"] == "read_file"}
@@ -470,8 +413,10 @@ class Agent:
         self.log.ran += [short(j.text) for j in self.jobs.all() if j.command.running]         # a build that watches follows what this turn edits
         if over := [j for j in self.jobs.all() if not j.command.running]:
             self.loop.transcript.note("over", note_text("jobs_over", results=self._results(over)))
+        if lost := self.crew.untold():
+            self.loop.transcript.note("crew", note_text("crew_over", agents=lost))
         checks = [
-            Check("empty", _answered),
+            Check("empty", answered),
             Check("language", self._readable),
             Check("job", self._jobs_open),
             Check("no_work", self._grounded),
@@ -482,10 +427,6 @@ class Agent:
         except asyncio.CancelledError:
             await self.jobs.stop_slow()
             raise
-
-
-async def _answered(stop: Stop) -> str:
-    return note_text("empty") if stop.empty else ""
 
 
 # --- a turn ---

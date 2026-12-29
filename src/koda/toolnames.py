@@ -11,12 +11,12 @@ LOOK_TOOLS = frozenset({"read_file", "search_text", "list_files", "read_artifact
 SAFE_TOOLS = frozenset({
     *SCREEN_TOOLS, *LOOK_TOOLS, "run_readonly_command", "analyze_image", "explore",
     "job",          # only commands koda has started, and those were asked about
-    "delegate",     # every call of the agent it starts is asked about by itself
+    "delegate", "follow_up",        # every call of the agent they set to work is asked about by itself
     "todo_write",   # a list on the screen
     "remember",     # one short line in koda's own files, which the user gets to see
     "ask_user",     # it is a question itself
 })
 # Neighbouring calls of these run side by side. Not of the other safe ones: a comparison reads what the render before it wrote,
 # and whoever waits for a job wants its result before the next step.
-SIDE_BY_SIDE = SAFE_TOOLS - {"render_page", "job", "remember", "delegate", "ask_user"}
+SIDE_BY_SIDE = SAFE_TOOLS - {"render_page", "job", "remember", "delegate", "follow_up", "ask_user"}
 OWN_TOOLS = SAFE_TOOLS | EDIT_TOOLS | DELETE_TOOLS | SHELL_TOOLS | {"undo"}

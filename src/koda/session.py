@@ -17,6 +17,7 @@ from .facts import Fact, again, fact, said, stored
 from .files import locked
 from .proc import Jobs
 from .seen import Seen
+from .subagents import SubAgents
 from .textfile import tame
 from .transcript import Transcript
 from .words import known, phrase
@@ -52,6 +53,7 @@ class Session:
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
         self.seen = Seen()              # and what the agent has read of the files
+        self.sub_agents = SubAgents(store_of(self.root) / "agents" / self.id)
         self.moving = threading.Lock()  # held while an undo puts files back
         self.turns: list[dict] = []     # {"at", "task"}, and when it is over what add_turn() puts there
         self.reviewed = 0               # turns that have been looked through for things to remember
@@ -279,9 +281,10 @@ class Session:
         files = [p for p in (s.path, s.transcript.path) if p.is_file()]
         for p in [*files, s._lock]:
             p.unlink(missing_ok=True)
-        outputs = store_of(s.root).resolve() / "artifacts" / session_id
-        if outputs.resolve() == outputs:        # a store in the workspace can have come with the repository, and a link leads anywhere
-            shutil.rmtree(outputs, ignore_errors=True)
+        for part in ("artifacts", "agents"):
+            folder = store_of(s.root).resolve() / part / session_id
+            if folder.resolve() == folder:      # a store in the workspace can have come with the repository, and a link leads anywhere
+                shutil.rmtree(folder, ignore_errors=True)
         return bool(files)
 
     # --- lists ---

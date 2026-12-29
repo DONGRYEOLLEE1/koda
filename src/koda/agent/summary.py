@@ -6,7 +6,7 @@ from ..prompts import note_text
 from ..transcript import ENDS, Entry, Transcript, ends
 from .context import text_tokens
 
-_KEPT = ("doubt", "stopped", "undone", "over")      # notes on how a request has ended, and on what has happened behind it
+_KEPT = ("doubt", "stopped", "undone", "over", "crew")      # notes on how a request has ended, and on what has happened behind it
 _START = 100        # characters that stay of an old request at least. They tell what it was about, and its number leads to the rest
 _WHOLE = 10**9
 
