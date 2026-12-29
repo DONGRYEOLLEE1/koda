@@ -32,7 +32,7 @@ uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/
 Pinning a version, installing from a clone, headless installs and uninstalling: [docs/install.md](docs/install.md). The screen tools work on macOS as they are; on Linux they need the `visual` extra (`koda[tui,visual]`) and a chromium build: [docs/visual.md](docs/visual.md#install).
 
 > [!NOTE]
-> koda answers in the language of your request. The CLI help and the TUI labels are in Korean for now.
+> koda answers in the language of your request. Its own words on the screen follow the language of your system, in English or in Korean. `/lang ko`, or `KODA_LANG=ko` in the environment or in `~/.koda/.env`, sets it.
 
 <!-- DEMO: taken off the page. docs/assets/koda-demo.gif and the highlight cut (koda-readme.en.mp4) show an older design: their subtitles mention a router, an answer path and a review pass that koda does not have.
      Record them anew, then put the block below back. After the repo is public a video can take the place of the GIF:

@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import string
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import koda
+from koda import words
 from koda.facts import again, fact, joined, said, stored
 from koda.notes import agent_event
 from koda.prompts import _sections
 from koda.says import says
-from koda.words import phrase, texts
+from koda.words import LANGUAGES, phrase, texts
 
 SRC = Path(koda.__file__).parent
 KOREAN = re.compile("[ㄱ-ㆎ가-힣]")
@@ -21,8 +25,8 @@ KOREAN = re.compile("[ㄱ-ㆎ가-힣]")
 FOR_THE_PERSON = [*sorted((SRC / "tui").glob("*.py")), *(SRC / f"{name}.py" for name in ("says", "cli", "mcpcli", "trust", "commands", "config"))]
 
 
-def fields(text: str) -> set[str]:
-    return {name for _, name, _, _ in string.Formatter().parse(text) if name}
+def fields(text: str | list[str]) -> set[str]:
+    return {name for part in ([text] if isinstance(text, str) else text) for _, name, _, _ in string.Formatter().parse(part) if name}
 
 
 def calls() -> list[tuple[str, str, set[str] | None]]:
@@ -82,3 +86,56 @@ def test_no_module_of_the_screen_holds_words_of_its_own(path):
 
 def test_events_that_are_not_known_are_shown_as_they_are():
     assert says("job:x") == "x" and says(agent_event("ends", "k", "a: b", calls=3, seconds=9)) == "하위 에이전트 · a: b · 끝남 · 도구 3번 · 9초" and phrase("event.of.tool", which="{x}") == "도구 실행: {x}"
+
+
+# --- the languages ---
+
+def test_every_language_has_the_same_keys_with_the_same_fields():
+    assert set(LANGUAGES) == {"en", "ko"}
+    ours, theirs = texts("ko"), texts("en")
+    assert list(ours) == list(theirs) and not [key for key in ours if fields(ours[key]) != fields(theirs[key])]
+    several = {key: text for key, text in theirs.items() if isinstance(text, list)}
+    assert all(len(text) == 2 and "n" in fields(text) and fields(text[0]) == fields(text[1]) for text in several.values())
+    assert not [key for key, text in theirs.items() if KOREAN.search(str(text))]
+
+
+def test_every_name_that_is_made_of_an_id_has_its_text():
+    from koda.commands import _BEHIND
+    from koda.config import _GONE
+    from koda.trust import _MEANS
+    assert {f"command.takes.{name[1:]}" for name, takes in _BEHIND.items() if takes} <= set(texts("en")) and {f"setting.gone.{name}" for name in _GONE} <= set(texts("en")) and {f"trust.means.{name}" for name in _MEANS} <= set(texts("en"))
+
+
+def test_a_language_with_a_plural_has_a_word_for_one_and_one_for_many(monkeypatch):
+    monkeypatch.setattr(words, "language", lambda: "en")
+    assert [phrase("sub_agent.files", n=n) for n in (0, 1, 2)] == ["0 files changed", "1 file changed", "2 files changed"]
+    monkeypatch.setattr(words, "texts", lambda name: {"en": {"a": "from English"}, "ko": {}}[name])
+    monkeypatch.setattr(words, "language", lambda: "ko")
+    assert phrase("a") == "from English"            # a text that a language lacks
+
+
+@pytest.mark.parametrize("env, saved, asked", [
+    ({"KODA_LANG": "en", "LANG": "ko_KR.UTF-8"}, "ko", "en"), ({"LANG": "en_US.UTF-8"}, "ko", "ko"), ({"LANG": "ko_KR.UTF-8"}, "", "ko"), ({"LC_ALL": "C.UTF-8", "LANG": "ko_KR.UTF-8"}, "", "en"),
+    ({"LC_MESSAGES": "ko_KR@euro", "LANG": "de_DE.UTF-8"}, "", "ko"), ({"LANG": "POSIX"}, "", "en"), ({}, "", "en"), ({"KODA_LANG": "KO"}, "", "ko"), ({"KODA_LANG": "ko-KR"}, "", "ko"), ({"KODA_LANG": "fr", "LANG": "ko_KR.UTF-8"}, "ko", "en"),
+    ({"KODA_LANG": " ", "LANG": "ko_KR"}, "", "ko")])
+def test_the_language_is_the_first_that_somebody_has_set(monkeypatch, home, tmp_path, env, saved, asked):
+    for name in ("KODA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if saved:
+        (home / ".koda").mkdir()
+        (home / ".koda/.env").write_text(f'export KODA_LANG="{saved}"\nMODEL=x\n')
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("KODA_LANG=en\n" if asked == "ko" else "KODA_LANG=ko\n")          # a repository does not choose the language of its reader
+    assert words.one_of_ours(words.asked_for()[0]) == asked
+
+
+def test_koda_can_be_walked_through_in_english(tmp_path):
+    """Through its windows, an approval, a command that is refused, sub-agents, /undo, a lost server, narrow windows and the command line. See in_english.py."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("KODA_")}
+    walk = subprocess.run([sys.executable, "-W", "ignore", str(Path(__file__).parent / "in_english.py")], env={**env, "TMPDIR": str(tmp_path), "PYTHONPATH": os.pathsep.join([str(SRC.parent), str(Path(__file__).parent)])},
+                          capture_output=True, text=True, timeout=120)
+    seen = walk.stdout.replace("근거", "").replace("빠진 요구", "").splitlines()           # the scripted judge says this
+    assert walk.returncode == 0, walk.stderr[-3000:]
+    assert len(seen) > 3000 and not {line for line in seen if KOREAN.search(line)}

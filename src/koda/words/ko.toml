@@ -1,4 +1,5 @@
-# What koda says to the person in front of it, in Korean. A key and its {fields} are the same in every language.
+# What koda says to the person in front of it, in Korean. A key and its {fields} are the same in every language. The comments here are for whoever translates.
+# In a language with a plural two texts in brackets are the singular and the plural: the number {n} decides.
 
 [start]      # what keeps koda from beginning, and what to do about it
 no_folder = """작업할 폴더가 없습니다: {path}
@@ -213,6 +214,7 @@ remember = "메모리에 저장: /remember [user|project] <내용>"
 theme = "테마 변경: /theme <이름> (인자 없으면 목록)"
 thinking = "사고 줄 표시 전환: /thinking [show|hide]"
 exit = "저장 후 종료"
+lang = "화면의 언어: /lang [ko|en] (인자 없으면 지금 언어 표시)"
 
 [command.takes]      # as command.takes_no_words, for one behind which some words may stand
 undo = "/undo 뒤에는 skip 만 쓸 수 있습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
@@ -300,6 +302,15 @@ title = "테마"
 list = "현재: {theme}\n사용 가능: {themes}"
 unknown = "알 수 없는 테마: {theme} (/theme 로 목록 확인)"
 chosen = "테마: {theme}"
+
+[lang]      # /lang
+now = "화면의 언어: {language} (바꾸기: /lang {others})"
+unknown = "없는 언어입니다: {language}. 고를 수 있는 것: {all}"
+chosen = "화면의 언어: {language}. 다음에 켤 때부터 적용됩니다."
+overruled = "저장했지만 환경변수 KODA_LANG={value} 가 먼저입니다. 그것을 지워야 바뀝니다."
+not_saved = "저장하지 못했습니다: {error}"
+ko = "한국어"
+en = "영어"
 
 [clipboard]
 copied = "복사됨 · {n}자"
@@ -445,6 +456,14 @@ failed = "실패"       # a call, in front of their number: `읽기 6 · 명령 
 group_running = "실행 중"       # above several steps, as long as they run
 fold = "접기·펼치기"       # what Enter does
 
+[came_of]      # a call, behind its line. What it has given back is written for the model, so whoever reads another language than the prompts are in gets this
+done = "됨"
+failed = "실패"
+nothing = "없음"
+goes_on = "뒤에서 계속 돈다"
+hits = "{n}건"
+edited = "수정함: {path} (+{added}/-{gone})"
+
 [sub_agent]      # the line of a sub-agent in the conversation. What stands in it has to be short
 thinking = "생각하는 중"
 waits = "차례를 기다리는 중"
@@ -510,7 +529,13 @@ up = "위"       # up, down, confirm and refuse: what a key does
 down = "아래"
 confirm = "확인"
 refuse = "거부"
-wrong_letter = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."       # in `koda run` and `koda chat`. The letters that are answers follow
+wrong_letter = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."       # where a question is answered with a letter, as in `koda chat`. The letters that are answers follow
+
+[sandbox]      # what the system itself keeps shell commands from, in /status and when koda starts
+unasked_only = "묻지 않고 돌리는 명령에만 (sandbox-exec)"
+none = "없음{why}. 정적 차단과 승인만 있다"
+off = "OS 샌드박스(bubblewrap) 비활성{why}. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다"
+refused = " (설치돼 있지만 이 시스템이 허용하지 않는다: {why})"       # {why} of the two above, or nothing
 
 [approval]      # the question whether a call may run, and what it asks for
 lines = " ({first}~{last}줄)"

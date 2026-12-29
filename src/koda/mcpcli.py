@@ -117,9 +117,11 @@ def cmd_list(args) -> int:
     if not servers:
         print(phrase("mcp.terminal.none"))
         return 0
+    states = {name: phrase(f"mcp.state.{name}") for name in ("on", "off", "broken")}
+    wide, scope = max(8, *map(len, states.values())), max(5, *map(len, SCOPES.values()))
     for s in servers:
-        state = phrase("mcp.state.off") if not s.enabled else phrase("mcp.state.broken" if s.error else "mcp.state.on")
-        print(f"{s.name:<18} {state:<8} {SCOPES[s.scope]:<5} {s.transport:<6} {s.target}" + (f"\n    {said(s.error)}" if s.error else ""))
+        state = states["off" if not s.enabled else "broken" if s.error else "on"]
+        print(f"{s.name:<18} {state:<{wide}} {SCOPES[s.scope]:<{scope}} {s.transport:<6} {s.target}" + (f"\n    {said(s.error)}" if s.error else ""))
     return 0
 
 

@@ -26,7 +26,9 @@ from textual.widgets.option_list import Option, OptionDoesNotExist
 from ..config import PROVIDER_PROFILES
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
-from ..words import phrase, said
+from ..prompts import LANGUAGE, section
+from ..toolnames import SHELL_TOOLS
+from ..words import language, phrase, said
 from .model import DIFF_TOOLS, ToolStart
 from .question import NEWLINE_KEYS, Question, confirmation
 from .tool_handler import LOOKS, label_of, title_of
@@ -149,6 +151,26 @@ def first_line(output: str) -> str:
     return head
 
 
+def came_of(tool: str, output: str, ok: bool, about: str = "") -> str:
+    """What came of a call, in one line. koda has written its results for the model, so whoever reads another language gets that in words of their own.
+    What a file, a program or a server has said stays as it is. about: see ToolStart."""
+    line = first_line(output)
+    if language() == LANGUAGE or tool.startswith("mcp__") or not line:
+        return line
+    if not ok:
+        return phrase("came_of.failed")
+    if tool in DIFF_TOOLS and (counts := re.search(r"\(\+(\d+)/-(\d+)\)$", line)):
+        return phrase("came_of.edited", path=about, added=counts[1], gone=counts[2])
+    if tool in SHELL_TOOLS:
+        ended = _EXIT.match(output)
+        return phrase("came_of.goes_on") if not ended else line.replace(section("command", "no_output"), phrase("step.no_output"))
+    if tool == "search_text":
+        return phrase("came_of.hits", n=int(re.findall(r"\d+", line.partition("]")[0])[-1]))
+    if tool in ("read_file", "list_files"):         # a remark of koda stands in brackets, in place of lines or names
+        return phrase("came_of.nothing") if line.startswith("(") and line.endswith(")") else line
+    return line if tool == "analyze_image" else phrase("came_of.done")
+
+
 def went_wrong(output: str, ok: bool) -> bool:
     """With an error, or as a command with another exit code than 0. That is a normal step of the work, so it is counted and not painted red."""
     m = _EXIT.match(output)
@@ -158,8 +180,9 @@ def went_wrong(output: str, ok: bool) -> bool:
 class StepLine(Collapsible):
     """One step: `⏺ title ⎿ first line of what came back`. A click opens the whole output. How it stands is told by the color alone."""
 
-    def __init__(self, title: str, name: str = "", glyph: str = "⏺", command: str = "") -> None:
-        self._label, self._command = title, command
+    def __init__(self, title: str, name: str = "", glyph: str = "⏺", command: str = "", about: str = "") -> None:
+        """command, about: see ToolStart."""
+        self._label, self._command, self.about = title, command, about
         self._tool_name = name      # Textual has a _name of its own
         self._glyph = glyph
         self._summary = ""
@@ -228,7 +251,7 @@ class StepLine(Collapsible):
 
     def again(self) -> Callable[[], StepLine]:
         """Draws it once more. A widget that has left the screen cannot come back."""
-        made, said, state = (self._label, self._tool_name, self._glyph, self._command), self._said, self._state
+        made, said, state = (self._label, self._tool_name, self._glyph, self._command, self.about), self._said, self._state
 
         def draw() -> StepLine:
             step = StepLine(*made)
@@ -242,11 +265,11 @@ class StepLine(Collapsible):
         self._said = output, ok
         self.set_state(True)
         self.failed = went_wrong(output, ok)
-        self._summary = first_line(output)
+        self._summary = came_of(self._tool_name, output, ok, self.about)
         self._refresh_title()
-        summary, _, body = output.partition("\n")
+        body = output.partition("\n")[2]
         if self._tool_name in DIFF_TOOLS and body.startswith("@@"):
-            self._body.update(Group(Text(summary), _diff(body)))
+            self._body.update(Group(Text(self._summary), _diff(body)))
         else:
             self._body.update((f"$ {self._command}\n" if self._command else "") + (output or phrase("step.no_output")))
 
@@ -312,7 +335,7 @@ class ExploreStep(StepLine):
 def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
     """The line of a call. One that only looks joins the looks right in front of it, everything else has a line of its own."""
     if call.name not in LOOKS:
-        return StepLine(title_of(call.name, call.about), call.name, command=call.command)
+        return StepLine(title_of(call.name, call.about), call.name, command=call.command, about=call.about)
     line = last if isinstance(last, ExploreStep) and last.open else ExploreStep()
     line.add(call.run_id, call.name, call.about, call.command)
     return line
@@ -548,7 +571,7 @@ class McpScreen(ModalScreen[None]):
         t = Text()
         t.append(f"{glyph} ", style=f"bold {style}")
         t.append(f"{s.name:<14}", style="bold")
-        t.append(f" {label:<4} ", style=style)
+        t.append(f" {label:<{max(4, *(len(name) for *_, name in _STATUS.values()))}} ", style=style)
         t.append(f" {SCOPES[s.scope]} · {s.transport} ", style="dim")
         t.append(f" {phrase('mcp.window.tools', n=len(s.tools))}" if not s.error else f" {said(s.error)[:50]}", style="dim" if not s.error else "red")
         return t

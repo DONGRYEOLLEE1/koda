@@ -1,0 +1,804 @@
+# What koda says to the person in front of it, in English. A key and its {fields} are the same in every language.
+# Two texts in brackets are the singular and the plural: the number {n} decides.
+
+[start]
+no_folder = """There is no folder to work in: {path}
+  Name an existing one with --workspace, or create it first."""
+no_terminal = 'The screen of koda needs a terminal (ssh -t …, docker run -it …). Without one: koda run "what to do"'
+no_textual = "textual is not installed. Install the TUI extra: {command}  (for development: uv sync --extra tui)"
+no_model_server = "The local model server does not answer: {address}"
+check_model_server = "Start the server, or check LOCAL_OPENAI_BASE_URL. To use a cloud model, take PRIMARY out."
+
+[api_key]
+missing = "There is no API key. To use the model '{model}' at {address}, pass the key for that address:"
+only_here = "for this terminal only. To keep it, write one line {name}=... into ~/.koda/.env"
+of_another = "the OPENAI_API_KEY there is belongs to {host}, so koda does not send it anywhere else"
+model_from = "the name of the model comes from: {place}"
+other_model = "to use another model, change only its name: MODEL=gpt-6-luna / MODEL=claude-sonnet-5-6 / MODEL=deepseek-flash (address and parameters follow)"
+local_server = "for a local server (llama.cpp, vLLM and others): PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1"
+
+[setting]
+wrong = "A setting is wrong: {name}={value} ({why})"
+wrong_together = "The settings are wrong: ({why})"
+read_in = "It comes from: {place}"
+in_environment = "the environment variable {name}"
+in_file = "{name} in {path}"
+cloud_or_local = "it has to be 'cloud' or 'local'"
+not_http = "it has to begin with http:// or https://"
+no_address = "it cannot be read as an address. Check the square brackets"
+unknown_model = "koda does not know who serves MODEL={model}. Write the address into OPENAI_BASE_URL"
+no_json = "it is not JSON: {error}"
+schema_or_function_calling = "it has to be 'json_schema' or 'function_calling'"
+one_of_providers = "provider has to be one of {providers}"
+custom_needs_address = "provider=custom needs a base_url"
+
+[setting.gone]
+FALLBACK_ENABLED = "The setting FALLBACK_ENABLED is gone. koda never moves between a local server and the cloud by itself. Choose one with PRIMARY"
+THINKING_BUDGET_EXPLORE = "The setting THINKING_BUDGET_EXPLORE is gone. The explorer follows THINKING_BUDGET too"
+BH_SANDBOX = "The setting BH_SANDBOX is gone. It is called KODA_SANDBOX now"
+
+[trust]
+found = "{folder} brings settings that koda would follow from its start."
+careful = "{n} in all. Allow them only when you made this folder yourself or trust it. In a folder from somebody else they can run unknown programs and give away your key and your code."
+allow = "Allow them?"
+not_used = "koda does not use the settings of this folder: {files}  (to look and decide: koda trust, for this time only: --trust)"
+not_kept = "The home folder cannot be written, so this answer holds for this run only. Next time, add --trust."
+nothing = "{folder}: settles nothing for koda."
+now_allowed = "{folder}: allowed from now on"
+now_refused = "{folder}: not used from now on"
+not_saved = "{folder}: could not be saved"
+allowed = "{folder}: allowed"
+refused = "{folder}: not used"
+undecided = "{folder}: not decided yet"
+
+[trust.brings]
+server = "server {server}: {does}"
+connects = "connects to {address}"
+runs = "runs `{command}`"
+does_nothing = "has nothing to run and nowhere to connect to"
+passes_on = "(and passes on from your environment: {names})"
+value_of = "takes its value from your environment: {names}"
+past_sessions = ["goes on with {n} session that an older koda left here", "goes on with {n} sessions that an older koda left here"]
+past_memories = ["goes on with {n} memory that an older koda left here", "goes on with {n} memories that an older koda left here"]
+past_both = "goes on with {sessions} and {memories} that an older koda left here"
+sessions = ["{n} session", "{n} sessions"]
+memories = ["{n} memory", "{n} memories"]
+unreadable = "could not be read ({kind}: {error})"
+
+[trust.means]
+conversation = "the conversation, your code and the key go to this address"
+pictures = "pictures go to this address"
+traces = "the whole conversation goes to this tracing server too"
+unasked = "these MCP tools run without asking you"
+unguarded = "with off, shell commands run without the sandbox of the system"
+writable = "shell commands can write to this folder outside the workspace too"
+
+[folder]
+was_it_renamed = "Was this folder called {path} before? Then koda goes on with the sessions and the memory from there."
+if_it_was_renamed = "If this folder was called {path} before, open koda in a terminal to take over its sessions and its memory. Do that before you start a session here."
+
+[help]
+koda = "koda, a coding agent for local and cloud models"
+
+[help.command]
+run = "carry out one request (shows the steps, traces with langfuse)"
+chat = "a conversation line by line (keeps its sessions and its memory)"
+tui = "the full screen (for people, needs the extra: {command})"
+trust = "look at what a folder settles for koda (mcps/, .env, .koda of an older version), and allow or refuse it"
+mcp = "add, remove and check MCP servers"
+
+[help.option]
+yolo = "approve risky tools by itself"
+resume = "go on with a saved session"
+continue = "go on with the session last used in this folder"
+mcps_dir = "folder with the MCP settings of the project (default: <workspace>/mcps). The global ~/.koda/mcps is always read too"
+trust = "allow the mcps/ and the .env of this folder for this run only"
+no_mcp = "load no external MCP servers (local tools only, faster)"
+yes = "allow without asking (for scripts)"
+no = "take the permission back"
+
+[help.mcp]
+add = "add a server (its name and --url / --json / `-- <command>`)"
+list = "show the servers"
+remove = "remove a server"
+enable = "turn a server on"
+disable = "turn a server off"
+
+[help.mcp.option]
+name = "name of the server (--json brings it along)"
+url = "URL of a remote MCP server"
+json = "a whole snippet of settings: '{{\"mcpServers\":{{...}}}}'"
+header = "header for a remote server (can be repeated)"
+header_form = "'Name: value'"
+env = "environment variable for a stdio server (can be repeated)"
+scope = "user=~/.koda/mcps (default), project=<workspace>/mcps"
+no_probe = "save without checking the connection"
+force = "save even when the check fails"
+timeout = "how long to wait until the server is ready. The settings keep it as startup_timeout"
+timeout_form = "SECONDS"
+here = "for this workspace only"
+
+[prompt]
+hint = "What should koda do?  (Alt+Enter·Ctrl+J new line · /help commands · Ctrl+Q quit)"
+at_work = "You can keep writing. koda reads it at its next step"
+asked = "or write a reply of your own…"
+confirm = "Answer the question above"
+
+[keys]
+quit = "Quit"
+sessions = "Sessions"
+picture = "Picture"
+stop_or_quit = "Stop/quit"
+stop = "Stop"
+other_letters = "Shortcuts are Latin letters, and this key arrived as {key}. Switch to a Latin keyboard and press it again."
+
+[window]
+close = "Close"
+cancel = "Cancel"
+back = "Back"
+
+[activity]
+working = "Working"
+waits_for_answer = "Waiting for your answer"
+goes_on = "Going on"
+stopping = "Stopping"
+undoing = "Undoing changes"
+compacting = "Compacting"
+thinking = "thinking ~{tokens} tok"
+queued = ["{n} request waiting", "{n} requests waiting"]
+and_others = "{step} and {n} more"
+sub_agents = ["{n} sub-agent working", "{n} sub-agents working"]
+
+[event]
+verify = "Checking the result"
+edit = "Mending what the check has found"
+"wait:server" = "Waiting for the model server"
+"wait:memo" = "Writing down what matters before the older part is shortened"
+"note:shortened" = "Shortened old tool results"
+"note:summary" = "Put a summary in place of the older part"
+"note:cut" = "Cut the results, too much came in at once"
+"note:no_undo" = "There is no git, or the folder is too large: /undo cannot take back what this turn changes"
+"note:no_tracing" = "There are keys for Langfuse but no LANGFUSE_HOST, so nothing is traced. For one started with docker compose write http://localhost:28900"
+"note:fell_back" = "Could not go on, so this is the earlier answer"
+"lost:endless" = "The reply repeated itself without end, asking for that reply again"
+"sent_back:empty" = "The reply was empty, asking again"
+"sent_back:language" = "The reply had letters that you do not use, asking again"
+"sent_back:job" = "Answering again, now with the result of the background command"
+"sent_back:no_work" = "The reply came without any tool, asking again"
+todo = "To do {done}"
+todo_now = "To do {done} · now: {now}"
+
+[event.of]
+refused = "Your command was not run: {which}"
+tool = "Tool: {which}"
+lost = "Lost the model ({which}), trying that call again"
+heartbeat = "Still working… ({which})"
+think = "Thinking… (~{which} tok)"
+memory = "Remembered: {which}"
+picture = "Picture: {which}"
+
+[event.agent]
+begins = "Sub-agent · {title} · started"
+ends = "Sub-agent · {title} · done · tool calls: {calls} · {seconds}s"
+breaks = "Sub-agent · {title} · broke off · {why} · tool calls: {calls} · {seconds}s"
+stopped = "Sub-agent · {title} · stopped · tool calls: {calls} · {seconds}s"
+
+[statusline]
+another_waits = "◐ another session needs you ^B"
+others_wait = "◐ {n} other sessions need you ^B"
+mcp_connecting = "mcp connecting"
+mcp = "mcp {n}"
+mcp_failed = "mcp {n} ({failed} failed)"
+context = "context"
+
+[command]
+title = "Commands  (ESC closes)"
+unknown = "There is no command {command} (/help lists them)"
+not_now = "{command} has to wait until the answer is there."
+failed = "{command} did not finish: {kind}: {error}"
+takes_no_words = "{command} takes no words behind it, so nothing was done. If it was a request, send it without the /."
+
+[command.does]
+help = "list the commands"
+compact = "put a summary in place of the older part of the conversation"
+undo = "take back the files that the last turn changed (again: the turn before it. /undo skip leaves that turn alone)"
+clear = "start a new session with an empty conversation"
+resume = "open a saved session: /resume [session-id] (without it, choose from a list)"
+rename = "rename this session: /rename <name> (without it, show the name)"
+mcp = "MCP servers: their state and tools, reconnect, turn off"
+status = "the session, the model and MCP"
+context = "what takes up the context, part by part"
+model = "change the model (a form). In one line: /model <name> [provider=…] [base_url=…] [key=…], only how hard it thinks: /model effort=low"
+memory = "show what koda remembers"
+remember = "remember something: /remember [user|project] <text>"
+theme = "change the theme: /theme <name> (without it, list them)"
+thinking = "show or hide the thoughts: /thinking [show|hide]"
+exit = "save and quit"
+lang = "the language of the screen: /lang [ko|en] (without it, show which it is)"
+
+[command.takes]
+undo = "Only skip can stand behind /undo, so nothing was done. If it was a request, send it without the /."
+thinking = "Only show or hide can stand behind /thinking, so nothing was done. If it was a request, send it without the /."
+
+[status]
+title = "Status  (ESC closes)"
+see_context = "What the context is used for: /context"
+no_title = "(none yet)"
+no_branch = "(none)"
+open_sessions = "{n} · {sessions}"
+session_at_work = "{session} (working)"
+no_address = "(not set)"
+structured = "structured={method}"
+allowed = "allowed for this session: {what}"
+server = "{server}({n})"
+server_failed = "{server}(failed)"
+server_off = "{server}(off)"
+servers_connecting = "connecting"
+no_servers = "none"
+nothing_running = "nothing"
+
+[status.part]
+session = "Session"
+model = "Model"
+environment = "Environment"
+
+[status.row]
+title = "Title"
+branch = "Branch"
+open_sessions = "Open sessions"
+model = "Model"
+address = "Endpoint"
+thinking = "Thinking"
+approval = "Approval"
+sandbox = "OS sandbox"
+workspace = "Workspace"
+running = "In background"
+memory = "Memory"
+
+[context]
+title = "Context  (ESC closes)"
+used = "{used} / {all} tokens"
+one_cell = "one cell = {tokens} tokens"
+counted = "counted by the server at the last answer"
+estimated = "estimated, there is no answer yet"
+count = "{n}"
+no_skills = "none"
+until_compact = "compacts in {tokens}"
+
+[context.part]
+system_prompt = "System prompt"
+own_tools = "Built-in tools"
+mcp_tools = "MCP tools"
+skills = "Skills"
+memory = "Memory"
+conversation = "Conversation"
+free = "Free"
+
+[model]
+none = "no model yet"
+usage = "Usage: /model (a form) or /model <name> [provider=local|openai|anthropic|deepseek] [base_url=…] [key=…]. Only how hard it thinks: /model effort=<level>|off"
+no_settings = "The settings could not be read, so the model stays the same (check .env)."
+no_key = "There is no key for {address}, so the model stays the same. Add key=… to the command. koda sends no key of another company there."
+switched = "Model: {model} · {address}"
+not_switched = "The model stays the same: {error}"
+not_checked = "The model server could not be checked: {kind}: {error}"
+title = "Change the model  (Enter chooses · ESC closes)"
+now = "Now: {model}"
+settings = "Settings of {provider}"
+name = "Name of the model"
+api_key = "API key (empty: keep the one there is)"
+form_keys = "Enter next field · in the last one, apply · ESC back"
+
+[thinking]
+by_model = "as the model decides"
+off = "off (to turn it on: /model effort=medium)"
+turned_off = "The model does not think from the next request on"
+effort = "Thinking effort: {effort}, from the next request on"
+shown = "Thoughts: shown"
+hidden = "Thoughts: hidden"
+
+[theme]
+title = "Theme"
+list = "Now: {theme}\nThere are: {themes}"
+unknown = "There is no theme {theme} (/theme lists them)"
+chosen = "Theme: {theme}"
+
+[lang]
+now = "Language of the screen: {language} (to change it: /lang {others})"
+unknown = "There is no {language}. You can choose: {all}"
+chosen = "The screen will be in {language} from the next start on."
+overruled = "Saved, but the environment variable KODA_LANG={value} goes first. Take it away to see the change."
+not_saved = "It could not be saved: {error}"
+ko = "Korean"
+en = "English"
+
+[clipboard]
+copied = ["Copied · {n} character", "Copied · {n} characters"]
+
+[leave]
+at_work = "koda is working. Press Ctrl+Q again now to stop it and quit. What is done stays, and you can go on another time."
+stops = "Stopping the answer."
+stops_or_quit = "Stopping the answer. Press again now to quit koda."
+ctrl_c_again = "Press Ctrl+C again to quit (Ctrl+Q saves and quits at once)."
+esc_again = "Press Esc again to stop the answer."
+stopped = "Stopped"
+ended_too = "Ended together with koda: {command}"
+
+[session]
+busy_not_deleted = "Session {session} is at work in another koda window, so it was not deleted"
+at_work = "At work in another koda window."
+started = "New session {session}"
+switched = ["Session {session} ({n} turn)", "Session {session} ({n} turns)"]
+not_found = "There is no session {session} (there are: {sessions})"
+no_sessions = "There is no session {session}, nor any other"
+unreadable = "The file of session {session} could not be read ({kind}: {error})"
+no_other = "There is no other session to open."
+name_is = "This session is called {name}. To rename it: /rename <name>"
+no_name = "This session has no name yet. To give it one: /rename <name>"
+renamed = "This session is called {name} now"
+answered = "'{session}' has an answer for you"
+waits_for_answer = "'{session}' is waiting for your answer."
+waits_for_approval = "'{session}' is waiting for your approval: {tool}"
+delete_not_this = "The session on the screen cannot be deleted (open another one first)."
+delete_not_at_work = "A session that is working cannot be deleted."
+delete_title = "Delete session"
+delete_asked = "This deletes the saved session {session}. It cannot be undone."
+delete = "Delete"
+deleted = "Deleted session {session}"
+not_deleted = "It could not be deleted: {error}"
+left_out = ["({n} earlier request is left out here. The session still has it: {path})", "({n} earlier requests are left out here. The session still has them: {path})"]
+cut_off = 'Last time a session ended before its answer was there: "{session}". Open it in the list on the left (Ctrl+B) to go on.'
+saved = "Saved session {session}  (to go on: koda --resume {session})"
+not_saved = "Session {session} could not be saved"
+turns = ["{n} turn", "{n} turns"]
+answering = "working"
+keys = "n new · Enter open · d delete · ^B hide"
+new = "New session"
+untitled = "New session"
+empty = "nothing said yet"
+waits = "needs you"
+failed = "failed"
+pick = "Choose the session to go on with (Enter chooses · ESC closes)"
+no_request = "(no request)"
+begins = "New session {session}"
+goes_on = ["Going on with session {session} ({n} turn)", "Going on with session {session} ({n} turns)"]
+none_to_go_on = "There is no session to go on with in this folder"
+unanswered = 'Last time a session ended before its answer was there: "{session}"  (to go on: --continue)'
+how_to_go_on = 'To go on: koda run --resume {session} "go on"  or  koda chat --resume {session}'
+saved_chat = "Saved session {session}  (to go on: koda chat --resume {session})"
+
+[session.doubt]
+fail = "(koda's check: failed. What is said above is not confirmed)"
+unverified = "(koda's check: could not be confirmed)"
+
+[ago]
+now = "just now"
+minutes = "{n} min ago"
+hours = "{n} h ago"
+yesterday = "yesterday"
+
+[turn]
+answer = "answer"
+done = "Done · {seconds}s"
+no_answer = "(no answer)"
+worked = "Worked for {time} · {steps}"
+stopped = "⏹ Stopped · nothing was run"
+stopped_after = "⏹ Stopped · done until then: {did} (/undo can take back the changed files)"
+failed = "The turn failed: {error}"
+did_before = "Done until then: {did}"
+empty = "Empty reply, try again (reason: {reason})"
+empty_no_room = "Empty reply, there was no room left for it, try again (reason: {reason})"
+tools_kept = "the tools that ran stay in the history"
+nothing_kept = "nothing of it stays in the history"
+cannot_store = "The place for the sessions cannot be written: {error}"
+answer_not_stored = "The answer is there, but it could not be saved in the session ({kind}: {error})"
+not_recorded = "It could not be written into the session: {error}"
+answer_not_saved = "The answer is there, but it could not be saved in the session: {kind}: {error}"
+
+[turn.fails]
+run = "Failed: {why}"
+turn = "The turn failed: {why}"
+
+[verdict]
+pass = "checked"
+unverified = "could not be confirmed"
+fail = "did not pass the check"
+reason = "Verdict: {reason}"
+
+[answer]
+session = "session {session}"
+judged = "Verdict: {reason}"
+empty = "The reply was empty. Try again. (reason: {reason})"
+
+[chat]
+commands = "Commands: /help /undo /compact /remember [user|project] <text> /memory /exit  (Ctrl-C stops the answer, Ctrl-D quits)"
+unknown_command = "There is no command {command}"
+how_to_leave = "(to quit: Ctrl-D or /exit)"
+not_run = "Not carried out: {requests}"
+rest_not_run = "The requests that are left are not carried out."
+
+[tool]
+read_file = "Read"
+list_files = "List"
+search_text = "Search"
+run_readonly_command = "Inspect"
+run_command = "Run"
+job = "Check background command"
+write_file = "Write"
+edit_file = "Edit"
+multi_edit = "Multi-edit"
+patch_file = "Patch"
+delete_path = "Delete"
+undo = "Undo a request"
+explore = "Explore"
+delegate = "Delegate"
+follow_up = "Follow up"
+parse_screen = "Parse screen"
+render_page = "Render"
+screen_diff = "Compare screens"
+analyze_image = "View picture"
+read_artifact = "Reread long output"
+recall = "Search the conversation"
+remember = "Remember"
+skill = "Read skill"
+todo_write = "To-do list"
+ask_user = "Question"
+cut = " …(cut)"
+error = "Error: {text}"
+
+[step]
+running = "Running…"
+no_output = "(no output)"
+cut_off = "(stopped)"
+looks = "Look around"
+thought = "Thoughts"
+failed = "failed"
+group_running = "Running"
+fold = "Fold/unfold"
+
+[came_of]
+done = "done"
+failed = "failed"
+nothing = "nothing there"
+goes_on = "goes on in the background"
+hits = ["{n} hit", "{n} hits"]
+edited = "Edited {path} (+{added}/-{gone})"
+
+[sub_agent]
+thinking = "thinking"
+waits = "waiting for its turn"
+asks = "needs your approval · {what}"
+done = "done"
+limit = "ended at the call limit"
+circle = "ended, it went in circles"
+stopped = "stopped"
+no_report = "left no report"
+no_such = "there is no such sub-agent"
+busy = "still busy with its last task"
+unreadable = "its record could not be read"
+files = ["{n} file changed", "{n} files changed"]
+calls = ["{n} call", "{n} calls"]
+all = ["{n} sub-agent", "{n} sub-agents"]
+older = ["The first {n} call is not kept here", "The first {n} calls are not kept here"]
+
+[sub_agent.count]
+works = "{n} working"
+asks = ["{n} needs approval", "{n} need approval"]
+waits = "{n} waiting"
+done = "{n} done"
+failed = "{n} failed"
+stopped = "{n} stopped"
+
+[todo]
+title = "To do {done}/{all}"
+more = "and {n} more"
+
+[picture]
+enlarge = "Enlarge the picture"
+click_enlarges = "Click to enlarge"
+click_opens = "▣ {name}{size} · click to open"
+files = "Pictures"
+
+[viewer]
+too_large = "The terminal cannot draw this picture. Enter opens the original."
+older = "Previous picture"
+newer = "Next picture"
+outside = "Open the original"
+close = "Close"
+keys = "[@click=older]←[/] [@click=newer]→[/] turn · [@click=outside]Enter opens the original[/] · [@click=close]Esc closes[/]"
+title = "Picture {at}/{all} · {name}{size}"
+
+[question]
+below_window = "The agent is waiting for your answer. Close this window to see its question."
+title = "Question"
+skip = "Skip"
+agent_decides = "the agent decides"
+answers_in_words = "this is your answer, in your own words"
+cancel = "Cancel"
+choose = "Type a number or move with ↑↓, then Enter"
+choose_or_esc = "↑↓ or a number, then Enter · Esc: {answer}"
+change_keys = "Enter runs it like this · Alt+Enter new line · Esc back"
+nothing_to_run = "There is nothing to run. Write a command, or go back with Esc"
+enter_replies = "Enter sends your reply"
+click_or_number = "To answer, type a number or click"
+draft_is_no_answer = "What you were writing is no answer to this. To answer, clear it or click"
+no_such_answer = "'{typed}' is none of the answers. Type a number or move with ↑↓, then Enter"
+no_answer = "That is none of the answers. Type a number or move with ↑↓, then Enter"
+page = "PgUp·PgDn for the rest"
+up = "Up"
+down = "Down"
+confirm = "Confirm"
+refuse = "Refuse"
+wrong_letter = "That is none of the answers (is another keyboard on?)."
+
+[sandbox]
+unasked_only = "only for commands that run without asking (sandbox-exec)"
+none = "none{why}. There are only the checks of koda and your approval"
+off = "The sandbox of the system (bubblewrap) is off{why}. Only the checks of koda and your approval keep commands from writing outside the workspace"
+refused = " (it is installed, but this system does not allow it: {why})"
+
+[approval]
+lines = " (lines {first}~{last})"
+described = "(the agent says: {text})"
+on_a_page = "open {target} and run"
+mind = "Careful: {why}"
+who = "Sub-agent: {who}"
+folder = ["delete the folder and the {n:,} file in it", "delete the folder and the {n:,} files in it"]
+edits = "creating and editing files"
+tool = "the tool {tool}"
+same_command = "exactly this command, letter by letter"
+commands = "{commands} (any file of the project)"
+all_commands = "all shell commands"
+title = "Approval needed · {tool}"
+yes = "Approve"
+once = "just this once"
+each_time = "just this once. It cannot be allowed for the session, so koda asks each time"
+session = "Approve for this session"
+no = "Refuse"
+not_run = "it does not run"
+change = "Edit, then run"
+change_first = "you change the command before it runs"
+changing = "Edit the command"
+masked = "a masked part ({mark}) is still in it"
+words_passed_on = "nothing runs, and the agent reads your words"
+
+[approval.terminal]
+title = "[approval needed] {tool}"
+once = "y just this once"
+session = "{key} allow {what} for this session"
+no = "Enter refuses"
+refused = "[refused] Nobody can be asked here, so the risky tool '{tool}' does not run without --yolo."
+
+[gate]
+elevate = "it gets more rights ({name})"
+disk = "it wipes or formats a disk"
+remote_script = "it runs a downloaded script that nobody has looked at"
+rm_outside = "it deletes outside the workspace, the whole workspace, or the history of the repository (rm)"
+rm_behind_cd = "when the cd in front of it fails, it deletes another folder (rm). Join cd and rm with &&"
+rm_file_outside = "it deletes a file outside the workspace (rm)"
+rm_unknown = "it deletes a path that cannot be told beforehand (rm)"
+rm_history = "it deletes the history of the repository (.git)"
+rm_list = "it deletes whatever another command finds (find, xargs)"
+git_reset = "it throws away uncommitted changes for good (git reset --hard)"
+git_clean = "it deletes files that git does not know, for good (git clean -f)"
+git_push = "it overwrites or deletes history of the remote repository (git push)"
+git_discard = "it throws away all uncommitted changes (git)"
+git_stash = "it throws away stashed changes (git stash)"
+kill_all = "it ends every process (kill -1)"
+credentials = "it touches a file with credentials"
+write_outside = "it writes outside the workspace"
+move_all = "it moves the whole workspace or the history of the repository (mv)"
+tangled = "it is too tangled to be read to its end"
+
+[undo]
+others = "These files were not changed by the edit tools of the agent alone. A command of this request may have changed them, or you, or another session."
+asks = ["This takes back the {n} file that the request \"{request}\" changed.", "This takes back the {n} files that the request \"{request}\" changed."]
+asks_blindly = "This takes back the files that the request \"{request}\" changed. koda could not find out which these are: {why}"
+title = "Undo changes"
+request = "Request: {request}"
+yes = "Undo"
+yes_others = "Undo these too"
+nothing_to_undo = "There is nothing to undo."
+not_now = "A session is working. Undo when it has finished."
+skipped = "That turn stays as it is. /undo again takes back the turn before it."
+no_way_back = "This turn cannot be undone: {error}\nTo skip it: /undo skip"
+no_files = "This turn has no files that can be taken back.\nTo skip it: /undo skip"
+only_files_that_stay = "This turn has no files that can be taken back. Left as they are: {files}\nTo skip it: /undo skip"
+done = ["Took back {n} file.", "Took back {n} files."]
+put_aside = "The files as they were just before are in {folder}."
+left_alone = "Left as they are: {files}"
+failed = "It could not be undone: {error}"
+about = "Request to undo: {request}"
+ask = "Undo it?"
+ask_others = "Undo these too?"
+declined = "Everything stays as it is."
+passed_over = "This turn stays as it is ({request}). /undo again takes back the turn before it."
+not_passed_over = "It could not be skipped: {error}"
+no_way_back_for = "This turn cannot be undone ({request}): {error}"
+went_back = "Took back: {files}"
+nothing_went_back = "No file was taken back. To skip this turn and undo the one before it: /undo skip"
+
+[compact]
+title = "Compact the conversation"
+done = "Compacted: about {before:,} → {after:,} tokens"
+nothing_old = "There is nothing old enough to compact."
+stopped = "Compacting was stopped. The conversation is as it was."
+failed = "Compacting failed ({kind}): {error}"
+now = "Compacted: about {before:,} → {after:,} tokens"
+not_done = "Compacting did not finish ({kind}). The conversation is as it was."
+
+[memory]
+or = " or "
+full = """The memory is full. Delete lines you do not need and try again: {files}
+You can also ask the agent, for example "tidy up the old entries in your memory". For more room, set KODA_MEMORY_MAX_CHARS."""
+not_kept = "It was not remembered: {why}"
+removed = "(removed) {text}"
+title = "Memory  (ESC closes)"
+empty = "(empty)"
+items = ["{n} entry", "{n} entries"]
+saved_user = "Remembered (about you, for all projects)."
+saved_project = "Remembered (for this project)."
+known = "koda knows that already."
+noted = "Remembered (/memory shows it)"
+saved = "Remembered ({scope})."
+unreadable = "The memory could not be read: {error}"
+looking = "Looking for something to remember for later sessions… (Ctrl-C skips this)"
+found = "Remembered ({scope}): {note}"
+passed_over = "Skipped"
+not_moved = "The old memories could not be moved: {error}"
+left_behind = "{n} of {all} old memories were too long or found no room, so they stay here: {path}"
+
+[mcp]
+not_loaded = "MCP '{server}' could not be loaded (left out): {why}"
+loaded = ["MCP '{server}': {n} tool", "MCP '{server}': {n} tools"]
+failed = "MCP did not finish: {kind}: {error}"
+unavailable = "MCP cannot be used: {error}"
+not_connected = "Not connected to MCP: {servers} (/mcp says why)"
+reconnecting = "Reconnecting to MCP '{server}'…"
+added = "Added MCP '{server}' · {path}"
+not_added = "It could not be added: {error}"
+deleted = "Deleted MCP '{server}'"
+not_deleted = "It could not be deleted: {error}"
+turned_on = "MCP '{server}' is on (saved in the settings)"
+turned_off = "MCP '{server}' is off (saved in the settings)"
+not_saved = "It could not be saved: {error}"
+no_file = "The settings file of {server} could not be found"
+log = "Log of the MCP servers: {path}"
+none_loaded = "MCP could not be loaded ({kind}). Only the local tools are there."
+
+[mcp.window]
+title = "MCP servers  (a add · x delete · r reconnect · d this session · A for good · ESC closes)"
+connecting = "connecting"
+connected = "connected"
+failed = "failed"
+off = "off"
+tools = ["{n} tool", "{n} tools"]
+no_tools = "(no tools)"
+error = "Error: {error}"
+log = "Log: {path}"
+folders = "Settings: {folders}"
+none = "There are no servers yet. Add one with a, or put a *.json with mcpServers into one of the folders below, and koda connects at its next start."
+all_connecting = "Connecting to the servers."
+add = "Add"
+delete = "Delete"
+reconnect = "Reconnect"
+toggle = "On/off for this session"
+persist = "On/off for good"
+delete_title = "Delete server"
+delete_what = "This takes '{server}' out of the settings file."
+add_title = "Add an MCP server  (Enter adds · ESC cancels)"
+add_hint = 'Paste a {{"mcpServers": {{…}}}} snippet from its documentation, a remote URL, or the command that starts it.'
+name = "Name of the server (a snippet brings it along)"
+
+[mcp.scope]
+user = "user"
+project = "project"
+
+[mcp.state]
+on = "on"
+off = "off"
+broken = "broken"
+
+[mcp.wrong]
+no_servers = "there is no mcpServers entry"
+several = "there are several servers. Choose one by its name: {servers}"
+no_name = "the server needs a name"
+no_name_typed = "the server needs a name: koda mcp add <name> …"
+nothing_to_add = "there is nothing to add. Give one of --url, --json or `-- <command>`"
+not_a_header = "a header looks like 'Name: value': {header}"
+not_a_variable = "an environment variable looks like KEY=VALUE: {variable}"
+
+[mcp.terminal]
+none = "There are no MCP servers. See `koda mcp add --help`."
+unknown = "There is no server {server}"
+reached = ["Connection: works · {n} tool", "Connection: works · {n} tools"]
+not_reached = "Connection: failed · {error}"
+saved = "Saved: {server} → {path}"
+not_added = "Not added: {why}"
+not_saved = "Not saved. To save it anyway, add --force."
+not_saved_unreadable = "Not saved, because {path} could not be read: {error}"
+not_changed = "Nothing was changed, because the settings file could not be read: {error}"
+removed = "Removed: {server} ({path})"
+turned_on = "On: {server} ({path})"
+turned_off = "Off: {server} ({path})"
+
+[server]
+none_loaded = "could not be loaded: {error}"
+all_options = "all optional settings"
+thoughts = "earlier thoughts"
+left_out = "The server refuses this, so koda leaves it out of the requests: {what}. The server said: {answer}"
+silent = "The model server sent nothing in the time it has. If it needs longer, raise MODEL_SILENCE_S (seconds)."
+not_reached = "The model server could not be reached{where}. Check the network and the address."
+not_reached_local = "The model server could not be reached{where}. Check that it is running."
+of_the_model = "the server of MODEL"
+later = "The server wants to be asked again after {at}. Go on then."
+answered = "The model server answered {status}: {answer}"
+no_local = "The local model server does not answer: {address}"
+no_such_model = "The server has no {model}. With LOCAL_MODEL_NAME you can choose: {models}"
+other_model = "Using {served}, which the server has loaded, and not {wanted} from the settings"
+small_window = "The server has a context window of only {n:,} tokens, which soon gets too small to go on with the work. Better start it with {least:,} or more"
+no_anthropic = """Claude needs the anthropic package. Install koda again together with `claude`:
+  uv tool install --python 3.13 --force "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda""""
+
+[server.advice]
+400 = "Check the name of the model and the address ({where})."
+401 = "The key is wrong, or it is not one for this address ({where}). Check the API key."
+402 = "The account has run out of credit. Add some, then go on."
+403 = "This key cannot use the model, or it is not offered in this region."
+404 = "Check the name of the model and the address ({where}). A server that only has chat completions needs OPENAI_USE_RESPONSES_API=false."
+413 = "The request is larger than the server takes. Shorten the conversation with /compact."
+429 = "The limit for requests is reached. Go on in a little while."
+
+[fact]
+did_edited = "changed files: {files}"
+did_ran = ["{n} command run, the last one `{last}` → {came}", "{n} commands run, the last one `{last}` → {came}"]
+did_halfway = "stopped halfway (nobody knows how far it got): {calls}"
+did_looked = ["{n} look at files and searches", "{n} looks at files and searches"]
+did_no_answer = "no answer"
+end_stopped = "stopped by the user"
+end_failed = "ended with an error: {error}"
+end_killed = "koda was closed before the answer was finished. Say \"go on\" to continue."
+takes_away = "{files} had uncommitted changes from before this request, and this command removes them from the folder too"
+verdict_nothing_done = "Nothing was changed or run in this request."
+verdict_no_evidence = "The changes could not be looked at: {why}"
+verdict_not_judged = "The check could not be run. {why}"
+verdict_no_judge = "The check could not be run"
+verdict_missing = """{reasoning}
+Missing: {missing}"""
+verdict_fell_back = "A model call failed while the answer was being mended ({error}), so this is the earlier answer. Later results are not in it."
+verdict_no_second_answer = "The model gave no answer to the later results, so this is the earlier answer."
+undone = "The files that the request \"{request}\" changed are as they were before it."
+undone_nothing = "No file of the request \"{request}\" was taken back."
+undo_goes = "{path} (goes away)"
+undo_changes = "{path} (as it was before)"
+undo_comes_back = "{path} (comes back)"
+undo_more = "and {n} more"
+undo_stays = "Files that stay as they are: {files}"
+few = "{names} and {n} more"
+moved = "{path} (was {old})"
+no_way_back_start = "there is no git, or the folder is too large, so koda could not record the files when the turn began"
+no_way_back_end = "koda could not record the files after the turn: {why}"
+no_way_back_after = "koda could not record the state after the work"
+no_way_back_gone = "the record of this turn is not there any more"
+no_way_back_old = "there is no record to go back to, or an older koda has left it"
+went_on_elsewhere = "this session has gone on in another window. Look at it again, then use /undo"
+git_slow = "git {command} did not finish within {seconds} seconds"
+store_busy = "another koda is using {folder}"
+files_slow = ["{n} file could not be read within {seconds} seconds", "{n} files could not be read within {seconds} seconds"]
+session_busy = "Session {session} is at work in another koda window. Send this again when that has finished, or in a new session"
+memory_no_home = "there is no home folder that can be written, so there is no place for it"
+memory_secret = "something in it looks like a secret, so koda does not save it"
+memory_empty = "there is nothing to save"
+server_off = "turned off by the user"
+server_no_tool = "this tool is gone"
+server_slow = "it was not ready within {seconds} seconds. startup_timeout in its settings can change that"
+server_no_variables = "environment variables that are not set: {names}"
+server_not_allowed = "needs your permission: this folder brings the server, so koda does not start it unasked. Look at it with `koda trust` in a terminal and allow it"
+server_only_json = "wrong format: only .json files are read"
+server_bad_file = "wrong format: {why}"
+server_bad_name = "wrong format: this server has a name in {file} with characters that cannot be used"
+server_bad_entry = "wrong format: the settings of this server in {file} could not be read ({why})"
+server_no_object = "it does not look like {{…}}"
+server_no_file = "it is not a file"
+server_no_servers = "there is no mcpServers entry"
+server_wrong_shape = "mcpServers has to look like {{\"name of the server\": {{…}}}}"

@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+os.environ["KODA_LANG"] = "ko"          # before any module says something: names of keys are fixed when it is loaded. test_words.py is about the others
+
 from koda import llm, trust
 from koda.workspace import Workspace
 
@@ -31,6 +33,7 @@ def _isolate_settings_env(monkeypatch):
     for key in list(os.environ):
         if key in _SETTINGS_ENV_NAMES or key.startswith(_SETTINGS_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("KODA_LANG", "ko")
 
 
 @pytest.fixture(autouse=True)

@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 _DIR = Path(__file__).parent
+LANGUAGE = "ko"         # of the prompts, and of what the tools give back
 
 
 @lru_cache(maxsize=None)

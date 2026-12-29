@@ -317,6 +317,25 @@ def test_a_key_that_comes_while_koda_closes_does_no_harm(tmp_path):
     asyncio.run(go())
 
 
+def test_the_language_of_the_screen_is_kept_for_the_next_start(tmp_path, home, monkeypatch):
+    from koda.words import saved
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        told = []
+        async with app.run_test(size=(120, 30)) as pilot:
+            monkeypatch.setattr(app, "notify", lambda text, **kw: told.append(text))
+            for command in ("/lang", "/lang EN", "/lang fr"):
+                await _submit(pilot, command)
+                await _wait(pilot, lambda: app.query_one("#prompt").text == "")
+                await pilot.pause()
+            monkeypatch.delenv("KODA_LANG")
+            await _submit(pilot, "/lang en")
+            assert await _wait(pilot, lambda: len(told) == 4)
+        assert told == ["화면의 언어: 한국어 (바꾸기: /lang en)", "저장했지만 환경변수 KODA_LANG=ko 가 먼저입니다. 그것을 지워야 바뀝니다.", "없는 언어입니다: fr. 고를 수 있는 것: en, ko", "화면의 언어: 영어. 다음에 켤 때부터 적용됩니다."] and saved() == "en"
+    asyncio.run(go())
+
+
 def test_turn_failed_recovers(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         raise RuntimeError("boom")

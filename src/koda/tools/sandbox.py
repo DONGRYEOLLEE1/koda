@@ -14,6 +14,7 @@ from .. import credentials
 from ..config import load_model_settings
 from ..files import _ask_git
 from ..prompts import section
+from ..words import phrase
 from ..workspace import SandboxError, Workspace
 
 _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -68,22 +69,21 @@ def can_seal() -> bool:
 
 
 def _why_not() -> str:
-    return f" (설치돼 있지만 이 시스템이 허용하지 않는다: {_bwrap_refuses()})" if _installed() else ""
+    return phrase("sandbox.refused", why=_bwrap_refuses()) if _installed() else ""
 
 
 def guard() -> str:
     """What the operating system itself keeps commands from, for /status."""
     if _has_bwrap():
         return "bubblewrap"
-    return "묻지 않고 돌리는 명령에만 (sandbox-exec)" if _has_seatbelt() else f"없음{_why_not()}. 정적 차단과 승인만 있다"
+    return phrase("sandbox.unasked_only") if _has_seatbelt() else phrase("sandbox.none", why=_why_not())
 
 
 @lru_cache(maxsize=1)
 def _warn_once() -> None:
     """Only where the user can do something about it. guard() says it everywhere."""
     if sys.platform.startswith("linux"):
-        said = f"OS 샌드박스(bubblewrap) 비활성{_why_not()}. 워크스페이스 밖 쓰기는 정적 차단과 승인으로만 막는다"
-        sys.stderr.write(f"  · {said}\n")
+        sys.stderr.write(f"  · {phrase('sandbox.off', why=_why_not())}\n")
 
 
 # --- what a command may write and may not read ---

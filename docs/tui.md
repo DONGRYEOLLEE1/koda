@@ -42,6 +42,7 @@ koda --yolo                       # 자동 승인
 | `/memory` · `/remember [user\|project] <내용>` | 메모리 보기 · 넣기. `user` 는 사용자에 대한 것, `project` 는 이 프로젝트에 대한 것이다 (생략하면 `project`) |
 | `/thinking [show\|hide]` | 사고 줄 표시 전환 |
 | `/theme [이름]` | 테마 전환 (인자 없으면 목록). 고른 테마는 `~/.koda/.env` 에 `KODA_THEME` 으로 남아 다음에 켤 때도 쓴다 |
+| `/lang [ko\|en]` | 화면의 언어 (인자 없으면 지금 언어 표시). `~/.koda/.env` 에 `KODA_LANG` 으로 남고 다음에 켤 때부터 적용된다. 정하지 않으면 시스템의 언어를 따른다 |
 | `/exit` (`/quit`) | 종료 |
 
 ## 키
