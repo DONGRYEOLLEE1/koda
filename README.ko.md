@@ -31,6 +31,9 @@ uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/
 
 버전 고정·클론 설치·TUI 없는 설치·제거는 [docs/install.ko.md](docs/install.ko.md). 화면 도구는 macOS 에서는 그대로 되고, Linux 에서는 `visual` extra(`koda[tui,visual]`)와 chromium 이 필요하다: [docs/visual.ko.md](docs/visual.ko.md#설치).
 
+> [!NOTE]
+> 답은 요청한 언어로 한다. koda 가 화면에 쓰는 말은 시스템의 언어를 따라 한국어나 영어로 나온다. 시스템이 영어일 때 한국어로 보려면 `/lang ko` 를 치거나 `KODA_LANG=ko` 를 환경이나 `~/.koda/.env` 에 둔다.
+
 <!-- DEMO: 화면에서 뺐다. docs/assets/koda-demo.ko.gif 와 하이라이트 컷(koda-readme.ko.mp4)은 옛 설계를 찍은 것이라, 자막에 지금 koda 에 없는 라우터·답변 경로·독립 리뷰가 나온다.
      새로 찍은 뒤 아래 블록을 되돌린다. public 전환 후에는 GIF 대신 영상을 쓸 수 있다:
      1. 영상(한도 10MB)을 github.com 의 이슈나 PR 코멘트 입력창에 끌어다 놓고, 들어가는 https://github.com/user-attachments/assets/<uuid> URL 을 복사한다.

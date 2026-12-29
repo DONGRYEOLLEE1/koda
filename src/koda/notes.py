@@ -18,6 +18,7 @@ AT_WORK: ContextVar[str] = ContextVar("at_work", default="")    # the sub-agent 
 TITLE: ContextVar[str] = ContextVar("title", default="")        # ... and what it is called on the screen
 
 CALL: ContextVar[str] = ContextVar("call", default="")          # the id the model has given to the call that runs
+AGREED: ContextVar[str | None] = ContextVar("agreed", default=None)         # the diff a person has said yes to, None when nobody was asked about an edit
 
 
 def this_call() -> str:

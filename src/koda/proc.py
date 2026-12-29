@@ -344,9 +344,10 @@ class Command:
                 self._proc.poll()       # a child nobody waits for would look alive for ever
                 await asyncio.sleep(0.02)
         finally:
-            for group in groups:
-                _signal(group, signal.SIGKILL)
-            self._proc.wait()
+            for _ in range(2):          # what a shell was just starting as it was killed is there only afterwards
+                for group in groups:
+                    _signal(group, signal.SIGKILL)
+                self._proc.wait()
             _left_running.discard(self)
             self.ended = self.ended or time.time()
 

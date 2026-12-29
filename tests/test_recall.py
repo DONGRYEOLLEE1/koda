@@ -20,19 +20,27 @@ from koda.tools.recall import make_recall_tool
 SETTINGS = ModelSettings(_env_file=None, primary="cloud", api_key="k", model="deepseek-v4-flash")
 
 
-class Fixed:
-    def __init__(self, out):
-        self.out = out
+def _title(monkeypatch, task, *replies) -> tuple[str, list]:
+    """(the title, what the model has been asked at last)"""
+    asked, waiting = [], iter(replies)
 
-    async def ainvoke(self, msgs, config=None):
-        return SimpleNamespace(content=self.out)
+    class Model:
+        async def ainvoke(self, messages, config=None):
+            asked[:] = [m.content for m in messages]
+            return SimpleNamespace(content=next(waiting))
+    monkeypatch.setattr(R, "build_model", lambda s, quick: Model())
+    return asyncio.run(R.make_title(task, "답", settings=SETTINGS)), asked
 
 
-def test_title_is_cut_and_may_be_none(monkeypatch):
-    monkeypatch.setattr(R, "build_model", lambda s, quick: Fixed('"세션 패널 구현 계획서 정리본 둘째 판"'))
-    assert asyncio.run(R.make_title("질문", "답", settings=SETTINGS)) == "세션 패널 구현 계획서 정리본"
-    monkeypatch.setattr(R, "build_model", lambda s, quick: Fixed("-"))
-    assert asyncio.run(R.make_title("안녕", "", settings=SETTINGS)) == ""
+def test_a_title_is_one_line_in_the_letters_of_the_request(monkeypatch):
+    assert _title(monkeypatch, "질문", '"세션 패널 구현 계획서 정리본 둘째 판"\n설명')[0] == "세션 패널 구현 계획서 정리본 둘째 판"
+    assert _title(monkeypatch, "안녕", "`-`")[0] == ""
+    title, asked = _title(monkeypatch, "Fix the login test", "로그인 test 수정", "Login test fix")
+    assert title == "Login test fix" and "질의에 없는 글자로 쓴 낱말이 있다: 로그인, 수정" in asked[-1] and asked[-2] == "로그인 test 수정"
+    title, asked = _title(monkeypatch, "Fix it", "이 대화는 버그를 고치는 세션이므로 제목으로는 작업 내용을 담은 명사구가 적절하겠습니다", "Bug fix")
+    assert title == "Bug fix" and "제목이 아니다" in asked[-1]
+    assert _title(monkeypatch, "Fix it", "버그 수정", "Fix the 버그")[0] == ""           # then the first words of the request stand in the list
+    assert _title(monkeypatch, "Fix it")[0] == ""           # no answer at all
 
 
 # --- review ---

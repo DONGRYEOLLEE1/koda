@@ -12,6 +12,7 @@ from ..facts import fact
 from ..llm import astructured, explain, no_default, structured
 from ..prompts import load_prompt
 from ..textfile import both_ends
+from ..words import screen
 from .context import share, text_tokens
 
 _MOST = 20_000      # tokens the judge reads, at most half of a small window. They are read anew for every verdict
@@ -22,22 +23,23 @@ _ALL = 10**9
 class Verdict(BaseModel):
     """The reasoning comes first, so that the verdict follows from it."""
 
-    reasoning: str = Field(description="판정 근거 (사용자가 요청에 쓴 언어로, 두세 문장)")
-    missing: str = Field(default="", json_schema_extra=no_default, description="fail 일 때만: 이루어지지 않은 요구와, 그것을 보여 주는 diff 줄이나 출력")
+    reasoning: str = Field(description=f"판정 근거. 사용자가 요청에 쓴 언어나 {screen()} 로 두세 문장")
+    missing: str = Field(default="", json_schema_extra=no_default, description="fail 이나 unverified 일 때만. fail: 이루어지지 않은 요구와, 그것을 보여 주는 diff 줄이나 출력. unverified: 확인되지 않은 것과, 무엇을 보면 확인되는지. 근거와 같은 언어로")
     verdict: Literal["pass", "fail", "unverified"] = Field(description="요청이 이루어졌으면 pass, 이루어지지 않은 것을 증거로 보일 수 있으면 fail, 둘 다 아니면 unverified")
 
 
 async def judge(model, text: str, config=None) -> tuple[str, str]:
     """(verdict, reason). A judge that could not run has found no fault, and a fail has to name what is missing."""
     try:
-        v = await structured(model, Verdict, [SystemMessage(load_prompt("verifier")), HumanMessage(text)], config)
+        v = await structured(model, Verdict, [SystemMessage(load_prompt("verifier").format(language=screen())), HumanMessage(text)], config)
     except Exception as e:
         return "unverified", fact("verdict_not_judged", why=explain(e).splitlines()[0])
     if v is None:
         return "unverified", fact("verdict_no_judge")
-    if v.verdict == "fail":
-        return ("fail", fact("verdict_missing", reasoning=v.reasoning, missing=v.missing.strip())) if v.missing.strip() else ("unverified", v.reasoning)
-    return v.verdict, v.reasoning
+    missing = v.missing.strip()
+    if v.verdict == "pass" or not missing:
+        return "pass" if v.verdict == "pass" else "unverified", v.reasoning
+    return v.verdict, fact("verdict_missing" if v.verdict == "fail" else "verdict_unseen", reasoning=v.reasoning, missing=missing)
 
 
 Part = str | Callable[[int], str]       # a text, or a function that gives it within so many characters

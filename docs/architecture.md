@@ -65,7 +65,7 @@ What a turn has changed is what differs between its two snapshots. The edit tool
 
 The verdict is `pass`, `fail` or `unverified`:
 
-- A `fail` has to name the unmet requirement and the evidence for it. It goes back to the agent once, and the agent may also show that the objection is wrong. After a person has declined a call of the turn it is not sent back.
+- A `fail` has to name the unmet requirement and the evidence for it. It goes back to the agent once, and the agent may also show that the objection is wrong. In the TUI the first answer stays, with a line below it that says what was missing. After a person has declined a call of the turn it is not sent back.
 - `unverified` means that the evidence cannot settle the question or that the judge could not run. It blocks nothing.
 - A turn that has changed and run nothing has no verdict, with two exceptions: a call was refused, or the request asked for work and the first answer came without a tool call. The verifier then judges by what the agent has looked at. When no tool has run at all, facts alone decide: `unverified` after a refused call, else `fail`.
 

@@ -37,8 +37,21 @@ def stored(what: object) -> object:
     return getattr(carried, "known_as", None) or (what if isinstance(what, (int, float)) else str(what))
 
 
+def names(kept: object) -> set[str]:
+    """Of the facts in what stored() has made."""
+    if not isinstance(kept, list):
+        return set()
+    name, more = kept
+    return set().union(*map(names, more)) if isinstance(more, list) else {name}
+
+
 def again(kept: object) -> object:
     if not isinstance(kept, list):
         return kept
     name, more = kept
-    return joined(name, map(again, more)) if isinstance(more, list) else fact(name, **{field: again(value) for field, value in more.items()})
+    if isinstance(more, list):
+        return joined(name, map(again, more))
+    try:
+        return fact(name, **{field: again(value) for field, value in more.items()})
+    except KeyError:            # of a newer koda, which can have been at work in the same session
+        return ""

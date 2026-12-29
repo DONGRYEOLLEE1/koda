@@ -134,7 +134,7 @@ def test_a_bwrap_that_the_system_does_not_allow_stops_no_command(tmp_path_factor
     run = make_shell_tools(ws)[0]
     assert "hi" in invoke(run, command="echo hi > a.txt && cat a.txt") and "a.txt" in invoke(run, command="ls")
     assert bool(sandbox._bwrap_prefix(ws)) == inside and bool(sandbox.sealed_prefix(ws)) == sealed == sandbox.can_seal()
-    assert sandbox.guard() == "bubblewrap" if inside else "허용하지 않는다: bwrap: No permissions" in sandbox.guard()
+    assert sandbox.guard() == "bubblewrap" if inside else "허용하지 않습니다: bwrap: No permissions" in sandbox.guard()
 
 
 # --- what really happens ---

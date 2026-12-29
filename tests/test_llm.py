@@ -211,7 +211,7 @@ def test_a_server_without_a_model_list_is_up(monkeypatch):
     assert L.probe("http://x/v1").up
     for gone in (httpx.ConnectError("no"), httpx.InvalidURL("bad port")):
         _serve(monkeypatch, error=gone)
-        assert not L.probe("http://x/v1").up and "응답하지 않는다" in L.match_local_server(_cfg())[2]
+        assert not L.probe("http://x/v1").up and "응답하지 않습니다" in L.match_local_server(_cfg())[2]
 
 
 def _refusal(status, said, headers=None, **body):
@@ -273,6 +273,8 @@ def test_errors_are_known_by_the_classes_they_are_built_on():
     for e in (lost, OpenAITimeoutError(request), OpenAIStreamServerError("The server had an error", request=request, body=None), openai.APIError("overloaded", request=request, body=None), busy):
         assert L.is_transient(e), type(e)
     assert not L.is_transient(OpenAIInvalidRequestError("no such field", response=answer(400), body=None)) and not L.is_transient(ValueError("x"))
+    cut = OpenAIStreamServerError("The server had an error", request=request, body=None)
+    assert [L.how_lost(e) for e in (lost, OpenAITimeoutError(request), busy, cut, ConnectionError("x"), TimeoutError())] == ["unreached", "silent", "429", "cut", "cut", "silent"]
     assert "연결하지 못했습니다" in L.explain(lost) and "연결하지 못했습니다" not in L.explain(busy)
     assert L.is_overflow(OpenAIStreamServerError("This model's maximum context length is 32768 tokens", request=request, body=None)) and not L.is_overflow(lost)
 

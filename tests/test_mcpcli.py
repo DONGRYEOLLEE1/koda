@@ -54,7 +54,7 @@ def test_add_stdio_after_double_dash(tmp_path, monkeypatch, capsys):
     home, ws = tmp_path / "home", tmp_path / "proj"
     ws.mkdir()
     words = ["--no-probe", "--workspace", str(ws), "--", "node", "/path with blanks/dist/index.js", "--stdio"]
-    assert _run(monkeypatch, home, ["mcp", "add", *words]) == 2 and "이름이 필요하다" in capsys.readouterr().err         # a guess would put one server over another
+    assert _run(monkeypatch, home, ["mcp", "add", *words]) == 2 and "이름이 필요합니다" in capsys.readouterr().err         # a guess would put one server over another
     assert _run(monkeypatch, home, ["mcp", "add", "tickets", *words]) == 0
     saved = json.loads((home / ".koda" / "mcps" / "tickets.json").read_text(encoding="utf-8"))
     assert saved["mcpServers"]["tickets"] == {"command": "node", "args": ["/path with blanks/dist/index.js", "--stdio"]}

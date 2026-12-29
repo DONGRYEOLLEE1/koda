@@ -134,6 +134,21 @@ def test_a_changed_memory_is_told_once(run):
     assert run.model.requests[0][-1].content == "끝"
 
 
+def test_the_agent_is_not_told_of_what_it_has_remembered_itself(run):
+    # It answered to that, in front of what the user had asked.
+    session, memory = Session(run.root), Memory(run.root)
+    run(calls(("remember", {"text": "테스트는  make check 로 돌린다"})), says("답"), session=session)
+    run(calls(("remember", {"text": "테스트는 make test 로 돌린다", "replaces": "make check"})), says("답"), session=session, task="바꿔줘")
+    assert run.model.requests[0][-1].content == "바꿔줘"
+    run(calls(("remember", {"text": "", "replaces": "make test"})), says("답"), session=session, task="지워줘")
+    assert run.model.requests[0][-1].content == "지워줘" and not memory.items("project")
+    run(says("답"), session=session, task="또")
+    assert run.model.requests[0][-1].content == "또"
+    memory.remember("커밋 제목은 PROJ-번호 로 시작한다")
+    run(says("답"), session=session, task="끝")
+    assert "PROJ-번호" in run.model.requests[0][-1].content
+
+
 def test_a_session_that_is_continued_in_another_folder_is_told_so(run, tmp_path_factory):
     session = Session(run.root)
     run(says("답"), session=session)

@@ -208,8 +208,10 @@ class Transcript:
 
     def tool(self, m: ToolMessage) -> Entry:
         """For whoever opens the session again: pictures, their files among its artifacts, fate, "never" for a call that has not run, "cut" for one whose end
-        nobody has seen, and args, where the person has changed them."""
-        ok, more = m.status != "error", {name: value for name in ("fate", "args") if (value := m.additional_kwargs.get(name))}
+        nobody has seen, args, where the person has changed them, the diff of an edit, and the seconds it took, without those it has waited for a yes."""
+        ok, more = m.status != "error", {name: value for name in ("fate", "args", "diff") if (value := m.additional_kwargs.get(name))}
+        if (took := m.additional_kwargs.get("took")) is not None:
+            more["took"] = took
         if pictures := m.additional_kwargs.get("pictures"):
             more["pictures"] = ["/".join(Path(p).parts[-2:]) for p in pictures]
         return self.add("tool", call=m.tool_call_id, name=m.name, content=m.content if ok else f"{FAILED}{m.content}", ok=ok, **more)
@@ -351,6 +353,11 @@ class Transcript:
     def changed_at(self) -> int:
         """Position of the last entry that changed the view behind the model's back. What a server counted before it no longer holds."""
         return max((e.n for kind in (SUMMARY, "short") if (e := self.last(kind))), default=-1)
+
+    @property
+    def ratio(self) -> float:
+        """Tokens a server counts for one that koda estimates, as they were known when the view was cut last. Until the next reply there is nothing better."""
+        return (e := self.last(SUMMARY)) and e.data.get("ratio") or 1.0
 
     @property
     def counted(self) -> int:

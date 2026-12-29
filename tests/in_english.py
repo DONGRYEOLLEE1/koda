@@ -150,7 +150,7 @@ async def narrow(ws: Path) -> None:
             app._tick_activity()
             await pilot.pause(0.05)
             screen(app, f"{width} columns")
-            needs = {"#activity": ["Working · ", "2 requests waiting"], "#statusline": ["claude-sonnet-5-6 · manual", "context", "%"], ".crew-line": ["5 sub-agents", "1 needs approval", "1 failed"]}
+            needs = {"#activity": ["Working · ", "2 requests waiting"], "#statusline": ["claude-sonnet-5-6 · asks first", "context", "%"], ".crew-line": ["5 sub-agents", "1 needs approval", "1 failed"]}
             for name, words in needs.items():
                 widget = app.query_one(name)
                 drawn = "".join(s.text for s in widget.render_line(0)).rstrip()
@@ -169,7 +169,7 @@ async def narrow(ws: Path) -> None:
 
 async def lost(ws: Path) -> None:
     async def gone(task, ws, approver, on_token, on_phase, **kw):
-        for event in ("wait:server", "lost:ConnectError", "sent_back:empty", "sent_back:language", "lost:endless", "note:no_undo", "note:summary", "wait:memo", "verify", "edit"):
+        for event in ("wait:server", "lost:unreached", "lost:cut", "lost:503", "sent_back:empty", "sent_back:language", "lost:endless", "note:no_undo", "note:summary", "wait:memo", "verify", "edit"):
             on_phase(event)
             await asyncio.sleep(0.03)
         raise ConnectionError("no route")

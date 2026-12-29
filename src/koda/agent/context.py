@@ -64,10 +64,14 @@ class Context:
         self.transcript = transcript
         self.window, self.max_output = window, max_output
         self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
-        self._ratio = 1.0           # tokens the server counts for one that is estimated
+        self._ratio = transcript.ratio          # tokens the server counts for one that is estimated
         self.request = 0            # entry of the running request
 
     # --- size ---
+
+    @property
+    def ratio(self) -> float:
+        return round(self._ratio, 3)
 
     def size(self) -> int:
         """Tokens of the next prompt: an estimate, put right by how far off it was for the newest prompt that the server has counted."""

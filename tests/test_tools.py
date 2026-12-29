@@ -231,14 +231,17 @@ def test_an_edit_tells_the_agent_one_line_and_the_screen_the_whole_diff(make_wor
         result = t[name].invoke({"name": name, "args": {"path": "a.py", **args}, "id": "1", "type": "tool_call"})
         screen._names["1"] = name
         screen.on_tool_end(result, run_id="1")
-        return result.content, shown[-1].output.splitlines()
+        assert shown[-1].output == result.content
+        return result.content, shown[-1].diff.splitlines()
 
     said, seen = play("edit_file", old="line 3\n", new="line 3\nmore\n")
-    assert said == seen[0] == "수정함: a.py:4 (+1/-0)" and seen[1].startswith("@@") and "+more" in seen
+    assert said == "수정함: a.py:4 (+1/-0)" and seen == ["@@ -2,6 +2,7 @@", " line 1", " line 2", " line 3", "+more", " line 4", " line 5", " line 6"]           # where it is, and not only the words the agent has given
     said, seen = play("multi_edit", edits=[{"old": "more\n", "new": ""}, {"old": "line 9\n", "new": "nine\n"}])
-    assert said == seen[0] == "수정함: a.py, 2건 (+1/-2)" and {"-more", "-line 9", "+nine"} <= set(seen)
+    assert said == "수정함: a.py, 2건 (+1/-2)" and {"-more", "-line 9", "+nine"} <= set(seen)
     said, seen = play("patch_file", start_line=1, end_line=200, replacement="\n".join(f"new {i}" for i in range(200)), expected_head="line 0")
-    assert said == seen[0] == "패치함: a.py, 1-200줄 (+200/-200)" and "+new 199" in seen
+    assert said == "패치함: a.py, 1-200줄 (+200/-200)" and "+new 199" in seen
+    said, seen = play("write_file", content="".join(f"new {i}\n" for i in range(199)))           # a file that is written anew shows what is another one
+    assert said.startswith("덮어씀: a.py (") and seen == ["@@ -197,4 +197,3 @@", " new 196", " new 197", " new 198", "-new 199"]
 
 
 # --- the format of a file survives an edit ---

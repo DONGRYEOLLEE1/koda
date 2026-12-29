@@ -13,10 +13,11 @@ from langchain_core.messages import AIMessage
 from koda import words
 from koda.approvals import SessionApprover, preview
 from koda.config import store_of
+from koda.facts import again, fact, names
 from koda.session import Session, SessionBusy
 from koda.session_turn import SessionTurn
 from koda.tools.undo import Undo, UndoTool
-from koda.words import phrase
+from koda.words import phrase, said
 
 FULL = OSError(28, "No space left on device")
 
@@ -70,7 +71,7 @@ def test_the_end_of_a_turn_is_recorded_once(tmp_path, monkeypatch, last, taken):
     assert (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "mine.txt").exists()
 
 
-def stopped(session, task, steps, when, why="사용자가 중단함", **kw):
+def stopped(session, task, steps, when, why=fact("end_stopped"), **kw):
     """A turn that is cancelled as soon as when(run) holds."""
     turn = SessionTurn(session, task)
 
@@ -411,7 +412,7 @@ def test_a_turn_that_breaks_off_after_an_undo_says_so(three):
         run = Run(three.root, steps, task=turn.task, transcript=three.transcript, log=turn.log, own_tools=tool.tools())
         with pytest.raises(ValueError):
             run()
-        assert '요청 "4 로"' in turn.interrupted("오류로 끝남")
+        assert '요청 "4 로"' in turn.interrupted(fact("end_failed", error="TimeoutError"))
     session = Session.load(three.root, three.id)
     assert '요청 "4 로"' in session.transcript.entries[-1].data["text"] and session.turns[2]["undone"] and Undo(session).turn["task"] == "방금 거 되돌려줘"
 
@@ -420,7 +421,7 @@ def test_a_turn_that_breaks_off_after_an_undo_says_so(three):
 
 def test_stopped_turn_keeps_its_record_and_can_be_undone(session):
     did = stopped(session, "2 로", [calls(edit("x = 1", "x = 2")), calls(shell("sleep 30")), says("끝")], lambda run: run.log.calls)
-    assert "수정한 파일: a.py" in did and "중단함" in session.history[-1]["content"] and "a.py" in session.transcript.view()[-1].text
+    assert "수정한 파일: a.py" in did and names(session.turns[-1]["ended"]) == {"end_stopped"} and said(again(session.turns[-1]["did"])) == did and "a.py" in session.transcript.view()[-1].text
     assert back(Undo(session).run()) == (["a.py"], {}) and (session.root / "a.py").read_text() == "x = 1\n"
 
 
@@ -475,7 +476,7 @@ def test_answer_is_kept_when_only_its_check_was_stopped(session, monkeypatch):
     monkeypatch.setattr("koda.agent.run.Agent._verified", for_ever)
     assert stopped(session, "2 로", [calls(edit("x = 1", "x = 2")), says("고쳤다")], lambda run: checking)
     monkeypatch.undo()
-    assert session.turns[-1]["verdict"] == "unverified" and session.history[-1]["content"].startswith("고쳤다\n\n(사용자가 중단함)")
+    assert session.turns[-1]["verdict"] == "unverified" and session.turns[-1]["answer"] == "고쳤다" and names(session.turns[-1]["ended"]) == {"end_stopped"}
     assert "확인되지 않은 것으로" in play(session, "다음", [says("응")], work=False).texts(0)[-1] and back(Undo(session).run()) == (["a.py"], {})
 
 
@@ -487,8 +488,8 @@ def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
         t.user("2 로")
         t.ai(AIMessage("바꿨다"))
         t.note("verify", "테스트를 돌리지 않았다")
-        assert turn.interrupted("사용자가 중단함")
-    assert session.turns[-1]["verdict"] == "unverified" and session.history[-1]["content"].startswith("바꿨다\n\n(사용자가 중단함)")
+        assert turn.interrupted(fact("end_stopped"))
+    assert session.turns[-1]["verdict"] == "unverified" and session.turns[-1]["answer"] == "바꿨다" and names(session.turns[-1]["ended"]) == {"end_stopped"}
 
 
 def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
@@ -498,9 +499,9 @@ def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
         t.user("a.py 가 뭐야?")
         t.ai(AIMessage("설정이다"))
         t.user("README 도 고쳐줘")
-        assert turn.interrupted("오류로 끝남")
+        assert turn.interrupted(fact("end_failed", error="TimeoutError"))
     [stored] = Session.load(session.root, session.id).turns
-    assert session.history[-1]["content"] == "설정이다\n\n(오류로 끝남)" and stored["task"].endswith("README 도 고쳐줘")
+    assert session.turns[-1]["answer"] == "설정이다" and names(session.turns[-1]["ended"]) == {"end_failed"} and stored["task"].endswith("README 도 고쳐줘")
 
 
 def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):
@@ -520,10 +521,10 @@ def test_turn_that_did_nothing_is_not_kept(session):
     with session.working():
         turn = SessionTurn(session, "질문")
         turn.begin()
-        assert turn.interrupted("오류로 끝남") == "" and not session.transcript.entries       # the agent never had it, and a note would speak of the request before
+        assert turn.interrupted(fact("end_failed", error="TimeoutError")) == "" and not session.transcript.entries       # the agent never had it, and a note would speak of the request before
         turn.begin()
         session.transcript.user("질문")
-        assert turn.interrupted("사용자가 중단함") == "" and "끝나기 전에 멈췄다(사용자가 중단함)" in session.transcript.view()[-1].text
+        assert turn.interrupted(fact("end_stopped")) == "" and "끝나기 전에 멈췄다(사용자가 중단함)" in session.transcript.view()[-1].text
         turn.begin()
         assert not turn.finish({"final": "", "empty_final": True, "tool_calls": 0})
     assert Session.load(session.root, session.id).turns == [] and Undo(session).turn is None
@@ -535,10 +536,11 @@ def test_a_turn_without_an_answer_is_told_in_the_language_of_its_reader(session,
         turn.begin()
         turn.log.calls.append(("read_file", "a.py", True, "1| x"))
         assert turn.finish({"final": "", "empty_final": True, "tool_calls": 1})
-    again = Session.load(session.root, session.id)
-    assert again.history[1]["content"] == "(응답 없음 · 읽기·검색 등 1번)"
+    reopened = Session.load(session.root, session.id)
+    told = lambda: [said(again(reopened.turns[0][part])) for part in ("ended", "did")]
+    assert told() == ["응답 없음", "읽기·검색 등 1번"]
     monkeypatch.setattr(words, "language", lambda: "en")
-    assert again.history[1]["content"] == "(no answer · 1 look at files and searches)"
+    assert told() == ["no answer", "1 look at files and searches"]
 
 
 def test_a_request_without_an_answer_stays_when_koda_closes(session):
@@ -547,7 +549,7 @@ def test_a_request_without_an_answer_stays_when_koda_closes(session):
         turn = SessionTurn(session, "결제 모듈을 나눠줘")
         turn.begin()
         session.transcript.user("결제 모듈을 나눠줘")
-        assert turn.interrupted("사용자가 중단함", leaving=True) == ""
+        assert turn.interrupted(fact("end_stopped"), leaving=True) == ""
     assert Session.unfinished(session.root) and [t["task"] for t in Session.load(session.root, session.id).turns] == ["결제 모듈을 나눠줘"]
 
 
@@ -560,7 +562,7 @@ def test_a_turn_whose_end_could_not_be_saved_is_there_once(session, monkeypatch,
     monkeypatch.setattr(Session, "save", save)
     if reopened:            # and koda could not save it when it was closed either
         session = Session.load(session.root, session.id)
-        assert session.history[-1]["content"].startswith("했다")
+        assert session.so_far()[-1]["answer"].startswith("했다")
     play(session, "다음", [says("응")], work=False)
     again = Session.load(session.root, session.id)
     assert [t["task"] for t in again.turns] == ["2 로", "다음"] and again.turns[0]["answer"].startswith("했다") and back(Undo(again).run()) == (["a.py"], {})

@@ -9,9 +9,6 @@ from textual.message import Message
 from ..textfile import tame
 from ..words import said
 
-DIFF_TOOLS = frozenset({"edit_file", "multi_edit", "patch_file"})       # their output is a diff
-
-
 def tamed(value):
     """For the screen: in the words for the person, and with nothing in it that a terminal would obey."""
     if isinstance(value, dict):
@@ -78,10 +75,12 @@ class UserQuestion(SessionMessage):
 
 @dataclass
 class UndoDone(SessionMessage):
-    """/undo is over. note says how it went."""
+    """/undo is over. files: that went back. aside: the folder with them as they were until then. note: what else the user should know."""
 
-    note: str
-    ok: bool = True
+    files: list[str]
+    aside: str = ""
+    note: str = ""
+    failed: bool = False
 
 
 @dataclass
@@ -110,9 +109,11 @@ class TurnFailed(SessionMessage):
 
 @dataclass
 class CompactDone(SessionMessage):
-    """/compact is over. note says how it went."""
+    """/compact is over. before, after: tokens of the next prompt. note: why nothing has become of it."""
 
-    note: str
+    before: int = 0
+    after: int = 0
+    note: str = ""
 
 
 @dataclass
@@ -137,13 +138,14 @@ class TodoList(SessionMessage):
 
 @dataclass
 class ToolEnd(SessionMessage):
-    """A call is over. output is masked and cut for the screen."""
+    """A call is over. output is masked and cut for the screen, and so is diff, what an edit has changed."""
 
     run_id: str
     output: str
     ok: bool = True
     name: str = ""
     agent: str = ""
+    diff: str = ""
 
 
 @dataclass

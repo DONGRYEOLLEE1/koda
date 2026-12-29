@@ -47,6 +47,11 @@ def language() -> str:
     return one_of_ours(asked_for()[0])
 
 
+def screen() -> str:
+    """The name of that language, for a model that writes something the person will read. Told of it, a model does not slip into the language of its prompts."""
+    return phrase(f"lang.{language()}")
+
+
 def _entries(table: dict, above: str = "") -> dict[str, str | list[str]]:
     """{"question.approve": text} of the nested tables of a file."""
     out: dict[str, str | list[str]] = {}

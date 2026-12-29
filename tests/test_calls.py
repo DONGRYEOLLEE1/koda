@@ -6,7 +6,7 @@ import base64
 from pathlib import Path
 
 import pytest
-from harness import PNG
+from harness import PNG, Run, calls, says
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool, ToolException, tool
 
@@ -116,6 +116,23 @@ def test_arguments_are_checked_before_anybody_is_asked_and_never_guessed(tmp_pat
     asked = []
     [said] = play(Calls(make_all_tools(Workspace(tmp_path)), Gate(lambda n, a: asked.append(n) or True), Limits(9), Output()), call(name, **args))
     assert said.status == "error" and wrong in said.content and not asked and (tmp_path / "a.py").read_text() == "x = 1\n"
+
+
+def test_an_edit_is_asked_about_as_it_will_be_and_not_at_all_when_it_cannot_be_made(tmp_path):
+    (tmp_path / "a.py").write_text("import os\n\nx = int(a)\ny = 1\n")
+    asked = []
+    run = Run(tmp_path, [
+        calls(("read_file", {"path": "a.py"})), calls(("edit_file", {"path": "a.py", "old": "z = 1", "new": "z = 2"}), ("write_file", {"path": ".git/config", "content": "x"})),
+        calls(("edit_file", {"path": "a.py", "old": "int(a)", "new": "int(a.strip())"})), calls(("patch_file", {"path": "a.py", "start_line": "4", "end_line": "4", "replacement": "", "expected_head": "y = 1"})),
+        calls(("write_file", {"path": "b.py", "content": "new\n"})), says("고쳤다")], approver=lambda name, args, why="": asked.append((name, args)) or name != "write_file")
+    run()
+    assert asked == [
+        ("edit_file", {"path": "a.py", "diff": "@@ -1,4 +1,4 @@\n import os\n \n-x = int(a)\n+x = int(a.strip())\n y = 1"}), ("patch_file", {"path": "a.py", "diff": "@@ -1,4 +1,3 @@\n import os\n \n x = int(a.strip())\n-y = 1"}),
+        ("write_file", {"path": "b.py", "diff": "@@ -0,0 +1 @@\n+new"})]
+    assert [(name, ok) for name, _, ok, _ in run.log.calls] == [("read_file", True), ("edit_file", False), ("write_file", False), ("edit_file", True), ("patch_file", True)] and not run.log.refused[:-1]         # on record like any call that fails
+    results = [e.data for e in run.transcript.entries if e.kind == "tool"]
+    assert "찾지 못했다" in results[1]["content"] and "git 저장소 내부" in results[2]["content"] and [bool(d.get("diff")) for d in results] == [False, False, False, True, True, False]
+    assert (tmp_path / "a.py").read_text() == "import os\n\nx = int(a.strip())\n" and not (tmp_path / "b.py").exists()
 
 
 def test_null_is_an_argument_left_open(tmp_path):

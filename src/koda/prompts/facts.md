@@ -24,6 +24,9 @@ What koda has to tell both the model and the person, as the model reads it. The 
 ## end_stopped
 사용자가 중단함
 
+## end_left
+사용자가 일하던 중에 koda 를 껐다
+
 ## end_failed
 오류로 끝남: {error}
 
@@ -48,6 +51,10 @@ What koda has to tell both the model and the person, as the model reads it. The 
 ## verdict_missing
 {reasoning}
 미충족: {missing}
+
+## verdict_unseen
+{reasoning}
+확인되지 않음: {missing}
 
 ## verdict_fell_back
 답을 고치던 중 모델 호출이 실패해({error}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다.
@@ -129,6 +136,9 @@ git {command} 이(가) {seconds}초 안에 끝나지 않았다
 
 ## server_slow
 {seconds}초 안에 준비되지 않았다. 설정의 startup_timeout 으로 바꿀 수 있다
+
+## server_not_found
+{path} 을(를) 찾을 수 없다
 
 ## server_no_variables
 환경변수 미설정: {names}

@@ -15,6 +15,7 @@ import pytest
 import koda.cli as C
 from koda.approvals import Scope
 from koda.config import ModelSettings
+from koda.facts import names
 from koda.session import Session
 
 
@@ -107,7 +108,7 @@ def test_reader_of_the_pipe_that_is_gone_does_not_undo_a_turn(cli, tmp_path, mon
     assert [t["answer"] for name in Session.list_ids(tmp_path) for t in Session.load(tmp_path, name).turns] == kept
 
 
-@pytest.mark.parametrize("argv, stop, code, answer", [(["run", "하나"], True, 130, "사용자가 중단함"), (["chat"], True, 130, "사용자가 중단함"), (["run", "하나"], False, 0, "먼저 설정부터 보면")])
+@pytest.mark.parametrize("argv, stop, code, answer", [(["run", "하나"], True, 130, ""), (["chat"], True, 130, ""), (["run", "하나"], False, 0, "먼저 설정부터 보면")])
 def test_a_turn_is_stored_when_nobody_reads_what_koda_says_about_it(cli, tmp_path, monkeypatch, argv, stop, code, answer):
     # koda run ... 2>&1 | tee log: Ctrl+C ends tee, and with it both stdout and stderr
     ours, theirs = os.pipe()
@@ -126,7 +127,7 @@ def test_a_turn_is_stored_when_nobody_reads_what_koda_says_about_it(cli, tmp_pat
     assert cli(argv, [step], stdin="하나\n둘\n") == code
     pipe.close()            # as Python does when it ends. What nobody has taken would make 120 of the exit code
     session = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
-    assert answer in session.history[-1]["content"] and session.turns[-1]["record"] == "수정한 파일: a.py" and len(session.turns) == 1
+    assert session.turns[-1]["answer"] == answer and (names(session.turns[-1].get("ended")) == {"end_stopped"}) is stop and session.turns[-1]["record"] == "수정한 파일: a.py" and len(session.turns) == 1
 
 
 def test_a_conversation_nobody_can_read_any_more_ends(cli, tmp_path, monkeypatch):
@@ -202,7 +203,7 @@ def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
 def test_chat_carries_out_no_command_with_words_it_cannot_use(cli, tmp_path, capsys):
     assert cli(["chat"], [_result("했다")], stdin="하나\n/undo 두 개\n/compact 해줘\n/exit\n", terminal=True) == 0
     said = capsys.readouterr().err
-    assert "/undo 뒤에는 skip 만" in said and "/compact 는 뒤에 적은 말을" in said and "되돌릴" not in said and "문맥 압축:" not in said
+    assert "/undo 뒤에는 skip 만" in said and "/compact 는 뒤에 적은 말을" in said and "되돌릴" not in said and "대화를 줄였습니다" not in said
 
 
 @pytest.mark.parametrize("begun", [True, False])
@@ -256,7 +257,7 @@ def test_a_first_start_says_what_is_missing(monkeypatch, capsys):
 
 
 def test_an_event_is_put_into_words():
-    assert "연결 오류(RemoteProtocolError)" in C._format_phase("lost:RemoteProtocolError") and C._format_phase("todo:1/2:화면") == "☐ 할 일 1/2 · 지금: 화면"
+    assert "답이 끊겨" in C._format_phase("lost:cut") and "오류(503)" in C._format_phase("lost:503") and C._format_phase("todo:1/2:화면") == "☐ 할 일 1/2 · 지금: 화면"
     assert "오류" not in "".join(C._format_phase(f"sent_back:{check}") for check in ("empty", "language", "job"))       # nothing went wrong
     src = Path(C.__file__).parent
     sent = {m for p in src.rglob("*.py") for m in re.findall(r"on_phase\(\"((?:wait|note|lost):\w+)\"", p.read_text())}

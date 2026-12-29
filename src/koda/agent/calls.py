@@ -6,10 +6,12 @@ import base64
 import json
 import os
 import re
+import time
 from contextlib import nullcontext, suppress
 from itertools import groupby
 
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import ToolException
 from pydantic import ValidationError
 
 from ..approvals import Changed, acts_on_a_server, command_text, is_read_only, looks_into_home
@@ -17,8 +19,9 @@ from ..artifacts import ROOM, Drawn, Kept
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_TOOL_OUTPUT
 from ..credentials import MASK, redact
 from ..denygate import check_command
+from ..diffs import shortened
 from ..facts import fact, joined, said
-from ..notes import CALL
+from ..notes import AGREED, CALL
 from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..threads import in_thread
@@ -43,7 +46,7 @@ class Gate:
 
     def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None, on_refused=lambda why: None, on_changed=lambda words: None):
         """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, a Changed, or None for other words: see SessionApprover.
-        about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing.
+        about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing, a ToolException for one that cannot be done.
         takes_away(call): the files whose uncommitted content a call would throw away along with its own changes.
         on_wait: hears of a call for which a person is asked, and with None that they have answered. on_refused: why a command that they have changed does not run.
         on_changed: what they have made of a command, once that has run."""
@@ -129,6 +132,7 @@ class Gate:
             answer = await in_thread(self._approver, call["name"], shown, *filter(None, [why]))
             if asked:
                 self._on_wait(None)
+                call["agreed"] = shown.get("diff")
             return answer
         except asyncio.CancelledError:
             if stop := getattr(self._approver, "cancel", None):
@@ -204,6 +208,9 @@ class Limits:
 
 # --- output ---
 
+_DIFF = 20_000          # characters of a diff that are kept for whoever opens the session again
+
+
 class Output:
     """What a tool returns, made fit for the conversation: one text, credentials masked, a long one without its middle and with a way back to the whole."""
 
@@ -237,6 +244,8 @@ class Output:
         if self._store:
             with suppress(OSError, ValueError):
                 result.additional_kwargs["pictures"] = self._pictures(result)
+        if result.name in EDIT_TOOLS and result.artifact:
+            result.additional_kwargs["diff"] = shortened(redact(printable(result.artifact))[0], _DIFF)         # masked before anything is cut, or half of a key would stay
         if not isinstance(content, str):
             content = "\n".join(b if isinstance(b, str) else b.get("text") or note_text("no_picture", kind=b.get("type")) for b in content)
         content = redact(printable(content))[0] or "(출력 없음)"
@@ -306,6 +315,13 @@ def _wrong(tool, args: dict) -> str:
     return note_text("wrong_arguments", problems="; ".join(problems), tool=tool.name, names=", ".join(tool.args)) if problems else ""
 
 
+def _in_vain(tool, why: str):
+    """The same tool, but all it does is to say why the call cannot be done. Nobody is asked about that, and it is recorded and shown like any call that fails."""
+    def fails(**args):
+        raise ToolException(why)
+    return tool.model_copy(update={"func": fails, "coroutine": None})
+
+
 class Calls:
     def __init__(self, tools: list, gate: Gate, limits: Limits, output: Output, callbacks=(), before_change=None, edits=None):
         """before_change: awaited ahead of every call that can change files.
@@ -364,23 +380,29 @@ class Calls:
             return tool_error(call, note_text("no_such_tool", tool=call["name"], tools=", ".join(self.tools)))
         if wrong := _wrong(tool, call["args"]):     # before a person is asked about a call that cannot run
             return tool_error(call, wrong)
-        if refused := await self.gate.refusal(call):
-            return refused
+        try:
+            if refused := await self.gate.refusal(call):
+                return refused
+        except ToolException as e:
+            tool = _in_vain(tool, str(e))
         if self._before_change and self.gate.asks(call):
             await self._before_change()
         ROOM.set(self.output.most)
         CALL.set(call["id"])
+        AGREED.set(call.pop("agreed", None))
         try:
             async with self._edits if call["name"] in EDIT_TOOLS else nullcontext():
                 self.begun.add(call["id"])
                 if call.get("changed"):
                     self.on_change(call["id"], call["args"])
+                began = time.monotonic()
                 result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
         except Exception as e:      # the model can react to an error; without this one missing permission ends the whole turn
             result = tool_error(call, f"{type(e).__name__}: {e}", "")
         if not isinstance(result, ToolMessage):
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
         result = self.output.fit(result)
+        result.additional_kwargs["took"] = round(time.monotonic() - began, 1)
         if before := call.get("changed"):         # now it is something the person has said. A command they did not let run in the end is none, nor one that koda has kept back
             result.content += "\n" + note_text("rewritten", command=short(command_text(call["args"])))
             result.additional_kwargs["args"] = call["args"]

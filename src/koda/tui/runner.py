@@ -7,7 +7,9 @@ from functools import partial
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
+from ..credentials import redact
 from ..facts import Fact, fact
+from ..files import readable
 from ..gitinfo import git_ref
 from ..llm import explain
 from ..notes import TITLE
@@ -165,12 +167,13 @@ class TuiTurnRunner:
                 self.unsaved = False
         except asyncio.CancelledError:
             left = self._unanswered(task)
-            post(TurnCancelled(self._keep(turn, fact("end_stopped")), left))
+            post(TurnCancelled(self._keep(turn, fact("end_left" if self.leaving else "end_stopped")), left))
             return
         except Exception as e:      # one that left the worker would end the app
             if result is None:
                 left = self._unanswered(task)
-                post(TurnFailed(explain(e, self.settings), self._keep(turn, fact("end_failed", error=type(e).__name__)), left))
+                why = redact(explain(e, self.settings))[0]          # it is kept, and a service can repeat the key it refuses
+                post(TurnFailed(why, self._keep(turn, fact("end_failed", error=type(e).__name__), why), left))
             else:                   # the work is done, so the request must not come back to be sent again
                 self.unsaved = True
                 post(TurnFailed(phrase("turn.answer_not_stored", kind=type(e).__name__, error=e), turn.log.digest() or phrase("turn.answer")))
@@ -191,10 +194,10 @@ class TuiTurnRunner:
                 asked = []
         return asked
 
-    def _keep(self, turn: SessionTurn, why: Fact) -> str:
+    def _keep(self, turn: SessionTurn, why: Fact, error: str = "") -> str:
         try:
             self.session.branch = git_ref(self._ws.root)
-            return turn.interrupted(why, self.leaving)
+            return turn.interrupted(why, self.leaving, error)
         except Exception:       # the turn still has to end on the screen
             self.unsaved = True
             return turn.log.digest()
@@ -232,14 +235,9 @@ class TuiTurnRunner:
         try:
             restored, left = undo.run(others)
         except Exception as e:
-            self.post(UndoDone(phrase("undo.failed", error=e), ok=False))
+            self.post(UndoDone([], note=phrase("undo.failed", error=e), failed=True))
             return
-        text = phrase("undo.done", n=len(restored))
-        if undo.aside:
-            text += f" {phrase('undo.put_aside', folder=undo.aside)}"
-        if left:
-            text += f"\n{phrase('undo.left_alone', files=few(places(left)))}"
-        self.post(UndoDone(text))
+        self.post(UndoDone([readable(c.path) for c in restored], str(undo.aside), phrase("undo.left_alone", files=few(places(left))) if left else ""))
 
     def save_again(self) -> None:
         """One more try when koda closes. A session that was only open is not written: another window may have added to it."""
@@ -256,15 +254,12 @@ class TuiTurnRunner:
         try:
             before, after = asyncio.run(self._within_reach(compact(self.session, self._ws, self.settings, self.mcp_tools)))
         except asyncio.CancelledError:
-            post(CompactDone(phrase("compact.stopped")))
+            post(CompactDone(note=phrase("compact.stopped")))
             return
         except SessionBusy as e:
-            post(CompactDone(said(e)))
+            post(CompactDone(note=said(e)))
             return
         except Exception as e:
-            post(CompactDone(phrase("compact.failed", kind=type(e).__name__, error=e)))
+            post(CompactDone(note=phrase("compact.failed", kind=type(e).__name__, error=e)))
             return
-        if after < before:
-            post(CompactDone(phrase("compact.done", before=before, after=after)))
-        else:
-            post(CompactDone(phrase("compact.nothing_old")))
+        post(CompactDone(before, after) if after < before else CompactDone(note=phrase("compact.nothing_old")))

@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from .credentials import names_secret, redact
 from .config import store_of
-from .diffscan import fair_share
+from .diffs import fair_share
 from .facts import fact, stored
 from .files import (
     GIT_TIMEOUT_S,

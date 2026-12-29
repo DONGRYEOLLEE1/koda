@@ -161,7 +161,7 @@ def test_the_window_shows_what_happens_now_however_long_the_turn_is():
     assert sum("도구 실행: read_file" in row for row in [*window.above, *window.rows]) == 40
 
 
-@pytest.mark.parametrize("sent, kept", [("lost:RemoteProtocolError", "앞의 답"), ("tool:read_file", "앞의 답\n\n절반만 온")])
+@pytest.mark.parametrize("sent, kept", [("lost:cut", "앞의 답"), ("tool:read_file", "앞의 답\n\n절반만 온")])
 def test_a_retry_takes_back_one_reply_and_not_the_turn(sent, kept):
     r = _rich_renderer()
     with r:
@@ -194,7 +194,7 @@ def test_replies_stay_apart_in_plain_output(capsys):
             r.on_token(text)
             r.on_phase("tool:read_file")
         r.on_reply()
-        r.on_phase("lost:APIConnectionError")      # nothing of this reply is on the screen yet, so nothing is taken back
+        r.on_phase("lost:unreached")      # nothing of this reply is on the screen yet, so nothing is taken back
         r.on_reply()
         r.on_token("## 결과\n\n값은 1")
         r.on_reply()                                # it was cut by the output limit and goes on in the middle of the number
@@ -230,13 +230,13 @@ def _played(capsys, *events, answer=None) -> str:
 
 @pytest.mark.parametrize("events, answer, out", [
     # the connection broke while the call was written, and the next try says the same sentence
-    ([["이제 파일을 씁니다.", "tool:write_file"], "lost:ReadError", ["이제 파일을 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
+    ([["이제 파일을 씁니다.", "tool:write_file"], "lost:cut", ["이제 파일을 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n짧은 답\n"),
     # a call that never ran, because it was cut
     ([["이제 파일을 씁니다.", "tool:write_file"], ["나눠서 씁니다.", "tool:edit_file"], ["짧은 답"]], "짧은 답", "이제 파일을 씁니다.\n\n나눠서 씁니다.\n\n짧은 답\n"),
     # an answer in two pieces, and an objection to all of it
     ([["테스트가 모두 통"], ["과했습니다."], "sent_back:no_work", ["돌려 보겠습니다.", "tool:run_command"], ["하나가 실패합니다."]], "하나가 실패합니다.", "돌려 보겠습니다.\n\n하나가 실패합니다.\n"),
     # ... of which only the second attempt broke
-    ([["값은 1"], ["0 입"], "lost:ReadError", ["0 입니다."]], "값은 10 입니다.", "값은 10 입니다.\n"),
+    ([["값은 1"], ["0 입"], "lost:cut", ["0 입니다."]], "값은 10 입니다.", "값은 10 입니다.\n"),
     # sent back by the verifier, and then the server was gone in the middle of the next answer
     ([["한도는 10 입니다."], "edit", ["지적하신 부분을 고쳤습니다. 이제 한도는"]], "한도는 10 입니다.", "한도는 10 입니다.\n"),
     # words behind a call
@@ -278,7 +278,7 @@ def test_words_before_a_question_stand_apart_from_what_follows(capsys):
 def test_an_objection_leaves_nothing_of_a_refuted_answer_in_the_window():
     window = _Window()
     with window.renderer as r:
-        for event in ("먼저 읽습니다.", "tool:read_file", None, "이제 파일을 고치겠습니다. 그리고", "tool:write_file", "lost:ReadError", None, "모든 테스트가 통과했습니다.", "sent_back:no_work", None, "테스트를 돌려 보겠습니다."):
+        for event in ("먼저 읽습니다.", "tool:read_file", None, "이제 파일을 고치겠습니다. 그리고", "tool:write_file", "lost:cut", None, "모든 테스트가 통과했습니다.", "sent_back:no_work", None, "테스트를 돌려 보겠습니다."):
             r.on_reply() if event is None else r.on_phase(event) if event.startswith(("tool:", "lost:", "sent_back:")) else r.on_token(event)
         assert r._buffer == "먼저 읽습니다.\n\n테스트를 돌려 보겠습니다."
 

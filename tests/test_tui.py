@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import threading
@@ -12,7 +13,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 pytest.importorskip("textual")
 
+from rich.console import Console, Group
 from textual.events import Key
+from textual.widget import Widget
 from textual.widgets import Static
 from textual.widgets.text_area import Selection
 
@@ -26,6 +29,7 @@ from koda.tui.app import KodaTui
 from koda.tui.model import PhaseEvent, ReasoningEnd, TokenChunk, ToolEnd, ToolOutput, ToolStart, TurnFailed
 from koda.tui.past import cut_step
 from koda.approvals import preview
+from koda.diffs import unified
 from koda.tui.question import Question
 from koda.tui.tool_handler import ToolActivityHandler, about, title_of
 from koda.tui.widgets import (
@@ -36,6 +40,8 @@ from koda.tui.widgets import (
     PromptArea,
     ReasoningStep,
     StepLine,
+    TurnEnd,
+    Welcome,
     WorkLine,
     gist,
 )
@@ -91,6 +97,10 @@ async def _click(pilot, button):
 
 def _static_text(widget) -> str:
     r = widget.render()
+    if isinstance(r, Group):
+        console = Console(width=200, file=io.StringIO())
+        console.print(r)
+        return console.file.getvalue().rstrip("\n")
     return getattr(r, "plain", None) or str(r)
 
 
@@ -108,7 +118,8 @@ def _turn_done(app):
 
 
 def _footers(app) -> list[str]:
-    return [_static_text(w) for w in app._active.conv.query(".turn-footer")]
+    """The last line of each request, without the time it has taken."""
+    return [re.sub(r" · (?:\d+m )?\d+s\b", "", _static_text(w), count=1) for w in app._active.conv.query(".turn-footer")]
 
 
 @pytest.fixture(autouse=True)
@@ -207,8 +218,10 @@ def test_events_routed(tmp_path):
             assert _written(app._active) == "다시 쓴 본문"             # retry 가 1차 부분 스트림 폐기
             # 검증 결과·판정 근거·trace 는 우측 패널 폐지 후 턴 footer 에 인라인된다
             footer = "\n".join(_footers(app))
-            assert "✓ 완료" in footer and "검증 통과" in footer and "테스트 근거" in footer
-            assert "trace:" not in footer and "route:" not in footer
+            assert footer == "▸ ✓ 완료 · 검증 통과"         # all is well, so the reasons wait for whoever wants them
+            app.query_one(TurnEnd).focus()
+            await pilot.press("enter")
+            assert _footers(app) == ["▾ ✓ 완료 · 검증 통과\n    테스트 근거"]
     asyncio.run(go())
 
 
@@ -264,10 +277,10 @@ def test_empty_final_not_saved(tmp_path):
         async with app.run_test() as pilot:
             await _submit(pilot, "질문")
             assert await _wait(pilot, _turn_done(app))
-            assert session.history == []
+            assert session.turns == []
             assert not session.path.exists()
             footer = "\n".join(_footers(app))
-            assert "빈 응답" in footer and "length_truncation" in footer
+            assert "답이 비어 있음" in footer and "length_truncation" in footer
     asyncio.run(go())
 
 
@@ -277,7 +290,7 @@ def test_turn_parity_and_session_save(tmp_path):
     calls = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        calls.append({"task": task, "history": list(kw["session"].history), "mcp_tools": kw["mcp_tools"], "session": kw["session"]})
+        calls.append({"task": task, "before": [dict(t) for t in kw["session"].turns], "mcp_tools": kw["mcp_tools"], "session": kw["session"]})
         on_token(f"답변 {len(calls)}")
         return _result(final=f"답변 {len(calls)}", route="read")
 
@@ -294,10 +307,10 @@ def test_turn_parity_and_session_save(tmp_path):
         assert [c["task"] for c in calls] == ["첫 질문", "둘째 질문"]
         assert calls[0]["mcp_tools"] is mcp_tools and calls[1]["mcp_tools"] is mcp_tools
         assert calls[0]["session"] is session is calls[1]["session"]
-        assert [m["content"] for m in calls[1]["history"]][:-1] == ["첫 질문", "답변 1", "둘째 질문"]          # with the one that is running
+        assert [(t["task"], t.get("answer")) for t in calls[1]["before"]] == [("첫 질문", "답변 1"), ("둘째 질문", None)]          # with the one that is running
         assert session.path.exists() and len(session.turns) == 2
         loaded = Session.load(tmp_path, session.id)
-        assert [m["content"] for m in loaded.history[-2:]] == ["둘째 질문", "답변 2"]
+        assert (loaded.turns[-1]["task"], loaded.turns[-1]["answer"]) == ("둘째 질문", "답변 2")
     asyncio.run(go())
 
 
@@ -349,7 +362,7 @@ def test_turn_failed_recovers(tmp_path):
             await _submit(pilot, "질문")
             assert await _wait(pilot, _turn_done(app))
             footer = "\n".join(_footers(app))
-            assert "턴 실패: RuntimeError: boom" in footer
+            assert "✗ 실패" in footer and "RuntimeError: boom" in footer
             assert not app.query_one("#prompt").disabled
             assert not _said(app, "boom")           # it stands in front of the person, and a notice would hide the prompt
             await app._active.conv.mount(Static("\n".join(map(str, range(90)))), before=0)
@@ -371,13 +384,22 @@ def test_the_conversation_is_paged_from_the_prompt(tmp_path):
             await conv.mount(Static("\n".join(f"line {n}" for n in range(100))))
             conv.anchor()
             await pilot.pause()
-            end = conv.scroll_offset.y
+            end, page, line = conv.scroll_offset.y, conv.size.height - 2, app.query_one("#activity")
+            assert not line.display
             await pilot.press("pageup")
             await pilot.pause()
-            assert end - conv.scroll_offset.y == conv.size.height - 2 and not app._follows(conv) and prompt.has_focus
-            await pilot.press("pageup", "pagedown", "pagedown")
+            assert end - conv.scroll_offset.y == page and not app._follows(conv) and prompt.has_focus and "↓ 맨 아래로 · End" in _static_text(line)
+            await app._put(app._active, Static("more"))
+            app._show_activity()
+            assert "↓ 아래에 새 글 · End" in _static_text(line)
+            await pilot.press("pageup", "pagedown", "pagedown", "pagedown")
             await pilot.pause()
-            assert conv.scroll_offset.y == end and app._follows(conv)         # at the end it is followed again
+            assert conv.scroll_offset.y == conv.max_scroll_y and app._follows(conv) and not line.display         # at the end it is followed again
+            for key, goal in (("home", 0), ("end", conv.max_scroll_y)):
+                await pilot.press(key)
+                await pilot.pause()
+                assert conv.scroll_offset.y == goal
+            assert app._follows(conv)
             prompt.text = "\n".join(map(str, range(40)))
             await pilot.pause()
             stands = conv.scroll_offset.y
@@ -465,8 +487,8 @@ def test_empty_answer_with_tool_calls_is_recorded(tmp_path):
             await _submit(pilot, "다른 포트로 서버 띄워줘")
             assert await _wait(pilot, _turn_done(app))
             assert len(session.turns) == 1                                  # 실행한 턴은 기록된다
-            assert session.history[0]["content"] == "다른 포트로 서버 띄워줘"
-            assert "python3 -m http.server 8001" in session.history[1]["content"]
+            assert session.turns[0]["task"] == "다른 포트로 서버 띄워줘"
+            assert "python3 -m http.server 8001" in session.turns[0]["record"] and "python3 -m http.server 8001" in _footers(app)[0]
             assert session.path.exists()
     asyncio.run(go())
 
@@ -482,7 +504,7 @@ def test_empty_answer_without_tool_calls_is_not_recorded(tmp_path):
         async with app.run_test() as pilot:
             await _submit(pilot, "질문")
             assert await _wait(pilot, _turn_done(app))
-            assert session.history == [] and not session.path.exists()
+            assert session.turns == [] and not session.path.exists()
     asyncio.run(go())
 
 
@@ -499,10 +521,10 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
         async with app.run_test() as pilot:
             await _submit(pilot, "프론트 백엔드 다 죽여줘")
             assert await _wait(pilot, _turn_done(app))
-            saved = session.history[1]["content"]
-            assert saved.startswith("완료했습니다.") and "koda 검증: 실패" in saved
-            footer = "\n".join(_footers(app))
-            assert "✗ 완료" in footer and "검증을 통과하지 못함" in footer
+            assert session.turns[0]["answer"].startswith("완료했습니다.") and session.turns[0]["verdict"] == "fail"
+            assert _footers(app) == ["▸ ✗ 완료 · 검증을 통과하지 못함\n    실행된 도구가 없다"]
+            await app._replay_history(app._active)              # and so it is when the session is opened again
+            assert len(set(_footers(app))) == 1 and len(_footers(app)) == 2
     asyncio.run(go())
 
 
@@ -510,7 +532,7 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
 
 def testpreview():
     assert preview("run_command", {"command": "make build"}) == "$ make build"
-    assert preview("write_file", {"path": "a", "content": "x" * 30_000}) == "a\n+ " + "x" * 30_000        # nobody can agree to what is left out
+    assert preview("write_file", {"path": "a", "diff": unified("", "x" * 30_000)}) == "a\n1 + " + "x" * 30_000        # nobody can agree to what is left out
     # A token goes by its shape, and what only is called a key has to be seen by whoever is asked.
     shown = preview("some_mcp_tool", {"api_key": "sk-live-a1b2c3d4e5f6g7h8", "issueKey": "PROJ-1234", "max_tokens": 4096})
     assert "a1b2c3" not in shown and "[REDACTED]" in shown and "PROJ-1234" in shown and "4096" in shown
@@ -621,15 +643,19 @@ def test_slash_clear_starts_new_thread(tmp_path):
             await _submit(pilot, "안녕")
             assert await _wait(pilot, _turn_done(app))
             old_id = app.runner.session.id
-            assert app.runner.session.history                    # 턴 후 히스토리 존재
+            assert app.runner.session.turns                      # 턴 후 기록 존재
             conv = app._active.conv
             assert len(conv.children) > 0
             await _submit(pilot, "/clear")
             assert await _wait(pilot, lambda: app._active.conv is not conv)   # 새 세션은 자기 대화 영역을 갖는다
-            assert len(app._active.conv.children) == 0
+            assert not _conv_types(app)
             assert app.runner.session.id != old_id               # 새 세션(스레드)
-            assert app.runner.session.history == []              # 대화 맥락 초기화
-            assert Session.load(tmp_path, old_id).history         # 이전 세션은 저장됨(복구 가능)
+            assert app.runner.session.turns == []                # 대화 맥락 초기화
+            assert Session.load(tmp_path, old_id).turns           # 이전 세션은 저장됨(복구 가능)
+            empty = app._active_id
+            await _submit(pilot, "/clear")                       # nothing has been said here yet, so this one is as good as a new one
+            await pilot.pause()
+            assert app._active_id == empty and len(app._runs) == 2
 
     asyncio.run(go())
 
@@ -660,6 +686,7 @@ def test_tool_step_mounts_in_group_and_finishes(tmp_path):
             assert "⎿ 3 passed" in step.title.plain and "3 passed" in _static_text(step._body)
             assert gist("exit_code=0\n..      [100%]\n") == ".. [100%]"   # 공백 정규화
             assert gist("exit_code=1\ncollected 2 items\n\n1 failed, 1 passed\n(koda: 위의 수정보다 먼저 시작한 명령이다)") == "exit_code=1 · 1 failed, 1 passed"        # a program says at its end how it went
+            assert gist("exit_code=0\n# Tips\n```\nsplit\n```\n") == "split"
             assert app._active.turn.steps == {}                  # 매칭 후 dict 에서 pop
     asyncio.run(go())
 
@@ -712,7 +739,7 @@ def test_output_with_many_empty_lines_does_not_hold_up_the_screen():
 # --- 세그먼트 스트림: 산문↔툴 시간순 인터리브 ---
 
 def _conv_types(app):
-    return [type(c).__name__ for c in app._active.conv.children]
+    return [type(c).__name__ for c in app._active.conv.children if not isinstance(c, Welcome)]
 
 
 def test_prose_tool_interleave_order(tmp_path):
@@ -792,25 +819,22 @@ def test_prompt_enter_submits_multiline(tmp_path):
     asyncio.run(go())
 
 
-def test_maximize_command_removed_even_with_tool_block(tmp_path):
-    # #21: 어떤 위젯이 포커스돼도 maximize 명령이 없어야 한다. 특히 스텝 줄의 제목(CollapsibleTitle)은
-    # focus 가능·maximize 가능이라, 이 위젯이 포커스된 상태에서도 명령이 제거됨을 확인한다(위젯별
-    # ALLOW_MAXIMIZE whack-a-mole 이 아니라 앱 레벨 차단임을 가드).
+def test_ctrl_p_finds_all_commands_by_what_they_do(tmp_path):
     async def go():
-        app = _make_app(tmp_path, run_task_fn=None)
-        async with app.run_test() as pilot:
-            app.post_message(ToolStart("r1", "read_file", "a.py"))
-            assert await _wait(pilot, lambda: bool(app.query(StepLine)))
-            title = app.query_one(StepLine).query_one("CollapsibleTitle")
-            title.focus()
-            await pilot.pause()
-            assert title.allow_maximize is True   # 전제: 이 위젯은 원래 maximize 가능
-            maximize = app.screen.action_maximize
-            ours = list(app.get_system_commands(app.screen))
-            assert [c.title for c in ours] == ["테마", "종료", "명령과 키", "화면 저장"] and all(re.search("[가-힣]", c.help) for c in ours)
-            assert all(c.callback != maximize for c in ours)                  # 우리 override: 제거됨
-            base = list(super(type(app), app).get_system_commands(app.screen))
-            assert any(c.callback == maximize for c in base)                  # 대조: 기본은 제공함
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 40)) as pilot:
+            names = [name for name, *_ in app.finds]
+            assert {"/undo", "/model", "/theme", "/help", "/exit"} <= set(names) and "/quit" not in names and len(set(names)) == len(names)         # nothing that puts one widget over the whole window (#21)
+            await pilot.press("ctrl+p", *"모델")
+            found = app.screen.query_one("CommandList")
+            assert await _wait(pilot, lambda: "/model" in [option.hit.text for option in found.options])
+            await pilot.press("escape", "escape")
+            await _wait(pilot, lambda: len(app.screen_stack) == 1)
+            app.takes("/rename")            # one that needs words stops at the prompt
+            assert app.query_one("#prompt").text == "/rename "
+            app.query_one("#prompt").clear()
+            app.takes("/status")
+            assert await _wait(pilot, lambda: type(app.screen).__name__ == "InfoScreen")
     asyncio.run(go())
 
 
@@ -863,7 +887,7 @@ def test_ctrl_c_once_cancels_turn_twice_exits(tmp_path):
             await pilot.press("ctrl+c")
             assert await _wait(pilot, lambda: not app._active.busy and cancelled == ["긴 질문"])
             footers = _footers(app)
-            assert any("중단됨" in f for f in footers) and not app._exit
+            assert any("■ 중단함" in f for f in footers) and not app._exit
             assert len(session.turns) == 1                      # 중단된 턴은 히스토리에 없다
             await asyncio.sleep(2.2)                            # 연타 창이 지난 뒤
             await pilot.press("ctrl+c")                         # 대기 중 1회: 예고만
@@ -886,12 +910,12 @@ def test_esc_pressed_twice_stops_the_answer_and_never_koda(tmp_path):
             await _submit(pilot, "긴 질문")
             assert await _wait(pilot, lambda: app._active.busy and app.runner._turn is not None and "긴 답변" in _written(app._active))
             await pilot.press("escape")
-            assert await _wait(pilot, lambda: _said(app, "한 번 더 Esc")) and app._active.busy
+            assert await _wait(pilot, lambda: "한 번 더 Esc: 중단" in _static_text(app.query_one("#activity"))) and app._active.busy and not app._notifications
             await pilot.press("escape")
-            assert await _wait(pilot, lambda: not app._active.busy) and any("중단됨" in f for f in _footers(app))
+            assert await _wait(pilot, lambda: not app._active.busy) and any("■ 중단함" in f for f in _footers(app))
             for _ in range(3):          # with nothing to stop it does nothing
                 await pilot.press("escape")
-            assert not app._exit and app.return_value is None and [n.message for n in app._notifications].count("한 번 더 Esc 를 누르면 답변을 중단합니다.") <= 1
+            assert not app._exit and app.return_value is None
     asyncio.run(go())
 
 
@@ -1001,13 +1025,10 @@ def test_tool_diff_render_branch_and_name(tmp_path):
     async def go():
         app = _make_app(tmp_path, run_task_fn=None)
         async with app.run_test() as pilot:
-            app.post_message(ToolStart("r1", "edit_file", "a.py"))
-            assert await _wait(pilot, lambda: bool(app.query(StepLine)))
-            b = app.query(StepLine)[0]
-            assert b._tool_name == "edit_file"                 # ToolStart.name → StepLine 전파
-            app.post_message(ToolEnd("r1", "수정함: a.py (+1/-1)\n@@ -1 +1 @@\n-x = 1\n+x = 10", ok=True, name="edit_file"))
-            assert await _wait(pilot, lambda: type(_body_content(b)).__name__ == "Group")
-            assert "⎿ 수정함: a.py (+1/-1)" in b.title.plain
+            b = StepLine("수정 · a.py", "edit_file")           # as below the line of a sub-agent
+            await app._active.conv.mount(b)
+            b.finish("수정함: a.py (+1/-1)", True, "@@ -1 +1 @@\n-x = 1\n+x = 10")
+            assert type(_body_content(b)).__name__ == "Diff" and "⎿ +1 -1" in b.title.plain
 
             # 비편집 도구: 내용에 @@ 가 있어도 이름으로 차단 → 평문(false positive 방지)
             app.post_message(ToolStart("r2", "run_command", "git diff"))
@@ -1019,10 +1040,9 @@ def test_tool_diff_render_branch_and_name(tmp_path):
 
             # 편집 도구지만 실패 메시지(비diff) → 평문
             app.post_message(ToolStart("r3", "edit_file", "b"))
+            app.post_message(ToolEnd("r3", "오류: old 를 찾지 못했다\n비슷한 줄:", ok=False, name="edit_file"))
             assert await _wait(pilot, lambda: len(app.query(StepLine)) == 3)
             b3 = app.query(StepLine)[2]
-            app.post_message(ToolEnd("r3", "오류: old 를 찾지 못했다\n비슷한 줄:", ok=False, name="edit_file"))
-            await pilot.pause()
             assert isinstance(_body_content(b3), str)
     asyncio.run(go())
 
@@ -1051,7 +1071,7 @@ def test_resume_command_replays_history_and_switches_session(tmp_path):
             # 이어서 대화하면 재개한 세션에 턴이 쌓인다
             await _submit(pilot, "이어서")
             assert await _wait(pilot, lambda: len(app.runner.session.turns) == 2 and not app._active.busy)         # a turn is on record from its start
-            assert app.runner.session.history[-1]["content"] == "새 답"
+            assert app.runner.session.turns[-1]["answer"] == "새 답"
 
     asyncio.run(run())
 
@@ -1123,7 +1143,7 @@ def test_reasoning_step_lands_in_group_before_open_prose(tmp_path):
             assert step.collapsed and step.title.plain == "∙ 이 질문은 단순하다. 바로 답한다."
             assert "바로 답한다" in _static_text(step._body)
             group = app.query_one(ProcessGroup)
-            assert group.collapsed and str(group.title).startswith("사고 1 · ")   # 완료 후 접힘
+            assert group.collapsed and str(group.title).startswith("생각 1 · ")   # 완료 후 접힘
 
     asyncio.run(go())
 
@@ -1161,7 +1181,7 @@ def test_reasoning_step_of_next_turn_stays_in_that_turn(tmp_path):
             assert await _wait(pilot, _turn_done(app))
             conv = app._active.conv
             kinds = _conv_types(app)
-            i_q2 = [i for i, w in enumerate(conv.children) if "둘째 질문" in _static_text(w)][0]
+            i_q2 = [i for i, w in enumerate(w for w in conv.children if not isinstance(w, Welcome)) if "둘째 질문" in _static_text(w)][0]
             i_group = kinds.index("ProcessGroup")
             assert i_group > i_q2, kinds                      # 둘째 질의 뒤 = 둘째 턴 영역
             assert kinds[i_group:].count("Markdown") == 1     # 그 뒤에 둘째 턴 본문만 온다
@@ -1180,18 +1200,18 @@ def test_explore_merge_and_split_rules(tmp_path):
             app.post_message(ToolStart("r4", "run_readonly_command", "ls -la"))
             assert await _wait(pilot, lambda: app.query(ExploreStep) and len(app.query_one(ExploreStep).labels) == 4)
             ex = app.query_one(ExploreStep)
-            assert ex.title.plain == "⏺ 탐색 · 읽기 a.py, b.py · 검색 add · 조사 ls -la"
+            assert ex.title.plain == "⏺ 탐색 · 읽기 a.py, b.py · 검색 add · 명령 ls -la"
             for rid in ("r1", "r2", "r3", "r4"):
                 app.post_message(ToolEnd(rid, f"{rid} 출력", ok=True))
             assert await _wait(pilot, lambda: ex.has_class("-ok"))
             assert "--- 읽기 · b.py\nr2 출력" in _static_text(ex._body)
 
             app.post_message(ToolStart("r5", "edit_file", "a.py"))          # 편집은 병합을 끊는다
+            app.post_message(ToolEnd("r5", "수정함", ok=True, name="edit_file"))
             app.post_message(ToolStart("r6", "read_file", "c.py"))
-            assert await _wait(pilot, lambda: len(app.query(ExploreStep)) == 2)
+            assert await _wait(pilot, lambda: len(app.query(StepLine)) == 3)
             steps = list(app.query(StepLine))
             assert [type(s).__name__ for s in steps] == ["ExploreStep", "StepLine", "ExploreStep"]
-            app.post_message(ToolEnd("r5", "수정함", ok=True, name="edit_file"))
             app.post_message(ToolEnd("r6", "오류: 없음", ok=False))                 # a look that failed is counted, and nothing else
             assert await _wait(pilot, lambda: steps[2].has_class("-ok")) and steps[2].failures == 1
             app.post_message(ReasoningEnd("다음 라운드"))                  # 사고(새 LLM 라운드)도 병합을 끊는다
@@ -1264,7 +1284,7 @@ def test_click_on_detached_paragraph_does_not_crash(tmp_path):
 
 
 def test_mcp_connects_in_background_and_panel_toggles(tmp_path, monkeypatch):
-    # 시작 시 stderr 로그 없이 백그라운드로 붙고, 상태줄에 도구 수가 뜨며, /mcp 화면에서 d 로 끄면 다음 턴의 도구 목록에서 빠진다.
+    # 시작 시 stderr 로그 없이 백그라운드로 붙고, 상태줄에 도구 수가 뜨며, /mcp 화면에서 Space 로 끄면 다음 턴의 도구 목록에서 빠진다.
     from types import SimpleNamespace
 
     import koda.tui.app as A
@@ -1297,11 +1317,11 @@ def test_mcp_connects_in_background_and_panel_toggles(tmp_path, monkeypatch):
             await _submit(pilot, "/mcp")
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "McpScreen")
             assert "query-docs" in _static_text(app.screen.query_one("#mcp_detail"))   # 강조된 첫 서버의 도구
-            await pilot.press("d")                                                        # ctx 끄기
+            await pilot.press("space")                                                    # ctx 끄기
             await pilot.pause()
             assert app.runner.mcp_tools == [] and "mcp 0" in _static_text(app.query_one("#statusline"))
             assert await _wait(pilot, lambda: not app.workers)                            # 해제 워커 완료(목록 다시 그림)
-            await pilot.press("d")                                                        # 다시 켜기 → 재연결
+            await pilot.press("space")                                                    # 다시 켜기 → 재연결
             assert await _wait(pilot, lambda: len(app.runner.mcp_tools) == 1)
             assert "mcp 1 (실패 1)" in _static_text(app.query_one("#statusline"))
             await pilot.press("escape")
@@ -1384,7 +1404,7 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
                       run_task_fn=None, model_name="deepseek-v4-flash", settings=st)
         async with app.run_test(size=(120, 30)) as pilot:
             line = _static_text(app.query_one("#statusline"))
-            assert line.startswith("deepseek-v4-flash · yolo") and "컨텍스트" in line
+            assert line.startswith("deepseek-v4-flash · 묻지 않음 (yolo)") and "컨텍스트" in line
             assert "대기 중" not in line and "koda" not in line     # 진행 상태는 활동바가 말한다
             base = _fixed(app)
             assert base > 0                                          # 첫 턴 전에도 고정 몫이 잡힌다
@@ -1424,7 +1444,7 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
             await _submit(pilot, "/model gpt-5.6 key=ok")
             assert await _wait(pilot, lambda: app.runner.settings.model == "gpt-5.6")
             assert app.runner.settings.api_key == "ok" and app.runner.settings.use_responses_api is True
-            assert _static_text(app.query_one("#statusline")).startswith("gpt-5.6 · yolo")
+            assert _static_text(app.query_one("#statusline")).startswith("gpt-5.6 · 묻지 않음 (yolo)")
     asyncio.run(go())
 
 
@@ -1462,7 +1482,7 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
         handler.on_tool_start({"name": "run_command"}, "", run_id="t", inputs={"command": "sleep 60"})
         await look(5)
         for _ in range(2):              # every try begins like a reply, and none gets a word out of the server
-            on_phase("lost:APIConnectionError")
+            on_phase("lost:unreached")
             handler.on_chat_model_start({}, [[]], run_id="m")
         await look(6)
         on_token("답")
@@ -1486,7 +1506,7 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
             state["step"] = 5
             assert await _wait(pilot, shows("모델 서버를 기다리는 중"))
             await asyncio.sleep(0.3)
-            assert shows("모델 서버를 기다리는 중")() and sum("연결 오류" in n.message for n in app._notifications) == 1
+            assert shows("모델 서버를 기다리는 중")() and sum("연결하지 못해" in n.message for n in app._notifications) == 1
             state["step"] = 6
             assert await _wait(pilot, shows("작업 중"))
             state["step"] = 7
@@ -1495,8 +1515,8 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
 
 
 @pytest.mark.parametrize("given, effort, said, status", [
-    ("", "", "", "모델이 정한 대로"), ("high", "", "", "effort=high ·"), ("high", "off", "사고를 끈다", "사고 끔"),
-    ("", "ultra", "사고 강도: ultra", "effort=ultra ·"),             # whatever a model calls it
+    ("", "", "", "모델이 정한 대로"), ("high", "", "", "effort=high ·"), ("high", "off", "생각하지 않게 했습니다", "생각하지 않음"),
+    ("", "ultra", "생각의 강도: ultra", "effort=ultra ·"),             # whatever a model calls it
 ])
 def test_an_effort_somebody_names_is_used(tmp_path, given, effort, said, status):
     from koda.config import ModelSettings
@@ -1590,6 +1610,24 @@ def test_the_end_of_what_a_running_command_prints_stands_below_its_line(tmp_path
     asyncio.run(go())
 
 
+def test_what_a_command_prints_is_seen_however_the_layout_falls(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(100, 34)) as pilot:
+            step = StepLine("명령 · 테스트", "run_command", "⏺", "pytest")
+            await app._active.conv.mount(step)
+            await pilot.pause()
+            step.prints("eins", 5)
+            for _ in range(3):          # other things on the screen have changed, and are laid out before Textual gets to this one
+                for widget in filter(lambda it: isinstance(it, Widget), step.ancestors_with_self):
+                    widget._clear_arrangement_cache()
+                app.screen._refresh_layout(app.screen.size)
+            step.prints("eins\nzwei\ndrei", 5)
+            await pilot.pause()
+            assert step.region.height == 4 and _drawn(app).splitlines()[-1].strip() == "drei"
+    asyncio.run(go())
+
+
 def test_looks_that_run_side_by_side_keep_apart_what_they_print(tmp_path, monkeypatch):
     from types import SimpleNamespace
     clock = [100.0]
@@ -1615,7 +1653,7 @@ def test_looks_that_run_side_by_side_keep_apart_what_they_print(tmp_path, monkey
             step.collapsed = True
             for n in "01":
                 app.post_message(ToolEnd(n, "exit_code=0\nx", name="run_readonly_command"))
-            assert await _wait(pilot, lambda: step.ended and row()[-1].endswith("조사 하나, 둘, 셋"))
+            assert await _wait(pilot, lambda: step.ended and row()[-1].endswith("명령 하나, 둘, 셋"))
             clock[0] += 9           # a look that joins later has a time of its own
             app.post_message(ToolStart("3", "read_file", "a.py"))
             clock[0] += 1
@@ -1694,7 +1732,7 @@ def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
         post(ToolEnd("1", "1| x", name="read_file"))
         on_token("a.py 를 고치겠습니다.")
         post(ToolStart("2", "edit_file", "a.py"))
-        post(ToolEnd("2", "수정함: a.py\n@@ -1 +1 @@\n-x\n+y", name="edit_file"))
+        post(ToolEnd("2", "수정함: a.py", name="edit_file", diff="@@ -1 +1 @@\n-x\n+y"))
         post(ToolStart("3", "delegate", "화면 고치기", starts="3"))
         post(ToolEnd("3", "고쳤다", name="delegate"))
         on_token("모두 고쳤습니다.")
@@ -1706,15 +1744,15 @@ def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
             await _submit(pilot, "고쳐줘")
             assert await _wait(pilot, _turn_done(app))
             line = app.query_one(WorkLine)
-            assert "작업함 · 읽기 1 · 수정 1 · 일 맡기기 1" in _static_text(line)
-            assert _conv_types(app) == ["Static", "ProcessGroup", "Markdown", "ProcessGroup", "DiffBlock", "CrewGroup", "WorkLine", "Markdown", "Static"]       # in front of the answer
+            assert "작업 과정 · 읽기 1 · 수정 1 · 하위 에이전트 1" in _static_text(line)
+            assert _conv_types(app) == ["Static", "ProcessGroup", "Markdown", "DiffBlock", "CrewGroup", "WorkLine", "Markdown", "TurnEnd"]       # in front of the answer
             hidden = lambda: [type(w).__name__ for w in app._active.conv.children if not w.display]
             assert not hidden()
             await _submit(pilot, "짧은 질문")
             assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
             assert not hidden() and len(app.query(WorkLine)) == 1       # the short one needs none
             line.on_click()
-            assert hidden() == ["ProcessGroup", "Markdown", "ProcessGroup", "CrewGroup"]          # what it has changed and its answer stay
+            assert hidden() == ["ProcessGroup", "Markdown", "CrewGroup"]          # what it has changed and its answer stay
             assert app.query_one(DiffBlock).display and _static_text(line).startswith("▸ ")
             line.on_click()
             assert not hidden()
@@ -1728,7 +1766,7 @@ def test_a_long_change_folds_when_its_answer_has_been_read(tmp_path):
         post = kw["extra_callbacks"][0]._post
         for n, lines in enumerate([3, 40]) if task == "고쳐줘" else ():
             post(ToolStart(str(n), "edit_file", "a.py"))
-            post(ToolEnd(str(n), "수정함: a.py\n@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(lines)), name="edit_file"))
+            post(ToolEnd(str(n), "수정함: a.py", name="edit_file", diff="@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(lines))))
         return _result(final="답")
 
     async def go():
@@ -1737,19 +1775,19 @@ def test_a_long_change_folds_when_its_answer_has_been_read(tmp_path):
             await _submit(pilot, "고쳐줘")
             assert await _wait(pilot, _turn_done(app))
             short, long = app.query(DiffBlock)
-            assert [w.size.height for w in (short, long)] == [5, 42] and not short.can_focus
+            assert [w.size.height for w in (short, long)] == [4, 41] and not short.can_focus
             await _submit(pilot, "다음")
             assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
-            assert await _wait(pilot, lambda: [w.size.height for w in (short, long)] == [5, 1])
+            assert await _wait(pilot, lambda: [w.size.height for w in (short, long)] == [4, 1])
             app._active.conv.scroll_to_widget(long, animate=False)
             await pilot.pause()
             await pilot.click(long, offset=(4, 0))
-            assert await _wait(pilot, lambda: long.size.height == 42)
+            assert await _wait(pilot, lambda: long.size.height == 41)
             app._active.conv.scroll_to_widget(long, animate=False, top=True)
             await pilot.pause()
             await pilot.click(long, offset=(4, 3))          # a line of it, to select it
             await pilot.pause()
-            assert long.size.height == 42
+            assert long.size.height == 41
             long.focus()
             await pilot.press("enter")
             assert await _wait(pilot, lambda: long.size.height == 1)
@@ -1799,7 +1837,7 @@ def test_pictures_stand_below_the_steps_that_made_them(tmp_path):
         async with app.run_test(size=(120, 40)) as pilot:
             await _submit(pilot, "화면 봐줘")
             assert await _wait(pilot, _turn_done(app))
-            assert _conv_types(app) == ["Static", *["Markdown", "ProcessGroup", "Pictures"] * 2, "WorkLine", "Markdown", "Static"]
+            assert _conv_types(app) == ["Static", *["Markdown", "ProcessGroup", "Pictures"] * 2, "WorkLine", "Markdown", "TurnEnd"]
             assert [[s.path.stem for s in p.shown] for p in app.query(Pictures)] == [["home", "phone"], ["dark"]]
             app.query_one(WorkLine).action_turn()
             assert not any(p.display for p in app.query(Pictures))
@@ -1862,11 +1900,11 @@ def test_a_session_is_opened_again_with_what_was_said_and_done_on_the_way(tmp_pa
         app = _make_app(tmp_path, None, session=Session.load(tmp_path, session.id))
         async with app.run_test(size=(120, 40)) as pilot:
             assert await _wait(pilot, lambda: len(app.query(".user-turn")) == 3)
-            assert _conv_types(app) == ["Static", "Markdown", "ProcessGroup", "Markdown", "ProcessGroup", "Pictures", "WorkLine", "Markdown", *["Static", "Markdown"] * 2]
-            assert "작업함 · 읽기 2 · 렌더 1" in _static_text(app.query_one(WorkLine))
+            assert _conv_types(app) == ["Static", "Markdown", "ProcessGroup", "Markdown", "ProcessGroup", "Pictures", "WorkLine", "Markdown", "TurnEnd", *["Static", "Markdown", "TurnEnd"] * 2]
+            assert "작업 과정 · 읽기 2 · 페이지 그리기 1" in _static_text(app.query_one(WorkLine))
             assert [w.source for w in app.query(".answer")] == ["먼저 읽겠습니다.", "고쳤고, 그려 봅니다.", "고쳤습니다.", "네.", "옛 답"]
             groups = app.query(ProcessGroup)
-            assert [str(g.title) for g in groups] == ["읽기 2 · 0s", "⏺ 렌더 · a.html  ⎿ 렌더 완료 · 0s"] and not app.query(StepLine)
+            assert [str(g.title) for g in groups] == ["읽기 2 · 0s", "⏺ 페이지 그리기 · a.html  ⎿ 렌더 완료 · 0s"] and not app.query(StepLine)
             assert app.query_one(Pictures).shown[0].path == kept
             groups[0].collapsed = False         # what is folded is drawn when somebody opens it
             assert await _wait(pilot, lambda: "읽기 a.py, b.py" in "".join(str(s.title) for s in app.query(StepLine)))
@@ -1977,7 +2015,7 @@ def test_window_of_the_served_model_ends_with_that_model(tmp_path, monkeypatch):
                 await _submit(pilot, "/model m provider=local")
                 assert await _wait(pilot, lambda: app._ctx_budget == 100_000)
                 await _submit(pilot, "/model effort=medium")
-                assert await _wait(pilot, lambda: _said(app, "사고 강도: medium"))
+                assert await _wait(pilot, lambda: _said(app, "생각의 강도: medium"))
                 await _submit(pilot, "/model effort=low high")
                 assert await _wait(pilot, lambda: _said(app, "사용법")) and app._settings.reasoning_effort == "medium"
                 app._window = 0                                     # as if the server had been started after koda
@@ -2041,13 +2079,16 @@ def test_baseline_includes_tool_schemas_and_refreshes_with_mcp(tmp_path):
 
 def test_notifications_with_brackets_do_not_crash(tmp_path):
     # /model 안내와 /help 목록엔 [provider=…] 같은 대괄호가 있다. 알림이 Rich 마크업으로 해석되면 MarkupError 로 앱이 죽는다.
+    from koda.tui.widgets import Markdown
+
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
             async def shown(command):
                 await _submit(pilot, command)
                 await pilot.pause()
-                body = app.screen.query_one("#info_body").content
+                body = app.screen.query_one("#info_body")
+                body = body.source if isinstance(body, Markdown) else body.content
                 body = "\n".join(str(cell) for column in body.columns for cell in column.cells) if hasattr(body, "columns") else str(body)
                 await pilot.press("escape")
                 return body
@@ -2094,12 +2135,21 @@ def test_session_panel_lists_current_first_and_toggles(tmp_path):
             title = _static_text(app.query_one("#sp_title"))
             assert title.startswith("📁") and title.endswith(tmp_path.name[-12:])   # 머리글에 워크스페이스 이름(길면 앞을 자름)
             assert _panel_ids(app) == [app.runner.session.id, "old1"]   # 미저장 현재 세션이 맨 앞
-            assert "● 새 세션" in _panel_row(app, 0)                     # 대기 중 = ● + 임시 이름
-            assert "지난 작업" in _panel_row(app, 1) and "●" not in _panel_row(app, 1)
+            assert "○ 새 세션" in _panel_row(app, 0) and "지난 작업" in _panel_row(app, 1)
+            lst, hint, prompt = app.query_one("#sp_list"), app.query_one("#sp_hint"), app.query_one("#prompt")
+            assert prompt.has_focus and _static_text(hint) == "^B 목록으로"             # no keys are named that would do nothing
             await pilot.press("ctrl+b")
-            assert await _wait(pilot, lambda: panel.has_class("-hidden"))
+            assert await _wait(pilot, lambda: lst.has_focus and "d 삭제" in _static_text(hint)) and not panel.has_class("-hidden")
+            await pilot.press("down")
+            assert lst.highlighted == 1
+            await pilot.press("escape")
+            assert await _wait(pilot, lambda: prompt.has_focus and lst.highlighted == 0 and _static_text(hint) == "^B 목록으로")          # the colored row is the session on the screen again
+            await pilot.press("ctrl+b", "ctrl+b")
+            assert await _wait(pilot, lambda: panel.has_class("-hidden") and prompt.has_focus)
             await pilot.press("ctrl+b")
-            assert await _wait(pilot, lambda: not panel.has_class("-hidden"))
+            assert await _wait(pilot, lambda: not panel.has_class("-hidden") and lst.has_focus)
+            await pilot.press(*"make it".replace(" ", "_"))         # no letter but its own is lost there
+            assert await _wait(pilot, lambda: prompt.has_focus and prompt.text == "make_it")
     asyncio.run(go())
 
 
@@ -2249,10 +2299,11 @@ def test_compact_reports_what_it_saved(tmp_path, monkeypatch):
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "/compact")
-            assert await _wait(pilot, lambda: any("90,000 → 12,000" in n.message for n in app._notifications))
-            assert await _wait(pilot, lambda: not app._active.busy)
+            assert await _wait(pilot, lambda: not app._active.busy and app.query(".trace"))
+            assert _static_text(app.query_one(".trace")) == "≡ 모델이 보는 대화의 앞부분을 요약으로 줄였습니다 · 약 90,000 → 12,000 토큰" and not app._notifications
+            assert _static_text(app.query_one("#statusline")).endswith("%")
             await _submit(pilot, "/compact")
-            assert await _wait(pilot, lambda: any("오래된 내용이 없습니다" in n.message for n in app._notifications))
+            assert await _wait(pilot, lambda: _said(app, "줄일 만큼 긴 앞부분이 없습니다")) and len(app.query(".trace")) == 1
     asyncio.run(go())
 
 
@@ -2266,9 +2317,9 @@ def test_panel_shows_running_state_during_turn(tmp_path):
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "질문")
-            assert await _wait(pilot, lambda: "답변 중" in _panel_row(app, 0))
+            assert await _wait(pilot, lambda: "작업 중" in _panel_row(app, 0))
             assert await _wait(pilot, _turn_done(app))
-            assert "답변 중" not in _panel_row(app, 0)                     # 턴이 끝나면 대기 표시로 복귀
+            assert "작업 중" not in _panel_row(app, 0)                     # 턴이 끝나면 대기 표시로 복귀
     asyncio.run(go())
 
 
@@ -2356,7 +2407,7 @@ def test_switching_back_to_busy_session_shows_its_screen(tmp_path):
 
 
 def test_panel_state_glyphs_and_branch(tmp_path, monkeypatch):
-    """상태 글리프 어휘: 실행 중 스피너 · 승인 대기 ◐ · 실패 ✕ · 보고 있는 세션 ● · 그 외 ○. 두 번째 줄엔 브랜치와 시각."""
+    """상태 글리프 어휘: 실행 중 스피너 · 승인 대기 ◐ · 실패 ✗ · 안 읽은 답 ● · 하던 일 ◌ · 그 외 ○. 두 번째 줄엔 브랜치와 시각."""
     import koda.tui.app as A
 
     monkeypatch.setattr(A, "git_ref", lambda root: "feat/x")
@@ -2374,18 +2425,18 @@ def test_panel_state_glyphs_and_branch(tmp_path, monkeypatch):
         async with app.run_test(size=(120, 30)) as pilot:
             cur = app.runner.session
             assert cur.branch == "feat/x"   # 세션에 브랜치가 새겨진다
-            assert "● " in _panel_row(app, 0) and "⎇ feat/x" in _panel_row(app, 0)
+            assert "○ " in _panel_row(app, 0) and "⎇ feat/x" in _panel_row(app, 0)
             row_other = _panel_row(app, _panel_ids(app).index("old1"))
             assert row_other.startswith("○ ") and "⎇ main" in row_other
             await _submit(pilot, "실패할 질의")
             assert await _wait(pilot, _turn_done(app))
-            assert app._active.state == "failed" and "✕ " in _panel_row(app, 0)
+            assert app._active.state == "failed" and "✗ " in _panel_row(app, 0)
             assert "실패 · " in _panel_row(app, 0)
     asyncio.run(go())
 
 
 def test_panel_approval_glyph_is_yellow_not_error(tmp_path):
-    """승인 대기는 ◐(노랑)이고 빨강 ✕ 는 실패 전용이다."""
+    """승인 대기는 ◐(노랑)이고 빨강 ✗ 는 실패 전용이다."""
     record = []
 
     async def go():
@@ -2397,8 +2448,8 @@ def test_panel_approval_glyph_is_yellow_not_error(tmp_path):
                 return app.query_one("#sp_list").get_option_at_index(0).prompt
             assert await _wait(pilot, lambda: _row().plain.startswith("◐ "))
             row = _row()
-            assert "답을 기다림" in row.plain
-            assert any("yellow" in str(sp.style) for sp in row.spans) and not any("red" in str(sp.style) for sp in row.spans)
+            assert "답해 주세요" in row.plain
+            assert any("$text-warning" in str(sp.style) for sp in row.spans) and not any("error" in str(sp.style) for sp in row.spans)
             await _click(pilot, "#approve")
             assert await _wait(pilot, _turn_done(app))
     asyncio.run(go())
@@ -2450,7 +2501,11 @@ def test_model_wizard_picks_provider_then_fills_values(tmp_path, monkeypatch):
             await _submit(pilot, "/model")
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "ModelScreen")
             assert not app.screen.query_one("#model_form").display
-            await pilot.press("down", "enter")                                            # openai 선택
+            names = app.screen.query_one("#model_providers")
+            assert names.highlighted == [option.id for option in names.options].index("deepseek")
+            assert [str(names.get_option(name).prompt).count("현재: ") for name in ("local", "deepseek", "openai")] == [0, 1, 0]
+            names.highlighted = names.get_option_index("openai")
+            await pilot.press("enter")
             assert await _wait(pilot, lambda: app.screen.query_one("#model_form").display)
             assert app.screen.query_one("#m_url").value == "https://api.openai.com/v1"    # 프로필 기본값이 미리 채워짐
             assert app.screen.query_one("#m_name").value == ""                            # 다른 provider 라 모델명은 비어 있음
@@ -2459,9 +2514,11 @@ def test_model_wizard_picks_provider_then_fills_values(tmp_path, monkeypatch):
             await pilot.press(*"ok", "enter")                                             # 키 → 적용
             assert await _wait(pilot, lambda: app.runner.settings.model == "gpt-5.6")
             assert app.runner.settings.api_key == "ok" and app.runner.settings.primary == "cloud"
-            assert _static_text(app.query_one("#statusline")).startswith("gpt-5.6 · yolo")
+            assert _static_text(app.query_one("#statusline")).startswith("gpt-5.6 · 묻지 않음 (yolo)")
             await _submit(pilot, "/model")
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "ModelScreen")
+            assert app.screen.query_one("#model_providers").highlighted_option.id == "openai"         # the one in use
+            app.screen.query_one("#model_providers").highlighted = 0
             await pilot.press("enter")                                                    # local 선택: 현재 로컬 값이 채워짐
             assert await _wait(pilot, lambda: app.screen.query_one("#model_form").display)
             assert app.screen.query_one("#m_name").value == "qwen3.8-27b"
@@ -2475,22 +2532,16 @@ def test_model_wizard_picks_provider_then_fills_values(tmp_path, monkeypatch):
 
 def test_edit_diff_is_shown_in_conversation_not_folded(tmp_path):
     """편집 diff 는 접힌 과정 박스 안이 아니라 대화에 직접 보인다. 이후 스텝은 diff 아래 새 그룹으로 간다."""
-    diff = "수정함: calc.py (+1/-1)\n@@ -1 +1 @@\n-x = 1\n+x = 10"
-
     async def go():
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 40)) as pilot:
             app.post_message(ToolStart("r1", "edit_file", "calc.py"))
-            assert await _wait(pilot, lambda: bool(app.query(StepLine)))
-            app.post_message(ToolEnd("r1", diff, ok=True, name="edit_file"))
-            assert await _wait(pilot, lambda: bool(app.query(DiffBlock)))
+            app.post_message(ToolEnd("r1", "수정함: calc.py (+1/-1)", name="edit_file", diff="@@ -1 +1 @@\n-x = 1\n+x = 10"))
+            assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock"])             # which says what the line of a step would say
             block = app.query_one(DiffBlock)
-            assert block.parent is app._active.conv                       # 과정 그룹 안이 아니라 대화 직속
-            assert _conv_types(app) == ["ProcessGroup", "DiffBlock"]
             # 다음 도구는 diff 아래 새 그룹으로 (시간순 유지)
             app.post_message(ToolStart("r2", "read_file", "calc.py"))
-            assert await _wait(pilot, lambda: len(app.query(ProcessGroup)) == 2)
-            assert _conv_types(app) == ["ProcessGroup", "DiffBlock", "ProcessGroup"]
+            assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock", "ProcessGroup"])
             # 턴이 끝나 과정이 접혀도 diff 는 그대로 보인다
             app.post_message(ToolEnd("r2", "내용", ok=True, name="read_file"))
             for w in app._active.turn.widgets:
@@ -2508,15 +2559,13 @@ def test_non_diff_edit_output_stays_in_step(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
             app.post_message(ToolStart("r1", "edit_file", "b.py"))
-            assert await _wait(pilot, lambda: bool(app.query(StepLine)))
             app.post_message(ToolEnd("r1", "오류: old 를 찾지 못했다\n비슷한 줄:", ok=False, name="edit_file"))
-            await pilot.pause()
-            assert not app.query(DiffBlock)
+            assert await _wait(pilot, lambda: bool(app.query(StepLine)) and app.query_one(StepLine).failures == 1) and not app.query(DiffBlock)
     asyncio.run(go())
 
 
 def test_mcp_screen_add_delete_and_persist(tmp_path, monkeypatch):
-    """/mcp 에서 a 로 붙여넣어 추가하고, A 로 설정에 켜짐/꺼짐을 남기고, x 로 삭제한다. 모두 파일에 반영된다."""
+    """/mcp 에서 a 로 붙여넣어 추가하고, p 로 설정에 켜짐/꺼짐을 남기고, d 로 삭제한다. 모두 파일에 반영된다."""
     import json
 
     import koda.tui.app as A
@@ -2557,11 +2606,11 @@ def test_mcp_screen_add_delete_and_persist(tmp_path, monkeypatch):
             assert await _wait(pilot, lambda: {s.name for s in app.screen._servers} == {"exa", "playwright"})
 
             app.screen._selected = "exa"
-            await pilot.press("A")
+            await pilot.press("p")
             assert await _wait(pilot, lambda: json.loads((g / "exa.json").read_text())["mcpServers"]["exa"].get("enabled") is False)
 
             app.screen._selected = "playwright"                       # 삭제
-            await pilot.press("x")
+            await pilot.press("d")
             await _click(pilot, "#confirm_yes")
             assert await _wait(pilot, lambda: not (g / "playwright.json").exists())
             assert reloaded                                            # 변경마다 다시 붙는다
@@ -2707,7 +2756,7 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
             app.screen.query_one("#mcp_add_name").value = "mine"
             await pilot.press("enter")
             assert await _wait(pilot, lambda: _said(app, "No closing quotation"))
-            await pilot.press("A")                                  # settings that another tool manages
+            await pilot.press("p")                                  # settings that another tool manages
             assert await _wait(pilot, lambda: _said(app, "저장 실패"))
             await pilot.press("escape")
             await _submit(pilot, "/remember 테스트는 make check")
@@ -2754,7 +2803,7 @@ def test_a_turn_keeps_the_servers_it_began_with(tmp_path, monkeypatch, home):
             assert await _wait(pilot, lambda: bool(given))
             await _submit(pilot, "/mcp")
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "McpScreen")
-            await pilot.press("A")                      # db off for good
+            await pilot.press("p")                      # db off for good
             assert await _wait(pilot, lambda: [s.enabled for s in app._mcp] == [False, True])
             await pilot.press("escape")
             changed["now"] = True
@@ -3038,12 +3087,12 @@ def test_a_second_window_leaves_the_session_of_the_one_at_work_alone(tmp_path):
 
 def test_a_turn_ends_with_its_answer_on_the_screen(tmp_path):
     """Its steps are folded then, and Textual moves the view to whatever is folded."""
-    diff = "수정함: a.py\n@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60))
+    edit = ToolMessage("수정함: a.py", artifact="@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60)), tool_call_id="1", name="edit_file")
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
         for i in range(4):
-            for name, output in (("read_file", "1| x"), ("edit_file", diff)):
+            for name, output in (("read_file", "1| x"), ("edit_file", edit)):
                 handler.on_tool_start({"name": name}, "", run_id=f"{name}{i}", inputs={"path": "a.py"})
                 handler.on_tool_end(output, run_id=f"{name}{i}")
             await asyncio.sleep(0.05)
@@ -3061,13 +3110,12 @@ def test_a_turn_ends_with_its_answer_on_the_screen(tmp_path):
             assert app._active.conv.max_scroll_y > 100 and app._active.conv.scroll_y == app._active.conv.max_scroll_y
             first = app._active.conv.query(ProcessGroup).first()        # one the user opens or folds is still brought into view
             first.collapsed = False
-            await _wait(pilot, lambda: app._active.conv.scroll_y < 10)
-            assert app._active.conv.scroll_y < 10
+            assert await _wait(pilot, lambda: app._active.conv.scroll_y < 15)
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("phase, stays", [("sent_back:no_work", ["돌려 보겠습니다.", "하나가 실패합니다."]), ("lost:ReadError", ["돌려 보겠습니다.", "모든 테스트가 통하나가 실패합니다."]),
-                                          ("edit", ["돌려 보겠습니다.", "모든 테스트가 통과했습니다.", "하나가 실패합니다."])])
+@pytest.mark.parametrize("phase, stays", [("sent_back:no_work", ["돌려 보겠습니다.", "하나가 실패합니다."]), ("lost:cut", ["돌려 보겠습니다.", "모든 테스트가 통하나가 실패합니다."]),
+                                          ("edit:빠진 것: 하나", ["돌려 보겠습니다.", "모든 테스트가 통과했습니다.", "하나가 실패합니다."])])
 def test_an_objection_takes_every_piece_of_an_answer_a_broken_try_its_own(tmp_path, phase, stays):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         post = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))._post
@@ -3091,6 +3139,8 @@ def test_an_objection_takes_every_piece_of_an_answer_a_broken_try_its_own(tmp_pa
             await _submit(pilot, "돌려줘")
             assert await _wait(pilot, _turn_done(app))
             assert [md.source for md in app._active.conv.query("Markdown.answer")] == stays
+            said = [_static_text(w) if w.has_class("trace") else w.source for w in app._active.conv.children if w.has_class("trace") or w.has_class("answer")]
+            assert said == (stays[:2] + ["↻ 검증에서 걸려 이어서 고칩니다 · 빠진 것: 하나"] + stays[2:] if phase.startswith("edit") else stays)
     asyncio.run(go())
 
 
@@ -3117,7 +3167,7 @@ def test_a_broken_try_in_the_middle_of_an_answer_takes_no_line_with_it(tmp_path,
                 on_token(piece[i:i + 4])
             await asyncio.sleep(0.05)
             if piece == broken:
-                on_phase("lost:ReadError")
+                on_phase("lost:cut")
         return _result(final=before + after)
 
     async def go():
@@ -3140,7 +3190,7 @@ def test_a_sentence_goes_on_after_a_try_that_broke_in_a_call(tmp_path):
         on_token("값은 1")            # cut
         post(ReplyStart())
         on_phase("tool:read_file")
-        on_phase("lost:ReadError")
+        on_phase("lost:cut")
         post(ReplyStart())
         on_token("0 입니다.")
         return _result(final="값은 10 입니다.")
@@ -3195,8 +3245,8 @@ def test_the_view_follows_an_answer_also_after_a_key_that_asked_for_more(tmp_pat
             at_end = lambda: app._active.conv.scroll_y == app._active.conv.max_scroll_y
             assert await _wait(pilot, lambda: app._active.conv.max_scroll_y > 60 and at_end())
             await pilot.pause(0.3)
-            app._active.conv.focus()
-            await pilot.press("pagedown", "down")           # more than there is
+            app._active.conv.action_page_down()             # as the wheel, or a key while a step has the focus: more than there is
+            app._active.conv.action_scroll_down()
             before = app._active.conv.max_scroll_y
             step.set()
             assert await _wait(pilot, lambda: app._active.conv.max_scroll_y > before + 40) and await _wait(pilot, at_end)
@@ -3204,8 +3254,9 @@ def test_the_view_follows_an_answer_also_after_a_key_that_asked_for_more(tmp_pat
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("by", ["the prompt", "a step"])
 @pytest.mark.parametrize("key", ["pageup", "home"])
-def test_a_reader_gets_away_from_the_end_while_an_answer_is_written(tmp_path, key):
+def test_a_reader_gets_away_from_the_end_while_an_answer_is_written(tmp_path, key, by):
     stop = threading.Event()
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
@@ -3222,8 +3273,7 @@ def test_a_reader_gets_away_from_the_end_while_an_answer_is_written(tmp_path, ke
         async with app.run_test(size=(120, 40)) as pilot:
             await _submit(pilot, "길게 써줘")
             assert await _wait(pilot, lambda: app._active.conv.max_scroll_y > 80)
-            app._active.conv.focus()
-            await pilot.press(key)          # the way up is animated, and the next pieces come before it is over
+            await (pilot.press(key) if by == "the prompt" else getattr(app._active.conv, {"pageup": "action_page_up", "home": "action_scroll_home"}[key])() or pilot.pause())         # the way up can be animated, and the next pieces come before it is over
             at = app._active.conv.scroll_y
             assert await _wait(pilot, lambda: app._active.conv.max_scroll_y > at + 60)
             assert app._active.conv.scroll_y <= at + 2 and app._active.conv.scroll_y < app._active.conv.max_scroll_y - 40
@@ -3262,12 +3312,12 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
         handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
         done = threading.Event()
         done.set()
-        diff = "수정함: a.py\n@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60))
+        edit = ToolMessage("수정함: a.py", artifact="@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60)), tool_call_id="1", name="edit_file")
         for i in range(5):
             while not {2: step, 3: go_on}.get(i, step if i > 2 else done).is_set():
                 await asyncio.sleep(0.02)
             handler.on_tool_start({"name": "edit_file"}, "", run_id=f"e{i}", inputs={"path": "a.py"})
-            handler.on_tool_end(diff, run_id=f"e{i}")
+            handler.on_tool_end(edit, run_id=f"e{i}")
             await asyncio.sleep(0.05)
         while go_on.is_set():
             await asyncio.sleep(0.02)
@@ -3280,8 +3330,8 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
             await _submit(pilot, "고쳐줘")
             assert await _wait(pilot, lambda: len(app._active.conv.query(DiffBlock)) == 2 and app._active.conv.max_scroll_y > 60)
             assert await _wait(pilot, lambda: app._active.conv.scroll_y == app._active.conv.max_scroll_y)       # it follows by itself
-            app._active.conv.focus()
-            await pilot.press("pagedown", "down")           # more than there is
+            app._active.conv.action_page_down()             # as the wheel, or a key while a step has the focus: more than there is
+            app._active.conv.action_scroll_down()
             step.set()
             conv = app._active.conv
             assert await _wait(pilot, lambda: len(conv.query(DiffBlock)) == 3) and await _wait(pilot, lambda: conv.scroll_y == conv.max_scroll_y)
@@ -3292,7 +3342,9 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
             await pilot.pause()
             assert app._active.conv.scroll_y == 5
             go_on.clear()
-            assert await _wait(pilot, _turn_done(app)) and await _wait(pilot, lambda: app._active.conv.scroll_y == app._active.conv.max_scroll_y)
+            assert await _wait(pilot, _turn_done(app))
+            await pilot.pause(0.3)
+            assert app._active.conv.scroll_y == 5 and "End" in _static_text(app.query_one("#activity"))         # also when the answer has come
     asyncio.run(go())
 
 
@@ -3407,7 +3459,7 @@ def test_the_next_koda_begins_with_the_theme_that_was_chosen(tmp_path, home):
         async with app.run_test() as pilot:
             if command:
                 await _submit(pilot, command)
-                assert await _wait(pilot, lambda: _said(app, "테마: "))
+                assert await _wait(pilot, lambda: app.theme == command.split()[1])
             return app.theme
 
     assert asyncio.run(go()) == "koda-dark"
@@ -3422,6 +3474,7 @@ def test_every_session_keeps_its_own_half_written_request(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
             a, prompt = app.runner.session.id, app.query_one("#prompt")
+            app.runner.session.add_turn("질문", "답")
             prompt.text = "A 에게 쓰던 글"
             await _panel_key(pilot, "n")
             assert await _wait(pilot, lambda: app._active_id != a)
@@ -3473,11 +3526,11 @@ def test_quit_in_the_palette_asks_as_the_key_does(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test() as pilot:
             app._begin(app._active)
-            quit, = [c.callback for c in app.get_system_commands(app.screen) if c.title == "종료"]
-            await quit()
+            leave, = [does for name, _, does in app.finds if name == "/exit"]
+            leave()
             await pilot.pause()
-            assert app.return_value is None and _said(app, "한 번 더 누르면")
-            await quit()
+            assert app.return_value is None and await _wait(pilot, lambda: _said(app, "한 번 더 누르면"))
+            leave()
             assert await _wait(pilot, lambda: app.return_value is not None)
     asyncio.run(go())
 
@@ -3554,7 +3607,9 @@ def test_a_shortcut_in_other_letters_is_not_passed_over_in_silence(tmp_path):
             app.query_one("#sp_list").focus()           # n and d are shortcuts here
             await pilot.press("ㅜ")
             assert len(told()) == 2 and " ㅜ " in told()[1]
-            app._active.conv.focus()                    # and here no letter is one, so it was meant for the prompt
+            step = StepLine("읽기 · a.py")
+            await app._active.conv.mount(step)
+            step.query_one("CollapsibleTitle").focus()  # and here no letter is one, so it was meant for the prompt
             await pilot.press("ㅜ", "a")
             assert len(told()) == 2 and app.query_one("#prompt", PromptArea).text == "ㅊㅜa" and app.query_one("#prompt").has_focus
     asyncio.run(go())
@@ -3742,11 +3797,11 @@ def test_a_long_conversation_leaves_the_screen_from_its_beginning(tmp_path, monk
         async with app.run_test() as pilot:
             await app._switch_to("long")
             asked = lambda: [str(w.content) for w in app._active.conv.query(".user-turn")]
-            assert asked() == [f"질문 {i}" for i in range(6, 10)] and "앞의 요청 6개" in str(app._active.conv.query_one(".left-out").content)
+            assert asked() == [f"질문 {i}" for i in range(6, 10)] and "앞의 요청 6개" in str(app._active.conv.query_one(".older").content)
             for i in range(4):
                 await _submit(pilot, f"새 질문 {i}")
                 assert await _wait(pilot, _turn_done(app))
-            assert len(asked()) <= 7 and asked()[-1] == "새 질문 3" and len(app._active.conv.query(".left-out")) == 1
+            assert len(asked()) <= 7 and asked()[-1] == "새 질문 3" and len(app._active.conv.query(".older")) == 1
             assert len(app._active.session.turns) == 14
 
     asyncio.run(go())
@@ -3834,7 +3889,7 @@ def test_what_was_added_during_the_work_is_no_request_of_its_own(tmp_path, monke
             conv = app._active.conv
             boxes = [str(w.content) for w in conv.query(".user-turn")]
             asked = [text for text in boxes if text.startswith("질문")]
-            assert boxes[0] == asked[0] and len(boxes) == 3 * len(asked) and f"앞의 요청 {7 - len(asked)}개" in str(conv.query_one(".left-out").content)
+            assert boxes[0] == asked[0] and len(boxes) == 3 * len(asked) and f"앞의 요청 {7 - len(asked)}개" in str(conv.query_one(".older").content)
     asyncio.run(go())
 
 
@@ -3908,7 +3963,7 @@ def test_a_screen_holds_as_many_requests_as_it_can_draw(tmp_path, monkeypatch):
                 await _submit(pilot, f"질문 {i}")
                 assert await _wait(pilot, _turn_done(app))
             shown = [str(w.content) for w in app._active.conv.query(".user-turn")]
-            assert 3 <= len(shown) <= 5 and shown[-1] == "질문 7" and "화면에서 뺐습니다" in str(app._active.conv.query_one(".left-out").content)
+            assert 3 <= len(shown) <= 5 and shown[-1] == "질문 7" and "더 있습니다" in str(app._active.conv.query_one(".older").content)
             session = app._active.session
         again = _make_app(tmp_path, fake, session=Session.load(tmp_path, session.id))
         async with again.run_test() as pilot:

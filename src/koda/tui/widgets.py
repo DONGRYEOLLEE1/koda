@@ -8,31 +8,76 @@ from collections.abc import Callable, Container
 from dataclasses import dataclass
 from functools import partial
 from itertools import groupby
+from math import inf
 from typing import Protocol
 
-from rich.cells import cell_len
-from rich.console import Group, RenderableType
-from rich.syntax import Syntax
+from markdown_it import MarkdownIt
+from pygments.token import Token
+from rich.cells import cell_len, set_cell_size
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
+from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
+from textual import widgets
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
-from textual.events import Click, Key, Paste
+from textual.events import Click, Focus, Key, Paste
+from textual.highlight import HighlightTheme
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.selection import Selection
+from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Collapsible, Input, OptionList, Static, TextArea
+from textual.widgets import Collapsible, Input, OptionList, Static, TextArea, _collapsible
+from textual.widgets.markdown import MarkdownFence
 from textual.widgets.option_list import Option, OptionDoesNotExist
 
+from .. import __version__
 from ..config import PROVIDER_PROFILES
+from ..facts import again, names
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
 from ..prompts import LANGUAGE, is_section, section
-from ..toolnames import EDIT_TOOLS, SHELL_TOOLS
+from ..session import Session
+from ..textfile import tame, visible
+from ..toolnames import DELETE_TOOLS, EDIT_TOOLS, SHELL_TOOLS
 from ..words import language, phrase, said
-from .model import DIFF_TOOLS, ToolStart
-from .question import A_MOMENT_S, NEWLINE_KEYS, Question, confirmation
-from .tool_handler import LOOKS, about, label_of, shown, title_of
+from .colors import QUIET
+from .diff import Diff, DiffView, chosen_ground
+from .model import ToolStart
+from .question import A_MOMENT_S, DELETES, NEWLINE_KEYS, Question, confirmation
+from .tool_handler import LOOKS, about, changed, edit_label, end_of, from_home, label_of, shown, title_of
+
+
+class _Code(MarkdownFence):
+    DEFAULT_CSS = "_Code > Label { width: 100%; }"          # folds long lines. Textual cuts them, and shows the rest only to who turns a wheel with Shift held
+
+    """A block that names no language has no colors. Textual would guess, and take the output of a program for Markdown: a line of dashes made a heading of the one above it."""
+
+    def __init__(self, markdown: Markdown, token, code: str) -> None:
+        super().__init__(markdown, token if token.info else token.copy(info="text"), code)
+
+    @classmethod
+    def highlight(cls, *args, **colors) -> Content:
+        """Without the red of what a lexer cannot read. An answer shows pieces of code, and `...` in one is no error."""
+        painted = super().highlight(*args, **colors)
+        return Content(painted.plain, [span for span in painted.spans if span.style != HighlightTheme.STYLES[Token.Error]])
+
+
+def _parser() -> MarkdownIt:
+    """Without a guess at what is an address: `store.py` is a file, and not a host in Paraguay."""
+    parser = MarkdownIt("gfm-like")
+    parser.linkify.set({"fuzzy_link": False, "fuzzy_email": False})
+    return parser
+
+
+class Markdown(widgets.Markdown):
+    BLOCKS = {**widgets.Markdown.BLOCKS, "fence": _Code, "code_block": _Code}
+
+    def __init__(self, text: str | None = None, **more) -> None:
+        super().__init__(text, parser_factory=_parser, **more)
 
 
 class PromptArea(TextArea):
@@ -53,9 +98,9 @@ class PromptArea(TextArea):
 
     @dataclass
     class Page(Message):
-        """Through the conversation, -1 for up and 1 for down."""
+        """Through the conversation, -1 for a page up and 1 for one down, and to its beginning or its end."""
 
-        step: int
+        step: float
 
     # Set by the app.
     picker_open = False         # the keys of the list go to it then
@@ -98,14 +143,24 @@ class PromptArea(TextArea):
             return taken is not False
         if key in ("pageup", "pagedown"):
             return question.turn_page(-1 if key == "pageup" else 1)
-        if self.text or key not in ("up", "down"):
+        if event.is_printable:
+            if question.picks(event.character, self.text, event.time):
+                self.clear()
+                return True
+            if typed := question.typed():
+                self.insert(typed)
             return False
-        question.action_move(-1 if key == "up" else 1)
+        if self.text or key not in ("up", "down", *DELETES):
+            return False
+        if key in DELETES:
+            question.takes_back(key)
+        else:
+            question.action_move(-1 if key == "up" else 1)
         return True
 
-    def on_focus(self) -> None:
+    def on_focus(self, event: Focus) -> None:
         if self.question is not None:
-            self.question.gets_keys(True)
+            self.question.gets_keys(True, by_a_key=not event.from_app_focus)
 
     def on_blur(self) -> None:
         if self.question is not None:
@@ -114,6 +169,10 @@ class PromptArea(TextArea):
     def complete(self, start: tuple[int, int], text: str) -> None:
         """Puts what was picked in the place of what was typed."""
         self.replace(text, start, self.cursor_location)
+
+    def _on_paste(self, event: Paste) -> None:
+        if self.question is not None and (typed := self.question.typed()):
+            self.insert(typed)
 
     async def _on_key(self, event) -> None:
         if self.picker_open and event.key in self._PICKER_KEYS:
@@ -146,10 +205,16 @@ class PromptArea(TextArea):
             event.prevent_default()
             self.post_message(self.Page(-1 if event.key == "pageup" else 1))
             return
+        if event.key in ("ctrl+home", "ctrl+end") or event.key in ("home", "end") and not self.text:
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Page(-inf if event.key.endswith("home") else inf))
+            return
         await super()._on_key(event)
 
 
 MAX_EXPLORE = 32        # looks in one line
+_NAMED = 6              # files in the line of an undo
 _BRIEF_S = 2            # seconds after which the time of a step is shown
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 _REMARK = "(koda: "     # below an output, for the model
@@ -164,41 +229,34 @@ def elapsed_text(secs: int) -> str:
     return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
 
 
-def _end_of(line: str, width: int) -> str:
-    """As much of the end of a line as there are cells for it. width: 0 and less where nobody knows it yet."""
-    if width < 2 or cell_len(line) <= width:
-        return line
-    start, room = len(line), width - 1
-    while start and room >= (cells := cell_len(line[start - 1])):
-        start, room = start - 1, room - cells
-    return f"…{line[start:]}"
-
-
 def gist(output: str) -> str:
-    """An output in one line: its first. A program says at its end how it went, so of a command it is the last, and the exit code goes first when it has failed."""
+    """An output in one line: its first. A program says at its end how it went, so of a command it is the last that says something, and the exit code goes first when it has failed."""
     m = _EXIT.match(output)
     lines = [" ".join(line.split()) for line in (output[m.end():] if m else output).splitlines() if line.strip()]
     if not m:
         return lines[0] if lines else ""
-    last = next((line for line in reversed(lines) if not line.startswith(_REMARK)), "").replace(section("command", "no_output"), phrase("step.no_output"))
+    lines = [line for line in lines if not line.startswith(_REMARK)]
+    last = next((line for line in reversed(lines) if any(map(str.isalnum, line))), lines[-1] if lines else "").replace(section("command", "no_output"), phrase("step.no_output"))
     return " · ".join(filter(None, [f"exit_code={m[1]}" if m[1] != "0" else "", last]))
 
 
-def came_of(tool: str, output: str, ok: bool, about: str = "") -> str:
+def came_of(tool: str, output: str, ok: bool, diff: str = "") -> str:
     """What came of a call, in one line. koda has written its results for the model, so whoever reads another language gets that in words of their own.
-    What a file, a program or a server has said stays as it is. about: see ToolStart."""
+    What a file, a program or a server has said stays as it is. diff: see ToolEnd."""
     line = gist(output)
+    if tool in EDIT_TOOLS and ok:
+        return changed(diff) or phrase("came_of.done")
     if line in ("", phrase("step.cut_off")):
         return line
     if tool in (*SHELL_TOOLS, "job") and ok and not _EXIT.match(output):
         return phrase("came_of.goes_on") if any(is_section(output, "command", name) for name in ("goes_on", "started", "job_runs")) else \
             phrase("came_of.stopped") if is_section(output, "command", "job_stopped") else phrase("came_of.done")
-    if language() == LANGUAGE or _EXIT.match(output) or tool.startswith("mcp__") and not is_section(line.partition(": ")[2].partition(": ")[2], "server_gone"):
+    if _EXIT.match(output) or tool.startswith("mcp__") and not is_section(line.partition(": ")[2].partition(": ")[2], "server_gone"):
         return line
     if not ok:
-        return phrase("came_of.failed")
-    if tool in DIFF_TOOLS and (counts := re.search(r"\(\+(\d+)/-(\d+)\)$", line)):
-        return phrase("came_of.edited", path=about, added=counts[1], gone=counts[2])
+        return _why_not(output.removeprefix(phrase("tool.error", text="")))
+    if language() == LANGUAGE:
+        return line
     if tool == "search_text":
         return phrase("came_of.hits", n=int(re.findall(r"\d+", line.partition("]")[0])[-1]))
     if tool in ("read_file", "list_files"):         # a remark of koda stands in brackets, in place of lines or names
@@ -206,12 +264,26 @@ def came_of(tool: str, output: str, ok: bool, about: str = "") -> str:
     return line if tool == "analyze_image" else phrase("came_of.done")
 
 
+# Sections of prompts/files.md by the entry in [came_of.not_done].
+_NOT_DONE = {"none": "no_file", "folder": "folder", "device": "no_text", "no_text": "no_text", "no_text_to_change": "no_text", "encoding": "encoding", "in_git": "kept", "in_koda": "kept", "root": "kept", "not_seen": "not_seen",
+             "changed_since": "changed_since", "changed_while_asked": "changed_since", "no_match": "no_place", "edits_no_match": "no_place", "patch_anchor": "no_place", "matches": "many_places", "edits_matches": "many_places"}
+
+
+def _why_not(said: str) -> str:
+    """What koda says of a call that has failed tells the model what to do next."""
+    if is_section(said, "command", "stopped"):
+        return phrase("came_of.took_too_long")
+    why = next((words for name, words in _NOT_DONE.items() if is_section(said, "files", name)), "")
+    return " · ".join(filter(None, [phrase("came_of.failed"), why and phrase(f"came_of.not_done.{why}")]))
+
+
 def _opened(tool: str, output: str, ok: bool) -> str:
-    """The output below a step that was opened. Where it is koda that speaks to the model there, whoever reads another language is told so."""
+    """The output below a step that was opened. Where it is koda that speaks to the model there, that is said."""
     if not output or _EXIT.match(output):
         return output.replace(section("command", "no_output"), phrase("step.no_output")) or phrase("step.no_output")
-    own = language() != LANGUAGE and not output.startswith(phrase("step.cut_off")) and not tool.startswith("mcp__") and (not ok or tool in EDIT_TOOLS)
-    return f"{phrase('step.for_the_model', language=phrase(f'lang.{LANGUAGE}'))}\n{output}" if own else output
+    if output.startswith(phrase("step.cut_off")) or tool.startswith("mcp__") or ok and (tool not in EDIT_TOOLS or language() == LANGUAGE):
+        return output
+    return f"{phrase('step.for_the_model') if language() == LANGUAGE else phrase('step.for_the_model_in', language=phrase(f'lang.{LANGUAGE}'))}\n{output}"
 
 
 def went_wrong(output: str, ok: bool) -> bool:
@@ -220,23 +292,52 @@ def went_wrong(output: str, ok: bool) -> bool:
     return not ok or bool(m and m.group(1) != "0")
 
 
+_CAME = "  ⎿ "          # between what a step was about and what came of it
+
+
+def _with_its_end(line: Content, width: int) -> Content:
+    """Of one line that is longer than its place: how it ended is what somebody looks for who scrolls back, so what it was about gives way, and of a path the folders."""
+    about, sign, came = line.plain.rpartition(_CAME)
+    room = max(width * 2 // 5, width - cell_len(sign + came))
+    if not sign or width < 1 or "\n" in line.plain or cell_len(about) <= room:
+        return line
+    does, dot, what = about.rpartition(" · ")
+    short = f"{does}{dot}{end_of(what, max(8, room - cell_len(does + dot)))}" if "/" in what and " " not in what else f"{set_cell_size(about, room - 1).rstrip()}…"
+    return Content(f"{short}{sign}{came}")
+
+
+class CollapsibleTitle(_collapsible.CollapsibleTitle):
+    """Of a step, and of several."""
+
+    def render(self) -> Content:
+        return _with_its_end(self.visual, self.content_size.width)
+
+    @classmethod
+    def of(cls, line: Collapsible) -> None:
+        """In place of the title that Textual has given it, which cuts a long line at its end."""
+        old = line._title
+        line._title = cls(label=old.label, collapsed_symbol=old.collapsed_symbol, expanded_symbol=old.expanded_symbol, collapsed=old.collapsed)
+
+
 class StepLine(Collapsible):
     """One step: `⏺ title ⎿ first line of what came back`. A click opens the whole output. How it stands is told by the color alone."""
 
-    def __init__(self, title: str, name: str = "", glyph: str = "⏺", command: str = "", about: str = "") -> None:
-        """command, about: see ToolStart."""
-        self._label, self._command, self.about = title, command, about
+    def __init__(self, title: str, name: str = "", glyph: str = "⏺", command: str = "") -> None:
+        """command: see ToolStart."""
+        self._label, self._command = title, command
         self._tool_name = name      # Textual has a _name of its own
         self._glyph = glyph
         self._summary = ""
+        self.path = ""              # of the file an edit is at
         self._began, self._secs = time.monotonic(), 0
         self._output, self._rows = "", 0        # what it has printed until now, and how many lines of that are seen
         self.failed = False
         self._state: bool | None = None
-        self._said: tuple[str, bool] | None = None      # what came back, and whether it went well
-        self._body = Static(f"$ {command}" if command else phrase("step.running"), markup=False)
+        self._said: tuple[str, bool, str] | None = None      # what came back, whether it went well, and what an edit has changed
+        self._body = DiffView(f"$ {command}" if command else phrase("step.running"), markup=False)
         # Textual sets -collapsed when it mounts the widget. Until then the output would count, and the view jump by its height.
         super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run -collapsed")
+        CollapsibleTitle.of(self)
         self._refresh_title()
 
     @property
@@ -255,15 +356,16 @@ class StepLine(Collapsible):
     def _refresh_title(self) -> None:
         text = f"{self._glyph} {self._label}"
         if self._summary:
-            text += f"  ⎿ {self._summary}"
+            text += f"{_CAME}{self._summary}"
         elif not self.ended and self._secs:
             text += "\n".join([f" · {elapsed_text(self._secs)}", *(f"  {' ' if n else '⎿'} {line}" for n, line in enumerate(self._newest() if self.collapsed else []))])
         self.title = Content(text)      # brackets in it are no markup
+        self._title._layout_updates += 1            # Textual 8.2 counts two changes in a row as one, and could go on with the height it has measured between them
 
     def _newest(self) -> list[str]:
         """The last lines of what it prints. Of the very last one, which may go on, the end: a row of dots would seem to stand still."""
         lines = [line.rstrip() for line in self._output.splitlines() if line.strip()][-self._rows:]
-        return [*lines[:-1], _end_of(lines[-1], self.size.width - 6)] if lines else []
+        return [*lines[:-1], end_of(lines[-1], self.size.width - 6)] if lines else []
 
     def tick(self) -> None:
         """While it runs. One that is over in a moment never shows its time."""
@@ -316,7 +418,7 @@ class StepLine(Collapsible):
 
     def again(self) -> Callable[[], StepLine]:
         """Draws it once more. A widget that has left the screen cannot come back."""
-        made, said, state = (self._label, self._tool_name, self._glyph, self._command, self.about), self._said, self._state
+        made, said, state = (self._label, self._tool_name, self._glyph, self._command), self._said, self._state
 
         def draw() -> StepLine:
             step = StepLine(*made)
@@ -326,21 +428,13 @@ class StepLine(Collapsible):
             return step
         return draw
 
-    def finish(self, output: str, ok: bool) -> None:
-        self._said = output, ok
+    def finish(self, output: str, ok: bool, diff: str = "") -> None:
+        self._said = output, ok, diff
         self.set_state(True)
         self.failed = went_wrong(output, ok)
-        self._summary = came_of(self._tool_name, output, ok, self.about)
+        self._summary = came_of(self._tool_name, output, ok, diff)
         self._refresh_title()
-        body = output.partition("\n")[2]
-        if self._tool_name in DIFF_TOOLS and body.startswith("@@"):
-            self._body.update(Group(Text(self._summary), _diff(body)))
-        else:
-            self._body.update((f"$ {self._command}\n" if self._command else "") + _opened(self._tool_name, output, ok))
-
-
-def _diff(text: str) -> Syntax:
-    return Syntax(text, "diff", theme="ansi_dark", word_wrap=False)
+        self._body.update(Diff(diff, self) if diff else (f"$ {self._command}\n" if self._command else "") + _opened(self._tool_name, output, ok))
 
 
 class ExploreStep(StepLine):
@@ -372,7 +466,7 @@ class ExploreStep(StepLine):
         self.set_state(None)
         parts = [phrase("step.looks")]
         for same, calls in groupby(self._calls.values(), key=lambda call: call[0]):
-            parts.append(f"{label_of(same)} {', '.join(what for _, what, _ in calls)}")
+            parts.append(" ".join(filter(None, [label_of(same), ", ".join(filter(None, (what for _, what, _ in calls)))])))
         self._label = " · ".join(parts)
         self._refresh_title()
 
@@ -424,16 +518,29 @@ class ExploreStep(StepLine):
 def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
     """The line of a call. One that only looks joins the looks right in front of it, everything else has a line of its own."""
     if call.name not in LOOKS:
-        return StepLine(title_of(call.name, call.about), call.name, command=call.command, about=call.about)
+        line = StepLine(title_of(call.name, call.about), call.name, command=call.command)
+        line.path = call.about
+        return line
     line = last if isinstance(last, ExploreStep) and last.open else ExploreStep()
     line.add(call.run_id, call.name, call.about, call.command)
     return line
 
 
-def not_run(tool: str, args: dict) -> Static:
+class NotRun(Static):
     """A call that the person did not let run. Its card has gone, and later nobody could see what it was."""
-    what = " ".join(shown(str(args.get("command") or "")).split()) or about(tool, args)
-    return Static(Content(f"⊘ {title_of(tool, what)}  ⎿ {phrase('step.not_run')}"), classes="not-run")
+
+    def __init__(self, tool: str, args: dict) -> None:
+        what = " ".join(visible(shown(str(args.get("command") or ""))).split()) or about(tool, args)
+        said = phrase("step.not_made") if tool in EDIT_TOOLS else phrase("step.not_deleted") if tool in DELETE_TOOLS else phrase("step.not_run")
+        super().__init__(Content(f"⊘ {title_of(tool, what)}{_CAME}{said}"), classes="not-run")
+
+    def render(self) -> Content:
+        return _with_its_end(self.visual, self.content_size.width)
+
+
+def passed_over() -> Static:
+    """Below a question of the agent."""
+    return Static(f"⊘ {phrase('step.passed_over')}", classes="not-run", markup=False)
 
 
 class ReasoningStep(StepLine):
@@ -487,33 +594,41 @@ def _in_place(widget: Widget, turn: Callable[[], None]) -> None:
     widget.call_after_refresh(back)
 
 
-class DiffBlock(Static):
-    """What an edit has changed. It is no step but a result, so it is seen without a click. A long one folds into its title once the answer has been read."""
+class DiffBlock(DiffView):
+    """An edit with what it has changed. That is a result, so it is seen without a click. A long one folds into its title once the answer has been read."""
 
     SHORT = 12      # lines that never fold. Half of all changes are longer, and those of one request often fill several windows
     BINDINGS = [("enter", "turn", phrase("step.fold"))]
+    failures = 0
 
-    def __init__(self, title: str, diff: str) -> None:
-        self._title, self._lines = title, diff
-        self._folds = diff.count("\n") >= self.SHORT
-        self._whole = True
-        super().__init__(self._drawn(), classes="diff-block", markup=False)
+    def __init__(self, tool: str, path: str, diff: str, whole: bool = True) -> None:
+        self.labels, self._label, self._path = [label_of(tool)], edit_label(tool, diff), path
+        self._change, self._counts = Diff(diff, self), changed(diff).split()
+        self._folds = len(self._change.rows) > self.SHORT
+        self._whole = whole or not self._folds
+        super().__init__("", classes="diff-block", markup=False)
         self.can_focus = self._folds
 
-    def _drawn(self) -> RenderableType:
-        title = Text(f"{'▾' if self._whole else '▸'} {self._title}" if self._folds else self._title, style="bold")
-        return Group(title, _diff(self._lines)) if self._whole else title
+    @property
+    def title(self) -> str:
+        return f"{self._label} · {self._path} {' '.join(self._counts)}"
+
+    def render(self) -> Content | Diff:
+        front, counts = f"{'⏺' if not self._folds else '▾' if self._whole else '▸'} {self._label} · ", [f"  {count}" for count in self._counts]
+        path = end_of(self._path, self.content_size.width - cell_len("".join([front, *counts])))            # the end names the file
+        title = self._change.title = Content.assemble(front, (path, "bold"), *((count, "$text-success" if "+" in count else "$text-error") for count in counts))
+        return self._change if self._whole else title
 
     def show_whole(self, whole: bool) -> None:
         if self._folds and whole != self._whole:
             self._whole = whole
-            self.update(self._drawn())
+            self.refresh(layout=True)
 
     def action_turn(self) -> None:
         _in_place(self, partial(self.show_whole, not self._whole))
 
     def on_click(self, event: Click) -> None:
-        if event.y == 0 or not self._whole:        # the title. Lines are clicked on to select them
+        if (event.y == 0 or not self._whole) and not self.screen.get_selected_text():         # the title. In the lines the mouse chooses text
             self.action_turn()
 
 
@@ -543,6 +658,7 @@ class ProcessGroup(Steps):
         self._folding = self.told = False
         self.last: StepLine | None = None
         super().__init__(title=phrase("step.group_running"), collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
+        CollapsibleTitle.of(self)
 
     @property
     def full(self) -> bool:
@@ -578,6 +694,11 @@ class ProcessGroup(Steps):
             self._folding = not self.collapsed
             self._tell(self.steps(), int(time.monotonic() - self._t0))
 
+    def _watch_collapsed(self, collapsed: bool) -> None:
+        super()._watch_collapsed(collapsed)
+        if self.told and not collapsed and len(steps := self.steps()) == 1 and steps[0].ended:         # its line says the same once more
+            steps[0].collapsed = False
+
     def scroll_visible(self, *args, **kwargs) -> None:
         """Textual moves the view to what was opened or folded. At the end of a turn it is koda that folds, and the user wants to see the answer."""
         if not self._folding:
@@ -610,24 +731,149 @@ class WorkLine(Static):
         self.action_turn()
 
 
-def todo_text(todos: list[dict], rows: int = 6) -> Text:
+class TurnEnd(Static):
+    """The last line of a request: how it ended, how long it took, and what the check says of it. That is quiet when all is well. The reasons stand behind it, and of a doubt the
+    first words are seen at once. It says so too when the request was taken back later."""
+
+    BINDINGS = [("enter", "turn", phrase("step.fold"))]
+    _SEEN = 2           # lines of the reasons, while it is folded
+    # Mark, color and words, by the verdict.
+    _VERDICTS = {
+        "pass": ("✓", "success", phrase("verdict.pass")),
+        "unverified": ("?", "warning", phrase("verdict.unverified")),
+        "fail": ("✗", "error", phrase("verdict.fail")),
+    }
+
+    def __init__(self, turn: dict, hint: str = "") -> None:
+        """turn: as the session keeps it, see Session.add_turn(). hint: what the person can do about it."""
+        self.key, self._undone, self._hint, self._whole = Session.key_of(turn), bool(turn.get("undone")), hint, False
+        how, verdict, took, answered = names(turn.get("ended")), turn.get("verdict") or "", turn.get("took"), bool(turn.get("answer"))
+        why, did = (tame(said(again(it or ""))) for it in (turn.get("why") or "end_failed" in how and turn["ended"], turn.get("did") or turn.get("record")))          # koda 0.4.0 kept less of it
+        self._time = [elapsed_text(took)] if took else []
+        self._why = self._seen = ""             # what a click opens, and what is always seen
+        if turn.get("elsewhere"):
+            self._mark, self._color, words = "◌", "accent", [phrase("turn.elsewhere")]
+        elif not answered and (turn.get("left") or "end_killed" in how):
+            self._mark, self._color, words = "◌", "accent", [phrase("turn.left"), did]
+            self._hint = self._hint or phrase("turn.go_on")
+        elif "did_no_answer" in how:
+            self._mark, self._color, words = "?", "warning", [phrase("turn.no_answer"), *self._time, did]
+        elif "end_stopped" in how and not turn.get("left"):
+            self._mark, self._color, words = "■", "warning", [phrase("turn.stopped"), *self._time, did or phrase("turn.nothing_ran")]
+        elif "end_failed" in how:
+            self._mark, self._color, words, self._seen = "✗", "error", [phrase("turn.failed"), *self._time], why
+            self._seen += f"\n{phrase('turn.did_before', did=did)}" * bool(did)
+        elif "verdict_nothing_done" in names(turn.get("why")):          # somebody has said no, for one, and that is no reason to worry
+            self._mark, self._color, words = "⊘", "", [phrase("turn.done"), *self._time, phrase("turn.nothing_changed")]
+        else:
+            self._mark, self._color, judged = self._VERDICTS.get(verdict, ("✓", "success", ""))
+            words, self._why = [phrase("turn.done"), *self._time, judged], why if judged else ""
+        if how and isinstance(way := turn.get("undo"), dict) and way.get("record") and not self._hint:
+            self._hint = phrase("turn.undo_can")
+        self._words, self._loud = " · ".join(filter(None, words)), verdict in ("unverified", "fail") and self._mark != "⊘" or bool(how)
+        super().__init__(classes="turn-footer", markup=False)
+        self.can_focus = bool(self._why)
+
+    def set_undone(self, undone: bool) -> None:
+        if undone != self._undone:
+            self._undone = undone
+            self.refresh(layout=True)
+
+    def render(self) -> RenderableType:
+        colors = self.app.theme_variables
+        color, quiet = (colors.get(name, "").removeprefix("ansi_") for name in (f"text-{self._color}", QUIET))
+        if self._undone:
+            return Text(f"  ↶ {phrase('turn.undone')}", quiet)
+        line = Text("▾ " if self._why and self._whole else "▸ " if self._why else "  ", quiet)
+        line.append(f"{self._mark} ", color)
+        line.append(self._words, f"bold {color}" if self._loud else quiet)
+        whole = self._seen or self._whole
+        reasons = _Lines(self._seen or self._why, quiet, 0 if whole else self._SEEN) if whole or self._loud and self._why else None
+        return Group(*filter(None, [line, reasons, self._hint and _Lines(self._hint, quiet)]))
+
+    def action_turn(self) -> None:
+        self._whole = not self._whole
+        self.refresh(layout=True)
+        if self._whole:         # it stands at the end of the conversation, where nothing below it could be seen
+            self.call_after_refresh(self.scroll_visible, animate=False)
+
+    def on_click(self) -> None:
+        if self._why and not self.screen.get_selected_text():
+            self.action_turn()
+
+    def get_selection(self, selection: Selection) -> tuple[str, str]:
+        """All that is said, whatever part of it the mouse was drawn over: an error is looked up as a whole."""
+        return "\n".join(filter(None, [f"{self._mark} {self._words}", self._seen or (self._loud or self._whole) and self._why, self._hint])), "\n"
+
+    def render_line(self, y: int) -> Strip:
+        strip = super().render_line(y)
+        if self.text_selection is None:
+            return strip
+        ground = chosen_ground(self)
+        return Strip([Segment(text, (style or Style()) + ground) for text, style, _ in strip], strip.cell_length)
+
+
+class Fitted(Static):
+    """A line that is made for the width it has, which Textual tells it only when it has changed."""
+
+    def __init__(self, draw: Callable[[], None], id: str) -> None:
+        super().__init__("", id=id, markup=False)
+        self._draws = draw
+
+    def on_resize(self) -> None:
+        self._draws()
+
+
+class _Lines:
+    """A text set in, and no more of it than so many lines."""
+
+    def __init__(self, text: str, style: str, most: int = 0) -> None:
+        self._text, self._most = Text(text, style), most
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        lines = self._text.wrap(console, max(8, options.max_width - 4))
+        if 0 < self._most < len(lines):
+            lines = lines[:self._most]
+            lines[-1].truncate(max(8, options.max_width - 5), overflow="crop")
+            lines[-1].rstrip()
+            lines[-1].append("…")
+        for line in lines:
+            yield Text("    ") + line
+
+
+def undone_line(files: list[str], aside: str) -> Static:
+    """What /undo has done, in the place where it was done."""
+    shown_files = ", ".join(files[:_NAMED]) + (f" {phrase('undo.and_more', n=len(files) - _NAMED)}" if len(files) > _NAMED else "")
+    text = "\n".join(filter(None, [f"↶ {phrase('undo.done', n=len(files))} · {shown_files}" if files else f"↶ {phrase('undo.done_before')}", aside and f"  {phrase('undo.put_aside', folder=from_home(aside))}"]))
+    return Static(text, classes="trace undone", markup=False)
+
+
+def doubted_line(why: object = "") -> Static:
+    """Between an answer that the verifier has objected to and the work that goes on."""
+    return Static(" · ".join(filter(None, [f"↻ {phrase('turn.doubted')}", tame(said(why)).partition("\n")[0]])), classes="trace", markup=False)
+
+
+def shrunk_line(before: int = 0, after: int = 0) -> Static:
+    """Where a summary has taken the place of what stands above, for the model. Tokens, where they are known."""
+    return Static(" · ".join([f"≡ {phrase('compact.done')}", *[phrase("compact.tokens", before=before, after=after)] * bool(after)]), classes="trace", markup=False)
+
+
+def todo_text(todos: list[dict], rows: int = 6) -> Content:
     """The list for the screen: around what is being done when it is longer than there is room for."""
     now = next((i for i, t in enumerate(todos) if t["status"] != "completed"), len(todos))
     first = max(0, min(now - 2, len(todos) - rows))
-    out = Text(phrase("todo.title", done=sum(t["status"] == "completed" for t in todos), all=len(todos)), style="bold")
+    parts = [(phrase("todo.title", done=sum(t["status"] == "completed" for t in todos), all=len(todos)), "bold")]
     for t in todos[first:first + rows]:
-        mark, style = {"completed": ("✓", "dim"), "in_progress": ("▸", "bold")}.get(t["status"], ("○", ""))
-        out.append(f"\n {mark} {' '.join(t['content'].split())}", style=style)
-    if len(todos) > rows:
-        out.append(f"\n   {phrase('todo.more', n=len(todos) - rows)}", style="dim")
-    return out
+        mark, style = {"completed": ("✓", "$text-quiet"), "in_progress": ("▸", "bold")}.get(t["status"], ("○", ""))
+        parts.append((f"\n {mark} {' '.join(t['content'].split())}", style))
+    return Content.assemble(*parts, (f"\n   {phrase('todo.more', n=len(todos) - rows)}" if len(todos) > rows else "", "$text-quiet"))
 
 
 _STATUS = {
-    "connecting": ("⋯", "dim", phrase("mcp.window.connecting")),
-    "ok": ("✔", "green", phrase("mcp.window.connected")),
-    "fail": ("✘", "red", phrase("mcp.window.failed")),
-    "off": ("⊘", "dim", phrase("mcp.window.off")),
+    "connecting": ("⋯", "$text-quiet", phrase("mcp.window.connecting")),
+    "ok": ("✓", "$text-success", phrase("mcp.window.connected")),
+    "fail": ("✗", "$text-error", phrase("mcp.window.failed")),
+    "off": ("⊘", "$text-quiet", phrase("mcp.window.off")),
 }
 
 
@@ -645,10 +891,12 @@ class McpScreen(ModalScreen[None]):
     BINDINGS = [
         ("escape", "close", phrase("window.close")),
         ("a", "add", phrase("mcp.window.add")),
-        ("x", "delete", phrase("mcp.window.delete")),
+        ("d", "delete", phrase("mcp.window.delete")),
         ("r", "reconnect", phrase("mcp.window.reconnect")),
-        ("d", "toggle", phrase("mcp.window.toggle")),
-        ("A", "persist", phrase("mcp.window.persist")),
+        ("space", "toggle", phrase("mcp.window.toggle")),
+        ("p", "persist", phrase("mcp.window.persist")),
+        Binding("pageup", "turn_page(-1)", show=False, priority=True),
+        Binding("pagedown", "turn_page(1)", show=False, priority=True),
     ]
 
     def __init__(self, servers: list, dirs: list, connecting: bool, on_toggle, on_reconnect, on_add, on_delete, on_persist) -> None:
@@ -663,15 +911,12 @@ class McpScreen(ModalScreen[None]):
         self._on_persist = on_persist
         self._selected = servers[0].name if servers else None
 
-    def _row(self, s) -> Text:
+    def _row(self, s) -> Content:
         glyph, style, label = _STATUS[_server_state(s, self._connecting)]
-        t = Text()
-        t.append(f"{glyph} ", style=f"bold {style}")
-        t.append(f"{s.name:<14}", style="bold")
-        t.append(f" {label:<{max(4, *(len(name) for *_, name in _STATUS.values()))}} ", style=style)
-        t.append(f" {SCOPES[s.scope]} · {s.transport} ", style="dim")
-        t.append(f" {phrase('mcp.window.tools', n=len(s.tools))}" if not s.error else f" {said(s.error)[:50]}", style="dim" if not s.error else "red")
-        return t
+        name = max(cell_len(server.name) for server in self._servers)
+        return Content.assemble(
+            (f"{glyph} ", f"bold {style}"), (set_cell_size(s.name, name), "bold"), (f"  {set_cell_size(label, max(cell_len(it) for *_, it in _STATUS.values()))}  ", style),
+            (f"{SCOPES[s.scope]} · {s.transport}  ", "$text-quiet"), (said(s.error), "$text-error") if s.error else (phrase("mcp.window.tools", n=len(s.tools)) if s.enabled else "", "$text-quiet"))
 
     def _detail(self, s) -> str:
         lines = [f"{s.target}"]
@@ -681,18 +926,23 @@ class McpScreen(ModalScreen[None]):
             lines.append(phrase("mcp.window.log", path=child_log_path(s.conn.get("cwd"))))
         for t in s.tools:
             desc = next(iter((getattr(t, "description", "") or "").strip().splitlines()), "")[:70]
-            lines.append(f"  · {t.name}" + (f"  {desc}" if desc else ""))
+            lines.append(f"  · {t.name.removeprefix(f'mcp__{s.name}__')}" + (f"  {desc}" if desc else ""))
         return "\n".join(lines) or phrase("mcp.window.no_tools")
 
     def compose(self) -> ComposeResult:
         with Vertical(id="mcp_dialog"):
             yield Static(phrase("mcp.window.title"), id="mcp_title", markup=False)
             yield OptionList(id="mcp_list")
-            yield Static("", id="mcp_detail", markup=False)
+            with VerticalScroll(id="mcp_more", can_focus=False):
+                yield Static("", id="mcp_detail", markup=False)
             yield Static(phrase("mcp.window.folders", folders=" · ".join(str(d) for d in self._dirs)), id="mcp_dirs", markup=False)
 
     def on_mount(self) -> None:
         self.refresh_servers(self._connecting)
+
+    def action_turn_page(self, way: int) -> None:
+        """Of what is said of the server, which can have many tools."""
+        self.query_one("#mcp_more").scroll_page_down() if way > 0 else self.query_one("#mcp_more").scroll_page_up()
 
     def _current(self):
         return next((s for s in self._servers if s.name == self._selected), None)
@@ -709,17 +959,31 @@ class McpScreen(ModalScreen[None]):
         lst.clear_options()
         if not self._servers:
             self.query_one("#mcp_detail", Static).update(phrase("mcp.window.all_connecting" if connecting else "mcp.window.none"))
+            self._fit()
             return
         lst.add_options([Option(self._row(s), id=s.name) for s in self._servers])
         names = [s.name for s in self._servers]
         lst.highlighted = names.index(self._selected) if self._selected in names else 0
         if self.focused is None:
             lst.focus()
+        self._fit()
         self._show_detail()
+
+    def _fit(self) -> None:
+        """As high as the longest text needs, so that nothing moves from one server to the next."""
+        width = max(1, min(110, self.size.width * 9 // 10) - 6)
+        high = lambda widget: Content(str(widget.content)).get_height(widget.styles, width) + widget.styles.margin.height
+        rows = max((Content(self._detail(s)).get_height({}, width) for s in self._servers), default=1)
+        others = sum(map(high, (self.query_one("#mcp_title"), self.query_one("#mcp_dirs")))) + min(len(self._servers), 10) + 7           # with the frames of the window and of the list
+        self.query_one("#mcp_more").styles.height = max(3, min(rows, self.size.height * 8 // 10 - others))
+
+    def on_resize(self) -> None:
+        self._fit()
 
     def _show_detail(self) -> None:
         s = self._current()
         self.query_one("#mcp_detail", Static).update(self._detail(s) if s else "")
+        self.query_one("#mcp_more").scroll_home(animate=False)
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         self._selected = event.option.id
@@ -727,6 +991,10 @@ class McpScreen(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool:
+        """While it asks, Space is a key of the question, and not one for the server behind it."""
+        return action == "close" or not self.query(Question)
 
     def action_toggle(self) -> None:
         if (s := self._current()) is not None:
@@ -742,7 +1010,7 @@ class McpScreen(ModalScreen[None]):
 
     def action_delete(self) -> None:
         s = self._current()
-        if s is None or self.query(Question):
+        if s is None:
             return
 
         dialog = self.query_one("#mcp_dialog")
@@ -754,7 +1022,6 @@ class McpScreen(ModalScreen[None]):
                 self._on_delete(s)
 
         question = confirmation(phrase("mcp.window.delete_title"), phrase("mcp.window.delete_what", server=s.name), phrase("mcp.window.delete"), answered)
-        question.can_focus = True
         dialog.add_class("-asks")       # the tools of a server alone can fill the window
         dialog.mount(question)
         self.call_after_refresh(question.focus)
@@ -819,24 +1086,25 @@ class ModelScreen(ModalScreen[dict | None]):
                 yield Input(placeholder=phrase("model.api_key"), id="m_key", password=True)
                 yield Static(phrase("model.form_keys"), id="model_hint", markup=False)
 
-    def _row(self, provider: str) -> Text:
+    @property
+    def _in_use(self) -> str:
+        return "local" if self._st.primary == "local" else self._st.cloud
+
+    def _row(self, provider: str) -> Content:
         model, url = self._defaults(provider)
-        t = Text(f"{provider:<11}", style="bold")
-        t.append(url, style="dim")
-        if model:
-            t.append(f"   {phrase('model.now', model=model)}", style="dim")
-        return t
+        return Content.assemble((f"{provider:<11}", "bold"), ("   ".join(filter(None, [url, phrase("model.now", model=model) if provider == self._in_use else model])), "$text-quiet"))
 
     def on_mount(self) -> None:
         self.query_one("#model_form").display = False
-        self.query_one("#model_providers", OptionList).highlighted = 0
+        providers = self.query_one("#model_providers", OptionList)
+        providers.highlighted = next((n for n, option in enumerate(providers.options) if option.id == self._in_use), 0)
 
     def _defaults(self, provider: str) -> tuple[str, str]:
         """(model, address) as they are set now. No model for a provider that is not in use."""
         st = self._st
         if provider == "local":
             return st.local_model, st.local_base_url
-        if st.primary != "local" and st.cloud == provider:
+        if self._in_use == provider:
             return st.model, st.base_url
         return "", PROVIDER_PROFILES[provider]["base_url"]
 
@@ -872,12 +1140,17 @@ class ModelScreen(ModalScreen[dict | None]):
             self.dismiss(None)
 
 
+def _fits_below_its_title(widget: Widget) -> None:
+    """The one that scrolls in a window which is at most 80 % as high as the screen. In CSS 100 % of that is the whole window, and its last lines stand below the edge."""
+    widget.styles.max_height = max(1, widget.screen.size.height * 8 // 10 - 6)
+
+
 class InfoScreen(ModalScreen[None]):
     """Something to read, such as /status and /context."""
 
     BINDINGS = [("escape", "close", phrase("window.close"))]
 
-    def __init__(self, title: str, body: RenderableType) -> None:
+    def __init__(self, title: str, body: RenderableType | Content) -> None:
         super().__init__()
         self._title = title
         self._body = body
@@ -888,11 +1161,14 @@ class InfoScreen(ModalScreen[None]):
             with VerticalScroll(id="info_scroll"):       # /status alone is longer than a window of 24 lines
                 yield Static(self._body, id="info_body", markup=False)
 
+    def on_resize(self) -> None:
+        _fits_below_its_title(self.query_one("#info_scroll"))
+
     def action_close(self) -> None:
         self.dismiss(None)
 
 
-def _ago(ts: float) -> str:
+def ago(ts: float) -> str:
     d = int(time.time() - ts)
     if d < 60:
         return phrase("ago.now")
@@ -905,8 +1181,23 @@ def _ago(ts: float) -> str:
     return datetime.datetime.fromtimestamp(ts).strftime("%m-%d")
 
 
+STATES = {
+    "running": ("", "bold $text-accent", phrase("session.working")),           # in front of it stands the spinner
+    "approval": ("◐", "bold $text-warning", phrase("session.waits")),
+    "failed": ("✗", "bold $text-error", phrase("session.failed")),
+    "new": ("●", "bold $text-success", phrase("session.new_answer")),
+    "left": ("◌", "bold", phrase("session.left")),
+    "idle": ("○", "$text-quiet", ""),
+}
+
+
+def named(s: dict) -> str:
+    """What a session is called in a list."""
+    return s.get("title") or " ".join((s.get("first_task") or "").split()) or phrase("session.untitled")
+
+
 class SessionPanel(Vertical):
-    """The sessions of the workspace, with the state of each that is open."""
+    """The sessions of the workspace, with the state of each. The colored row is the one on the screen, or the one that was picked while the list has the keys."""
 
     BINDINGS = [("n", "new_session", phrase("session.new")), ("d", "delete_session", phrase("session.delete"))]
 
@@ -925,78 +1216,69 @@ class SessionPanel(Vertical):
         super().__init__(**kwargs)
         self._workspace = workspace
         self._drawn: dict[str, tuple] = {}      # what each row was drawn from, so that a tick draws only what has changed
+        self._current = ""
 
     def compose(self) -> ComposeResult:
         yield Static(f"📁 {self._workspace}", id="sp_title", markup=False)
         yield OptionList(id="sp_list")
-        yield Static(phrase("session.keys"), id="sp_hint", markup=False)
+        yield Static(phrase("session.keys_away"), id="sp_hint", markup=False)
 
-    _GLYPH = {
-        "running": ("", "bold cyan"),           # the spinner
-        "approval": ("◐ ", "bold yellow"),
-        "failed": ("✕ ", "bold red"),
-        "current": ("● ", "bold green"),
-        "idle": ("○ ", "dim"),
-    }
+    @property
+    def _list(self) -> OptionList:
+        return self.query_one("#sp_list", OptionList)
 
-    @staticmethod
-    def _key(s: dict, current: bool, state: str, spin: str) -> tuple:
-        return (s.get("title"), s.get("first_task"), s.get("branch"), s.get("answered"), current, state,
-                spin if state == "running" else "")
+    @property
+    def in_use(self) -> bool:
+        """Whether the keys are for the list."""
+        return self.screen.focused is self._list
 
-    @classmethod
-    def _row(cls, s: dict, current: bool, state: str, spin: str) -> Text:
+    def _row(self, s: dict, spin: str) -> Content:
         """Two lines. What is too long for the panel is cut at the end, so the time stands in front of the branch."""
-        glyph, style = cls._GLYPH["current" if current and state == "idle" else state]
-        t = Text()
-        t.append(f"{spin} " if state == "running" else glyph, style=style)
-        t.append(s.get("title") or " ".join((s.get("first_task") or "").split()) or phrase("session.untitled"), style="bold" if current else "")
-        if state == "running":
-            t.append(f"\n  {phrase('session.answering')}", style="yellow")
-            return t
-        if state == "approval":
-            t.append(f"\n  {phrase('session.waits')}", style="bold yellow")
-            return t
-        t.append("\n  ")
-        if state == "failed":
-            t.append(f"{phrase('session.failed')} · ", style="bold red")
-        t.append(_ago(s["answered"]) if s.get("answered") else phrase("session.empty"), style="dim")
-        if s.get("branch"):
-            t.append(f" · ⎇ {s['branch']}", style="dim")
-        return t
+        mark, style, says = STATES[s["state"]]
+        more = [] if s["state"] in ("running", "approval") else [ago(s["updated"]) if s["turns"] else phrase("session.empty"), s["branch"] and f"⎇ {s['branch']}"]
+        return Content.assemble((f"{mark or spin} ", style), (named(s), "bold" if s["id"] == self._current else ""), "\n  ", (says, style),
+                                ("".join(f"{' · ' * bool(n or says)}{part}" for n, part in enumerate(filter(None, more))), "$text-quiet"))
 
-    def refresh_sessions(self, rows: list[dict], current_id: str, states: dict, spin: str) -> None:
+    def _key(self, s: dict, spin: str) -> tuple:
+        return named(s), s["branch"], s["turns"], ago(s["updated"]), s["id"] == self._current, s["state"], spin if s["state"] == "running" else ""
+
+    def refresh_sessions(self, rows: list[dict], current_id: str, spin: str) -> None:
         """Draws the list anew. Whoever is at work in it keeps their place, otherwise the session on the screen is highlighted."""
-        lst = self.query_one("#sp_list", OptionList)
-        keep = None
-        if lst.has_focus and lst.highlighted is not None and lst.option_count:
-            keep = str(lst.get_option_at_index(lst.highlighted).id)
-        self._drawn = {}
-        options = []
-        for s in rows:
-            state = states.get(s["id"], "idle")
-            self._drawn[s["id"]] = self._key(s, s["id"] == current_id, state, spin)
-            options.append(Option(self._row(s, s["id"] == current_id, state, spin), id=s["id"]))
+        lst, self._current = self._list, current_id
+        keep = str(lst.get_option_at_index(lst.highlighted).id) if self.in_use and lst.highlighted is not None and lst.option_count else ""
+        self._drawn = {s["id"]: self._key(s, spin) for s in rows}
         lst.clear_options()
-        lst.add_options(options)
-        ids = [s["id"] for s in rows]
-        target = keep if keep in ids else current_id
-        if target in ids:
-            lst.highlighted = ids.index(target)
+        lst.add_options([Option(self._row(s, spin), id=s["id"]) for s in rows])
+        self._mark(keep if keep in self._drawn else current_id)
 
-    def set_states(self, rows: list[dict], current_id: str, states: dict, spin: str) -> None:
+    def set_states(self, rows: list[dict], current_id: str, spin: str) -> None:
         """Only the rows of the open sessions, so that the list stands still."""
-        lst = self.query_one("#sp_list", OptionList)
+        self._current = current_id
         for s in rows:
-            state = states.get(s["id"], "idle")
-            key = self._key(s, s["id"] == current_id, state, spin)
+            key = self._key(s, spin)
             if self._drawn.get(s["id"]) == key:
                 continue
             try:
-                lst.replace_option_prompt(s["id"], self._row(s, s["id"] == current_id, state, spin))
+                self._list.replace_option_prompt(s["id"], self._row(s, spin))
             except OptionDoesNotExist:      # refresh_sessions() will draw it
                 continue
             self._drawn[s["id"]] = key
+
+    def _mark(self, session_id: str) -> None:
+        if session_id in self._drawn:
+            self._list.highlighted = self._list.get_option_index(session_id)
+
+    def take_keys(self, session_id: str) -> None:
+        """The keys are for the list from now on, and this one is picked."""
+        self._list.focus()
+        self._mark(session_id)
+
+    def on_descendant_focus(self) -> None:
+        self.query_one("#sp_hint", Static).update(phrase("session.keys"))
+
+    def on_descendant_blur(self) -> None:
+        self.query_one("#sp_hint", Static).update(phrase("session.keys_away"))
+        self._mark(self._current)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
@@ -1006,9 +1288,71 @@ class SessionPanel(Vertical):
         self.post_message(self.New())
 
     def action_delete_session(self) -> None:
-        lst = self.query_one("#sp_list", OptionList)
-        if lst.highlighted is not None:
-            self.post_message(self.Delete(str(lst.get_option_at_index(lst.highlighted).id)))
+        if (at := self._list.highlighted) is not None:
+            self.post_message(self.Delete(str(self._list.get_option_at_index(at).id)))
+
+
+class _Left(Static):
+    """A session in which koda was closed in the middle of its work. Enter or a click opens it."""
+
+    can_focus = True
+    BINDINGS = [("enter", "open", phrase("session.open"))]
+
+    def __init__(self, s: dict) -> None:
+        self._session = s["id"]
+        super().__init__(Content.assemble(("◌ ", "$text-accent"), named(s), (f"  {ago(s['updated'])}", "$text-quiet")), classes="left-open", markup=False)
+
+    def action_open(self) -> None:
+        self.post_message(SessionPanel.Resume(self._session))
+
+    def on_click(self) -> None:
+        self.action_open()
+
+
+class Older(Static):
+    """In place of the oldest requests of a long session. Enter or a click brings some of them back."""
+
+    class Asked(Message):
+        pass
+
+    can_focus = True
+    BINDINGS = [("enter", "bring", phrase("session.older_show"))]
+
+    def __init__(self, n: int) -> None:
+        super().__init__(f"↑ {phrase('session.older', n=n)}", classes="turn-footer older", markup=False)
+
+    def action_bring(self) -> None:
+        self.post_message(self.Asked())
+
+    def on_click(self) -> None:
+        self.action_bring()
+
+
+class Welcome(Vertical):
+    """What an empty conversation says: which koda this is and what folder it works in, whether it asks, and what was left unfinished there."""
+
+    _MOST = 4           # sessions that are named
+
+    def __init__(self, folder: str, branch: str, asks: bool, left: list[dict], first: bool) -> None:
+        """left: rows of Session.summaries(). first: there has been no session in this folder yet."""
+        super().__init__(classes="welcome")
+        self._folder, self._branch, self._asks, self._unfinished, self._first = folder, branch, asks, left[:self._MOST], first
+
+    def compose(self) -> ComposeResult:
+        yield Static(Content.assemble(("koda", "bold $text-accent"), (f" {__version__}", "$text-quiet")), markup=False)
+        yield Static(Content.assemble((self._folder, "bold"), (f" · ⎇ {self._branch}" if self._branch else "", "$text-quiet")), markup=False)
+        yield Static(Content.styled(phrase("welcome.asks" if self._asks else "welcome.asks_nothing"), "$text-quiet" if self._asks else "$text-warning"), markup=False)
+        if self._unfinished:
+            with Vertical(classes="welcome-more"):
+                yield Static(Content.styled(phrase("welcome.left"), "bold"), markup=False)
+                yield from map(_Left, self._unfinished)
+                yield Static(Content.styled(phrase("welcome.how_to_go_on"), "$text-quiet"), markup=False)
+        elif self._first:
+            yield Static(Content.styled(phrase("welcome.first"), "$text-quiet"), classes="welcome-more", markup=False)
+
+    def over(self) -> None:
+        """The person has begun with something."""
+        self.query(".welcome-more").remove()
 
 
 class SessionPicker(ModalScreen[str | None]):
@@ -1020,19 +1364,28 @@ class SessionPicker(ModalScreen[str | None]):
         super().__init__()
         self._sessions = sessions
 
-    @staticmethod
-    def _label(s: dict) -> Text:
-        first = s.get("title") or " ".join(s["first_task"].split())[:60] or phrase("session.no_request")
-        t = Text()
-        t.append(first, style="bold")
-        t.append(f"  {_ago(s['updated'])}", style="dim")
-        t.append(f"  {s['id']} · {phrase('session.turns', n=s['turns'])}", style="dim")
-        return t
+    def _rows(self, width: int) -> list[Content]:
+        """Each session in one line: a long name gives way, and in a narrow window the number that only `/resume <number>` asks for."""
+        left = [f"  ◌ {phrase('session.left')}" * (s["state"] == "left") for s in self._sessions]
+        about = [f"{ago(s['updated'])} · {phrase('session.turns', n=s['turns'])}" + f" · {s['id']}" * (width >= 80) for s in self._sessions]
+        most = max(12, width - max(map(cell_len, about), default=0) - 2)
+        names = [name if cell_len(name) <= (room := most - cell_len(mark)) else f"{set_cell_size(name, max(1, room - 1)).rstrip()}…" for name, mark in zip(map(named, self._sessions), left)]
+        column = max((cell_len(name + mark) for name, mark in zip(names, left)), default=0) + 2
+        return [Content.assemble((name, "bold"), mark, " " * (column - cell_len(name + mark)), (what, "$text-quiet")) for name, mark, what in zip(names, left, about)]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session_dialog"):
             yield Static(phrase("session.pick"), id="session_title", markup=False)
-            yield OptionList(*(Option(self._label(s), id=s["id"]) for s in self._sessions), id="session_list")
+            yield OptionList(*(Option(row, id=s["id"]) for row, s in zip(self._rows(80), self._sessions)), id="session_list")
+
+    def on_resize(self) -> None:
+        _fits_below_its_title(self.query_one("#session_list"))
+        self.call_after_refresh(self._fit)
+
+    def _fit(self) -> None:
+        listed = self.query_one("#session_list", OptionList)
+        for n, row in enumerate(self._rows(listed.scrollable_content_region.width - 2)):
+            listed.replace_option_prompt_at_index(n, row)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option.id)

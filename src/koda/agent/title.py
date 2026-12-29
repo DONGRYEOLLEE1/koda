@@ -4,27 +4,28 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
-from rich.cells import cell_len, set_cell_size
+from rich.cells import cell_len
 
 from ..config import load_model_settings
 from ..llm import astructured, build_model, close_connections, match_local_server, no_default
-from ..letters import foreign
+from ..letters import foreign, strange
 from ..memory import Memory, WouldLose, quoted
-from ..prompts import load_prompt
+from ..prompts import load_prompt, note_text
 from ..session import Session
 from ..textfile import both_ends, tame
 from ..transcript import text_of
 
-_TITLE_CELLS = 30       # of a terminal: a Korean or Chinese letter takes two
+_TITLE_CELLS = 60       # that a title has at most. A Korean or Chinese letter takes two
 _ANSWER = 600           # characters of each answer the review reads: enough to see what the user replies to
 _REVIEW = 24_000        # characters it reads in all, the newest
 
 
 def _clean_title(text: str) -> str:
-    title = " ".join(tame(text).split()).strip("\"'“”「」 ")
-    return set_cell_size(title, _TITLE_CELLS).strip() if cell_len(title) > _TITLE_CELLS else title
+    """The first line. "" for one that is no title: a small model can think aloud instead."""
+    title = next((" ".join(line.split()) for line in tame(text).splitlines() if line.strip()), "").strip("\"'“”「」` ")
+    return title if cell_len(title) <= _TITLE_CELLS and title != "-" else ""
 
 
 def _fast_model(settings):
@@ -32,16 +33,19 @@ def _fast_model(settings):
 
 
 async def make_title(task: str, answer: str = "", settings=None, model=None) -> str:
-    """A title for the session, made of a request and its answer. "" when there is too little to go by or the call fails."""
-    words = f"[질의]\n{task[:4000]}\n\n[답변]\n{answer[:500]}"
+    """A title for the session, made of a request and its answer. "" when there is too little to go by or the call fails: then the list shows the first words of the request.
+    A small model slips into the language of koda's prompts, or thinks aloud. Told of it, it mends that."""
     try:
-        reply = await (model or _fast_model(settings)).ainvoke([SystemMessage(load_prompt("session_title")), HumanMessage(words)])
-        title = _clean_title(text_of(reply.content))
+        talk, model = [SystemMessage(load_prompt("session_title")), HumanMessage(f"[질의]\n{task[:4000]}\n\n[답변]\n{answer[:500]}")], model or _fast_model(settings)
+        for _ in range(2):
+            said = text_of((await model.ainvoke(talk)).content)
+            title = _clean_title(said)
+            if said.strip("` \n") == "-" or title and not (words := strange(title, task)):
+                return title
+            talk += [AIMessage(said), HumanMessage(note_text("strange_title", words=", ".join(words)) if title else note_text("no_title"))]
     except Exception:
-        return ""
-    return "" if title == "-" else title
-
-
+        pass
+    return ""
 _USER = "[user]"        # of no language but that of programs: a model that quotes Japanese words would translate a label along with them
 _LABEL = re.compile(r"\s*\[[^\]\n]{1,20}\]\s*")       # what a model has made of it all the same
 
