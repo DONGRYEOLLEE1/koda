@@ -300,6 +300,23 @@ def test_turn_parity_and_session_save(tmp_path):
 
 # --- 턴 실패: 예외 → 안내 후 입력 재활성화 (chat '턴 실패' 동등) ---
 
+def test_a_key_that_comes_while_koda_closes_does_no_harm(tmp_path):
+    from textual.css.query import NoMatches
+    from textual.widgets import TextArea
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test():
+            prompt = app.query_one("#prompt")
+            late = TextArea.SelectionChanged(prompt.selection, prompt)
+            app._running = False            # Textual says so before it takes the widgets away
+            await prompt.remove()
+            await app._on_message(late)
+            with pytest.raises(NoMatches):
+                app._refresh_picker()
+    asyncio.run(go())
+
+
 def test_turn_failed_recovers(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         raise RuntimeError("boom")

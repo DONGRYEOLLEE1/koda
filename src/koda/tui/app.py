@@ -2099,7 +2099,7 @@ class KodaTui(App):
         try:
             await super()._on_message(message)
         except (NoMatches, MountError):         # they went in the middle of it
-            if not self._close_requested:
+            if self.is_running and not self._close_requested:
                 raise
 
     def _leave(self) -> None:
