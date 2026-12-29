@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from .words import phrase
+
 
 # Prompt and reply together. A window of 128K, which most models have, less a margin for estimates that are too low.
 DEFAULT_CONTEXT_BUDGET = 122_000
@@ -311,18 +313,18 @@ class ModelSettings(_Settings):
     @classmethod
     def _valid_primary(cls, v: str) -> str:
         if (v := {"openai": "cloud"}.get(v, v)) not in ("cloud", "local"):          # its name before 0.3
-            raise ValueError("'cloud' 나 'local' 이어야 합니다")
+            raise ValueError(phrase("setting.cloud_or_local"))
         return v
 
     @field_validator("base_url", "local_base_url", "vision_base_url", "anthropic_base_url")
     @classmethod
     def _must_be_http(cls, v: str) -> str:
         if v and not v.startswith(("http://", "https://")):
-            raise ValueError("http:// 또는 https:// 로 시작해야 합니다")
+            raise ValueError(phrase("setting.not_http"))
         try:
             host_of(v)
         except ValueError:          # said here, of this one field. Later the error would show all settings, with the keys
-            raise ValueError("주소로 읽을 수 없습니다. 대괄호의 짝을 확인하세요") from None
+            raise ValueError(phrase("setting.no_address")) from None
         return v
 
     @field_validator("base_url")
@@ -330,7 +332,7 @@ class ModelSettings(_Settings):
     def _must_be_somewhere(cls, v: str, info: ValidationInfo) -> str:
         primary, model = info.data.get("primary"), info.data.get("model", "")
         if not v and primary == "cloud" and not provider_of(model):
-            raise ValueError(f"MODEL={model} 을(를) 어디에 물어야 하는지 알 수 없습니다. OPENAI_BASE_URL 에 그 주소를 적으세요")
+            raise ValueError(phrase("setting.unknown_model", model=model))
         return v
 
     def model_post_init(self, __context) -> None:
@@ -421,14 +423,14 @@ class ModelSettings(_Settings):
         try:
             return json.loads(v) if isinstance(v, str) else v
         except ValueError as e:
-            raise ValueError(f"JSON 이 아닙니다: {e}") from None
+            raise ValueError(phrase("setting.no_json", error=e)) from None
 
     @field_validator("structured_method", "vision_structured_method")
     @classmethod
     def _valid_structured_method(cls, v: str) -> str:
         v = "" if v == "auto" else v            # of koda 0.2, until 0.4
         if v and v not in ("json_schema", "function_calling"):
-            raise ValueError("'json_schema' 나 'function_calling' 이어야 합니다")
+            raise ValueError(phrase("setting.schema_or_function_calling"))
         return v
 
 
@@ -441,7 +443,7 @@ def switch_model(settings: ModelSettings, model: str, provider: str = "", base_u
     here = settings.provider
     target = provider or (here if here in ("local", "custom") else provider_of(model) or here)
     if target not in ("local", "custom", *PROVIDER_PROFILES):
-        raise ValueError(f"provider 는 {'·'.join(('local', 'custom', *PROVIDER_PROFILES))} 중 하나여야 합니다")
+        raise ValueError(phrase("setting.one_of_providers", providers="·".join(("local", "custom", *PROVIDER_PROFILES))))
     values = settings.model_dump()
     if target == "local":
         address = base_url or settings.local_base_url
@@ -450,7 +452,7 @@ def switch_model(settings: ModelSettings, model: str, provider: str = "", base_u
     else:
         address = base_url or (settings.base_url if target == settings.cloud else settings.address_of(target))
         if not address:
-            raise ValueError("provider=custom 에는 base_url 이 필요합니다")
+            raise ValueError(phrase("setting.custom_needs_address"))
         values.update(primary="cloud", model=model, base_url=address)
     if target != here or host_of(address) != host_of(settings.in_use[1]):
         first = load_model_settings()           # it can lead back to the server for which the files have them
@@ -466,18 +468,14 @@ def load_model_settings(env_file: str | None = None) -> ModelSettings:
     return ModelSettings.from_files(env_file)
 
 
-# Settings of koda 0.2 that are gone, and what to do instead. The table goes with 0.4.
-_GONE = {
-    "FALLBACK_ENABLED": "koda 는 스스로 로컬 서버와 클라우드 사이를 넘어가지 않습니다. 어느 쪽을 쓸지는 PRIMARY 로 정하세요",
-    "THINKING_BUDGET_EXPLORE": "탐색 에이전트도 THINKING_BUDGET 을 따릅니다",
-    "BH_SANDBOX": "이제 KODA_SANDBOX 입니다",
-}
+# Settings of koda 0.2 that are gone. The list goes with 0.4.
+_GONE = ("FALLBACK_ENABLED", "THINKING_BUDGET_EXPLORE", "BH_SANDBOX")
 
 
 def gone_settings() -> str:
     """A line for a user who still gives one of them, "" for everybody else."""
     given = {name for path in _env_files() for name, value in read_env(path).items() if value} | {name for name, value in os.environ.items() if value}
-    return " / ".join(f"{name} 설정은 없어졌습니다. {instead}" for name, instead in _GONE.items() if name in given)
+    return " / ".join(phrase(f"setting.gone.{name}") for name in _GONE if name in given)
 
 
 class LangfuseSettings(_Settings):
@@ -502,5 +500,6 @@ def origin(name: str) -> str:
     """Where a setting has its value from, for the user who has to change it. "" for one nobody has given. name: of the field or of the variable."""
     names = ModelSettings.names().get(name) or (name.upper(),)
     if name := next((n for n in names for given in os.environ if given.upper() == n and os.environ[given]), ""):
-        return f"환경변수 {name}"
-    return next((f"{Path(path).resolve()} 의 {n}" for path in reversed(_env_files()) for n, value in read_env(path).items() if n.upper() in names and value), "")
+        return phrase("setting.in_environment", name=name)
+    found = ((path, n) for path in reversed(_env_files()) for n, value in read_env(path).items() if n.upper() in names and value)
+    return next((phrase("setting.in_file", path=Path(path).resolve(), name=n) for path, n in found), "")

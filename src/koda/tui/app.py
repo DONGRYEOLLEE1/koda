@@ -38,7 +38,8 @@ from ..session import Session, SessionBusy
 from ..textfile import tame
 from ..tools.ask import reply
 from ..tools.sandbox import guard
-from ..tools.undo import OTHERS, Undo, few, listed, places
+from ..tools.undo import Undo, few, listed, places
+from ..words import phrase, said
 from ..workspace import Workspace
 from .keys import driver
 from .past import cut_step, finish_step, question, way_of
@@ -91,10 +92,8 @@ from .widgets import (
     todo_text,
 )
 
-_HINT = "요청 입력…  (Alt+Enter·Ctrl+J 줄바꿈 · /help 명령 · Ctrl+Q 종료)"
-_BUSY_HINT = "작업 중에도 입력할 수 있습니다. 보낸 말은 다음 단계에서 바로 전달됩니다"
-_ASKED_HINT, _OWN_HINT = "또는 직접 답장을 쓰세요…", "위의 질문에 답하세요"
-_WORKING = "작업 중"
+_HINT = phrase("prompt.hint")
+_WORKING = phrase("activity.working")
 _IDLE_ONLY = ("/compact", "/undo")      # they touch the history and the files that a running turn is at work on
 _TYPING_PAUSE_S = 1.0       # without a key before a question comes up, or letters meant for the prompt would answer it
 _REVIEW_AFTER_S = 20.0      # of quiet before a session is looked through for things to remember. The next request would share a local server with that
@@ -237,11 +236,11 @@ class SessionRun:
 class KodaTui(App):
     TITLE = "koda"
     BINDINGS = [
-        Binding("ctrl+q", "graceful_quit", "종료", priority=True),      # also while a dialog is open
-        ("ctrl+b", "toggle_panel", "세션 패널"),
-        ("ctrl+o", "view", "이미지"),
-        Binding("ctrl+c", "ctrl_c", "중단/종료", priority=True, show=False),        # the prompt would take it for a copy
-        Binding("escape", "esc", "중단", show=False),
+        Binding("ctrl+q", "graceful_quit", phrase("keys.quit"), priority=True),      # also while a dialog is open
+        ("ctrl+b", "toggle_panel", phrase("keys.sessions")),
+        ("ctrl+o", "view", phrase("keys.picture")),
+        Binding("ctrl+c", "ctrl_c", phrase("keys.stop_or_quit"), priority=True, show=False),        # the prompt would take it for a copy
+        Binding("escape", "esc", phrase("keys.stop"), show=False),
     ]
     CSS = """
     #body { height: 1fr; }
@@ -366,22 +365,22 @@ class KodaTui(App):
         self._gave_way = False                # the panel, to a picture
         self._spin_i = 0
         self._commands: dict[str, tuple[str, object]] = {
-            "/help": ("사용 가능한 명령 목록", self._cmd_help),
-            "/compact": ("대화 앞부분을 요약으로 줄이기", self._cmd_compact),
-            "/undo": ("마지막 턴이 바꾼 파일 되돌리기 (한 번 더 쓰면 그 앞 턴, /undo skip 은 그 턴을 건너뛰기)", self._cmd_undo),
-            "/clear": ("새 스레드 시작(대화 맥락 초기화)", self._cmd_clear),
-            "/resume": ("저장된 세션 열기: /resume [session-id] (인자 없으면 목록에서 선택)", self._cmd_resume),
-            "/rename": ("세션 이름 바꾸기: /rename <이름> (인자 없으면 현재 이름 표시)", self._cmd_rename),
-            "/mcp": ("MCP 서버 상태·도구 보기, 재연결·끄기", self._cmd_mcp),
-            "/status": ("세션·모델·MCP 상태 보기", self._cmd_status),
-            "/context": ("컨텍스트 예산이 어디에 쓰이는지 범주별로 보기", self._cmd_context),
-            "/model": ("모델 전환 (대화형). 단축: /model <모델명> [provider=…] [base_url=…] [key=…], 사고 강도만: /model effort=low", self._cmd_model),
-            "/memory": ("메모리 내용 보기", self._cmd_memory),
-            "/remember": ("메모리에 저장: /remember [user|project] <내용>", self._cmd_remember),
-            "/theme": ("테마 변경: /theme <이름> (인자 없으면 목록)", self._cmd_theme),
-            "/thinking": ("사고 줄 표시 전환: /thinking [show|hide]", self._cmd_thinking),
-            "/exit": ("저장 후 종료", self._cmd_exit),
-            "/quit": ("저장 후 종료", self._cmd_exit),
+            "/help": (phrase("command.does.help"), self._cmd_help),
+            "/compact": (phrase("command.does.compact"), self._cmd_compact),
+            "/undo": (phrase("command.does.undo"), self._cmd_undo),
+            "/clear": (phrase("command.does.clear"), self._cmd_clear),
+            "/resume": (phrase("command.does.resume"), self._cmd_resume),
+            "/rename": (phrase("command.does.rename"), self._cmd_rename),
+            "/mcp": (phrase("command.does.mcp"), self._cmd_mcp),
+            "/status": (phrase("command.does.status"), self._cmd_status),
+            "/context": (phrase("command.does.context"), self._cmd_context),
+            "/model": (phrase("command.does.model"), self._cmd_model),
+            "/memory": (phrase("command.does.memory"), self._cmd_memory),
+            "/remember": (phrase("command.does.remember"), self._cmd_remember),
+            "/theme": (phrase("command.does.theme"), self._cmd_theme),
+            "/thinking": (phrase("command.does.thinking"), self._cmd_thinking),
+            "/exit": (phrase("command.does.exit"), self._cmd_exit),
+            "/quit": (phrase("command.does.exit"), self._cmd_exit),
         }
 
     # --- sessions ---
@@ -503,11 +502,11 @@ class KodaTui(App):
             with_memory = size(skills, None, self._memory.read())
             items = sum(len(self._memory.items(k)) for k in SCOPES)
             self._baseline = [
-                ("시스템 프롬프트", base, "", ""),
-                ("내장 도구", schema_tokens(builtin), f"{len(builtin)}개", ""),
-                ("MCP 도구", schema_tokens(self._mcp_tools), f"{len(self._mcp_tools)}개", "/mcp"),
-                ("스킬", with_skills - base, f"{len(skills)}개" if skills else "없음", ""),
-                ("메모리", with_memory - with_skills, f"{items}개 항목", "/memory"),
+                (phrase("context.part.system_prompt"), base, "", ""),
+                (phrase("context.part.own_tools"), schema_tokens(builtin), phrase("context.count", n=len(builtin)), ""),
+                (phrase("context.part.mcp_tools"), schema_tokens(self._mcp_tools), phrase("context.count", n=len(self._mcp_tools)), "/mcp"),
+                (phrase("context.part.skills"), with_skills - base, phrase("context.count", n=len(skills)) if skills else phrase("context.no_skills"), ""),
+                (phrase("context.part.memory"), with_memory - with_skills, phrase("memory.items", n=items), "/memory"),
             ]
         except Exception:
             self._baseline = []         # the gauge does without
@@ -519,7 +518,7 @@ class KodaTui(App):
         talk = max(0, self._ctx_tokens(run) - sum(tok for _, tok, _, _ in rows))
         from ..agent.context import full_from
         left = max(0, full_from(self._ctx_budget) - self._ctx_tokens(run))
-        return [*rows, ("대화", talk, f"압축까지 {self._k(left)}", "/compact")]
+        return [*rows, (phrase("context.part.conversation"), talk, phrase("context.until_compact", tokens=self._k(left)), "/compact")]
 
     def _grid_cells(self, rows: list) -> list[int]:
         """Cells of the picture for each part, one at least. What that is too many the largest gives up."""
@@ -540,10 +539,10 @@ class KodaTui(App):
         waiting = sum(bool(r.asked) for r in self._runs.values() if r is not run)
         t = Text()
         if waiting:     # a narrow window has no panel to say so. The branch and the servers make room for it
-            how_many = f" {waiting}" if waiting > 1 else ""
-            t.append(f"◐ 다른 세션이 답을 기다림{how_many} ^B", style=f"bold {self._theme_color('warning')}")
+            text = phrase("statusline.others_wait", n=waiting) if waiting > 1 else phrase("statusline.another_waits")
+            t.append(text, style=f"bold {self._theme_color('warning')}")
             t.append(" · ", style="dim")
-        t.append(self._model_name or "모델 미정", style="bold")
+        t.append(self._model_name or phrase("model.none"), style="bold")
         t.append(f" · {self._mode}", style="dim")
         if (branch := run.session.branch) and not waiting:
             t.append(f" · ⎇ {branch}", style="dim")
@@ -554,16 +553,16 @@ class KodaTui(App):
         ratio = min(1.0, used / budget) if budget else 0.0
         color = self._theme_color("success" if ratio < 0.5 else "warning" if ratio < 0.8 else "error")
         filled = round(ratio * _GAUGE_CELLS)
-        t.append("  컨텍스트 ", style="dim")
+        t.append(f"  {phrase('statusline.context')} ", style="dim")
         t.append("█" * filled + "░" * (_GAUGE_CELLS - filled), style=color)
         t.append(f" {ratio:.0%}", style=f"bold {color}")
         return t
 
     def _mcp_text(self) -> str:
         if self._mcp_connecting:
-            return "mcp 연결 중"
+            return phrase("statusline.mcp_connecting")
         failed = sum(1 for s in self._mcp if s.error and s.enabled)
-        return f"mcp {len(self._mcp_tools)}" + (f" (실패 {failed})" if failed else "")
+        return phrase("statusline.mcp_failed", n=len(self._mcp_tools), failed=failed) if failed else phrase("statusline.mcp", n=len(self._mcp_tools))
 
     def _refresh_statusline(self) -> None:
         self.query_one("#statusline", Static).update(self._statusline_text())
@@ -594,37 +593,38 @@ class KodaTui(App):
     async def _cmd_status(self, arg: str) -> None:
         st, s = self._settings, self.runner.session
         provider, model, base_url = self._active_model()
-        mcp = "  ".join(f"{x.name}({'꺼짐' if not x.enabled else '실패' if x.error else len(x.tools)})" for x in self._mcp) \
-            or ("연결 중" if self._mcp_connecting else "없음")
-        open_ids = ", ".join(f"{r.session.id}{'(답변 중)' if r.busy else ''}" for r in self._runs.values())
+        mcp = "  ".join(phrase("status.server", server=x.name, n=len(x.tools)) if x.enabled and not x.error
+                        else phrase("status.server_failed" if x.enabled else "status.server_off", server=x.name) for x in self._mcp) \
+            or phrase("status.servers_connecting" if self._mcp_connecting else "status.no_servers")
+        open_ids = ", ".join(phrase("status.session_at_work", session=r.session.id) if r.busy else r.session.id for r in self._runs.values())
         items = sum(len(self._memory.items(k)) for k in SCOPES)
         sections = [
-            ("세션", [
-                ("ID", f"{s.id} · {len(s.turns)}턴"),
-                ("제목", s.title or "(아직 없음)"),
-                ("브랜치", s.branch or "(없음)"),
-                ("열린 세션", f"{len(self._runs)}개 · {open_ids}"),
+            (phrase("status.part.session"), [
+                ("ID", f"{s.id} · {phrase('session.turns', n=len(s.turns))}"),
+                (phrase("status.row.title"), s.title or phrase("status.no_title")),
+                (phrase("status.row.branch"), s.branch or phrase("status.no_branch")),
+                (phrase("status.row.open_sessions"), phrase("status.open_sessions", n=len(self._runs), sessions=open_ids)),
             ]),
-            ("모델", [
-                ("모델", f"{model} ({provider or '?'})"),
-                ("엔드포인트", base_url or "(미설정)"),
-                ("추론", f"{self._thinking()} · 구조화={getattr(st, 'structured_method', '?')}"
-                         + (" · Responses API" if provider == "openai" and getattr(st, "use_responses_api", False) else "")),
+            (phrase("status.part.model"), [
+                (phrase("status.row.model"), f"{model} ({provider or '?'})"),
+                (phrase("status.row.address"), base_url or phrase("status.no_address")),
+                (phrase("status.row.thinking"), f"{self._thinking()} · {phrase('status.structured', method=getattr(st, 'structured_method', '?'))}"
+                                                + (" · Responses API" if provider == "openai" and getattr(st, "use_responses_api", False) else "")),
             ]),
-            ("환경", [
-                ("승인", self._mode + self._granted_text()),
-                ("OS 샌드박스", guard()),
+            (phrase("status.part.environment"), [
+                (phrase("status.row.approval"), self._mode + self._granted_text()),
+                (phrase("status.row.sandbox"), guard()),
                 ("MCP", mcp),
-                ("워크스페이스", str(self._ws.root)),
-                ("뒤에서 도는 것", " · ".join(still_up()) or "없음"),
-                ("메모리", f"{items}개 항목"),
+                (phrase("status.row.workspace"), str(self._ws.root)),
+                (phrase("status.row.running"), " · ".join(still_up()) or phrase("status.nothing_running")),
+                (phrase("status.row.memory"), phrase("memory.items", n=items)),
             ]),
         ]
-        self.push_screen(InfoScreen("상태  (ESC 닫기)", self._section_text(sections, "컨텍스트 사용량은 /context 로 본다.")))
+        self.push_screen(InfoScreen(phrase("status.title"), self._section_text(sections, phrase("status.see_context"))))
 
     def _granted_text(self) -> str:
         grants = getattr(self.runner.approver, "grants", None)
-        return " · 이번 세션 허용: " + ", ".join(s.label for s in grants.scopes) if grants and grants.scopes else ""
+        return " · " + phrase("status.allowed", what=", ".join(s.label for s in grants.scopes)) if grants and grants.scopes else ""
 
     async def _cmd_context(self, arg: str) -> None:
         run, budget = self._active, self._ctx_budget
@@ -635,8 +635,8 @@ class KodaTui(App):
         dim = muted = "dim"         # Rich does not know the text-muted of a theme
 
         t = Text()
-        t.append(f"  {self._model_name or '모델 미정'}  ", style="bold")
-        t.append(f"{self._k(used)} / {self._k(budget)} 토큰  ", style="bold")
+        t.append(f"  {self._model_name or phrase('model.none')}  ", style="bold")
+        t.append(f"{phrase('context.used', used=self._k(used), all=self._k(budget))}  ", style="bold")
         t.append(f"({used / budget:.0%})\n\n", style=f"bold {muted}")
 
         painted = [colors[i % len(colors)] for i, n in enumerate(cells) for _ in range(n)]
@@ -649,7 +649,7 @@ class KodaTui(App):
                 else:
                     t.append("░", style=dim)
             t.append("\n")
-        t.append(f"  한 칸 = {self._k(round(budget / _GRID_CELLS))} 토큰\n\n", style=muted)
+        t.append(f"  {phrase('context.one_cell', tokens=self._k(round(budget / _GRID_CELLS)))}\n\n", style=muted)
 
         for i, (name, tok, note, cmd) in enumerate(rows):
             t.append("  █ ", style=colors[i % len(colors)])
@@ -661,27 +661,25 @@ class KodaTui(App):
             t.append("\n")
         free = max(0, budget - used)
         t.append("  ░ ", style=dim)
-        t.append(_pad("남은 공간", 16))
+        t.append(_pad(phrase("context.part.free"), 16))
         t.append(_pad(self._k(free), 8), style="bold")
         t.append(f"{free / budget:.1%}", style=muted)
-        t.append("\n\n  " + ("서버가 마지막 답에서 센 값" if run.session.transcript.counted else "아직 답이 없어 추정한 값"), style=muted)
-        self.push_screen(InfoScreen("컨텍스트  (ESC 닫기)", t))
+        t.append("\n\n  " + phrase("context.counted" if run.session.transcript.counted else "context.estimated"), style=muted)
+        self.push_screen(InfoScreen(phrase("context.title"), t))
 
     def _thinking(self) -> str:
         """How hard the agent is asked to think."""
         effort = self._settings.effort if self._settings else ""
-        return {"": "모델이 정한 대로", "none": "사고 끔(켜기: /model effort=medium)"}.get(effort, f"effort={effort}")
+        return {"": phrase("thinking.by_model"), "none": phrase("thinking.off")}.get(effort, f"effort={effort}")
 
     def _set_effort(self, effort: str) -> None:
         self._settings = self._settings.model_copy(update={"reasoning_effort": "none" if effort == "off" else effort})
-        self.notify("사고를 끈다. 다음 요청부터 쓴다" if effort == "off" else f"사고 강도: {effort}. 다음 요청부터 쓴다")
+        self.notify(phrase("thinking.turned_off") if effort == "off" else phrase("thinking.effort", effort=effort))
 
     async def _cmd_model(self, arg: str) -> None:
         """Without an argument it asks for provider, name, address and key one after the other."""
-        usage = ("사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|anthropic|deepseek] [base_url=…] [key=…], "
-                 "사고 강도만 바꾸려면 /model effort=<강도>|off")
         if self._settings is None:
-            self.notify("설정을 읽지 못해 전환할 수 없습니다(.env 확인).", severity="warning")
+            self.notify(phrase("model.no_settings"), severity="warning")
             return
         if not arg:
             self.push_screen(ModelScreen(self._settings), self._apply_model_form)
@@ -693,7 +691,7 @@ class KodaTui(App):
             self._set_effort(effort)
             return
         if len(names) != 1 or effort:
-            self.notify(usage, severity="warning")
+            self.notify(phrase("model.usage"), severity="warning")
             return
         self._switch_model(names[0], opts.get("provider", ""), opts.get("base_url", ""), opts.get("key", ""))
 
@@ -705,14 +703,13 @@ class KodaTui(App):
         try:
             new = switch_model(self._settings, model, provider=provider, base_url=base_url, api_key=api_key)
         except Exception as e:
-            self.notify(f"전환 실패: {e}", severity="error")
+            self.notify(phrase("model.not_switched", error=e), severity="error")
             return
         if new.provider not in ("local", "custom") and not new.cloud_key:
-            said = f"{new.base_url} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다."
-            self.notify(said, severity="warning")
+            self.notify(phrase("model.no_key", address=new.base_url), severity="warning")
             return
-        if new.provider == "anthropic" and (said := claude.missing()):
-            self.notify(said, severity="warning")
+        if new.provider == "anthropic" and (text := claude.missing()):
+            self.notify(text, severity="warning")
             return
         self._settings = new
         self._model_name, self._window = new.in_use[0], 0
@@ -737,17 +734,17 @@ class KodaTui(App):
     def _check_model(self, settings, switched: bool) -> None:
         tell = partial(self.call_from_thread, self.notify)
         try:
-            fitted, served, said = match_local_server(settings)
+            fitted, served, text = match_local_server(settings)
         except Exception as e:      # an address that is none, for one
             if switched:
-                tell(f"모델 서버를 확인하지 못했습니다: {type(e).__name__}: {e}", severity="error")
+                tell(phrase("model.not_checked", kind=type(e).__name__, error=e), severity="error")
             return
         if settings.primary == "local" and not served.id and not switched:         # it is away, and what is known of it stays
             return
         name, url, _ = fitted.in_use
         self.call_from_thread(self._model_is, settings, name, fitted.context_budget_tokens)
         if switched:
-            tell(f"모델 전환: {name} · {url}" + (f"\n{said}" if said else ""), severity="warning" if said else "information")
+            tell(phrase("model.switched", model=name, address=url) + (f"\n{text}" if text else ""), severity="warning" if text else "information")
 
     def _model_is(self, settings, name: str, window: int) -> None:
         if settings is self._settings:      # not after yet another /model
@@ -762,7 +759,7 @@ class KodaTui(App):
             try:
                 await work(*args)
             except Exception as e:
-                self.notify(f"MCP 작업을 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error")
+                self.notify(phrase("mcp.failed", kind=type(e).__name__, error=e), severity="error")
 
         self.run_worker(go(), group="mcp")
 
@@ -772,7 +769,7 @@ class KodaTui(App):
             try:
                 self._mcp = await connect_mcp(self._mcp_dirs, cwd=self._ws.root, before=before, in_use=self._at_work)
             except Exception as e:  # the adapter is not installed, for one. koda goes on with its own tools
-                self.notify(f"MCP 사용 불가: {e}", severity="warning")
+                self.notify(phrase("mcp.unavailable", error=e), severity="warning")
             self._mcp_left += [s for s in before if s not in self._mcp or not s.enabled]
             self.post_message(McpLoaded(self._mcp))
         await self._close_left()
@@ -802,7 +799,7 @@ class KodaTui(App):
         self._apply_mcp()
         failed = [s.name for s in self._mcp if s.error and s.enabled]
         if failed:
-            self.notify(f"MCP 연결 실패: {', '.join(failed)} (/mcp 로 확인)", severity="warning")
+            self.notify(phrase("mcp.not_connected", servers=", ".join(failed)), severity="warning")
         for screen in self.screen_stack:        # also below the dialog that adds a server
             if isinstance(screen, McpScreen):
                 screen.refresh_servers(connecting=False, servers=self._mcp)
@@ -816,7 +813,7 @@ class KodaTui(App):
     async def _cmd_mcp(self, arg: str) -> None:
         def reconnect(server) -> None:
             server.enabled = True
-            self.notify(f"MCP '{server.name}' 재연결 중…")
+            self.notify(phrase("mcp.reconnecting", server=server.name))
             self._mcp_work(self._reconnect_mcp, server)
 
         def toggle(server) -> None:
@@ -858,35 +855,35 @@ class KodaTui(App):
             name, spec = spec_from_text(text, name)
             path = write_config(config_path(name, "user", self._ws.root), name, spec)
         except (OSError, ValueError) as e:
-            self.notify(f"추가하지 못했습니다: {e}", severity="error", timeout=6)
+            self.notify(phrase("mcp.not_added", error=e), severity="error", timeout=6)
             return
-        await self._reload_mcp(f"MCP '{name}' 추가됨 · {path}")
+        await self._reload_mcp(phrase("mcp.added", server=name, path=path))
 
     async def _delete_mcp(self, server) -> None:
         try:
             path = remove_config(server.name, self._ws.root)
         except (OSError, ValueError) as e:
-            self.notify(f"삭제 실패: {e}", severity="error")
+            self.notify(phrase("mcp.not_deleted", error=e), severity="error")
             return
         if path is None:
-            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning")
+            self.notify(phrase("mcp.no_file", server=server.name), severity="warning")
             return
-        await self._reload_mcp(f"MCP '{server.name}' 삭제됨")
+        await self._reload_mcp(phrase("mcp.deleted", server=server.name))
 
     async def _persist_mcp(self, server) -> None:
         """On or off in the settings file, for later runs too. d only switches this session."""
         path = find_config(server.name, self._ws.root)
         if path is None:
-            self.notify(f"설정 파일을 찾지 못했습니다: {server.name}", severity="warning")
+            self.notify(phrase("mcp.no_file", server=server.name), severity="warning")
             return
         on = not server.enabled
         try:
             set_enabled(path, server.name, on)
         except (OSError, ValueError) as e:
-            self.notify(f"저장 실패: {e}", severity="error")
+            self.notify(phrase("mcp.not_saved", error=e), severity="error")
             return
         server.enabled = on
-        await self._reload_mcp(f"MCP '{server.name}' {'켬' if on else '끔'} (설정에 기록)")
+        await self._reload_mcp(phrase("mcp.turned_on" if on else "mcp.turned_off", server=server.name))
 
     def _theme_color(self, name: str) -> str:
         """The color a theme has for something. The ANSI themes name colors of the terminal, which Rich knows without the prefix."""
@@ -937,10 +934,10 @@ class KodaTui(App):
     def _on_panel_delete(self, msg: SessionPanel.Delete) -> None:
         run = self._runs.get(msg.session_id)
         if msg.session_id == self._active_id:
-            self.notify("현재 보고 있는 세션은 삭제할 수 없습니다 (다른 세션으로 옮긴 뒤 지우세요).", severity="warning")
+            self.notify(phrase("session.delete_not_this"), severity="warning")
             return
         if run is not None and run.busy:
-            self.notify("답변 중인 세션은 삭제할 수 없습니다.", severity="warning")
+            self.notify(phrase("session.delete_not_at_work"), severity="warning")
             return
 
         def done(ok) -> None:
@@ -954,15 +951,15 @@ class KodaTui(App):
                 run.conv.remove()
             try:
                 if Session.delete(self._ws.root, msg.session_id):
-                    self.notify(f"세션 삭제됨: {msg.session_id}")
+                    self.notify(phrase("session.deleted", session=msg.session_id))
             except SessionBusy as e:
-                self.notify(str(e), severity="warning")
+                self.notify(said(e), severity="warning")
             except OSError as e:
-                self.notify(f"지우지 못했습니다: {e}", severity="error")
+                self.notify(phrase("session.not_deleted", error=e), severity="error")
             self.refresh_panel()
 
-        body = f"세션 {msg.session_id} 의 저장 파일을 삭제합니다. 되돌릴 수 없습니다."
-        self._ask(self._active, partial(confirmation, "세션 삭제", body, "삭제"), done)
+        body = phrase("session.delete_asked", session=msg.session_id)
+        self._ask(self._active, partial(confirmation, phrase("session.delete_title"), body, phrase("session.delete")), done)
 
     async def _switch_to(self, session_id: str) -> None:
         """An open session goes on as it is, any other is loaded and written on the screen."""
@@ -974,16 +971,17 @@ class KodaTui(App):
             try:
                 session = Session.load(self._ws.root, session_id)
             except FileNotFoundError:
-                ids = ", ".join(Session.list_ids(self._ws.root)) or "없음"
-                self.notify(f"세션 없음: {session_id} (목록: {ids})", severity="warning")
+                ids = ", ".join(Session.list_ids(self._ws.root))
+                text = phrase("session.not_found", session=session_id, sessions=ids) if ids else phrase("session.no_sessions", session=session_id)
+                self.notify(text, severity="warning")
                 return
             except Exception as e:      # a file that is broken or not koda's
-                self.notify(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})", severity="error")
+                self.notify(phrase("session.unreadable", session=session_id, kind=type(e).__name__, error=e), severity="error")
                 return
             run = await self._mount_run(session)
         await self._activate(run)
         s = run.session
-        self.notify(f"세션 전환 · {s.id} ({len(s.turns)}턴)" + (" · 답변 중" if run.busy else ""))
+        self.notify(phrase("session.switched", session=s.id, n=len(s.turns)) + (f" · {phrase('session.answering')}" if run.busy else ""))
 
     async def _mount_run(self, session) -> SessionRun:
         run = self._new_run(session)
@@ -1029,11 +1027,11 @@ class KodaTui(App):
         self.default_screen.set_class(self.size.height < _LOW, "-low")
         self.query_one("#activity", Static).display = busy and room
         self.query_one("#statusline", Static).display = self.query_one(Footer).display = room
-        self.query_one("#prompt", PromptArea).placeholder = _ASKED_HINT if asked else _BUSY_HINT if busy else _HINT
+        self.query_one("#prompt", PromptArea).placeholder = phrase("prompt.asked") if asked else phrase("prompt.at_work") if busy else _HINT
         if asked:
             self._active.question.fit(self.size.height)
             if self._active.question.request is None:
-                self.query_one("#prompt", PromptArea).placeholder = _OWN_HINT
+                self.query_one("#prompt", PromptArea).placeholder = phrase("prompt.confirm")
         self._show_todos()
         if self._at_work:
             self._activity_timer.resume()
@@ -1057,15 +1055,15 @@ class KodaTui(App):
         """What goes on. The call comes last, because it is what a narrow window can do without."""
         turn, t = run.turn, Text()
         t.append(f"{self._spin()} ", style=f"bold {self._theme_color('accent')}")
-        t.append("답을 기다리는 중" if run.asked else turn.label, style="bold")
+        t.append(phrase("activity.waits_for_answer") if run.asked else turn.label, style="bold")
         t.append(f" · {elapsed_text(int(time.monotonic() - turn.began))}", style="dim")
         if turn.thinking and not run.asked:
-            t.append(f" · 생각 중 ~{turn.thinking} tok", style="dim italic")
+            t.append(f" · {phrase('activity.thinking', tokens=turn.thinking)}", style="dim italic")
         if run.queue:
-            t.append(f" · 대기 중인 요청 {len(run.queue)}건", style="bold")
+            t.append(f" · {phrase('activity.queued', n=len(run.queue))}", style="bold")
         if turn.detail and not run.asked:
-            others = f" 외 {len(turn.steps) - 1}" if len(turn.steps) > 1 else ""
-            t.append(f" · {turn.detail}{others}", style="dim")
+            step = phrase("activity.and_others", step=turn.detail, n=len(turn.steps) - 1) if len(turn.steps) > 1 else turn.detail
+            t.append(f" · {step}", style="dim")
         return t
 
     def on_unmount(self) -> None:
@@ -1147,13 +1145,13 @@ class KodaTui(App):
                 run.question.stays()
             entry = self._commands.get(name)
             if entry is None:
-                self.notify(f"알 수 없는 명령: {name} (/help 로 목록 확인)", severity="warning")
+                self.notify(phrase("command.unknown", command=name), severity="warning")
                 self._put_back(run, event.value)
             elif why := unusable(name, "".join(arg)):
                 self.notify(why, severity="warning")
                 self._put_back(run, event.value)
             elif run.busy and name in _IDLE_ONLY:
-                self.notify(f"{name} 는 답변이 끝난 뒤에 쓸 수 있습니다.", severity="warning")
+                self.notify(phrase("command.not_now", command=name), severity="warning")
                 self._put_back(run, event.value)
             else:
                 if run.question is not None and run.question.request is None:
@@ -1163,7 +1161,7 @@ class KodaTui(App):
                 try:
                     await entry[1]("".join(arg))
                 except Exception as e:      # a full disk or an odd file must not end koda, and with it the turns of all sessions
-                    self.notify(f"{name} 을(를) 끝내지 못했습니다: {type(e).__name__}: {e}", severity="error")
+                    self.notify(phrase("command.failed", command=name, kind=type(e).__name__, error=e), severity="error")
                     self._put_back(run, event.value)
             return
         question = run.question if event.reply else None
@@ -1204,13 +1202,13 @@ class KodaTui(App):
             if fn not in seen:      # /quit is /exit
                 seen.add(fn)
                 rows.add_row(name, Text(summary))
-        self.push_screen(InfoScreen("사용 가능한 명령  (ESC 닫기)", rows))
+        self.push_screen(InfoScreen(phrase("command.title"), rows))
 
     async def _cmd_clear(self, arg: str) -> None:
         """The session before stays open, and the panel leads back to it."""
         run = await self._mount_run(Session(self._ws.root))
         await self._activate(run)
-        self.notify(f"새 스레드 시작 · 세션 {run.session.id}")
+        self.notify(phrase("session.started", session=run.session.id))
 
     async def _cmd_resume(self, arg: str) -> None:
         if arg:
@@ -1218,7 +1216,7 @@ class KodaTui(App):
             return
         sessions = [s for s in self._panel_rows() if s["id"] != self._active_id]
         if not sessions:
-            self.notify("열 수 있는 다른 세션이 없습니다.")
+            self.notify(phrase("session.no_other"))
             return
 
         def picked(session_id) -> None:
@@ -1245,9 +1243,9 @@ class KodaTui(App):
             await run.conv.remove_children(drawn[:first])
         if more:
             run.left_out += more
-            said = f"(앞의 요청 {run.left_out}개는 화면에서 뺐습니다. 세션에는 그대로 있습니다: {run.session.path})"
+            text = phrase("session.left_out", n=run.left_out, path=run.session.path)
             await run.conv.remove_children(".left-out")
-            await run.conv.mount(Static(said, classes="turn-footer left-out", markup=False), before=0)
+            await run.conv.mount(Static(text, classes="turn-footer left-out", markup=False), before=0)
 
     async def _replay_history(self, run: SessionRun) -> None:
         turns, answers, drawn, lines = run.session.turns, run.session.history[1::2], [], 0
@@ -1269,7 +1267,7 @@ class KodaTui(App):
     async def _cmd_rename(self, arg: str) -> None:
         s = self.runner.session
         if not arg:
-            self.notify(f"현재 세션 이름: {s.title or '(없음)'}. /rename <이름> 으로 바꿉니다.")
+            self.notify(phrase("session.name_is", name=s.title) if s.title else phrase("session.no_name"))
             return
         try:
             with s.working():
@@ -1277,13 +1275,13 @@ class KodaTui(App):
                 if s.turns:
                     s.save()
         except (OSError, SessionBusy) as e:
-            self.notify(str(e), severity="warning")
+            self.notify(said(e), severity="warning")
             return
         self.refresh_panel()
-        self.notify(f"세션 이름: {s.title}")
+        self.notify(phrase("session.renamed", name=s.title))
 
     async def _cmd_memory(self, arg: str) -> None:
-        self.push_screen(InfoScreen("메모리  (ESC 닫기)", self._memory.read() or "(비어 있음)"))
+        self.push_screen(InfoScreen(phrase("memory.title"), self._memory.read() or phrase("memory.empty")))
 
     async def _cmd_remember(self, arg: str) -> None:
         scope, note = parse_remember(arg)
@@ -1292,11 +1290,11 @@ class KodaTui(App):
         except ValueError as e:
             self.notify(self._memory.refused(e), severity="warning")
             return
-        self.notify(f"기억함({'사용자' if scope == 'user' else '이 프로젝트'})." if saved else "이미 기억하고 있습니다.")
+        self.notify(phrase("memory.saved_user" if scope == "user" else "memory.saved_project") if saved else phrase("memory.known"))
 
     @on(MemorySaved)
     def _on_memory_saved(self, msg: MemorySaved) -> None:
-        self.notify(msg.note, title="기억함 (/memory 로 보기)")
+        self.notify(msg.note, title=phrase("memory.noted"))
 
     def _review_when_quiet(self, run: SessionRun) -> None:
         """Looks once through the session for what later ones should know, when nothing has happened for a while after a turn."""
@@ -1314,19 +1312,19 @@ class KodaTui(App):
     async def _cmd_theme(self, arg: str) -> None:
         """Without a name it lists them. The next koda begins with the one that was chosen."""
         if not arg:
-            self.notify(f"현재: {self.theme}\n사용 가능: {', '.join(sorted(self.available_themes))}", title="테마")
+            self.notify(phrase("theme.list", theme=self.theme, themes=", ".join(sorted(self.available_themes))), title=phrase("theme.title"))
         elif arg not in self.available_themes:
-            self.notify(f"알 수 없는 테마: {arg} (/theme 로 목록 확인)", severity="warning")
+            self.notify(phrase("theme.unknown", theme=arg), severity="warning")
         else:
             self.theme = arg
             keep_setting("KODA_THEME", arg)
-            self.notify(f"테마: {arg}")
+            self.notify(phrase("theme.chosen", theme=arg))
 
     async def _cmd_thinking(self, arg: str) -> None:
         self._thinking_visible = (arg == "show") if arg else not self._thinking_visible
         for step in self.query(ReasoningStep):
             step.display = self._thinking_visible
-        self.notify(f"사고 표시: {'켬' if self._thinking_visible else '끔'}")
+        self.notify(phrase("thinking.shown" if self._thinking_visible else "thinking.hidden"))
 
     @on(Collapsible.Expanded)
     def _on_expanded(self, event: Collapsible.Expanded) -> None:
@@ -1339,7 +1337,7 @@ class KodaTui(App):
     async def _cmd_undo(self, arg: str) -> None:
         def waits() -> bool:
             if self._at_work:
-                self.notify("답변 중인 세션이 있습니다. 끝난 뒤에 되돌리세요.", severity="warning")
+                self.notify(phrase("undo.not_now"), severity="warning")
             return self._at_work
 
         if waits():
@@ -1347,41 +1345,42 @@ class KodaTui(App):
         run = self._active
         undo = Undo(run.session)
         if undo.turn is None:
-            self.notify("되돌릴 수정이 없습니다.")
+            self.notify(phrase("undo.nothing_to_undo"))
             return
         if arg == "skip":
             try:
                 undo.skip()
-                self.notify("그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다.")
+                self.notify(phrase("undo.skipped"))
             except (OSError, SessionBusy) as e:
-                self.notify(str(e), severity="warning")
+                self.notify(said(e), severity="warning")
             return
         try:
             plan = await asyncio.to_thread(undo.plan)
         except OSError as e:
-            self.notify(f"되돌릴 수 없는 턴입니다: {e}\n이 턴을 건너뛰려면 /undo skip", severity="warning")
+            self.notify(phrase("undo.no_way_back", error=e), severity="warning")
             return
         if not plan.own and not plan.others:
-            left = f" 그대로 둔 파일: {few(places(plan.stays))}" if plan.stays else ""
-            self.notify(f"되돌릴 수 있는 파일이 없는 턴입니다.{left}\n이 턴을 건너뛰려면 /undo skip", severity="warning")
+            text = phrase("undo.only_files_that_stay", files=few(places(plan.stays))) if plan.stays else phrase("undo.no_files")
+            self.notify(text, severity="warning")
             return
 
         def go(others: bool) -> None:
             if waits():         # another session has got something to do since koda has asked
                 return
-            self._begin(run, "수정 되돌리는 중")        # a request sent meanwhile waits, or it would read files that are about to change
+            self._begin(run, phrase("activity.undoing"))        # a request sent meanwhile waits, or it would read files that are about to change
             self.run_worker(partial(run.runner.undo, undo, others), thread=True, group=f"turn-{run.session.id}")
 
         def ask_others(ok) -> None:
             if ok and plan.others:
-                body = [f"요청: {undo.words}", "", OTHERS, "", *listed(plan.others, {} if plan.own else plan.stays)]
-                self._ask(run, partial(confirmation, "수정 되돌리기", "\n".join(body), "이것도 되돌리기"), lambda ok: go(ok) if ok or ok is False and plan.own else None)
+                body = [phrase("undo.request", request=undo.words), "", phrase("undo.others"), "", *map(said, listed(plan.others, {} if plan.own else plan.stays))]
+                self._ask(run, partial(confirmation, phrase("undo.title"), "\n".join(body), phrase("undo.yes_others")),
+                          lambda ok: go(ok) if ok or ok is False and plan.own else None)
             elif ok:
                 go(False)
 
         if plan.own:
-            body = [f"요청: {undo.words}", "", *listed(plan.own, plan.stays)]
-            self._ask(run, partial(confirmation, "수정 되돌리기", "\n".join(body), "되돌리기"), ask_others)
+            body = [phrase("undo.request", request=undo.words), "", *map(said, listed(plan.own, plan.stays))]
+            self._ask(run, partial(confirmation, phrase("undo.title"), "\n".join(body), phrase("undo.yes")), ask_others)
         else:
             ask_others(True)
 
@@ -1395,7 +1394,7 @@ class KodaTui(App):
     async def _cmd_compact(self, arg: str) -> None:
         """The agent writes a memo first, so this can take as long as a reply."""
         run = self._active
-        self._begin(run, "문맥 압축")
+        self._begin(run, phrase("activity.compacting"))
         self.run_worker(run.runner.compact_now, thread=True, exclusive=True, group=f"turn-{run.session.id}")
 
     async def _start_turn(self, run: SessionRun, task: str) -> None:
@@ -1511,12 +1510,12 @@ class KodaTui(App):
             turn.detail = title_of(which)       # it is still being written. What it is about stands at its end
         elif kind == "sent_back":
             await self._drop_answer(run)
-            turn.label, turn.away = "이어서 진행", False
+            turn.label, turn.away = phrase("activity.goes_on"), False
             self.notify(says(msg.phase), severity="information" if which == "job" else "warning")
         elif kind == "lost":
             await self._drop_reply(run)
             waited, turn.away = turn.away, which != "endless"
-            turn.label = says("wait:server") if turn.away else "이어서 진행"
+            turn.label = says("wait:server") if turn.away else phrase("activity.goes_on")
             if not (waited and turn.away):       # the bar goes on saying it
                 self.notify(says(msg.phase), severity="warning")
         elif kind == "edit":
@@ -1534,7 +1533,7 @@ class KodaTui(App):
         elif kind == "model":
             self.notify(which, severity="warning")
         elif kind == "memory":
-            self.notify(which, title="기억함 (/memory 로 보기)")
+            self.notify(which, title=phrase("memory.noted"))
         elif kind in ("mcp", "note"):
             self.notify(says(msg.phase))
 
@@ -1662,9 +1661,9 @@ class KodaTui(App):
     # Mark, color and words below an answer.
     _VERDICTS = {
         "": ("✓", "success", ""),
-        "pass": ("✓", "success", "검증 통과"),
-        "unverified": ("?", "warning", "확인하지 못함"),
-        "fail": ("✗", "error", "검증을 통과하지 못함"),
+        "pass": ("✓", "success", phrase("verdict.pass")),
+        "unverified": ("?", "warning", phrase("verdict.unverified")),
+        "fail": ("✗", "error", phrase("verdict.fail")),
     }
 
     @on(TurnDone)
@@ -1678,13 +1677,13 @@ class KodaTui(App):
         if final and not answered:
             await self._put(run, Markdown(final, classes="answer"))
         if not run.turn.widgets:
-            await run.conv.mount(Static("(응답 없음)", classes="turn-footer", markup=False))
+            await run.conv.mount(Static(phrase("turn.no_answer"), classes="turn-footer", markup=False))
         await run.conv.mount(Static(self._footer(run, result), classes="turn-footer"))
         run.conv.anchor()
         if result.get("empty_final"):
             self.notify(self._why_empty(result), severity="error")
         if run is not self._active:
-            self.notify(f"'{run.session.title or run.session.id}' 세션 답변 완료")
+            self.notify(phrase("session.answered", session=run.session.title or run.session.id))
         self._end_turn(run)
         await self._start_queued(run)
         if not run.busy:
@@ -1697,12 +1696,12 @@ class KodaTui(App):
         color = self._theme_color(color)
         t = Text()
         t.append(mark, style=color)
-        t.append(f" 완료 · {int(time.monotonic() - run.turn.began)}초", style="dim")
+        t.append(f" {phrase('turn.done', seconds=int(time.monotonic() - run.turn.began))}", style="dim")
         if judged:
             t.append(" · ", style="dim")
             t.append(judged, style=color if verdict == "pass" else f"bold {color}")
         if result.get("verify_detail"):
-            t.append(f"\n판정: {result['verify_detail']}", style="dim")
+            t.append(f"\n{phrase('verdict.reason', reason=result['verify_detail'])}", style="dim")
         if result.get("empty_final"):
             t.append(f"\n{self._why_empty(result)}", style=self._theme_color("warning"))
         return t
@@ -1710,16 +1709,15 @@ class KodaTui(App):
     @staticmethod
     def _why_empty(result: dict) -> str:
         reason = result.get("empty_reason") or "unknown"
-        hint = "출력 예산 소진(재시도 권장)" if reason == "length_truncation" else "재시도 권장"
-        kept = "실행한 도구는 히스토리에 남김" if result.get("tool_calls") else "히스토리에 저장하지 않음"
-        return f"빈 응답: {hint} (사유: {reason}) · {kept}"
+        text = phrase("turn.empty_no_room" if reason == "length_truncation" else "turn.empty", reason=reason)
+        return f"{text} · {phrase('turn.tools_kept' if result.get('tool_calls') else 'turn.nothing_kept')}"
 
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
         run = self._run_of(msg)
         await self._close_prose(run)
-        kept = f"그때까지 한 일: {msg.did} (/undo 로 파일 수정을 되돌릴 수 있음)" if msg.did else "실행된 것은 없음"
-        await run.conv.mount(Static(Text(f"⏹ 중단됨 · {kept}", style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
+        text = phrase("turn.stopped_after", did=msg.did) if msg.did else phrase("turn.stopped")
+        await run.conv.mount(Static(Text(text, style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
         run.conv.anchor()
         self._end_turn(run)
         self._give_back(run, msg.unanswered)
@@ -1729,10 +1727,11 @@ class KodaTui(App):
         run = self._run_of(msg)
         run.turn.failed = True      # the panel says so until the next turn
         await self._close_prose(run)
-        did = f"\n그때까지 한 일: {msg.did}" if msg.did else ""
-        await run.conv.mount(Static(Text(f"턴 실패: {msg.error}{did}", style=f"bold {self._theme_color('error')}"), classes="turn-footer"))
+        text = phrase("turn.failed", error=msg.error)
+        did = f"\n{phrase('turn.did_before', did=msg.did)}" if msg.did else ""
+        await run.conv.mount(Static(Text(f"{text}{did}", style=f"bold {self._theme_color('error')}"), classes="turn-footer"))
         run.conv.anchor()
-        self.notify(f"턴 실패: {msg.error}", severity="error")
+        self.notify(text, severity="error")
         self._end_turn(run)
         self._give_back(run, msg.unanswered)
 
@@ -1740,7 +1739,7 @@ class KodaTui(App):
     async def _on_compact_done(self, msg: CompactDone) -> None:
         run = self._run_of(msg)
         self._end_turn(run)
-        self.notify(msg.note, title="문맥 압축")
+        self.notify(msg.note, title=phrase("compact.title"))
         await self._start_queued(run)
 
     @on(Delivered)
@@ -1799,7 +1798,7 @@ class KodaTui(App):
         steps = [s for w in way if isinstance(w, ProcessGroup) for s in w.steps()] + [w for w in way if isinstance(w, AgentStep)]
         if len(way) < 2 or not steps:
             return
-        line = WorkLine(f"{elapsed_text(int(time.monotonic() - turn.began))} 작업함 · {in_short(steps)}", way)
+        line = WorkLine(phrase("turn.worked", time=elapsed_text(int(time.monotonic() - turn.began)), steps=in_short(steps)), way)
         await run.conv.mount(line, before=next((w for w in turn.widgets[turn.answer_from:] if w.is_attached), None))
 
     @staticmethod
@@ -1896,8 +1895,9 @@ class KodaTui(App):
         msg = run.asked[0]
         approves = isinstance(msg, ApprovalRequest)
         if run is not self._active:
-            waits = f"'{msg.tool}' 승인을" if approves else "답을"
-            self.notify(f"'{run.session.title or run.session.id}' 세션이 {waits} 기다립니다.", severity="warning")
+            name = run.session.title or run.session.id
+            text = phrase("session.waits_for_approval", session=name, tool=msg.tool) if approves else phrase("session.waits_for_answer", session=name)
+            self.notify(text, severity="warning")
             return
         wait = self._last_key_at + _TYPING_PAUSE_S - time.monotonic()
         if wait > 0:
@@ -1916,7 +1916,7 @@ class KodaTui(App):
 
         self._ask(run, partial(approval if approves else enquiry, msg), answered)
         if len(self.screen_stack) > 1:
-            self.notify("에이전트가 답을 기다립니다. 이 창을 닫으면 보입니다.", severity="warning")
+            self.notify(phrase("question.below_window"), severity="warning")
 
     async def _keep_question(self, run: SessionRun, question: str) -> None:
         """What the agent wanted to know and nobody has answered is something it has said. An answer stands in the conversation with its question."""
@@ -2005,7 +2005,7 @@ class KodaTui(App):
         if not text:
             return False
         self.copy_to_clipboard(text)
-        self.notify(f"복사됨 · {len(text)}자")
+        self.notify(phrase("clipboard.copied", n=len(text)))
         return True
 
     # --- stopping and leaving ---
@@ -2018,7 +2018,7 @@ class KodaTui(App):
 
     def action_graceful_quit(self) -> None:
         if self._at_work and not self._again("ctrl+q"):
-            self.notify("작업 중입니다. 바로 Ctrl+Q 를 한 번 더 누르면 멈추고 종료합니다. 한 일은 남고, 다음에 이어서 할 수 있습니다.", severity="warning", timeout=_AGAIN_S)
+            self.notify(phrase("leave.at_work"), severity="warning", timeout=_AGAIN_S)
             return
         self._leave()
 
@@ -2035,9 +2035,9 @@ class KodaTui(App):
             self._leave()
             return
         if self._stop(self._active):
-            self.notify("답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다.", timeout=_AGAIN_S)
+            self.notify(phrase("leave.stops_or_quit"), timeout=_AGAIN_S)
         else:
-            self.notify("한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료).", timeout=_AGAIN_S)
+            self.notify(phrase("leave.ctrl_c_again"), timeout=_AGAIN_S)
 
     def action_esc(self) -> None:
         """Says no to a question. Otherwise it stops an answer, as in other tools of this kind. That takes two, because the first can be meant for a window that has just closed."""
@@ -2054,9 +2054,9 @@ class KodaTui(App):
         if not run.busy or run.turn.stopping:
             return
         if self._again("escape") and self._stop(run):
-            self.notify("답변을 중단합니다.")
+            self.notify(phrase("leave.stops"))
         else:
-            self.notify("한 번 더 Esc 를 누르면 답변을 중단합니다.", timeout=_AGAIN_S)
+            self.notify(phrase("leave.esc_again"), timeout=_AGAIN_S)
 
     def on_key(self, event: Key) -> None:
         """A key that nobody has taken. In silence somebody whose keyboard writes other letters would take koda for dead."""
@@ -2070,7 +2070,7 @@ class KodaTui(App):
             prompt.focus()
             prompt.insert(event.character)
         elif not letter.isascii() and (held or shortcuts) and "super" not in held and not self._again("other letters"):       # Cmd belongs to the terminal
-            self.notify(f"단축키는 영문 글자입니다. 지금 누른 키는 {event.key.capitalize()} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요.", severity="warning")
+            self.notify(phrase("keys.other_letters", key=event.key.capitalize()), severity="warning")
 
     def on_paste(self, event: Paste) -> None:
         """What is pasted, or a file that is dropped on the terminal, while something without a text has the keys."""
@@ -2089,7 +2089,7 @@ class KodaTui(App):
         if not run.runner.cancel_turn():
             return False
         self._drop_question(run)
-        run.turn.label, run.turn.stopping = "중단 중", True
+        run.turn.label, run.turn.stopping = phrase("activity.stopping"), True
         return True
 
     async def _on_message(self, message) -> None:
@@ -2099,7 +2099,7 @@ class KodaTui(App):
         try:
             await super()._on_message(message)
         except (NoMatches, MountError):         # they went in the middle of it
-            if not self._close_requested:
+            if self.is_running and not self._close_requested:
                 raise
 
     def _leave(self) -> None:
@@ -2118,18 +2118,18 @@ def run_tui(args) -> int:
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
 
-    settings, model_name, window, said = None, "", 0, ""
+    settings, model_name, window, text = None, "", 0, ""
     try:
         from ..config import load_model_settings
         settings = load_model_settings()
-        fitted, _, said = match_local_server(settings)
+        fitted, _, text = match_local_server(settings)
         model_name, window = fitted.in_use[0], fitted.context_budget_tokens
     except Exception:       # the screen comes up all the same, and says so when it is asked for something
         pass
 
-    notices = [said, gone_settings()]
+    notices = [text, gone_settings()]
     if left:
-        notices.append(f"지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\". 왼쪽 목록(Ctrl+B)에서 열면 이어서 할 수 있습니다.")
+        notices.append(phrase("session.cut_off", session=left))
     app = KodaTui(
         ws, session, Memory(ws.root), None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), auto_yes=args.yolo, settings=settings,
         model_name=model_name, window=window, notice="\n".join(filter(None, notices)),
@@ -2139,10 +2139,10 @@ def run_tui(args) -> int:
     app.run()
     final = app.runner.session      # the one on the screen at the end, not the one koda started with
     if app.runner.unsaved:
-        _err(f"세션을 저장하지 못했습니다: {final.id}")
+        _err(phrase("session.not_saved", session=final.id))
     elif final.history:
-        _err(f"세션 저장됨: {final.id}  (재개: koda --resume {final.id})")
+        _err(phrase("session.saved", session=final.id))
     farewell()
     if log.is_file() and log.stat().st_size > before:
-        _err(f"MCP 서버 로그: {log}")
+        _err(phrase("mcp.log", path=log))
     return 0

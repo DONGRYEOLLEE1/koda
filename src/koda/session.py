@@ -13,16 +13,15 @@ from langchain_core.messages import AIMessage
 
 from .checkpoint import Edit, way_back
 from .config import mark, store_of
+from .facts import Fact, again, fact, said, stored
 from .files import locked
 from .proc import Jobs
 from .seen import Seen
 from .textfile import tame
 from .transcript import Transcript
+from .words import known, phrase
 
 _DAMAGED = (OSError, ValueError, AttributeError, TypeError, KeyError)       # what reading a session file can raise that is not one: [], null, half a file
-_DOUBT = {"fail": "실패, 위 내용은 확인되지 않았다", "unverified": "확인하지 못함"}
-_KILLED = "(답이 끝나기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"
-_AT_WORK = "(다른 koda 창에서 작업 중이다.)"
 _LOCK_S = 0.1           # who only asks whether somebody is at work holds the lock for a moment, too
 
 
@@ -83,7 +82,7 @@ class Session:
                 self._lock.parent.mkdir(parents=True, exist_ok=True)
                 with ExitStack() as hold:
                     if not locked(hold.enter_context(open(self._lock, "w")), _LOCK_S):
-                        raise SessionBusy(f"세션 {self.id} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요")
+                        raise SessionBusy(fact("session_busy", session=self.id))
                     if self.transcript.outdated or self.path.is_file() and self.path.stat().st_mtime_ns != self._stamp:
                         self._read()
                     self._end_cut_off()
@@ -118,8 +117,8 @@ class Session:
             else:
                 self.path.unlink(missing_ok=True)
 
-    def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None) -> None:
-        """The end of the turn that has begun. record: what koda saw it do. undo: see checkpoint.way_back()."""
+    def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None, ended: Fact | None = None) -> None:
+        """The end of the turn that has begun. record: what koda saw it do. undo: see checkpoint.way_back(). ended: why, when it is not by its answer."""
         self.updated_at = time.time()
         if not self.begun:
             self.turns.append({"at": self.updated_at})
@@ -130,6 +129,7 @@ class Session:
             "record": record,
             "undo": undo,
             "request": self.transcript.unfinished,          # its entry in the log
+            **({"ended": stored(ended)} if ended else {}),
         }
 
     def _end_cut_off(self) -> None:
@@ -137,13 +137,13 @@ class Session:
         self._add_missing()
         log, start = self.transcript, self.transcript.unfinished
         if self.begun:
-            entries, edits, said = log.entries[start:] if start >= 0 else [], {}, log.answer
+            entries, edits, answer = log.entries[start:] if start >= 0 else [], {}, log.answer
             for e in entries:
                 if e.kind == "edit":
                     edits.setdefault(e.data["path"], []).append(Edit(e.data["found"], e.data["left"]))
             before = next((e.data["checkpoint"] for e in entries if e.kind == "snapshot"), "")
             undo = way_back(self.root, before, edits) if before or edits else None
-            self.add_turn(log.asked or self.begun["task"], f"{said}\n\n{_KILLED}".strip(), "unverified" if said and before else None, undo=undo)
+            self.add_turn(log.asked or self.begun["task"], answer, "unverified" if answer and before else None, undo=undo, ended=fact("end_killed"))
             self._write()
             if start >= 0:
                 log.mend()
@@ -161,13 +161,12 @@ class Session:
         """What was said, for the screen: [{"role": "user"|"assistant", "content": str}]."""
         out = []
         for t in self.turns:
-            if "answer" in t:
-                answer = t["answer"]
-            else:
-                answer = _AT_WORK if _in_use(self._lock) else f"{self.transcript.answer}\n\n{_KILLED}".strip()
-            if doubt := _DOUBT.get(t.get("verdict") or ""):
-                answer += f"\n\n(koda 검증: {doubt})"
-            out += [{"role": "user", "content": t["task"]}, {"role": "assistant", "content": answer}]
+            answer, ended = t.get("answer"), again(t.get("ended"))
+            if answer is None:
+                at_work = _in_use(self._lock)
+                answer, ended = "" if at_work else self.transcript.answer, phrase("session.at_work") if at_work else fact("end_killed")
+            notes = [answer, ended and f"({said(ended)})", known(f"session.doubt.{t.get('verdict')}") and phrase(f"session.doubt.{t['verdict']}")]
+            out += [{"role": "user", "content": t["task"]}, {"role": "assistant", "content": "\n\n".join(filter(None, notes))}]
         return out
 
     # --- on disk ---
@@ -276,7 +275,7 @@ class Session:
         """저장된 세션 파일을 삭제한다. 있었으면 True. SessionBusy: another koda is at work in it."""
         s = cls(ws_root, session_id)
         if _in_use(s._lock):
-            raise SessionBusy(f"세션 {session_id} 은(는) 다른 koda 창에서 작업 중이라 지우지 않았습니다")
+            raise SessionBusy(phrase("session.busy_not_deleted", session=session_id))
         files = [p for p in (s.path, s.transcript.path) if p.is_file()]
         for p in [*files, s._lock]:
             p.unlink(missing_ok=True)

@@ -20,6 +20,7 @@ from .files import _ask_git
 from .shellwords import ASSIGNMENT, SHELLS, WRAPPERS, Command, Walk, Word, program, read_line
 from .textfile import visible
 from .toolnames import DELETE_TOOLS, EDIT_TOOLS, SHELL_TOOLS
+from .words import phrase
 
 
 # --- what a person reads ---
@@ -38,7 +39,7 @@ def _changes(args: dict) -> str:
     """The path of an edit, then the lines that go and come."""
     lines = [str(args.get("path"))]
     if "start_line" in args:
-        lines[0] += f" ({args['start_line']}~{args.get('end_line')}줄)"
+        lines[0] += phrase("approval.lines", first=args["start_line"], last=args.get("end_line"))
     for edit in args["edits"] if isinstance(args.get("edits"), list) else [args]:
         if isinstance(edit, dict):
             lines += [f"- {line}" for line in str(edit.get("old") or "").splitlines()]
@@ -51,16 +52,16 @@ def preview(name: str, args: dict, why: str = "") -> str:
     if name in SHELL_TOOLS:
         text = "$ " + command_text(args)
         if said := " ".join(str(args.get("description") or "").split()):        # below the command, because it only is what the agent says of it
-            text += f"\n(에이전트의 설명: {said[:200]})"
+            text += "\n" + phrase("approval.described", text=said[:200])
     elif name in EDIT_TOOLS:
         text = _changes(args)
     elif name in DELETE_TOOLS or name == "undo":
         text = "\n".join(str(args[key]) for key in ("about", "path") if args.get(key))
     elif acts_on_a_server(name, args):
-        text = f"{args['target']} 를 열어 실행\n{args['script']}"
+        text = phrase("approval.on_a_page", target=args["target"]) + f"\n{args['script']}"
     else:
         text = redact(repr(args))[0]
-    return visible(f"주의: {why}\n{text}" if why else text)
+    return visible(phrase("approval.mind", why=why) + f"\n{text}" if why else text)
 
 
 # --- what only reads ---
@@ -318,20 +319,20 @@ class Grants:
     def offers(self, name: str, args: dict) -> list[Scope]:
         """What a person may allow beyond this one call, narrowest first."""
         if name in EDIT_TOOLS:
-            return [Scope("edits", "파일 만들기와 고치기")]
+            return [Scope("edits", phrase("approval.edits"))]
         if name in DELETE_TOOLS or name == "undo":
             return []
         if name not in SHELL_TOOLS:
-            return [Scope("tool", f"{name} 도구", (name,))]
+            return [Scope("tool", phrase("approval.tool", tool=name), (name,))]
         command = command_text(args)
         if check_command(command, self._root):
             return []
-        narrow = Scope("same", "글자까지 똑같은 이 명령", (command,))
+        narrow = Scope("same", phrase("approval.same_command"), (command,))
         kinds = [_kinds(words, self._root) for words in _more_than_reads(command, self._root) or []]
         said = dict.fromkeys(f"`{_begins(shlex.join(both[0]))} …`" for both in kinds if both)
         if kinds and all(kinds) and len(said) <= _MOST_IN_A_QUESTION:
-            narrow = Scope("commands", f"{', '.join(said)} 명령 (프로젝트의 어느 파일에나)", tuple(k for both in kinds for k in both))
-        return [narrow, Scope("shell", "모든 셸 명령")]
+            narrow = Scope("commands", phrase("approval.commands", commands=", ".join(said)), tuple(k for both in kinds for k in both))
+        return [narrow, Scope("shell", phrase("approval.all_commands"))]
 
 
 def _begins(command: str, most: int = 60) -> str:

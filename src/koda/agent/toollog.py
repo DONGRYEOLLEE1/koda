@@ -12,6 +12,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from ..approvals import acts_on_a_server, is_read_only
 from ..artifacts import redact
 from ..checkpoint import Edit
+from ..facts import Fact, fact, joined
 from ..files import content_id
 from ..notes import SUB_AGENTS
 from ..prompts import note_text
@@ -77,7 +78,7 @@ class ToolLog(BaseCallbackHandler):
         self._looks: dict[str, tuple[str, str]] = {}    # edit tools at work: (file, what they have found there)
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
         self._since: dict[int, int] = {}            # position in calls of its result: the same number, -1 for a job of an earlier turn
-        self._returns: list[int] = []               # positions in calls of the undo tool, where files went back
+        self._returns: dict[int, Fact] = {}         # positions in calls of the undo tool, where files went back, and what it says of that
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
         name, call, args = (serialized or {}).get("name") or "tool", str(run_id), inputs if isinstance(inputs, dict) else {}
@@ -137,7 +138,7 @@ class ToolLog(BaseCallbackHandler):
             if beside and name == "run_command":
                 self._started[beside] = len(self.calls)
             if beside and name == "undo":
-                self._returns.append(len(self.calls))
+                self._returns[len(self.calls)], = beside
             self._record(name, args, ok, text)
 
     def job_done(self, number: int, command: str, text: str) -> None:
@@ -191,19 +192,19 @@ class ToolLog(BaseCallbackHandler):
     @property
     def put_back(self) -> list[str]:
         """What the undo tool has reported, of the calls that put files back."""
-        return [_first_line(self.calls[i][3]) for i in self._returns]
+        return list(self._returns.values())
 
-    def digest(self) -> str:
+    def digest(self) -> Fact:
         """What this turn has done, for the record of it. Written by koda, so it cannot claim work that did not happen."""
         ran = [(args, _first_line(said)) for name, args, _, said in self.calls if name == "run_command"]
         halfway = [short(args) for name, args in self._pending.values() if name not in LOOK_TOOLS | TALK_TOOLS and name not in SUB_AGENTS]
         others = sum(name != "run_command" and name not in EDIT_TOOLS | TALK_TOOLS for name, *_ in self.calls) - len(self._returns)
-        return " · ".join(filter(None, [
-            f"수정한 파일: {short(', '.join(self.edited))}" if self.edited else "",
+        return joined(" · ", filter(None, [
+            self.edited and fact("did_edited", files=short(", ".join(self.edited))),
             *self.put_back,
-            f"실행한 명령 {len(ran)}개, 마지막은 `{short(ran[-1][0])}` → {ran[-1][1]}" if ran else "",
-            f"도중에 멈춘 호출(어디까지 됐는지 모른다): {', '.join(halfway)}" if halfway else "",
-            f"읽기·검색 등 {others}번" if others else ""]))
+            ran and fact("did_ran", n=len(ran), last=short(ran[-1][0]), came=ran[-1][1]),
+            halfway and fact("did_halfway", calls=", ".join(halfway)),
+            others and fact("did_looked", n=others)]))
 
     def evidence(self, room: int = 10**9) -> str:
         """Every call in one line, in order. Behind it all that was typed and all that came back, as far as `room` characters reach, the newest first:

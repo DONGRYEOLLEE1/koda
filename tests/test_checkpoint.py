@@ -17,6 +17,7 @@ from koda import checkpoint
 from koda.agent.toollog import ToolLog
 from koda.checkpoint import Checkpoints, way_back
 from koda.config import store_of
+from koda.facts import again
 from koda.files import project_files
 from koda.workspace import Workspace
 
@@ -162,7 +163,7 @@ def test_without_git_the_verifier_hears_that_there_is_no_list(tmp_path, monkeypa
     monkeypatch.setenv("PATH", "/nonexistent")
     turn = Turn(tmp_path).edit("a.py", "x = 2\n").besides({"b.py": "2\n"}).end()
     assert turn.before == turn.after == "" and turn.evidence() == (["…", "M a.py *"], "")
-    assert "git 이 없거나" in way_back(tmp_path, turn.before, turn.log.edits)["why"]
+    assert "git 이 없거나" in again(way_back(tmp_path, turn.before, turn.log.edits)["why"])
 
 
 def test_diff_of_a_file_in_another_encoding_can_be_read(tmp_path):

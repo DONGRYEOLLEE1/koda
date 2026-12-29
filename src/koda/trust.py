@@ -17,15 +17,16 @@ from pathlib import Path
 from .config import LangfuseSettings, ModelSettings, koda_home, read_env, store_of
 from .credentials import redact
 from .textfile import visible, write_atomic
+from .words import phrase
 
 _ENV_REF = re.compile(r"\$\{(\w+)")
 _MEANS = {
-    "대화와 코드, 키가 이 주소로 간다": ("OPENAI_BASE_URL", "LOCAL_OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"),
-    "이미지가 이 주소로 간다": ("VISION_BASE_URL",),
-    "대화 전체가 이 추적 서버에도 간다": ("LANGFUSE_HOST",),
-    "이 MCP 도구들은 묻지 않고 실행한다": ("KODA_MCP_AUTO_APPROVE",),
-    "off 면 셸 명령을 OS 샌드박스 없이 실행한다": ("KODA_SANDBOX",),
-    "셸 명령이 워크스페이스 밖의 이 폴더에도 쓸 수 있다": ("KODA_WRITABLE",),
+    "conversation": ("OPENAI_BASE_URL", "LOCAL_OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"),
+    "pictures": ("VISION_BASE_URL",),
+    "traces": ("LANGFUSE_HOST",),
+    "unasked": ("KODA_MCP_AUTO_APPROVE",),
+    "unguarded": ("KODA_SANDBOX",),
+    "writable": ("KODA_WRITABLE",),
 }
 Item = tuple[str, str, object]          # (where it stands, what koda would do with it, all that is agreed to)
 _settled: dict[str, tuple[str, bool]] = {}      # for as long as koda runs: what the user has said for this once, or what could not be written
@@ -44,17 +45,17 @@ def _what(spec: dict) -> str:
     """A server as it would run, nothing left out but credentials."""
     args = spec.get("args") or []
     if spec.get("url"):
-        does = [f"{spec['url']} 에 연결"]
+        does = [phrase("trust.brings.connects", address=spec["url"])]
     elif spec.get("command"):
-        does = [f"`{' '.join(map(str, [spec['command'], *(args if isinstance(args, list) else [args])]))}` 실행"]
+        does = [phrase("trust.brings.runs", command=" ".join(map(str, [spec["command"], *(args if isinstance(args, list) else [args])])))]
     else:
-        does = ["실행할 것도 접속할 곳도 없다"]
+        does = [phrase("trust.brings.does_nothing")]
     for part in ("cwd", "env", "headers", "enabled"):
         if (value := spec.get(part)) not in (None, {}, []):
             shown = ", ".join(redact(f"{k}={v}")[0] for k, v in value.items()) if isinstance(value, dict) else value
             does.append(f"{part}: {shown}")
     given = dict.fromkeys(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False, default=str)))
-    return "  ".join(does) + (f"  (사용자의 환경변수 {', '.join(given)} 을(를) 넘긴다)" if given else "")
+    return "  ".join(does) + ("  " + phrase("trust.brings.passes_on", names=", ".join(given)) if given else "")
 
 
 def _servers(folder: Path, own: dict[str, str]) -> Iterator[Item]:
@@ -71,7 +72,7 @@ def _servers(folder: Path, own: dict[str, str]) -> Iterator[Item]:
             if isinstance(spec, dict) and spec != {"enabled": False}:
                 used[name] = _filled(merged(mine.get(name, {}), spec), own)         # what is not said here comes from the user's own server of that name
         if used:
-            yield f"mcps/{path.name}", "\n".join(f"서버 {name}: {_what(spec)}" for name, spec in used.items()), used
+            yield f"mcps/{path.name}", "\n".join(phrase("trust.brings.server", server=name, does=_what(spec)) for name, spec in used.items()), used
 
 
 def _settings(folder: Path) -> Iterator[Item]:
@@ -80,9 +81,9 @@ def _settings(folder: Path) -> Iterator[Item]:
     known = {name for model in (ModelSettings, LangfuseSettings) for names in model.names().values() for name in names}
     for name, value in said.items():
         if value and name.upper() in known:
-            why = next((text for text, names in _MEANS.items() if name.upper() in names), "")
+            why = next((phrase(f"trust.means.{what}") for what, names in _MEANS.items() if name.upper() in names), "")
             theirs = [n for n in _ENV_REF.findall(raw.get(name) or "") if n not in raw]
-            notes = "; ".join(filter(None, [why, f"사용자의 환경변수 {', '.join(theirs)} 의 값이다" if theirs else ""]))
+            notes = "; ".join(filter(None, [why, phrase("trust.brings.value_of", names=", ".join(theirs)) if theirs else ""]))
             yield f".env {name}", redact(f"{name}={value}")[0] + (f"  ({notes})" if notes else ""), value
 
 
@@ -92,10 +93,16 @@ def _past(folder: Path) -> Iterator[Item]:
         return
     from .memory import left_in
     sessions, memories = sorted({p.stem for p in (folder / ".koda" / "sessions").glob("*.json*")}), left_in(folder)
-    if sessions or memories:
-        said = "와 ".join(filter(None, [f"세션 {len(sessions)}개" if sessions else "", f"기억 {len(memories)}개" if memories else ""]))
-        # Not what is in the sessions: a koda in a container goes on writing them.
-        yield ".koda", f"예전 버전의 koda 가 남긴 {said}를 이어서 씀", [sessions, memories]
+    if sessions and memories:
+        said = phrase("trust.brings.past_both", sessions=phrase("trust.brings.sessions", n=len(sessions)), memories=phrase("trust.brings.memories", n=len(memories)))
+    elif sessions:
+        said = phrase("trust.brings.past_sessions", n=len(sessions))
+    elif memories:
+        said = phrase("trust.brings.past_memories", n=len(memories))
+    else:
+        return
+    # Not what is in the sessions: a koda in a container goes on writing them.
+    yield ".koda", said, [sessions, memories]
 
 
 def left_by_older(folder: Path) -> bool:
@@ -119,7 +126,7 @@ def brought(folder: Path) -> list[Item]:
         try:
             items += look()
         except Exception as e:
-            items.append((where, f"읽지 못했다({type(e).__name__}: {e})", repr(e)))
+            items.append((where, phrase("trust.brings.unreadable", kind=type(e).__name__, error=e), repr(e)))
     return items
 
 

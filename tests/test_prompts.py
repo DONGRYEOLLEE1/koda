@@ -23,7 +23,7 @@ def test_no_workspace_prefixed_tool_names():
 def test_every_prompt_is_used():
     source = "\n".join(p.read_text(encoding="utf-8") for p in (_PROMPTS.parent).rglob("*.py"))
     names = [str(p.relative_to(_PROMPTS).with_suffix("")) for p in _PROMPTS.rglob("*.md")]
-    unused = [name for name in names if f'"{name}"' not in source]
+    unused = [name for name in names if f'"{name}"' not in source and f'"{name}.' not in source]
     assert unused == []
 
 

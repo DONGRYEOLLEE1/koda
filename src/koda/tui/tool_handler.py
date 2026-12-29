@@ -8,47 +8,48 @@ from ..artifacts import redact
 from ..notes import ASIDE, AT_WORK, SUB_AGENTS, agent_key
 from ..tools import ask, todo
 from ..transcript import text_of
+from ..words import phrase
 from .model import ReasoningEnd, ReplyStart, TodoList, ToolEnd, ToolStart
 
 _SHOWN = 20_000     # characters of a text that the screen keeps. Whoever has allowed edits for the session sees a change here only
 
-# What a tool is called on the screen, and the arguments that say what a call is about: the first one that is given.
+# The tools with a name of their own on the screen, and the arguments that say what a call is about: the first one that is given.
 _TOOLS = {
-    "read_file": ("읽기", "path"),
-    "list_files": ("목록", "path"),
-    "search_text": ("검색", "query"),
-    "run_readonly_command": ("조사", "description", "command"),
-    "run_command": ("명령", "description", "command"),
-    "job": ("뒤에서 도는 명령 확인",),
-    "write_file": ("쓰기", "path"),
-    "edit_file": ("수정", "path"),
-    "multi_edit": ("다중수정", "path"),
-    "patch_file": ("패치", "path"),
-    "delete_path": ("삭제", "path"),
-    "undo": ("앞 요청 되돌리기",),
-    "explore": ("탐색 위임", "question"),
-    "delegate": ("일 맡기기", "title"),
-    "parse_screen": ("화면 분석", "path"),
-    "render_page": ("렌더", "target"),
-    "screen_diff": ("화면 비교", "after"),
-    "analyze_image": ("이미지 보기", "path"),
-    "read_artifact": ("긴 출력 다시 읽기",),
-    "recall": ("앞 대화 찾아보기", "query"),
-    "remember": ("기억해 두기", "text"),
-    "skill": ("스킬 읽기", "name"),
-    todo.NAME: ("할 일 목록",),
-    ask.NAME: ("질문", "question"),
+    "read_file": ("path",),
+    "list_files": ("path",),
+    "search_text": ("query",),
+    "run_readonly_command": ("description", "command"),
+    "run_command": ("description", "command"),
+    "job": (),
+    "write_file": ("path",),
+    "edit_file": ("path",),
+    "multi_edit": ("path",),
+    "patch_file": ("path",),
+    "delete_path": ("path",),
+    "undo": (),
+    "explore": ("question",),
+    "delegate": ("title",),
+    "parse_screen": ("path",),
+    "render_page": ("target",),
+    "screen_diff": ("after",),
+    "analyze_image": ("path",),
+    "read_artifact": (),
+    "recall": ("query",),
+    "remember": ("text",),
+    "skill": ("name",),
+    todo.NAME: (),
+    ask.NAME: ("question",),
 }
 LOOKS = frozenset({"read_file", "list_files", "search_text", "run_readonly_command"})       # one after the other they share a line
 
 
 def label_of(tool: str) -> str:
-    return _TOOLS[tool][0] if tool in _TOOLS else tool
+    return phrase(f"tool.{tool}") if tool in _TOOLS else tool
 
 
 def about(tool: str, args: dict) -> str:
     """What a call is about, in one line. A tool koda does not know, such as one of an MCP server, is told by its first text."""
-    keys = _TOOLS[tool][1:] if tool in _TOOLS else args
+    keys = _TOOLS.get(tool, args)
     text = next((v for k in keys if isinstance(v := args.get(k), str) and v.strip()), "")
     return shown(" ".join(text.split()))
 
@@ -59,7 +60,7 @@ def title_of(tool: str, what: str = "") -> str:
 
 def shown(text: str) -> str:
     """What the screen gets of a text. Cut before it is masked: an output can be megabytes long, and koda stands still while a pattern runs over it."""
-    return redact(text[:_SHOWN])[0] + (" …(생략)" if len(text) > _SHOWN else "")
+    return redact(text[:_SHOWN])[0] + (phrase("tool.cut") if len(text) > _SHOWN else "")
 
 
 class ToolActivityHandler(BaseCallbackHandler):
@@ -92,7 +93,7 @@ class ToolActivityHandler(BaseCallbackHandler):
         name = self._names.pop(run_id, "")
         if name in (todo.NAME, ask.NAME):
             return
-        self._post(ToolEnd(run_id, shown(text if ok else f"오류: {text}"), ok=ok, name=name, agent=AT_WORK.get()))
+        self._post(ToolEnd(run_id, shown(text if ok else phrase("tool.error", text=text)), ok=ok, name=name, agent=AT_WORK.get()))
 
     @staticmethod
     def _of_the_agent(tags) -> bool:

@@ -17,7 +17,8 @@ from textual.events import Click, Key
 from textual.widgets import Static
 
 from ..approvals import preview
-from ..toolnames import EDIT_TOOLS
+from ..toolnames import EDIT_TOOLS, SHELL_TOOLS
+from ..words import phrase
 from .model import ApprovalRequest, UserQuestion
 from .tool_handler import label_of
 
@@ -58,7 +59,8 @@ class Question(Vertical):
     """The mark stands at the answer that Enter would give now, and nowhere when Enter would do something else."""
 
     can_focus = False       # but in a window that has no prompt
-    BINDINGS = [("up", "move(-1)", "위"), ("down", "move(1)", "아래"), ("enter", "confirm", "확인"), ("escape", "refuse", "거부")]
+    BINDINGS = [("up", "move(-1)", phrase("question.up")), ("down", "move(1)", phrase("question.down")), ("enter", "confirm", phrase("question.confirm")),
+                ("escape", "refuse", phrase("question.refuse"))]
 
     def __init__(self, title: str, body: Content, answers: list[Answer], then: Callable[[object], None], *, first: int = 0, in_words: str = "",
                  request: ApprovalRequest | UserQuestion | None = None) -> None:
@@ -126,17 +128,17 @@ class Question(Vertical):
             choice.mark(n == at)
             if n == at and choice.is_attached:
                 self.scroll_to_widget(choice, animate=False)        # where the answers alone are higher than the window
-        more = " · PgUp·PgDn 내용 넘겨 보기" if self._body.max_scroll_y else ""
+        more = f" · {phrase('question.page')}" if self._body.max_scroll_y else ""
         if self._said:
             keys = self._said
         elif not self._here:
-            keys = "답하려면 번호를 치거나 마우스로 누르세요"
+            keys = phrase("question.click_or_number")
         elif self.older:
-            keys = "쓰던 글은 이 질문의 답이 되지 않습니다. 답하려면 글을 지우거나 마우스로 누르세요"
+            keys = phrase("question.draft_is_no_answer")
         elif at is None:
-            keys = f"Enter 로 답장 · {self._in_words}" if self._in_words else "번호를 적거나 ↑↓ 로 고르고 Enter"
+            keys = f"{phrase('question.enter_replies')} · {self._in_words}" if self._in_words else phrase("question.choose")
         else:
-            keys = f"↑↓ 나 번호로 고르고 Enter · Esc {self._answers[-1].title}"
+            keys = phrase("question.choose_or_esc", answer=self._answers[-1].title)
         self._keys.update(keys + more)
         self.set_class(at is None or bool(self._said), "-says")         # also where there is no room for what is usual
 
@@ -152,10 +154,10 @@ class Question(Vertical):
         elif (n := self._meant(text)) is not None:
             self.give(self._answers[n].value)
         elif len(text.strip()) == 1 and any(answer.letter for answer in self._answers):
-            self._written, self._said = "", f"'{text.strip()}' 은(는) 답이 아닙니다. 번호를 적거나 ↑↓ 로 고르고 Enter"
+            self._written, self._said = "", phrase("question.no_such_answer", typed=text.strip())
             self._draw()
         elif not self._in_words:
-            self._said = "답이 아닙니다. 번호를 적거나 ↑↓ 로 고르고 Enter"
+            self._said = phrase("question.no_answer")
             self._draw()
             return None
         else:
@@ -210,25 +212,29 @@ class Question(Vertical):
 
 def approval(request: ApprovalRequest, then: Callable[[object], None]) -> Question:
     """May this call run? True for this once, an approvals.Scope for the session, False for no."""
-    scopes = [Answer("이번 세션 동안 승인", scope.label, f"approve_session_{letter}", scope, letter) for letter, scope in zip("as", request.offers)]
-    colors = {"+ ": "$text-success", "- ": "$text-error"} if request.tool in EDIT_TOOLS else {"$ ": "bold", "(에": _MUTED}
-    text = preview(request.tool, request.args, request.why)
+    scopes = [Answer(phrase("approval.session"), scope.label, f"approve_session_{letter}", scope, letter) for letter, scope in zip("as", request.offers)]
+    colors = {"+ ": "$text-success", "- ": "$text-error"} if request.tool in EDIT_TOOLS else {"$ ": "bold"}
+    lines = preview(request.tool, request.args, request.why).split("\n")
+    styles = [colors.get(line[:2], "") for line in lines]
+    if request.tool in SHELL_TOOLS and str(request.args.get("description") or "").split():
+        styles[-1] = _MUTED         # what the agent says of its command, see preview()
     return Question(
-        f"승인 필요 · {label_of(request.tool)}", Content("\n").join(Content.styled(line, colors.get(line[:2], "")) for line in text.split("\n")),
-        [Answer("승인", "이번 한 번만" if scopes else "이번 한 번만. 세션 동안 허용할 수 없는 호출이라 매번 묻습니다", "approve", True, "y"), *scopes,
-         Answer("거부", "실행하지 않습니다", "deny", False, "n")],
-        then, in_words="실행하지 않고 이 말을 에이전트에게 전합니다", request=request)
+        phrase("approval.title", tool=label_of(request.tool)), Content("\n").join(map(Content.styled, lines, styles)),
+        [Answer(phrase("approval.yes"), phrase("approval.once" if scopes else "approval.each_time"), "approve", True, "y"), *scopes,
+         Answer(phrase("approval.no"), phrase("approval.not_run"), "deny", False, "n")],
+        then, in_words=phrase("approval.words_passed_on"), request=request)
 
 
 def enquiry(request: UserQuestion, then: Callable[[object], None]) -> Question:
     """What the agent wants to know: the label that was chosen, False when it is passed over."""
     return Question(
-        "질문", Content.styled(request.question, "bold"),
-        [*(Answer(label, about, f"option_{n}", label) for n, (label, about) in enumerate(request.options, 1)), Answer("건너뛰기", "에이전트가 알아서 정합니다", "skip", False)],
-        then, in_words="고르는 대신 이렇게 답합니다", request=request)
+        phrase("question.title"), Content.styled(request.question, "bold"),
+        [*(Answer(label, about, f"option_{n}", label) for n, (label, about) in enumerate(request.options, 1)),
+         Answer(phrase("question.skip"), phrase("question.agent_decides"), "skip", False)],
+        then, in_words=phrase("question.answers_in_words"), request=request)
 
 
 def confirmation(title: str, body: str, yes: str, then: Callable[[object], None]) -> Question:
     """Of koda itself, before something that cannot be taken back, such as deleting a session. So Enter alone does nothing of the kind."""
     return Question(
-        title, Content(body), [Answer(yes, "", "confirm_yes", True, "y"), Answer("취소", "", "confirm_no", False, "n")], then, first=1)
+        title, Content(body), [Answer(yes, "", "confirm_yes", True, "y"), Answer(phrase("question.cancel"), "", "confirm_no", False, "n")], then, first=1)

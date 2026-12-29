@@ -26,6 +26,7 @@ from textual.widgets.option_list import Option, OptionDoesNotExist
 from ..config import PROVIDER_PROFILES
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
+from ..words import phrase, said
 from .model import DIFF_TOOLS, ToolStart
 from .question import Question, confirmation
 from .tool_handler import LOOKS, label_of, title_of
@@ -165,7 +166,7 @@ class StepLine(Collapsible):
         self.failed = False
         self._state: bool | None = None
         self._said: tuple[str, bool] | None = None      # what came back, and whether it went well
-        self._body = Static(f"$ {command}" if command else "실행 중…", markup=False)
+        self._body = Static(f"$ {command}" if command else phrase("step.running"), markup=False)
         # Textual sets -collapsed when it mounts the widget. Until then the output would count, and the view jump by its height.
         super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run -collapsed")
         self._refresh_title()
@@ -217,7 +218,7 @@ class StepLine(Collapsible):
         if self._tool_name in DIFF_TOOLS and body.startswith("@@"):
             self._body.update(Group(Text(summary), _diff(body)))
         else:
-            self._body.update((f"$ {self._command}\n" if self._command else "") + (output or "(출력 없음)"))
+            self._body.update((f"$ {self._command}\n" if self._command else "") + (output or phrase("step.no_output")))
 
 
 def _diff(text: str) -> Syntax:
@@ -230,7 +231,7 @@ class ExploreStep(StepLine):
     def __init__(self) -> None:
         self._calls: dict[str, tuple[str, str, str]] = {}       # by the id: (tool, what it is about, command)
         self._outputs: dict[str, tuple[str, bool]] = {}
-        super().__init__("탐색")
+        super().__init__(phrase("step.looks"))
 
     @property
     def labels(self) -> list[str]:
@@ -248,7 +249,7 @@ class ExploreStep(StepLine):
     def add(self, run_id: str, tool: str, about: str, command: str = "") -> None:
         self._calls[run_id] = tool, about, command
         self.set_state(None)
-        parts = ["탐색"]
+        parts = [phrase("step.looks")]
         for same, calls in groupby(self._calls.values(), key=lambda call: call[0]):
             parts.append(f"{label_of(same)} {', '.join(what for _, what, _ in calls)}")
         self._label = " · ".join(parts)
@@ -273,8 +274,8 @@ class ExploreStep(StepLine):
             self.set_state(True)
         parts = []
         for key, (tool, what, command) in self._calls.items():
-            body, _ = self._outputs.get(key, ("실행 중…", True))
-            parts.append(f"--- {title_of(tool, what)}\n" + (f"$ {command}\n" if command else "") + (body or "(출력 없음)"))
+            body, _ = self._outputs.get(key, (phrase("step.running"), True))
+            parts.append(f"--- {title_of(tool, what)}\n" + (f"$ {command}\n" if command else "") + (body or phrase("step.no_output")))
         self._body.update("\n".join(parts))
 
 
@@ -290,7 +291,7 @@ def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
 class ReasoningStep(StepLine):
     """The thoughts of one reply. A click opens all of them."""
 
-    labels = ["사고"]
+    labels = [phrase("step.thought")]
 
     def __init__(self, text: str) -> None:
         super().__init__(text.strip().partition("\n")[0], glyph="∙")
@@ -342,7 +343,7 @@ class DiffBlock(Static):
     """What an edit has changed. It is no step but a result, so it is seen without a click. A long one folds into its title once the answer has been read."""
 
     SHORT = 12      # lines that never fold. Half of all changes are longer, and those of one request often fill several windows
-    BINDINGS = [("enter", "turn", "접기·펼치기")]
+    BINDINGS = [("enter", "turn", phrase("step.fold"))]
 
     def __init__(self, title: str, diff: str) -> None:
         self._title, self._lines = title, diff
@@ -381,7 +382,7 @@ class AgentStep(StepLine, Steps):
         self._ended = ""
         self.last: StepLine | None = None
         super().__init__(task, name, glyph="◆")
-        self._body.update("일하는 중…")
+        self._body.update(phrase("agent.still_works"))
 
     def start(self) -> None:
         self.waits, self._t0 = False, time.monotonic()
@@ -390,9 +391,9 @@ class AgentStep(StepLine, Steps):
     def _refresh_title(self) -> None:
         if not self._ended:
             self._secs = int(time.monotonic() - self._t0)
-        state = self._ended or ("차례를 기다리는 중" if self.waits else "일하는 중")
+        state = self._ended or phrase("agent.waits" if self.waits else "agent.works")
         took = "" if self.waits else elapsed_text(self._secs)
-        used = f"도구 {self._used}번" if self._used else ""
+        used = phrase("agent.calls", n=self._used) if self._used else ""
         self.title = Content(" · ".join(filter(None, [f"{self._glyph} {state}", took, used, self._doing, self._label])))
 
     def tick(self) -> None:
@@ -415,9 +416,9 @@ class AgentStep(StepLine, Steps):
         self._refresh_title()
         self.set_state(True)
         self.failed = not ok
-        self._ended, self._doing = "실패" if self.failed else "끝남", ""
+        self._ended, self._doing = phrase("agent.failed" if self.failed else "agent.done"), ""
         self._refresh_title()
-        self._body.update(f"보고\n{output or '(보고 없음)'}")
+        self._body.update(f"{phrase('agent.report')}\n{output or phrase('agent.no_report')}")
 
 
 class Step(Protocol):
@@ -431,9 +432,8 @@ class Step(Protocol):
 def in_short(steps: list[Step]) -> str:
     """What was done in these steps: `읽기 6 · 검색 2 · 명령 10 · 실패 1`. Thoughts count when there is nothing else."""
     acts = [s for s in steps if not isinstance(s, ReasoningStep)] or steps
-    done = Counter(what for s in acts for what in s.labels)
-    done["실패"] = sum(s.failures for s in acts)
-    return " · ".join(f"{what} {n}" for what, n in done.items() if n)
+    done = [*Counter(what for s in acts for what in s.labels).items(), (phrase("step.failed"), sum(s.failures for s in acts))]
+    return " · ".join(f"{what} {n}" for what, n in done if n)
 
 
 class ProcessGroup(Steps):
@@ -446,7 +446,7 @@ class ProcessGroup(Steps):
         self._added = 0
         self._folding = self.told = False
         self.last: StepLine | None = None
-        super().__init__(title="실행 중", collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
+        super().__init__(title=phrase("step.group_running"), collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
 
     @property
     def full(self) -> bool:
@@ -489,7 +489,7 @@ class WorkLine(Static):
     What was changed stays."""
 
     can_focus = True
-    BINDINGS = [("enter", "turn", "접기·펼치기")]
+    BINDINGS = [("enter", "turn", phrase("step.fold"))]
 
     def __init__(self, text: str, way: list) -> None:
         self._says, self._way = text, way
@@ -513,20 +513,20 @@ def todo_text(todos: list[dict], rows: int = 6) -> Text:
     """The list for the screen: around what is being done when it is longer than there is room for."""
     now = next((i for i, t in enumerate(todos) if t["status"] != "completed"), len(todos))
     first = max(0, min(now - 2, len(todos) - rows))
-    out = Text(f"할 일 {sum(t['status'] == 'completed' for t in todos)}/{len(todos)}", style="bold")
+    out = Text(phrase("todo.title", done=sum(t["status"] == "completed" for t in todos), all=len(todos)), style="bold")
     for t in todos[first:first + rows]:
         mark, style = {"completed": ("✓", "dim"), "in_progress": ("▸", "bold")}.get(t["status"], ("○", ""))
         out.append(f"\n {mark} {' '.join(t['content'].split())}", style=style)
     if len(todos) > rows:
-        out.append(f"\n   외 {len(todos) - rows}개", style="dim")
+        out.append(f"\n   {phrase('todo.more', n=len(todos) - rows)}", style="dim")
     return out
 
 
 _STATUS = {
-    "connecting": ("⋯", "dim", "연결 중"),
-    "ok": ("✔", "green", "연결됨"),
-    "fail": ("✘", "red", "실패"),
-    "off": ("⊘", "dim", "꺼짐"),
+    "connecting": ("⋯", "dim", phrase("mcp.window.connecting")),
+    "ok": ("✔", "green", phrase("mcp.window.connected")),
+    "fail": ("✘", "red", phrase("mcp.window.failed")),
+    "off": ("⊘", "dim", phrase("mcp.window.off")),
 }
 
 
@@ -542,12 +542,12 @@ class McpScreen(ModalScreen[None]):
     """The servers, and below them the tools of the one that is highlighted."""
 
     BINDINGS = [
-        ("escape", "close", "닫기"),
-        ("a", "add", "추가"),
-        ("x", "delete", "삭제"),
-        ("r", "reconnect", "재연결"),
-        ("d", "toggle", "이 세션 켜기/끄기"),
-        ("A", "persist", "영구 켜기/끄기"),
+        ("escape", "close", phrase("window.close")),
+        ("a", "add", phrase("mcp.window.add")),
+        ("x", "delete", phrase("mcp.window.delete")),
+        ("r", "reconnect", phrase("mcp.window.reconnect")),
+        ("d", "toggle", phrase("mcp.window.toggle")),
+        ("A", "persist", phrase("mcp.window.persist")),
     ]
 
     def __init__(self, servers: list, dirs: list, connecting: bool, on_toggle, on_reconnect, on_add, on_delete, on_persist) -> None:
@@ -569,26 +569,26 @@ class McpScreen(ModalScreen[None]):
         t.append(f"{s.name:<14}", style="bold")
         t.append(f" {label:<4} ", style=style)
         t.append(f" {SCOPES[s.scope]} · {s.transport} ", style="dim")
-        t.append(f" 도구 {len(s.tools)}" if not s.error else f" {s.error[:50]}", style="dim" if not s.error else "red")
+        t.append(f" {phrase('mcp.window.tools', n=len(s.tools))}" if not s.error else f" {said(s.error)[:50]}", style="dim" if not s.error else "red")
         return t
 
     def _detail(self, s) -> str:
         lines = [f"{s.target}"]
         if s.error:
-            lines.append(f"오류: {s.error}")
+            lines.append(phrase("mcp.window.error", error=s.error))
         if s.error and s.transport == "stdio":
-            lines.append(f"로그: {child_log_path(s.conn.get('cwd'))}")
+            lines.append(phrase("mcp.window.log", path=child_log_path(s.conn.get("cwd"))))
         for t in s.tools:
             desc = next(iter((getattr(t, "description", "") or "").strip().splitlines()), "")[:70]
             lines.append(f"  · {t.name}" + (f"  {desc}" if desc else ""))
-        return "\n".join(lines) or "(도구 없음)"
+        return "\n".join(lines) or phrase("mcp.window.no_tools")
 
     def compose(self) -> ComposeResult:
         with Vertical(id="mcp_dialog"):
-            yield Static("MCP 서버  (a 추가 · x 삭제 · r 재연결 · d 이 세션 · A 영구 · ESC 닫기)", id="mcp_title", markup=False)
+            yield Static(phrase("mcp.window.title"), id="mcp_title", markup=False)
             yield OptionList(id="mcp_list")
             yield Static("", id="mcp_detail", markup=False)
-            yield Static("설정: " + " · ".join(str(d) for d in self._dirs), id="mcp_dirs", markup=False)
+            yield Static(phrase("mcp.window.folders", folders=" · ".join(str(d) for d in self._dirs)), id="mcp_dirs", markup=False)
 
     def on_mount(self) -> None:
         self.refresh_servers(self._connecting)
@@ -607,8 +607,7 @@ class McpScreen(ModalScreen[None]):
         lst.display = bool(self._servers)       # it can be empty at first: while koda still connects, or before the first server is added
         lst.clear_options()
         if not self._servers:
-            none = "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다."
-            self.query_one("#mcp_detail", Static).update("서버에 연결하는 중입니다." if connecting else none)
+            self.query_one("#mcp_detail", Static).update(phrase("mcp.window.all_connecting" if connecting else "mcp.window.none"))
             return
         lst.add_options([Option(self._row(s), id=s.name) for s in self._servers])
         names = [s.name for s in self._servers]
@@ -653,7 +652,7 @@ class McpScreen(ModalScreen[None]):
             if yes:
                 self._on_delete(s)
 
-        question = confirmation("서버 삭제", f"'{s.name}' 을(를) 설정 파일에서 지웁니다.", "삭제", answered)
+        question = confirmation(phrase("mcp.window.delete_title"), phrase("mcp.window.delete_what", server=s.name), phrase("mcp.window.delete"), answered)
         question.can_focus = True
         dialog.add_class("-asks")       # the tools of a server alone can fill the window
         dialog.mount(question)
@@ -674,14 +673,14 @@ class _AnyLines(Input):
 class McpAddScreen(ModalScreen[tuple | None]):
     """(what the documentation of a server gives, the name it shall have)"""
 
-    BINDINGS = [("escape", "cancel", "취소")]
+    BINDINGS = [("escape", "cancel", phrase("window.cancel"))]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="mcp_add_dialog"):
-            yield Static("MCP 서버 추가  (Enter 추가 · ESC 취소)", id="mcp_add_title", markup=False)
-            yield Static('문서의 {"mcpServers": {…}} 스니펫, 원격 URL, 또는 실행 명령을 붙여 넣으세요.', id="mcp_add_hint", markup=False)
+            yield Static(phrase("mcp.window.add_title"), id="mcp_add_title", markup=False)
+            yield Static(phrase("mcp.window.add_hint"), id="mcp_add_hint", markup=False)
             yield _AnyLines(placeholder='https://mcp.exa.ai/mcp  ·  npx @playwright/mcp@latest  ·  {"mcpServers":{…}}', id="mcp_add_input")
-            yield Input(placeholder="서버 이름 (스니펫에는 이미 들어 있습니다)", id="mcp_add_name")
+            yield Input(placeholder=phrase("mcp.window.name"), id="mcp_add_name")
 
     def on_mount(self) -> None:
         self.query_one("#mcp_add_input", Input).focus()
@@ -701,7 +700,7 @@ class McpAddScreen(ModalScreen[tuple | None]):
 class ModelScreen(ModalScreen[dict | None]):
     """/model without a name: first the provider, then name, address and key one after the other."""
 
-    BINDINGS = [("escape", "back", "뒤로")]
+    BINDINGS = [("escape", "back", phrase("window.back"))]
 
     def __init__(self, settings) -> None:
         super().__init__()
@@ -710,21 +709,21 @@ class ModelScreen(ModalScreen[dict | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="model_dialog"):
-            yield Static("모델 전환  (Enter 선택 · ESC 닫기)", id="model_title", markup=False)
+            yield Static(phrase("model.title"), id="model_title", markup=False)
             yield OptionList(*(Option(self._row(name), id=name) for name in ("local", *PROVIDER_PROFILES)), id="model_providers")
             with Vertical(id="model_form"):
                 yield Static("", id="model_form_title", markup=False)
-                yield Input(placeholder="모델명", id="m_name")
+                yield Input(placeholder=phrase("model.name"), id="m_name")
                 yield Input(placeholder="base_url", id="m_url")
-                yield Input(placeholder="API 키 (비우면 기존 값 유지)", id="m_key", password=True)
-                yield Static("Enter 다음 칸 · 마지막 칸에서 Enter 적용 · ESC 뒤로", id="model_hint", markup=False)
+                yield Input(placeholder=phrase("model.api_key"), id="m_key", password=True)
+                yield Static(phrase("model.form_keys"), id="model_hint", markup=False)
 
     def _row(self, provider: str) -> Text:
         model, url = self._defaults(provider)
         t = Text(f"{provider:<11}", style="bold")
         t.append(url, style="dim")
         if model:
-            t.append(f"   현재: {model}", style="dim")
+            t.append(f"   {phrase('model.now', model=model)}", style="dim")
         return t
 
     def on_mount(self) -> None:
@@ -743,7 +742,7 @@ class ModelScreen(ModalScreen[dict | None]):
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self._provider = str(event.option.id)
         name, url = self._defaults(self._provider)
-        self.query_one("#model_form_title", Static).update(f"{self._provider} 설정")
+        self.query_one("#model_form_title", Static).update(phrase("model.settings", provider=self._provider))
         self.query_one("#m_name", Input).value = name
         self.query_one("#m_url", Input).value = url
         self.query_one("#m_key", Input).value = ""
@@ -775,7 +774,7 @@ class ModelScreen(ModalScreen[dict | None]):
 class InfoScreen(ModalScreen[None]):
     """Something to read, such as /status and /context."""
 
-    BINDINGS = [("escape", "close", "닫기")]
+    BINDINGS = [("escape", "close", phrase("window.close"))]
 
     def __init__(self, title: str, body: RenderableType) -> None:
         super().__init__()
@@ -795,20 +794,20 @@ class InfoScreen(ModalScreen[None]):
 def _ago(ts: float) -> str:
     d = int(time.time() - ts)
     if d < 60:
-        return "방금"
+        return phrase("ago.now")
     if d < 3600:
-        return f"{d // 60}분 전"
+        return phrase("ago.minutes", n=d // 60)
     if d < 86400:
-        return f"{d // 3600}시간 전"
+        return phrase("ago.hours", n=d // 3600)
     if d < 2 * 86400:
-        return "어제"
+        return phrase("ago.yesterday")
     return datetime.datetime.fromtimestamp(ts).strftime("%m-%d")
 
 
 class SessionPanel(Vertical):
     """The sessions of the workspace, with the state of each that is open."""
 
-    BINDINGS = [("n", "new_session", "새 세션"), ("d", "delete_session", "삭제")]
+    BINDINGS = [("n", "new_session", phrase("session.new")), ("d", "delete_session", phrase("session.delete"))]
 
     @dataclass
     class Resume(Message):
@@ -829,7 +828,7 @@ class SessionPanel(Vertical):
     def compose(self) -> ComposeResult:
         yield Static(f"📁 {self._workspace}", id="sp_title", markup=False)
         yield OptionList(id="sp_list")
-        yield Static("n 새로 · Enter 전환 · d 삭제 · ^B 접기", id="sp_hint", markup=False)
+        yield Static(phrase("session.keys"), id="sp_hint", markup=False)
 
     _GLYPH = {
         "running": ("", "bold cyan"),           # the spinner
@@ -850,17 +849,17 @@ class SessionPanel(Vertical):
         glyph, style = cls._GLYPH["current" if current and state == "idle" else state]
         t = Text()
         t.append(f"{spin} " if state == "running" else glyph, style=style)
-        t.append(s.get("title") or " ".join((s.get("first_task") or "").split()) or "새 세션", style="bold" if current else "")
+        t.append(s.get("title") or " ".join((s.get("first_task") or "").split()) or phrase("session.untitled"), style="bold" if current else "")
         if state == "running":
-            t.append("\n  답변 중", style="yellow")
+            t.append(f"\n  {phrase('session.answering')}", style="yellow")
             return t
         if state == "approval":
-            t.append("\n  답을 기다림", style="bold yellow")
+            t.append(f"\n  {phrase('session.waits')}", style="bold yellow")
             return t
         t.append("\n  ")
         if state == "failed":
-            t.append("실패 · ", style="bold red")
-        t.append(_ago(s["answered"]) if s.get("answered") else "대화 없음", style="dim")
+            t.append(f"{phrase('session.failed')} · ", style="bold red")
+        t.append(_ago(s["answered"]) if s.get("answered") else phrase("session.empty"), style="dim")
         if s.get("branch"):
             t.append(f" · ⎇ {s['branch']}", style="dim")
         return t
@@ -914,7 +913,7 @@ class SessionPanel(Vertical):
 class SessionPicker(ModalScreen[str | None]):
     """/resume without an id."""
 
-    BINDINGS = [("escape", "cancel", "닫기")]
+    BINDINGS = [("escape", "cancel", phrase("window.close"))]
 
     def __init__(self, sessions: list[dict]) -> None:
         super().__init__()
@@ -922,16 +921,16 @@ class SessionPicker(ModalScreen[str | None]):
 
     @staticmethod
     def _label(s: dict) -> Text:
-        first = s.get("title") or " ".join(s["first_task"].split())[:60] or "(질의 없음)"
+        first = s.get("title") or " ".join(s["first_task"].split())[:60] or phrase("session.no_request")
         t = Text()
         t.append(first, style="bold")
         t.append(f"  {_ago(s['updated'])}", style="dim")
-        t.append(f"  {s['id']} · {s['turns']}턴", style="dim")
+        t.append(f"  {s['id']} · {phrase('session.turns', n=s['turns'])}", style="dim")
         return t
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session_dialog"):
-            yield Static("재개할 세션을 고르세요 (Enter 선택 · ESC 닫기)", id="session_title", markup=False)
+            yield Static(phrase("session.pick"), id="session_title", markup=False)
             yield OptionList(*(Option(self._label(s), id=s["id"]) for s in self._sessions), id="session_list")
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:

@@ -1,0 +1,753 @@
+# What koda says to the person in front of it, in Korean. A key and its {fields} are the same in every language.
+
+[start]      # what keeps koda from beginning, and what to do about it
+no_folder = """작업할 폴더가 없습니다: {path}
+  --workspace 에 있는 폴더를 적으세요. 새 폴더라면 먼저 만드세요."""
+no_terminal = 'koda 의 화면에는 터미널이 필요합니다(ssh -t …, docker run -it …). 터미널 없이 쓰려면: koda run "할 일"'
+no_textual = "textual 미설치. TUI extra 로 설치: {command}  (개발: uv sync --extra tui)"
+no_model_server = "로컬 모델 서버가 응답하지 않습니다: {address}"
+check_model_server = "서버를 켜거나 LOCAL_OPENAI_BASE_URL 을 확인하세요. 클라우드 모델을 쓰려면 PRIMARY 를 지우세요."
+
+[api_key]      # the one for the model is missing. The first text is followed by lines for a shell, and the others are the comments in them
+missing = "API 키가 없습니다. 모델 '{model}' 을(를) {address} 에서 쓰려면 그곳의 키를 넘기세요:"
+only_here = "이 터미널에서만. 계속 쓰려면 ~/.koda/.env 에 {name}=... 한 줄로 적어 두세요"       # behind the command `export {name}=...`
+of_another = "지금 있는 OPENAI_API_KEY 는 {host} 의 키라서 다른 곳으로 보내지 않습니다"
+model_from = "모델 이름은 여기서 읽었습니다: {place}"       # {place}: setting.in_environment or setting.in_file
+other_model = "모델 전환은 MODEL=gpt-6-luna / MODEL=claude-sonnet-5-6 / MODEL=deepseek-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)"
+local_server = "로컬 서버(llama.cpp, vLLM 등)를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1"
+
+[setting]      # of .env, of the environment or of /model
+wrong = "설정값이 잘못됐습니다: {name}={value} ({why})"
+wrong_together = "설정값이 잘못됐습니다: ({why})"       # no single one is to blame
+read_in = "읽은 곳: {place}"       # below one that is wrong. {place}: one of the next two
+in_environment = "환경변수 {name}"
+in_file = "{path} 의 {name}"
+cloud_or_local = "'cloud' 나 'local' 이어야 합니다"       # this one and those below say why a value is wrong
+not_http = "http:// 또는 https:// 로 시작해야 합니다"
+no_address = "주소로 읽을 수 없습니다. 대괄호의 짝을 확인하세요"
+unknown_model = "MODEL={model} 을(를) 어디에 물어야 하는지 알 수 없습니다. OPENAI_BASE_URL 에 그 주소를 적으세요"
+no_json = "JSON 이 아닙니다: {error}"
+schema_or_function_calling = "'json_schema' 나 'function_calling' 이어야 합니다"
+one_of_providers = "provider 는 {providers} 중 하나여야 합니다"
+custom_needs_address = "provider=custom 에는 base_url 이 필요합니다"
+
+[setting.gone]      # settings of an older koda, and what to do instead
+FALLBACK_ENABLED = "FALLBACK_ENABLED 설정은 없어졌습니다. koda 는 스스로 로컬 서버와 클라우드 사이를 넘어가지 않습니다. 어느 쪽을 쓸지는 PRIMARY 로 정하세요"
+THINKING_BUDGET_EXPLORE = "THINKING_BUDGET_EXPLORE 설정은 없어졌습니다. 탐색 에이전트도 THINKING_BUDGET 을 따릅니다"
+BH_SANDBOX = "BH_SANDBOX 설정은 없어졌습니다. 이제 KODA_SANDBOX 입니다"
+
+[trust]      # what a folder settles for koda before its user has said a word (.env, mcps/, .koda), and whether the user allows it
+found = "{folder} 에는 koda 가 시작하면서 따를 설정이 있습니다."       # the list of it follows
+careful = "모두 {n}가지입니다. 직접 만들었거나 믿을 수 있는 폴더일 때만 허용하세요. 남에게서 받은 폴더라면 모르는 프로그램이 실행되고 키와 코드가 새 나갈 수 있습니다."
+allow = "허용할까요?"
+not_used = "이 폴더가 정한 설정은 쓰지 않습니다: {files}  (보고 정하려면: koda trust, 이번만 쓰려면: --trust)"
+not_kept = "홈 폴더에 쓸 수 없어 이 답은 이번 실행에만 남습니다. 다음에도 쓰려면 실행할 때 --trust 를 붙이세요."
+nothing = "{folder}: koda 에 정해 둔 것이 없습니다."       # this one and those below are what `koda trust` says of a folder
+now_allowed = "{folder}: 허용했습니다"       # with --yes
+now_refused = "{folder}: 쓰지 않습니다"       # with --no
+not_saved = "{folder}: 저장하지 못했습니다"
+allowed = "{folder}: 허용함"
+refused = "{folder}: 쓰지 않음"
+undecided = "{folder}: 아직 정하지 않음"
+
+[trust.brings]      # the lines of that list
+server = "서버 {server}: {does}"       # {does}: one of the next three, and more of its settings
+connects = "{address} 에 연결"
+runs = "`{command}` 실행"
+does_nothing = "실행할 것도 접속할 곳도 없다"
+passes_on = "(사용자의 환경변수 {names} 을(를) 넘긴다)"       # behind what a server does
+value_of = "사용자의 환경변수 {names} 의 값이다"       # behind a setting
+past_sessions = "예전 버전의 koda 가 남긴 세션 {n}개를 이어서 씀"
+past_memories = "예전 버전의 koda 가 남긴 기억 {n}개를 이어서 씀"
+past_both = "예전 버전의 koda 가 남긴 {sessions}와 {memories}를 이어서 씀"       # {sessions} and {memories}: the next two
+sessions = "세션 {n}개"
+memories = "기억 {n}개"
+unreadable = "읽지 못했다({kind}: {error})"       # {kind}: a name from the program, such as OSError
+
+[trust.means]      # what comes of a setting, behind it
+conversation = "대화와 코드, 키가 이 주소로 간다"
+pictures = "이미지가 이 주소로 간다"
+traces = "대화 전체가 이 추적 서버에도 간다"
+unasked = "이 MCP 도구들은 묻지 않고 실행한다"
+unguarded = "off 면 셸 명령을 OS 샌드박스 없이 실행한다"
+writable = "셸 명령이 워크스페이스 밖의 이 폴더에도 쓸 수 있다"
+
+[folder]      # one that had another name when koda last worked in it
+was_it_renamed = "이 폴더의 예전 이름이 {path} 인가요? 그러면 거기서 쓰던 세션과 기억을 이어서 씁니다."
+if_it_was_renamed = "이 폴더의 예전 이름이 {path} 라면, 거기서 쓰던 세션과 기억은 터미널에서 koda 를 열어 이어받을 수 있습니다. 여기서 세션을 시작하기 전에 하세요."
+
+[help]      # koda --help. In what it says of a command or an option a percent sign is written %%, or koda does not start
+koda = "로컬 LLM 기반 coding-agent koda"
+
+[help.command]
+run = "작업 실행 (단계 표시, langfuse 추적)"
+chat = "멀티턴 대화 REPL (세션 저장/재개, 영구 메모리)"
+tui = "Textual TUI 조종석 (사람용 · extra 필요: {command})"
+trust = "폴더가 koda 에 정해 둔 것(mcps/, .env, 예전 .koda)을 보고 허용하거나 거둔다"
+mcp = "MCP 서버 등록·삭제·확인"
+
+[help.option]
+yolo = "위험 도구 자동 승인"
+resume = "저장된 세션 재개"
+continue = "이 폴더에서 마지막으로 쓴 세션 재개"
+mcps_dir = "프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다"
+trust = "이 폴더가 정한 mcps/ 와 .env 를 이번 실행에만 허용"
+no_mcp = "외부 MCP 로드 생략(로컬만, 빠름)"
+yes = "묻지 않고 허용 (스크립트용)"       # of `koda trust`, like the next one
+no = "허용을 거둔다"
+
+[help.mcp]      # koda mcp --help
+add = "서버 추가 (이름과 --url / --json / `-- <명령>`)"
+list = "등록된 서버 보기"
+remove = "서버 삭제"
+enable = "서버 켜기"
+disable = "서버 끄기"
+
+[help.mcp.option]
+name = "서버 이름 (--json 에는 이미 들어 있다)"
+url = "원격 MCP URL"
+json = "설정 스니펫 통째로: '{{\"mcpServers\":{{...}}}}'"
+header = "원격 서버 헤더 (반복 가능)"
+header_form = "'이름: 값'"       # stands for what is to be written behind --header
+env = "stdio 서버 환경변수 (반복 가능)"
+scope = "user=~/.koda/mcps (기본), project=<workspace>/mcps"
+no_probe = "저장 전 연결 확인 생략"
+force = "연결 확인에 실패해도 저장"
+timeout = "서버가 준비될 때까지 기다릴 시간. 설정에 startup_timeout 으로 남는다"
+timeout_form = "초"       # stands for the number behind --timeout
+here = "이 워크스페이스에서만 적용"
+
+[prompt]      # in the box where the person writes, as long as nothing is written there. [Words in square brackets] would vanish, because Textual reads them as markup
+hint = "요청 입력…  (Alt+Enter·Ctrl+J 줄바꿈 · /help 명령 · Ctrl+Q 종료)"
+at_work = "작업 중에도 입력할 수 있습니다. 보낸 말은 다음 단계에서 바로 전달됩니다"
+asked = "또는 직접 답장을 쓰세요…"       # below a question of the agent and the answers it offers
+confirm = "위의 질문에 답하세요"       # below a question of koda itself, where nothing but its answers counts
+
+[keys]      # what the keys do: the first three in the line at the bottom of the window, the next two in the list of all keys
+quit = "종료"
+sessions = "세션 패널"
+picture = "이미지"
+stop_or_quit = "중단/종료"
+stop = "중단"
+other_letters = "단축키는 영문 글자입니다. 지금 누른 키는 {key} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요."       # a notice, after a shortcut on a keyboard that writes other letters
+
+[window]      # what Esc does in a window over the conversation
+close = "닫기"
+cancel = "취소"
+back = "뒤로"
+
+[activity]      # what goes on, in a line above the prompt: one of the first six, the time it has taken so far, then any of the last three. A narrow window cuts off its end
+working = "작업 중"
+waits_for_answer = "답을 기다리는 중"       # from the person
+goes_on = "이어서 진행"       # after a reply that was sent back or broke off
+stopping = "중단 중"
+undoing = "수정 되돌리는 중"
+compacting = "문맥 압축"
+thinking = "생각 중 ~{tokens} tok"
+queued = "대기 중인 요청 {n}건"
+and_others = "{step} 외 {n}"       # n others run at the same time
+
+[event]      # what the agent tells the screen while it works, see says.py
+verify = "결과를 검증하는 중"
+edit = "검증에서 걸린 것을 고치는 중"
+"wait:server" = "모델 서버를 기다리는 중"
+"wait:memo" = "앞부분을 줄이기 전에 알아낸 것을 적는 중"
+"note:shortened" = "오래된 도구 결과를 줄임"
+"note:summary" = "앞부분을 요약으로 줄임"
+"note:cut" = "한 번에 받은 결과가 많아 줄임"
+"note:no_undo" = "git 이 없거나 폴더가 너무 커서 이 턴의 수정은 /undo 로 되돌릴 수 없음"
+"note:no_tracing" = "Langfuse 의 키만 있고 LANGFUSE_HOST 가 없어 추적하지 않음. docker compose 로 띄운 것이면 http://localhost:28900 을 적으세요"
+"note:fell_back" = "이어서 진행하지 못해 앞의 답을 씀"
+"lost:endless" = "같은 말이 끝없이 되풀이되어 그 응답만 다시 요청함"
+"sent_back:empty" = "빈 응답이라 이어서 다시 요청함"
+"sent_back:language" = "사용자가 쓰지 않는 문자가 섞여 다시 요청함"
+"sent_back:job" = "뒤에서 돌린 명령의 결과까지 보고 다시 답함"
+"sent_back:no_work" = "도구를 쓰지 않고 답해 다시 요청함"
+todo = "할 일 {done}"
+todo_now = "할 일 {done} · 지금: {now}"
+
+[event.of]      # events that differ in one word
+tool = "도구 실행: {which}"
+lost = "모델 연결 오류({which}), 그 호출만 다시 시도함"
+heartbeat = "진행 중… ({which} 경과)"
+think = "생각 중… (~{which} tok)"
+memory = "기억: {which}"
+picture = "이미지: {which}"
+
+[event.agent]      # a sub-agent, by its state
+begins = "하위 에이전트 · {title} · 시작"
+ends = "하위 에이전트 · {title} · 끝남 · 도구 {calls}번 · {seconds}초"
+breaks = "하위 에이전트 · {title} · 멈춤 · 도구 {calls}번 · {seconds}초"
+
+[statusline]      # the line above the prompt with the model, the branch, the servers and how full the window of the model is. A narrow window cuts off its end
+another_waits = "◐ 다른 세션이 답을 기다림 ^B"       # ^B is the key that shows the sessions
+others_wait = "◐ 다른 세션이 답을 기다림 {n} ^B"
+mcp_connecting = "mcp 연결 중"
+mcp = "mcp {n}"       # how many tools the servers have
+mcp_failed = "mcp {n} (실패 {failed})"       # ... and how many servers are not connected
+context = "컨텍스트"
+
+[command]      # koda's own commands, such as /undo
+title = "사용 가능한 명령  (ESC 닫기)"
+unknown = "알 수 없는 명령: {command} (/help 로 목록 확인)"
+not_now = "{command} 는 답변이 끝난 뒤에 쓸 수 있습니다."
+failed = "{command} 을(를) 끝내지 못했습니다: {kind}: {error}"
+takes_no_words = "{command} 는 뒤에 적은 말을 쓰지 않습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
+
+[command.does]      # beside its name, in /help and in the list above the prompt
+help = "사용 가능한 명령 목록"
+compact = "대화 앞부분을 요약으로 줄이기"
+undo = "마지막 턴이 바꾼 파일 되돌리기 (한 번 더 쓰면 그 앞 턴, /undo skip 은 그 턴을 건너뛰기)"
+clear = "새 스레드 시작(대화 맥락 초기화)"
+resume = "저장된 세션 열기: /resume [session-id] (인자 없으면 목록에서 선택)"
+rename = "세션 이름 바꾸기: /rename <이름> (인자 없으면 현재 이름 표시)"
+mcp = "MCP 서버 상태·도구 보기, 재연결·끄기"
+status = "세션·모델·MCP 상태 보기"
+context = "컨텍스트 예산이 어디에 쓰이는지 범주별로 보기"
+model = "모델 전환 (대화형). 단축: /model <모델명> [provider=…] [base_url=…] [key=…], 사고 강도만: /model effort=low"
+memory = "메모리 내용 보기"
+remember = "메모리에 저장: /remember [user|project] <내용>"
+theme = "테마 변경: /theme <이름> (인자 없으면 목록)"
+thinking = "사고 줄 표시 전환: /thinking [show|hide]"
+exit = "저장 후 종료"
+
+[command.takes]      # as command.takes_no_words, for one behind which some words may stand
+undo = "/undo 뒤에는 skip 만 쓸 수 있습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
+thinking = "/thinking 뒤에는 show 또는 hide 만 쓸 수 있습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
+
+[status]      # /status
+title = "상태  (ESC 닫기)"
+see_context = "컨텍스트 사용량은 /context 로 본다."
+no_title = "(아직 없음)"
+no_branch = "(없음)"
+open_sessions = "{n}개 · {sessions}"
+session_at_work = "{session}(답변 중)"
+no_address = "(미설정)"
+structured = "구조화={method}"       # how the model is asked for structured output
+allowed = "이번 세션 허용: {what}"
+server = "{server}({n})"       # how many tools it has
+server_failed = "{server}(실패)"
+server_off = "{server}(꺼짐)"
+servers_connecting = "연결 중"
+no_servers = "없음"
+nothing_running = "없음"       # in the row of what runs in the background
+
+[status.part]
+session = "세션"
+model = "모델"
+environment = "환경"
+
+[status.row]      # names with room for 15 cells, of which a Korean letter takes two
+title = "제목"
+branch = "브랜치"
+open_sessions = "열린 세션"
+model = "모델"
+address = "엔드포인트"
+thinking = "추론"
+approval = "승인"
+sandbox = "OS 샌드박스"
+workspace = "워크스페이스"
+running = "뒤에서 도는 것"
+memory = "메모리"
+
+[context]      # /context: what takes up the window of the model
+title = "컨텍스트  (ESC 닫기)"
+used = "{used} / {all} 토큰"
+one_cell = "한 칸 = {tokens} 토큰"       # of the picture above
+counted = "서버가 마지막 답에서 센 값"
+estimated = "아직 답이 없어 추정한 값"
+count = "{n}개"       # behind the tools or the skills
+no_skills = "없음"
+until_compact = "압축까지 {tokens}"       # room for 17 cells
+
+[context.part]      # names with room for 15 cells, of which a Korean letter takes two
+system_prompt = "시스템 프롬프트"
+own_tools = "내장 도구"
+mcp_tools = "MCP 도구"
+skills = "스킬"
+memory = "메모리"
+conversation = "대화"
+free = "남은 공간"
+
+[model]      # /model
+none = "모델 미정"       # in place of its name
+usage = "사용법: /model (대화형) 또는 /model <모델명> [provider=local|openai|anthropic|deepseek] [base_url=…] [key=…], 사고 강도만 바꾸려면 /model effort=<강도>|off"
+no_settings = "설정을 읽지 못해 전환할 수 없습니다(.env 확인)."
+no_key = "{address} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다."
+switched = "모델 전환: {model} · {address}"
+not_switched = "전환 실패: {error}"
+not_checked = "모델 서버를 확인하지 못했습니다: {kind}: {error}"
+title = "모델 전환  (Enter 선택 · ESC 닫기)"
+now = "현재: {model}"
+settings = "{provider} 설정"
+name = "모델명"
+api_key = "API 키 (비우면 기존 값 유지)"
+form_keys = "Enter 다음 칸 · 마지막 칸에서 Enter 적용 · ESC 뒤로"
+
+[thinking]      # of the model: how hard it thinks, and whether its thoughts are shown
+by_model = "모델이 정한 대로"       # in /status, like the next one
+off = "사고 끔(켜기: /model effort=medium)"
+turned_off = "사고를 끈다. 다음 요청부터 쓴다"
+effort = "사고 강도: {effort}. 다음 요청부터 쓴다"
+shown = "사고 표시: 켬"
+hidden = "사고 표시: 끔"
+
+[theme]      # /theme
+title = "테마"
+list = "현재: {theme}\n사용 가능: {themes}"
+unknown = "알 수 없는 테마: {theme} (/theme 로 목록 확인)"
+chosen = "테마: {theme}"
+
+[clipboard]
+copied = "복사됨 · {n}자"
+
+[leave]      # stopping an answer, and leaving koda
+at_work = "작업 중입니다. 바로 Ctrl+Q 를 한 번 더 누르면 멈추고 종료합니다. 한 일은 남고, 다음에 이어서 할 수 있습니다."
+stops = "답변을 중단합니다."
+stops_or_quit = "답변을 중단합니다. 바로 한 번 더 누르면 koda 를 종료합니다."
+ctrl_c_again = "한 번 더 Ctrl+C 를 누르면 종료합니다 (Ctrl+Q 는 바로 저장 후 종료)."
+esc_again = "한 번 더 Esc 를 누르면 답변을 중단합니다."
+stopped = "중단됨"       # with Ctrl-C: an answer, or koda itself
+ended_too = "koda 와 함께 껐습니다: {command}"       # a command that the agent had left running
+
+[session]      # a conversation, and the list of them beside it
+busy_not_deleted = "세션 {session} 은(는) 다른 koda 창에서 작업 중이라 지우지 않았습니다"
+at_work = "다른 koda 창에서 작업 중이다."
+started = "새 스레드 시작 · 세션 {session}"
+switched = "세션 전환 · {session} ({n}턴)"
+not_found = "세션 없음: {session} (목록: {sessions})"
+no_sessions = "세션 없음: {session} (목록: 없음)"
+unreadable = "세션 파일을 읽지 못했습니다: {session} ({kind}: {error})"
+no_other = "열 수 있는 다른 세션이 없습니다."
+name_is = "현재 세션 이름: {name}. /rename <이름> 으로 바꿉니다."
+no_name = "현재 세션 이름: (없음). /rename <이름> 으로 바꿉니다."
+renamed = "세션 이름: {name}"
+answered = "'{session}' 세션 답변 완료"
+waits_for_answer = "'{session}' 세션이 답을 기다립니다."
+waits_for_approval = "'{session}' 세션이 '{tool}' 승인을 기다립니다."
+delete_not_this = "현재 보고 있는 세션은 삭제할 수 없습니다 (다른 세션으로 옮긴 뒤 지우세요)."
+delete_not_at_work = "답변 중인 세션은 삭제할 수 없습니다."
+delete_title = "세션 삭제"
+delete_asked = "세션 {session} 의 저장 파일을 삭제합니다. 되돌릴 수 없습니다."
+delete = "삭제"
+deleted = "세션 삭제됨: {session}"
+not_deleted = "지우지 못했습니다: {error}"
+left_out = "(앞의 요청 {n}개는 화면에서 뺐습니다. 세션에는 그대로 있습니다: {path})"
+cut_off = '지난번에 답이 나오기 전에 꺼진 세션이 있습니다: "{session}". 왼쪽 목록(Ctrl+B)에서 열면 이어서 할 수 있습니다.'
+saved = "세션 저장됨: {session}  (재개: koda --resume {session})"
+not_saved = "세션을 저장하지 못했습니다: {session}"
+turns = "{n}턴"       # how many requests it has had, behind its id
+answering = "답변 중"       # behind one that is at work on a request
+keys = "n 새로 · Enter 전환 · d 삭제 · ^B 접기"
+new = "새 세션"       # new and delete: what a key does. delete is also the yes to the question that comes then
+untitled = "새 세션"       # one in which nothing has been said yet
+empty = "대화 없음"       # in place of the time of its last answer
+waits = "답을 기다림"       # for an answer of the person
+failed = "실패"       # its last request
+pick = "재개할 세션을 고르세요 (Enter 선택 · ESC 닫기)"
+no_request = "(질의 없음)"
+begins = "새 세션: {session}"
+goes_on = "세션 재개: {session} (턴 {n}개 로드)"
+none_to_go_on = "이 폴더에는 이어서 할 세션이 없습니다"
+unanswered = '지난번에 답이 나오기 전에 꺼진 세션이 있습니다: "{session}"  (이어서 하려면 --continue)'
+how_to_go_on = '이어서 하려면: koda run --resume {session} "계속"  또는  koda chat --resume {session}'
+saved_chat = "세션 저장됨: {session}  (재개: koda chat --resume {session})"
+
+[session.doubt]      # below an answer that is shown again, by its verdict
+fail = "(koda 검증: 실패, 위 내용은 확인되지 않았다)"
+unverified = "(koda 검증: 확인하지 못함)"
+
+[ago]      # how long it is since something was said in a session
+now = "방금"
+minutes = "{n}분 전"
+hours = "{n}시간 전"
+yesterday = "어제"
+
+[turn]      # a request and the work on it
+answer = "답변"       # what was done, when that was nothing but an answer
+done = "완료 · {seconds}초"
+no_answer = "(응답 없음)"
+worked = "{time} 작업함 · {steps}"       # above the answer: `4m 07s 작업함 · 읽기 6 · 명령 10 · 실패 1`
+stopped = "⏹ 중단됨 · 실행된 것은 없음"
+stopped_after = "⏹ 중단됨 · 그때까지 한 일: {did} (/undo 로 파일 수정을 되돌릴 수 있음)"
+failed = "턴 실패: {error}"
+did_before = "그때까지 한 일: {did}"
+empty = "빈 응답: 재시도 권장 (사유: {reason})"
+empty_no_room = "빈 응답: 출력 예산 소진(재시도 권장) (사유: {reason})"
+tools_kept = "실행한 도구는 히스토리에 남김"       # behind one of the two above, like the next one
+nothing_kept = "히스토리에 저장하지 않음"
+cannot_store = "세션을 저장할 곳에 쓸 수 없습니다: {error}"
+answer_not_stored = "답은 나왔지만 세션에 저장하지 못했습니다({kind}: {error})"
+not_recorded = "세션에 기록하지 못했습니다: {error}"
+answer_not_saved = "답은 나왔지만 세션에 저장하지 못했습니다: {kind}: {error}"
+
+[turn.fails]      # {why}: a sentence such as turn.cannot_store
+run = "실행 실패: {why}"       # `koda run`
+turn = "턴 실패: {why}"       # one request of `koda chat`
+
+[verdict]      # on the work, by the model that checks it
+pass = "검증 통과"
+unverified = "확인하지 못함"
+fail = "검증을 통과하지 못함"
+reason = "판정: {reason}"
+
+[answer]      # below an answer in `koda run` and `koda chat`
+session = "세션 {session}"       # begins the line `--- … | verdict: pass ---`, which scripts read as well
+judged = "판정 근거: {reason}"
+empty = "빈 응답입니다. 다시 요청해 보세요. (사유: {reason})"
+
+[chat]      # `koda chat`
+commands = "명령: /help /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)"
+unknown_command = "알 수 없는 명령: {command}"       # chat.commands follows
+how_to_leave = "(끝내려면 Ctrl-D 또는 /exit)"
+not_run = "실행하지 않은 요청: {requests}"
+rest_not_run = "남은 요청은 실행하지 않습니다."
+
+[tool]      # what a tool is called in the line of its step
+read_file = "읽기"
+list_files = "목록"
+search_text = "검색"
+run_readonly_command = "조사"
+run_command = "명령"
+job = "뒤에서 도는 명령 확인"
+write_file = "쓰기"
+edit_file = "수정"
+multi_edit = "다중수정"
+patch_file = "패치"
+delete_path = "삭제"
+undo = "앞 요청 되돌리기"
+explore = "탐색 위임"
+delegate = "일 맡기기"
+parse_screen = "화면 분석"
+render_page = "렌더"
+screen_diff = "화면 비교"
+analyze_image = "이미지 보기"
+read_artifact = "긴 출력 다시 읽기"
+recall = "앞 대화 찾아보기"
+remember = "기억해 두기"
+skill = "스킬 읽기"
+todo_write = "할 일 목록"
+ask_user = "질문"
+cut = " …(생략)"
+error = "오류: {text}"
+
+[step]      # the line of a call in the conversation, and what a click on it opens
+running = "실행 중…"       # in place of the output, until there is one
+no_output = "(출력 없음)"
+cut_off = "(중단됨)"       # in place of an output that never came
+looks = "탐색"       # in front of calls that only look and share a line: `탐색 · 읽기 a.py, b.py · 검색 main`
+thought = "사고"       # one of the model, in front of their number: `사고 3`
+failed = "실패"       # a call, in front of their number: `읽기 6 · 명령 10 · 실패 1`
+group_running = "실행 중"       # above several steps, as long as they run
+fold = "접기·펼치기"       # what Enter does
+
+[agent]      # the line of a sub-agent in the conversation, and what a click on it opens
+waits = "차례를 기다리는 중"
+works = "일하는 중"
+done = "끝남"
+failed = "실패"
+calls = "도구 {n}번"       # how often it has used a tool
+still_works = "일하는 중…"       # in place of its report, until there is one
+report = "보고"       # the heading of its report
+no_report = "(보고 없음)"
+
+[todo]      # the list of what there is to do, above the prompt
+title = "할 일 {done}/{all}"
+more = "외 {n}개"       # at the end of the list, for those there is no room for
+
+[picture]      # the small ones in the conversation
+enlarge = "이미지 크게 보기"       # what Enter does
+click_enlarges = "누르면 크게 보입니다"
+click_opens = "▣ {name}{size} · 눌러서 열기"       # where the terminal can draw none. {size}: ` · 640×480`, or nothing
+files = "이미지 파일"       # above the paths of those koda could not open
+
+[viewer]      # a picture beside the conversation
+too_large = "이 이미지는 터미널에 그릴 수 없습니다. Enter 를 누르면 원본이 열립니다."
+older = "이전 이미지"
+newer = "다음 이미지"
+outside = "원본 열기"
+close = "닫기"
+keys = "[@click=older]←[/] [@click=newer]→[/] 넘기기 · [@click=outside]Enter 원본 열기[/] · [@click=close]Esc 닫기[/]"
+title = "이미지 {at}/{all} · {name}{size}"
+
+[question]      # a card above the prompt with numbered answers, also that of an approval
+below_window = "에이전트가 답을 기다립니다. 이 창을 닫으면 보입니다."
+title = "질문"       # of the agent
+skip = "건너뛰기"
+agent_decides = "에이전트가 알아서 정합니다"       # what comes of question.skip
+answers_in_words = "고르는 대신 이렇게 답합니다"       # what comes of an answer in words, behind question.enter_replies
+cancel = "취소"
+choose = "번호를 적거나 ↑↓ 로 고르고 Enter"
+choose_or_esc = "↑↓ 나 번호로 고르고 Enter · Esc {answer}"       # {answer}: approval.no, question.skip or question.cancel
+enter_replies = "Enter 로 답장"       # with words in the prompt that are none of the answers
+click_or_number = "답하려면 번호를 치거나 마우스로 누르세요"
+draft_is_no_answer = "쓰던 글은 이 질문의 답이 되지 않습니다. 답하려면 글을 지우거나 마우스로 누르세요"
+no_such_answer = "'{typed}' 은(는) 답이 아닙니다. 번호를 적거나 ↑↓ 로 고르고 Enter"
+no_answer = "답이 아닙니다. 번호를 적거나 ↑↓ 로 고르고 Enter"
+page = "PgUp·PgDn 내용 넘겨 보기"       # behind any of these, when the question is longer than its place
+up = "위"       # up, down, confirm and refuse: what a key does
+down = "아래"
+confirm = "확인"
+refuse = "거부"
+wrong_letter = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."       # in `koda run` and `koda chat`. The letters that are answers follow
+
+[approval]      # the question whether a call may run, and what it asks for
+lines = " ({first}~{last}줄)"
+described = "(에이전트의 설명: {text})"
+on_a_page = "{target} 를 열어 실행"
+mind = "주의: {why}"
+folder = "폴더와 그 안의 파일 {n:,}개를 지운다"
+edits = "파일 만들기와 고치기"
+tool = "{tool} 도구"
+same_command = "글자까지 똑같은 이 명령"
+commands = "{commands} 명령 (프로젝트의 어느 파일에나)"
+all_commands = "모든 셸 명령"
+title = "승인 필요 · {tool}"
+yes = "승인"
+once = "이번 한 번만"
+each_time = "이번 한 번만. 세션 동안 허용할 수 없는 호출이라 매번 묻습니다"
+session = "이번 세션 동안 승인"       # what is allowed then stands behind it
+no = "거부"
+not_run = "실행하지 않습니다"
+words_passed_on = "실행하지 않고 이 말을 에이전트에게 전합니다"       # what comes of an answer in words, behind question.enter_replies
+
+[approval.terminal]      # in `koda run` and `koda chat`: the question whether a call may run, which is answered with a letter and Enter
+title = "[승인 필요] {tool}"
+once = "y 이번 한 번"
+session = "{key} 이번 세션 동안 {what} 허용"       # {what}: approval.edits, approval.all_commands and the like
+no = "Enter 거부"
+refused = "[승인 거부] 비대화형 모드에서 --yolo 없이 위험 도구 '{tool}' 는 실행하지 않습니다."
+
+[gate]      # why a command is stopped. The model reads the section of the same name in prompts/gate.md
+elevate = "권한 상승({name})"
+disk = "디스크를 지우거나 새로 만드는 명령"
+remote_script = "받아 온 스크립트를 보지 않고 바로 실행"
+rm_outside = "워크스페이스 밖이나 워크스페이스 전체, 저장소 기록을 지움(rm)"
+rm_behind_cd = "앞의 cd 가 실패하면 다른 폴더가 지워짐(rm). cd 와 rm 을 && 로 이으면 된다"
+rm_file_outside = "워크스페이스 밖의 파일을 지움(rm)"
+rm_unknown = "어디를 가리키는지 알 수 없는 경로를 지움(rm)"
+rm_history = "저장소 기록을 지움(.git)"
+rm_list = "다른 명령이 찾은 것을 모두 지움(find, xargs)"
+git_reset = "커밋하지 않은 변경을 되돌릴 수 없이 버림(git reset --hard)"
+git_clean = "git 이 모르는 파일을 되돌릴 수 없이 지움(git clean -f)"
+git_push = "원격 저장소의 기록을 덮어쓰거나 지움(git push)"
+git_discard = "커밋하지 않은 변경을 모두 버림(git)"
+git_stash = "따로 넣어 둔 변경을 버림(git stash)"
+kill_all = "모든 프로세스를 끝냄(kill -1)"
+credentials = "자격증명이 든 파일에 접근"
+write_outside = "워크스페이스 밖에 씀"
+move_all = "워크스페이스 전체나 저장소 기록을 옮김(mv)"
+tangled = "끝까지 읽을 수 없을 만큼 얽힌 명령"
+
+[undo]      # /undo, and the question about the undo tool of the agent
+others = "에이전트의 수정 도구만으로 바뀐 것이 아닌 파일입니다. 이 요청의 명령이나, 그 사이에 사용자나 다른 세션이 바꿨을 수 있습니다."
+asks = "요청 \"{request}\" 에서 바뀐 파일 {n}개를 되돌립니다."
+asks_blindly = "요청 \"{request}\" 에서 바꾼 파일을 되돌립니다. 무엇이 바뀔지는 확인하지 못했습니다: {why}"
+title = "수정 되돌리기"
+request = "요청: {request}"
+yes = "되돌리기"
+yes_others = "이것도 되돌리기"       # files that not only the agent has changed
+nothing_to_undo = "되돌릴 수정이 없습니다."
+not_now = "답변 중인 세션이 있습니다. 끝난 뒤에 되돌리세요."
+skipped = "그 턴은 그대로 둡니다. 다시 /undo 하면 그 앞 턴을 되돌립니다."
+no_way_back = "되돌릴 수 없는 턴입니다: {error}\n이 턴을 건너뛰려면 /undo skip"
+no_files = "되돌릴 수 있는 파일이 없는 턴입니다.\n이 턴을 건너뛰려면 /undo skip"
+only_files_that_stay = "되돌릴 수 있는 파일이 없는 턴입니다. 그대로 둔 파일: {files}\n이 턴을 건너뛰려면 /undo skip"
+done = "파일 {n}개를 되돌렸습니다."
+put_aside = "되돌리기 직전의 파일은 {folder} 에 있습니다."
+left_alone = "그대로 둔 파일: {files}"
+failed = "되돌리지 못했습니다: {error}"
+about = "되돌릴 요청: {request}"
+ask = "되돌릴까요?"
+ask_others = "이것도 되돌릴까요?"       # files that not only the agent has changed
+declined = "그대로 둡니다."
+passed_over = "이 턴은 그대로 둡니다 ({request}). 다시 /undo 하면 그 앞 턴을 되돌립니다."
+not_passed_over = "건너뛰지 못했습니다: {error}"
+no_way_back_for = "되돌릴 수 없는 턴입니다 ({request}): {error}"
+went_back = "되돌림: {files}"
+nothing_went_back = "되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip"
+
+[compact]      # a summary in place of the older part of the conversation
+title = "문맥 압축"
+done = "문맥 압축 완료: 약 {before:,} → {after:,} 토큰"
+nothing_old = "압축할 만큼 오래된 내용이 없습니다."
+stopped = "압축을 중단했습니다. 대화는 그대로입니다."
+failed = "압축 실패({kind}): {error}"
+now = "문맥 압축: 약 {before:,} → {after:,} 토큰"
+not_done = "문맥 압축을 끝내지 못했습니다({kind}). 대화는 그대로입니다."
+
+[memory]      # what koda remembers for later sessions
+or = " 또는 "
+full = """기억이 가득 찼습니다. 필요 없는 줄을 지우고 다시 하세요: {files}
+에이전트에게 말로 시켜도 됩니다. 예: "기억에서 낡은 항목을 정리해줘". 자리를 늘리려면 KODA_MEMORY_MAX_CHARS 를 정하세요."""
+not_kept = "기억하지 못했습니다: {why}"
+removed = "(지움) {text}"
+title = "메모리  (ESC 닫기)"
+empty = "(비어 있음)"
+items = "{n}개 항목"
+saved_user = "기억함(사용자)."       # for all projects of the user
+saved_project = "기억함(이 프로젝트)."
+known = "이미 기억하고 있습니다."
+noted = "기억함 (/memory 로 보기)"       # above what koda has noted by itself
+saved = "기억함({scope})."       # {scope}: user or project
+unreadable = "메모리를 읽지 못했습니다: {error}"
+looking = "다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)"
+found = "기억({scope}): {note}"
+passed_over = "건너뜀"       # memory.looking was stopped, or has failed
+not_moved = "예전 기억을 옮기지 못했습니다: {error}"
+left_behind = "예전 기억 {all}개 중 {n}개는 길거나 자리가 없어 옮기지 않았습니다: {path}"
+
+[mcp]      # servers of tools
+not_loaded = "MCP '{server}' 로드 실패(건너뜀): {why}"
+loaded = "MCP '{server}': 도구 {n}개"
+failed = "MCP 작업을 끝내지 못했습니다: {kind}: {error}"
+unavailable = "MCP 사용 불가: {error}"
+not_connected = "MCP 연결 실패: {servers} (/mcp 로 확인)"
+reconnecting = "MCP '{server}' 재연결 중…"
+added = "MCP '{server}' 추가됨 · {path}"
+not_added = "추가하지 못했습니다: {error}"
+deleted = "MCP '{server}' 삭제됨"
+not_deleted = "삭제 실패: {error}"
+turned_on = "MCP '{server}' 켬 (설정에 기록)"
+turned_off = "MCP '{server}' 끔 (설정에 기록)"
+not_saved = "저장 실패: {error}"
+no_file = "설정 파일을 찾지 못했습니다: {server}"
+log = "MCP 서버 로그: {path}"
+none_loaded = "MCP 로드 실패({kind}). 로컬 도구만 씁니다."
+
+[mcp.window]      # the window of /mcp
+title = "MCP 서버  (a 추가 · x 삭제 · r 재연결 · d 이 세션 · A 영구 · ESC 닫기)"
+connecting = "연결 중"       # connecting, connected, failed and off: the state of a server, in a column for 4 letters
+connected = "연결됨"
+failed = "실패"
+off = "꺼짐"
+tools = "도구 {n}"
+no_tools = "(도구 없음)"
+error = "오류: {error}"
+log = "로그: {path}"
+folders = "설정: {folders}"
+none = "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다."
+all_connecting = "서버에 연결하는 중입니다."
+add = "추가"       # add, delete, reconnect, toggle and persist: what a key does. delete is also the yes to delete_title
+delete = "삭제"
+reconnect = "재연결"
+toggle = "이 세션 켜기/끄기"
+persist = "영구 켜기/끄기"
+delete_title = "서버 삭제"
+delete_what = "'{server}' 을(를) 설정 파일에서 지웁니다."
+add_title = "MCP 서버 추가  (Enter 추가 · ESC 취소)"
+add_hint = '문서의 {{"mcpServers": {{…}}}} 스니펫, 원격 URL, 또는 실행 명령을 붙여 넣으세요.'
+name = "서버 이름 (스니펫에는 이미 들어 있습니다)"
+
+[mcp.scope]      # who has defined a server: the user for all folders, or the project. In `koda mcp list` there is room for 5 letters
+user = "전역"
+project = "프로젝트"
+
+[mcp.state]      # of a server in `koda mcp list`, where there is room for 8 letters
+on = "켜짐"
+off = "꺼짐"
+broken = "설정 오류"
+
+[mcp.wrong]      # why a server cannot be added
+no_servers = "mcpServers 항목이 없다"
+several = "서버가 여럿이다. 이름으로 하나를 골라야 한다: {servers}"
+no_name = "서버의 이름이 필요하다"
+no_name_typed = "서버의 이름이 필요하다: koda mcp add <이름> …"
+nothing_to_add = "추가할 대상이 없다. --url, --json 또는 `-- <명령>` 중 하나를 준다"
+not_a_header = "헤더는 '이름: 값' 꼴이다: {header}"
+not_a_variable = "환경변수는 KEY=VALUE 꼴이다: {variable}"
+
+[mcp.terminal]      # what `koda mcp` says
+none = "등록된 MCP 서버가 없습니다. `koda mcp add --help` 를 보세요."
+unknown = "등록되지 않은 서버입니다: {server}"
+reached = "연결 확인: 성공 · 도구 {n}개"
+not_reached = "연결 확인: 실패 · {error}"
+saved = "저장됨: {server} → {path}"
+not_added = "추가하지 않았습니다: {why}"
+not_saved = "저장하지 않았습니다. 그래도 저장하려면 --force 를 주세요."
+not_saved_unreadable = "{path} 를 읽지 못해 저장하지 않았습니다: {error}"
+not_changed = "설정 파일을 읽지 못해 바꾸지 않았습니다: {error}"
+removed = "삭제됨: {server} ({path})"
+turned_on = "켬: {server} ({path})"
+turned_off = "끔: {server} ({path})"
+
+[server]      # of a model, and what is wrong with it
+none_loaded = "로드 실패 {error}"
+all_options = "선택 항목 전부"
+thoughts = "앞선 생각"
+left_out = "서버가 받지 않아 요청에서 뺍니다: {what}. 서버의 답: {answer}"
+silent = "모델 서버가 정해진 시간 동안 아무것도 보내지 않았습니다. 더 오래 걸리는 서버라면 MODEL_SILENCE_S(초)를 늘리세요."
+not_reached = "모델 서버에 연결하지 못했습니다{where}. 네트워크와 주소를 확인하세요."
+not_reached_local = "모델 서버에 연결하지 못했습니다{where}. 서버가 떠 있는지 확인하세요."
+of_the_model = "MODEL 의 서버"
+later = "서버가 {at} 뒤에 다시 물으라고 합니다. 그때 이어서 하세요."
+answered = "모델 서버의 답 {status}: {answer}"
+no_local = "로컬 모델 서버가 응답하지 않는다: {address}"
+no_such_model = "서버에 {model} 이(가) 없다. LOCAL_MODEL_NAME 으로 고를 수 있는 것: {models}"
+other_model = "설정한 모델 {wanted} 대신 서버가 띄운 {served} 을(를) 쓴다"
+small_window = "서버의 컨텍스트 창이 {n:,}토큰뿐이라 조금만 길어져도 일을 이어 가기 어렵다. {least:,} 이상으로 띄우는 것을 권한다"
+no_anthropic = """Claude 를 쓰려면 anthropic 패키지가 필요합니다. koda 를 `claude` 와 함께 다시 설치하세요:
+  uv tool install --python 3.13 --force "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda""""
+
+[server.advice]      # by the number the server has answered with
+400 = "모델 이름과 주소({where})가 맞는지 확인하세요."
+401 = "키가 틀렸거나 이 주소({where})의 키가 아닙니다. API 키를 확인하세요."
+402 = "계정의 잔액이 모자랍니다. 충전한 뒤 이어서 하세요."
+403 = "이 키로는, 또는 이 지역에서는 쓸 수 없는 모델입니다."
+404 = "모델 이름과 주소({where})를 확인하세요. chat completions 만 있는 서버라면 OPENAI_USE_RESPONSES_API=false 가 필요합니다."
+413 = "요청이 서버가 받는 크기보다 큽니다. /compact 로 대화를 줄이세요."
+429 = "요청 한도에 걸렸습니다. 잠시 뒤 이어서 하세요."
+
+[fact]      # what the model and the person both hear of. The model reads the section of the same name in prompts/facts.md
+did_edited = "수정한 파일: {files}"
+did_ran = "실행한 명령 {n}개, 마지막은 `{last}` → {came}"
+did_halfway = "도중에 멈춘 호출(어디까지 됐는지 모른다): {calls}"
+did_looked = "읽기·검색 등 {n}번"
+did_no_answer = "응답 없음"
+end_stopped = "사용자가 중단함"
+end_failed = "오류로 끝남: {error}"
+end_killed = "답이 끝나기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다."
+takes_away = "{files} 에는 이 요청 전부터 커밋하지 않은 내용이 있고, 이 명령으로 작업 폴더에서 함께 없어진다"
+verdict_nothing_done = "이 요청에서 바뀌거나 실행된 것이 없다."
+verdict_no_evidence = "변경 내용을 확인하지 못했다: {why}"
+verdict_not_judged = "검증을 실행하지 못했다. {why}"
+verdict_no_judge = "검증을 실행하지 못했다"
+verdict_missing = """{reasoning}
+미충족: {missing}"""
+verdict_fell_back = "답을 고치던 중 모델 호출이 실패해({error}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다."
+verdict_no_second_answer = "뒤에 나온 결과를 보고 모델이 답하지 않아 그 전의 답을 보인다."
+undone = "요청 \"{request}\" 에서 바뀐 파일을 그 전으로 돌렸다."
+undone_nothing = "요청 \"{request}\" 에서 되돌린 파일이 없다."
+undo_goes = "{path} (없앰)"
+undo_changes = "{path} (이전 상태로)"
+undo_comes_back = "{path} (복구)"
+undo_more = "외 {n}개"
+undo_stays = "그대로 두는 파일: {files}"
+few = "{names} 외 {n}개"
+moved = "{path} (원래 {old})"
+no_way_back_start = "git 이 없거나 폴더가 너무 커서, 턴을 시작할 때의 파일을 기록하지 못했다"
+no_way_back_end = "턴이 끝난 뒤의 파일을 기록하지 못했다: {why}"
+no_way_back_after = "작업 뒤의 상태를 기록하지 못했다"
+no_way_back_gone = "이 턴의 기록이 더는 남아 있지 않다"
+no_way_back_old = "되돌릴 기록이 없거나 이전 버전의 koda 가 남긴 것이다"
+went_on_elsewhere = "그 사이에 다른 창에서 이 세션이 이어졌다. 다시 확인하고 /undo 하라"
+git_slow = "git {command} 이(가) {seconds}초 안에 끝나지 않았다"
+store_busy = "다른 koda 가 {folder} 을(를) 쓰고 있다"
+files_slow = "파일 {n}개를 {seconds}초 안에 읽지 못했다"
+session_busy = "세션 {session} 은(는) 다른 koda 창에서 작업 중입니다. 그쪽이 끝난 뒤에 다시 보내거나 새 세션에서 하세요"
+memory_no_home = "홈 폴더가 없거나 쓸 수 없어 저장할 곳이 없다"
+memory_secret = "비밀값처럼 보이는 것이 들어 있어 저장하지 않는다"
+memory_empty = "저장할 내용이 비어 있다"
+server_off = "사용자가 껐다"
+server_no_tool = "이 도구가 없어졌다"
+server_slow = "{seconds}초 안에 준비되지 않았다. 설정의 startup_timeout 으로 바꿀 수 있다"
+server_no_variables = "환경변수 미설정: {names}"
+server_not_allowed = "허용 필요: 이 폴더가 정한 서버라 묻기 전에는 시작하지 않는다. 터미널에서 `koda trust` 로 보고 허용한다"
+server_only_json = "형식 오류: .json 파일만 읽는다"
+server_bad_file = "형식 오류: {why}"
+server_bad_name = "형식 오류: {file} 의 이 서버 이름에 쓸 수 없는 문자가 있다"
+server_bad_entry = "형식 오류: {file} 의 이 서버 설정을 읽지 못했다({why})"
+server_no_object = "{{…}} 꼴이 아니다"
+server_no_file = "파일이 아니다"
+server_no_servers = "mcpServers 항목이 없다"
+server_wrong_shape = "mcpServers 는 {{\"서버 이름\": {{…}}}} 꼴이어야 한다"

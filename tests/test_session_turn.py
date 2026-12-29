@@ -14,7 +14,8 @@ from koda.approvals import SessionApprover, preview
 from koda.config import store_of
 from koda.session import Session, SessionBusy
 from koda.session_turn import SessionTurn
-from koda.tools.undo import OTHERS, Undo, UndoTool
+from koda.tools.undo import Undo, UndoTool
+from koda.words import phrase
 
 FULL = OSError(28, "No space left on device")
 
@@ -321,7 +322,7 @@ def test_the_agent_takes_back_what_commands_have_changed_when_it_says_so(session
     assert tree(session) == {"a.py": "x = 1\n", "b.txt": "2\n", "out.txt": "1\n"}
     run = undoing(session, "이름 바꿔줘", task="명령으로 한 것도 전부", more={"everything": True}, approver=approver)
     assert tree(session) == {"a.py": "x = 1\n", "gen.txt": "1\n"} and "D b.txt\n" in run.model.judged[0]         # it is the turn's own doing
-    assert "그대로 두는 파일: b.txt" in asked[0] and OTHERS in asked[1] and "b.txt (없앰)" in asked[1] and "a.py" not in asked[1]
+    assert "그대로 두는 파일: b.txt" in asked[0] and phrase("undo.others") in asked[1] and "b.txt (없앰)" in asked[1] and "a.py" not in asked[1]
 
 
 def test_a_request_that_has_only_run_commands_is_no_failure_and_no_question(session):
@@ -473,7 +474,7 @@ def test_answer_is_kept_when_only_its_check_was_stopped(session, monkeypatch):
     monkeypatch.setattr("koda.agent.run.Agent._verified", for_ever)
     assert stopped(session, "2 로", [calls(edit("x = 1", "x = 2")), says("고쳤다")], lambda run: checking)
     monkeypatch.undo()
-    assert (session.turns[-1]["answer"], session.turns[-1]["verdict"]) == ("고쳤다\n\n(사용자가 중단함)", "unverified")
+    assert session.turns[-1]["verdict"] == "unverified" and session.history[-1]["content"].startswith("고쳤다\n\n(사용자가 중단함)")
     assert "확인되지 않은 것으로" in play(session, "다음", [says("응")], work=False).texts(0)[-1] and back(Undo(session).run()) == (["a.py"], {})
 
 
@@ -486,7 +487,7 @@ def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
         t.ai(AIMessage("바꿨다"))
         t.note("verify", "테스트를 돌리지 않았다")
         assert turn.interrupted("사용자가 중단함")
-    assert (session.turns[-1]["answer"], session.turns[-1]["verdict"]) == ("바꿨다\n\n(사용자가 중단함)", "unverified")
+    assert session.turns[-1]["verdict"] == "unverified" and session.history[-1]["content"].startswith("바꿨다\n\n(사용자가 중단함)")
 
 
 def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
@@ -498,7 +499,7 @@ def test_first_answer_is_kept_when_what_was_added_breaks_off(session):
         t.user("README 도 고쳐줘")
         assert turn.interrupted("오류로 끝남")
     [stored] = Session.load(session.root, session.id).turns
-    assert stored["answer"] == "설정이다\n\n(오류로 끝남)" and stored["task"].endswith("README 도 고쳐줘")
+    assert session.history[-1]["content"] == "설정이다\n\n(오류로 끝남)" and stored["task"].endswith("README 도 고쳐줘")
 
 
 def test_words_sent_during_the_work_are_part_of_the_stored_turn(session):

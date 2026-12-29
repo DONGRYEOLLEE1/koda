@@ -1,4 +1,4 @@
-Why the deny gate stops a command. The user reads it in the question, the model in the refusal.
+Why the deny gate stops a command, as the model reads it in the refusal. The person reads the entry of the same name under [gate] in the catalogue of koda/words.
 
 ## elevate
 권한 상승({name})

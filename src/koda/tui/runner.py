@@ -7,11 +7,13 @@ from functools import partial
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
+from ..facts import Fact, fact
 from ..gitinfo import git_ref
 from ..llm import explain
 from ..session import SessionBusy
 from ..session_turn import SessionTurn
 from ..tools.undo import few, places
+from ..words import phrase, said
 from .model import (
     ApprovalRequest,
     CompactDone,
@@ -137,9 +139,9 @@ class TuiTurnRunner:
             with self.session.working():        # until it is stored. In between another window would take it for one that was cut off
                 self._play(task)
         except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
-            self.post(TurnFailed(str(e), "", [task]))
+            self.post(TurnFailed(said(e), "", [task]))
         except OSError as e:
-            self.post(TurnFailed(f"세션을 저장할 곳에 쓸 수 없습니다: {e}", "", [task]))
+            self.post(TurnFailed(phrase("turn.cannot_store", error=e), "", [task]))
 
     def _play(self, task: str) -> None:
         post = self.post
@@ -162,15 +164,15 @@ class TuiTurnRunner:
                 self.unsaved = False
         except asyncio.CancelledError:
             left = self._unanswered(task)
-            post(TurnCancelled(self._keep(turn, "사용자가 중단함"), left))
+            post(TurnCancelled(self._keep(turn, fact("end_stopped")), left))
             return
         except Exception as e:      # one that left the worker would end the app
             if result is None:
                 left = self._unanswered(task)
-                post(TurnFailed(explain(e, self.settings), self._keep(turn, f"오류로 끝남: {type(e).__name__}"), left))
+                post(TurnFailed(explain(e, self.settings), self._keep(turn, fact("end_failed", error=type(e).__name__)), left))
             else:                   # the work is done, so the request must not come back to be sent again
                 self.unsaved = True
-                post(TurnFailed(f"답은 나왔지만 세션에 저장하지 못했습니다({type(e).__name__}: {e})", turn.log.digest() or "답변"))
+                post(TurnFailed(phrase("turn.answer_not_stored", kind=type(e).__name__, error=e), turn.log.digest() or phrase("turn.answer")))
             return
         post(TurnDone(result))
 
@@ -188,7 +190,7 @@ class TuiTurnRunner:
                 asked = []
         return asked
 
-    def _keep(self, turn: SessionTurn, why: str) -> str:
+    def _keep(self, turn: SessionTurn, why: Fact) -> str:
         try:
             self.session.branch = git_ref(self._ws.root)
             return turn.interrupted(why, self.leaving)
@@ -229,14 +231,14 @@ class TuiTurnRunner:
         try:
             restored, left = undo.run(others)
         except Exception as e:
-            self.post(UndoDone(f"되돌리지 못했습니다: {e}", ok=False))
+            self.post(UndoDone(phrase("undo.failed", error=e), ok=False))
             return
-        said = f"파일 {len(restored)}개를 되돌렸습니다."
+        text = phrase("undo.done", n=len(restored))
         if undo.aside:
-            said += f" 되돌리기 직전의 파일은 {undo.aside} 에 있습니다."
+            text += f" {phrase('undo.put_aside', folder=undo.aside)}"
         if left:
-            said += f"\n그대로 둔 파일: {few(places(left))}"
-        self.post(UndoDone(said))
+            text += f"\n{phrase('undo.left_alone', files=few(places(left)))}"
+        self.post(UndoDone(text))
 
     def save_again(self) -> None:
         """One more try when koda closes. A session that was only open is not written: another window may have added to it."""
@@ -253,15 +255,15 @@ class TuiTurnRunner:
         try:
             before, after = asyncio.run(self._within_reach(compact(self.session, self._ws, self.settings, self.mcp_tools)))
         except asyncio.CancelledError:
-            post(CompactDone("압축을 중단했습니다. 대화는 그대로입니다."))
+            post(CompactDone(phrase("compact.stopped")))
             return
         except SessionBusy as e:
-            post(CompactDone(str(e)))
+            post(CompactDone(said(e)))
             return
         except Exception as e:
-            post(CompactDone(f"압축 실패({type(e).__name__}): {e}"))
+            post(CompactDone(phrase("compact.failed", kind=type(e).__name__, error=e)))
             return
         if after < before:
-            post(CompactDone(f"문맥 압축 완료: 약 {before:,} → {after:,} 토큰"))
+            post(CompactDone(phrase("compact.done", before=before, after=after)))
         else:
-            post(CompactDone("압축할 만큼 오래된 내용이 없습니다."))
+            post(CompactDone(phrase("compact.nothing_old")))

@@ -53,6 +53,7 @@ where = ["src"]
 # 없으면 설치 후 첫 load_prompt 호출이 FileNotFoundError 로 죽는다 (plan/KODA_MIGRATION §2.1).
 [tool.setuptools.package-data]
 "koda.prompts" = ["**/*.md"]
+"koda.words" = ["*.toml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -20,9 +20,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import SecretStr
 
 from .config import MAX_OUTPUT_TOKENS
+from .words import phrase
 
-INSTALL = ("Claude 를 쓰려면 anthropic 패키지가 필요합니다. koda 를 `claude` 와 함께 다시 설치하세요:\n"
-           "  uv tool install --python 3.13 --force \"koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda\"")
 _BETAS = ["thinking-display-updates-2026-08-18", "thinking-binding-controls-2026-08-01"]       # for the two last fields of _THINKING
 _THINKING = {"type": "adaptive", "display": "updates", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}        # updates: what the model says between two calls comes as a thought with text in it. A real thought comes empty
 _CACHED = {"type": "ephemeral"}
@@ -42,7 +41,7 @@ def is_json(text: str) -> bool:
 
 def missing() -> str:
     """What to tell the user when the package for it is not there."""
-    return "" if find_spec("anthropic") else INSTALL
+    return "" if find_spec("anthropic") else phrase("server.no_anthropic")
 
 
 def _picture(url: str) -> dict:
@@ -145,7 +144,7 @@ class ClaudeChat(BaseChatModel):
         try:
             from anthropic import AsyncAnthropic, Timeout
         except ImportError as e:
-            raise RuntimeError(INSTALL) from e
+            raise RuntimeError(phrase("server.no_anthropic")) from e
         clients = _clients.setdefault(asyncio.get_running_loop(), {})
         base, key = self.base_url.rstrip("/").removesuffix("/v1"), self.api_key.get_secret_value()        # the package adds /v1 itself
         if (base, key) not in clients:
