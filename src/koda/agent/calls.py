@@ -12,7 +12,7 @@ from itertools import groupby
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
-from ..approvals import acts_on_a_server, command_text, is_read_only, looks_into_home
+from ..approvals import Changed, acts_on_a_server, command_text, is_read_only, looks_into_home
 from ..artifacts import ROOM, Drawn, Kept
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_TOOL_OUTPUT
 from ..credentials import MASK, redact
@@ -26,6 +26,7 @@ from ..toolnames import EDIT_TOOLS, OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS, SIDE_BY_
 from ..tools.filesystem import CUT_MARK
 from ..tools.sandbox import can_seal
 from ..transcript import _sendable
+from ..words import phrase
 
 
 def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
@@ -38,16 +39,16 @@ def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
 class Gate:
     """Which calls may run. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at a shell command before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None):
-        """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, or None for other words: see SessionApprover.
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None, on_refused=lambda why: None):
+        """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, a Changed, or None for other words: see SessionApprover.
         about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing.
         takes_away(call): the files whose uncommitted content a call would throw away along with its own changes.
-        on_wait: hears of a call for which a person is asked, and with None that they have answered."""
+        on_wait: hears of a call for which a person is asked, and with None that they have answered. on_refused: why a command that they have changed does not run."""
         self._approver, self._about, self._takes_away = approver, about or {}, takes_away
         self.root, self._log = root, log
         self._auto = getattr(approver, "auto", False)                   # --yolo: nobody is there to be asked
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
-        self._on_wait = on_wait
+        self._on_wait, self._on_refused = on_wait, on_refused
         self._told: set[str] = set()                                    # files the agent has been warned about
         self._in_words = False      # the user has answered to a call of this reply with something else than yes or no
 
@@ -62,9 +63,13 @@ class Gate:
             return None
         command = command_text(call["args"])
         if mark := next((m for m in (MASK, CUT_MARK) if m in command), ""):
+            if call.get("changed"):
+                self._on_refused(phrase("approval.masked", mark=mark))
             return self._refuse(call, note_text("mark_in_command", mark=mark))
         tier, reason = check_command(command, self.root) or ("", "")
         if tier == "deny":
+            if call.get("changed"):
+                self._on_refused(said(reason))
             return self._refuse(call, note_text("denied", reason=reason))
         return self._refuse(call, note_text("needs_a_person", reason=reason)) if tier and self._auto else None
 
@@ -80,7 +85,7 @@ class Gate:
         self._in_words = False
 
     async def refusal(self, call: dict) -> ToolMessage | None:
-        """The answer to a call that may not run, or None."""
+        """The answer to a call that may not run, or None. The person can have changed its command before they said yes."""
         if blocked := self._blocked(call):
             return blocked
         if not self.asks(call):
@@ -93,12 +98,16 @@ class Gate:
             self._told.update(lost)
             return self._refuse(call, note_text("would_discard", what=gone))
         agreed = None if self._in_words else await self._agreed(call, gone)
+        if isinstance(agreed, Changed):
+            call["args"] = {name: value for name, value in call["args"].items() if name != "description"} | {"command": agreed.command}         # what the agent has said of its own is not said of this one
+            call["changed"] = True
+            return await self.refusal(call)
         if agreed is None:      # what the user has written can be about all that comes after, so the agent reads it first
             self._in_words = True
             return self._refuse(call, note_text("in_words", tool=call["name"]), "in_words")
         return None if agreed else self._refuse(call, note_text("declined", tool=call["name"]), "declined")
 
-    async def _agreed(self, call: dict, gone: str) -> bool | None:
+    async def _agreed(self, call: dict, gone: str) -> bool | Changed | None:
         """Whether a person says yes, None when they say something else. That may take minutes, and on the event loop the question would also hold up cancelling the turn."""
         try:
             tell = self._about.get(call["name"])
@@ -106,6 +115,8 @@ class Gate:
                 return True
             _, reason = call["name"] in SHELL_TOOLS and check_command(command_text(shown), self.root) or ("", "")
             why = said(joined(". ", filter(None, [gone, reason])))           # the user may not know what a command of git throws away
+            if call.get("changed") and not why:
+                return True         # they have written it themselves
             self._on_wait(call)
             answer = await in_thread(self._approver, call["name"], shown, *filter(None, [why]))
             self._on_wait(None)
@@ -347,4 +358,7 @@ class Calls:
         if not isinstance(result, ToolMessage):
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
         result = self.output.fit(result)
+        if call.get("changed"):
+            result.content += "\n" + note_text("rewritten", command=command_text(call["args"]))
+            result.additional_kwargs["args"] = call["args"]
         return self._ways.noted(call, result) if self._ways else result

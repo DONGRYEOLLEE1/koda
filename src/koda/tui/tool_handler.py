@@ -5,11 +5,11 @@ import asyncio
 from langchain_core.callbacks import BaseCallbackHandler
 
 from ..artifacts import redact
-from ..notes import ASIDE, AT_WORK, SUB_AGENTS
+from ..notes import ASIDE, AT_WORK, OUTPUT, SUB_AGENTS
 from ..tools import ask, todo
 from ..transcript import text_of
 from ..words import phrase
-from .model import ReasoningEnd, ReplyStart, TodoList, ToolEnd, ToolStart
+from .model import ReasoningEnd, ReplyStart, TodoList, ToolEnd, ToolOutput, ToolStart
 
 _SHOWN = 20_000     # characters of a text that the screen keeps. Whoever has allowed edits for the session sees a change here only
 
@@ -82,6 +82,10 @@ class ToolActivityHandler(BaseCallbackHandler):
             return
         begins = (str(run_id), shown(str(args.get(SUB_AGENTS[name]) or ""))) if name in SUB_AGENTS else ()
         self._post(ToolStart(str(run_id), name, about(name, args), shown(str(args.get("command") or "")), AT_WORK.get(), *begins))
+
+    def on_custom_event(self, name, data, *, run_id=None, **kwargs) -> None:
+        if name == OUTPUT:
+            self._post(ToolOutput(str(run_id), shown(data), AT_WORK.get()))
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         self._ended(str(run_id), _to_text(output), getattr(output, "status", "") != "error")

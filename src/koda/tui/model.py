@@ -45,6 +45,15 @@ class PhaseEvent(SessionMessage):
 
 
 @dataclass
+class ToolOutput(SessionMessage):
+    """The end of what a call has printed until now."""
+
+    run_id: str
+    text: str
+    agent: str = ""         # as in ToolStart
+
+
+@dataclass
 class ApprovalRequest(SessionMessage):
     """May this call run? resolve(True | Scope | False) lets the worker go on, None when the user has written something instead, which waits in the queue.
     offers: what can be allowed for the whole session. why: what koda knows about the call. who: the title of the sub-agent that makes it, "" for the agent itself."""
@@ -62,7 +71,7 @@ class UserQuestion(SessionMessage):
     """What the agent wants to know. resolve(None) when the answer waits in the queue, False when the user passes it over."""
 
     question: str
-    options: Sequence[tuple[str, str]]      # (label, what comes of it)
+    options: Sequence[tuple[str, str, str]]     # (label, what comes of it, a file that shows what it looks like or "")
     resolve: Callable[[object], None]
 
 

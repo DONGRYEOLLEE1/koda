@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import NamedTuple
 
 from rich.cells import cell_len
@@ -14,15 +15,20 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.events import Click, Key
-from textual.widgets import Static
+from textual.message import Message
+from textual.widgets import Static, TextArea
 
-from ..approvals import preview
+from ..approvals import Changed, preview
+from ..textfile import visible
 from ..toolnames import EDIT_TOOLS, SHELL_TOOLS
 from ..words import phrase
 from .model import ApprovalRequest, UserQuestion
+from .pictures import Previews
 from .tool_handler import label_of
 
 _MUTED = "$foreground 60%"      # Textual draws $text-muted at full strength inside of a text
+CHANGE = object()       # an answer that is none yet: the person wants to change the command first
+NEWLINE_KEYS = ("alt+enter", "shift+enter", "ctrl+j")      # the last one for terminals that make a plain Enter of the others
 _A_MOMENT_S = 0.7       # What is typed this soon after a question has come up was meant for something else: nobody can have read it
 
 
@@ -55,18 +61,44 @@ class Choice(Horizontal):
             self.query_ancestor(Question).clicked(self.answer.value)
 
 
+class _Command(TextArea):
+    """The command of a call in a card, for the person who changes it. Enter runs it."""
+
+    def __init__(self, command: str, card: Question) -> None:
+        super().__init__(command, classes="command", compact=True, highlight_cursor_line=False)
+        self._card = card
+        self.move_cursor(self.document.end)
+
+    async def _on_key(self, event: Key) -> None:
+        if event.key not in ("enter", "escape", *NEWLINE_KEYS):
+            await super()._on_key(event)
+            return
+        event.stop()
+        event.prevent_default()
+        if event.key == "enter":
+            self._card.runs(self.text)
+        elif event.key == "escape":
+            self._card.asks_again()
+        else:
+            self.insert("\n")
+
+
 class Question(Vertical):
     """The mark stands at the answer that Enter would give now, and nowhere when Enter would do something else."""
+
+    class Back(Message):
+        """The keys can go back to the prompt."""
 
     can_focus = False       # but in a window that has no prompt
     BINDINGS = [("up", "move(-1)", phrase("question.up")), ("down", "move(1)", phrase("question.down")), ("enter", "confirm", phrase("question.confirm")),
                 ("escape", "refuse", phrase("question.refuse"))]
 
     def __init__(self, title: str, body: Content, answers: list[Answer], then: Callable[[object], None], *, first: int = 0, in_words: str = "",
-                 request: ApprovalRequest | UserQuestion | None = None) -> None:
+                 request: ApprovalRequest | UserQuestion | None = None, command: str = "", about: Content | None = None, previews: Sequence[tuple[str, Path]] = ()) -> None:
         """answers: the last one is the no, which Esc gives as well. then: gets the value of the answer, once, None when the person has written something else.
         first: the answer that is marked at the start. in_words: what comes of something else, in one line, "" when that is no answer.
-        request: the agent waits for the answer. Without one the person has just asked koda for something."""
+        request: the agent waits for the answer. Without one the person has just asked koda for something.
+        command: what the answer CHANGE lets the person change, and about: what is still to be read then. previews: (name, file) of what the answers look like."""
         super().__init__(classes="question")
         self.border_title = Content(title)
         self.request, self._in_words = request, in_words
@@ -76,6 +108,9 @@ class Question(Vertical):
         self._body = VerticalScroll(Static(body, classes="question-body", markup=False), can_focus=False)
         self._choices = [Choice(n, answer, width) for n, answer in enumerate(answers, 1)]
         self._keys = Static("", classes="question-keys", markup=False)
+        self._previews = [Previews(previews)] if previews else []
+        self._title, self._whole, self._about, self._command = Content(title), body, about, command
+        self._field: _Command | None = None         # with the command, while it is changed
         self._since = time.monotonic()
         self._written = ""          # what stands in the prompt
         self.older = False          # it was begun before the question came up, so it answers nothing
@@ -85,14 +120,22 @@ class Question(Vertical):
         self._given = False
 
     def compose(self) -> ComposeResult:
-        yield from (self._body, *self._choices, self._keys)
+        yield from (self._body, *self._previews, *self._choices, self._keys)
 
     def on_mount(self) -> None:
         self._draw()
 
     def fit(self, rows: int) -> None:
         """Into a window of so many. In cells, because Textual leaves out any other limit in what is docked and as high as its content."""
-        self._body.styles.max_height = max(1, rows * 35 // 100)
+        self._body.styles.max_height = max(1, rows * (20 if self._previews else 35) // 100)
+        for previews in self._previews:
+            previews.fit(rows)
+        self.call_after_refresh(self._make_room)
+
+    def _make_room(self) -> None:
+        """The answers go before the text, which can be turned."""
+        if self.max_scroll_y and self._body.size.height > 1:
+            self._body.styles.max_height = max(1, self._body.size.height - self.max_scroll_y)
         self.call_after_refresh(self._draw)         # whether there is more of the text than can be seen
 
     # --- what stands in the prompt ---
@@ -116,6 +159,8 @@ class Question(Vertical):
         """The answer that a text is, alone. Its name goes before the numbers, because it can be a number itself. Where the name of another answer begins with
         the number, such as "2 people" in the first line, it can be either, and the agent hears the words."""
         text = text.strip().lower()
+        if self._field is not None:         # the answers are out of sight
+            return None
         named = [n for n, answer in enumerate(self._answers) if text and text in (answer.title.lower(), answer.letter)]
         if named or not (len(text) < 3 and text.isdecimal()):
             return named[0] if named else None
@@ -123,6 +168,10 @@ class Question(Vertical):
         return n if 0 <= n < len(self._answers) and begins in ([], [n]) else None
 
     def _draw(self) -> None:
+        if self._field is not None:
+            self._keys.update(self._said or phrase("question.change_keys"))
+            self.add_class("-says")
+            return
         at = None if self.older or not self._here else self._meant(self._written) if self._written.strip() else self._at
         for n, choice in enumerate(self._choices):
             choice.mark(n == at)
@@ -149,7 +198,9 @@ class Question(Vertical):
         if self.older:
             self._since = time.monotonic()      # a second Enter right behind it belongs to that text too
             return False
-        if not text.strip():
+        if self._field is not None and not text.strip():
+            self._field.focus()
+        elif not text.strip():
             self.action_confirm()
         elif (n := self._meant(text)) is not None:
             self.give(self._answers[n].value)
@@ -181,10 +232,58 @@ class Question(Vertical):
             self.give(value)
 
     def give(self, value: object) -> None:
-        if not self._given and not (self._replied and value is not None):
+        if value is CHANGE:
+            self._changes(True)
+        elif not self._given and not (self._replied and value is not None):
             self._given = True
             self.remove()
             self._then(value)
+
+    # --- a command that is changed before it runs ---
+
+    @property
+    def field(self) -> TextArea | None:
+        """What the person writes in, in place of the prompt."""
+        return self._field
+
+    def check_action(self, action: str, parameters: tuple) -> bool:
+        """The line at the bottom of the window names no key that does something else now."""
+        return self._field is None or action not in ("move", "confirm", "refuse")
+
+    def _changes(self, on: bool) -> None:
+        """The command stands in a field of its own, where the answers were. What is written in the prompt has nothing to do with it."""
+        body = self._about if on else self._whole
+        self._body.query_one(Static).update(body or "")
+        self._body.display = body is not None
+        for choice in self._choices:
+            choice.display = not on
+        self.border_title = Content(phrase("approval.changing")) if on else self._title
+        self._since, self._said = time.monotonic(), ""
+        if on:
+            self._field = _Command(self._command, self)
+            self.mount(self._field, before=self._keys)
+            self._field.focus()
+        else:
+            self._field.remove()
+            self._field = None
+        self.refresh_bindings()
+        self._draw()
+
+    def asks_again(self) -> None:
+        """The person has thought better of it. Nothing runs, and nothing is refused."""
+        self._changes(False)
+        self.post_message(self.Back())
+
+    def runs(self, command: str) -> None:
+        """As it stands now. The one the agent has written is a plain yes, but not with the second half of a double Enter."""
+        command = command.rstrip()
+        if not command:
+            self._said = phrase("question.nothing_to_run")
+            self._draw()
+        elif command != self._command.rstrip():
+            self.give(Changed(command))
+        elif time.monotonic() - self._since >= _A_MOMENT_S:
+            self.give(True)
 
     def action_move(self, step: int) -> None:
         self._at, self._said = (self._at + step) % len(self._answers), ""
@@ -218,20 +317,24 @@ def approval(request: ApprovalRequest, then: Callable[[object], None]) -> Questi
     styles = [_MUTED if request.who and not n else colors.get(line[:2], "") for n, line in enumerate(lines)]
     if request.tool in SHELL_TOOLS and str(request.args.get("description") or "").split():
         styles[-1] = _MUTED         # what the agent says of its command, see preview()
+    command = str(request.args.get("command") or "") if request.tool in SHELL_TOOLS else ""
+    change = [Answer(phrase("approval.change"), phrase("approval.change_first"), "change", CHANGE, "e")] if command and visible(command) == command else []
+    above = lines[:bool(request.who) + bool(request.why)]
     return Question(
         phrase("approval.title", tool=label_of(request.tool)), Content("\n").join(map(Content.styled, lines, styles)),
-        [Answer(phrase("approval.yes"), phrase("approval.once" if scopes else "approval.each_time"), "approve", True, "y"), *scopes,
+        [Answer(phrase("approval.yes"), phrase("approval.once" if scopes else "approval.each_time"), "approve", True, "y"), *scopes, *change,
          Answer(phrase("approval.no"), phrase("approval.not_run"), "deny", False, "n")],
-        then, in_words=phrase("approval.words_passed_on"), request=request)
+        then, in_words=phrase("approval.words_passed_on"), request=request, command=command, about=Content("\n").join(map(Content.styled, above, styles)) if above else None)
 
 
 def enquiry(request: UserQuestion, then: Callable[[object], None]) -> Question:
     """What the agent wants to know: the label that was chosen, False when it is passed over."""
     return Question(
         phrase("question.title"), Content.styled(request.question, "bold"),
-        [*(Answer(label, about, f"option_{n}", label) for n, (label, about) in enumerate(request.options, 1)),
+        [*(Answer(label, about, f"option_{n}", label) for n, (label, about, _) in enumerate(request.options, 1)),
          Answer(phrase("question.skip"), phrase("question.agent_decides"), "skip", False)],
-        then, in_words=phrase("question.answers_in_words"), request=request)
+        then, in_words=phrase("question.answers_in_words"), request=request,
+        previews=[(f"{n} {label}", Path(picture)) for n, (label, _, picture) in enumerate(request.options, 1) if picture])
 
 
 def confirmation(title: str, body: str, yes: str, then: Callable[[object], None]) -> Question:

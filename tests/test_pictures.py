@@ -596,3 +596,37 @@ def test_pictures_belong_to_the_steps_they_stand_below(tmp_path, ghostty):
             drawn = [w for w in app._active.conv.children if type(w).__name__ in ("CrewGroup", "ProcessGroup", "Pictures")]
             assert [[p.path.stem for p in w.shown] if isinstance(w, Pictures) else type(w).__name__ for w in drawn] == ["CrewGroup", ["theirs"], "ProcessGroup", ["own"]]
     asyncio.run(go())
+
+
+def test_answers_with_pictures_stand_side_by_side_and_open_large(tmp_path, ghostty, monkeypatch):
+    from test_question import Choice, Previews, Q, _asked, card, in_thread
+    from test_tui import _make_app, _result, _submit, _turn_done, _wait
+    monkeypatch.setattr(Q, "_A_MOMENT_S", 0)
+    monkeypatch.setattr("koda.tui.app._TYPING_PAUSE_S", 0.05)
+    files, record = [png(tmp_path / f"{name}.png", 900, 600) for name in ("left", "right")], []
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        record.append((await in_thread(kw["ask"], "어느 쪽이 좋아요?", [("왼쪽 정렬", "", str(files[0])), ("가운데", "", str(files[1]))]), kw["inbox"]()))
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(170, 40)) as pilot:
+            await _submit(pilot, "골라줘")
+            await _asked(pilot)
+            await pilot.pause(0.1)
+            shown = card(app).query_one(Previews)
+            [line] = shown._lines(shown.content_size.width)
+            assert [place.picture.path for place in line] == files and all(place.columns > 12 for place in line)          # beside each other, to be compared
+            names = "".join(s.text for s in shown.render_line(shown.size.height - 1))
+            assert "1 왼쪽 정렬" in names and "2 가운데" in names and card(app).max_scroll_y == 0 and card(app).query(Choice).last().region.bottom <= card(app).region.bottom
+            await pilot.click(shown, offset=(line[0].width + 5, 2))
+            large = app.query_one(Viewer)
+            assert await _wait(pilot, lambda: large.display and large.path == files[1])
+            await pilot.press("left")
+            assert await _wait(pilot, lambda: large.path == files[0])
+            await pilot.press("escape")
+            assert await _wait(pilot, lambda: not large.display) and not record           # that was for the picture
+            await pilot.press("2", "enter")
+            assert await _wait(pilot, _turn_done(app)) and record == [(None, ["어느 쪽이 좋아요?\n→ 가운데"])]
+    asyncio.run(go())

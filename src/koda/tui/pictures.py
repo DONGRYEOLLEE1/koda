@@ -213,6 +213,7 @@ class Pictures(Drawing):
     BINDINGS = [("enter", "open", phrase("picture.enlarge"))]
     FOCUS_ON_CLICK = False      # who has looked at one goes on writing
     can_focus = True
+    _rows = _ROWS       # of cells, at most
 
     def __init__(self, paths: Iterable[Path] = ()) -> None:
         super().__init__(classes="pictures")
@@ -249,8 +250,8 @@ class Pictures(Drawing):
     def _place(self, picture: Picture, width: int) -> _Place:
         if not picture.drawn:
             return _Place(picture, 0, 0, width)
-        columns, rows = cells_for(picture.size, min(_COLUMNS, width), _ROWS)
-        return _Place(picture, columns, rows, max(columns, min(cell_len(picture.path.stem), _COLUMNS, width)))
+        columns, rows = cells_for(picture.size, min(_COLUMNS, width), self._rows)
+        return _Place(picture, columns, rows, max(columns, min(cell_len(self.name_of(picture)), _COLUMNS, width)))
 
     def _lines(self, width: int) -> list[list[_Place]]:
         """The pictures next to each other as far as there is room. One without a picture has a line of its own."""
@@ -294,12 +295,18 @@ class Pictures(Drawing):
             y -= self._height(line)
         return Strip.blank(width, quiet)
 
-    @staticmethod
-    def _part(place: _Place, row: int, rows: int, quiet: Style) -> list[Segment]:
+    def name_of(self, picture: Picture) -> str:
+        return picture.path.stem
+
+    def line_of(self, picture: Picture) -> str:
+        """Where only a line can stand for it."""
+        return picture.path.name
+
+    def _part(self, place: _Place, row: int, rows: int, quiet: Style) -> list[Segment]:
         picture, columns, height, width = place
         if row == rows:
             size = " · {}×{}".format(*picture.size) if picture.size else ""
-            name = picture.path.stem if columns else phrase("picture.click_opens", name=picture.path.name, size=size)
+            name = self.name_of(picture) if columns else phrase("picture.click_opens", name=self.line_of(picture), size=size)
             return [Segment(set_cell_size(name, width) if cell_len(name) <= width else set_cell_size(name, width - 1) + "…", quiet)]
         if row >= height:
             return [Segment(" " * width, quiet)]
@@ -321,3 +328,28 @@ class Pictures(Drawing):
     def action_open(self) -> None:
         if self.shown:
             self._open(self.shown[-1])
+
+
+class Previews(Pictures):
+    """What the answers of a question look like, each with its number."""
+
+    can_focus = False
+
+    def __init__(self, pictures: list[tuple[str, Path]]) -> None:
+        self._names = [name for name, _ in pictures]
+        super().__init__([path for _, path in pictures])
+
+    def name_of(self, picture: Picture) -> str:
+        return self._names[self.shown.index(picture)]
+
+    line_of = name_of
+
+    def fit(self, rows: int) -> None:
+        """Into a window of so many. The question and its answers have to be seen too."""
+        self._rows = max(3, min(_ROWS, rows // 3 - 2))
+        self.lay_out()
+
+    def _place(self, picture: Picture, width: int) -> _Place:
+        """All of them side by side, to be compared."""
+        many = max(1, len(self.shown))
+        return super()._place(picture, max(12, (width - _GAP * (many - 1)) // many))

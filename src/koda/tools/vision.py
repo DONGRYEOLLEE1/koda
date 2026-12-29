@@ -35,7 +35,7 @@ def picture(image: Path, data: bytes) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:image/{_MIME.get(ext, ext)};base64,{base64.b64encode(data).decode('ascii')}"}}
 
 
-def _find(ws: Workspace, path: str) -> Path:
+def find_picture(ws: Workspace, path: str) -> Path:
     if found := temp_file(path, ws.root):
         ws, path = Workspace(found.parent), found.name          # with the same limits on kind and size
     return store.resolve_image(ws, path, _EXTENSIONS)
@@ -47,7 +47,7 @@ def make_vision_tools(ws: Workspace, model) -> list:
         """이미지를 보고 질문에 글로 답한다. 워크스페이스 안의 이미지, `/tmp/…` 의 이미지, render_page 가 만든 화면(.koda/renders/<이름>.png)을 볼 수 있다.
         색, 모양, 분위기, 사진, 도표처럼 눈으로 봐야 아는 것에 쓴다. 화면 요소의 글자, 위치, 겹침은 parse_screen 이 더 정확하다."""
         try:
-            found = _find(ws, path)
+            found = find_picture(ws, path)
             data = found.read_bytes()
         except (SandboxError, ValueError, OSError) as e:
             raise no_picture(ws, path, e, _TO_TMP) from e

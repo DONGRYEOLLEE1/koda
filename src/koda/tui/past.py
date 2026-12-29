@@ -191,7 +191,7 @@ def way_of(session: Session, turn: dict) -> Way:
                     continue
                 if now.lines >= ProcessGroup.FULL:
                     ends(e.at)
-                now.add(_Past(len(calls) + len(now.calls), name, call["args"], None if fate == "cut" else result))
+                now.add(_Past(len(calls) + len(now.calls), name, result and result.data.get("args") or call["args"], None if fate == "cut" else result))
                 if fate != "cut":
                     now.pictures += result.data.get("pictures", ())
                     now.ended = max(now.ended, result.at)

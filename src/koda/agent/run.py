@@ -174,7 +174,7 @@ def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Model
         *make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: _words_of_the_user(session.transcript)),
         *undo.tools(),
         *make_skill_tools(skills),
-        *make_ask_tool(ask),
+        *make_ask_tool(ask, ws),
     ]
     return Kit(memory, project, skills, store, shared, own, {"undo": undo.about, "delete_path": _what_goes(ws)})
 
@@ -254,7 +254,7 @@ class Agent:
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away, on_wait)
+        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"))
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens)

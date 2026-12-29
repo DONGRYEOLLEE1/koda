@@ -168,6 +168,7 @@ todo = "할 일 {done}"
 todo_now = "할 일 {done} · 지금: {now}"
 
 [event.of]      # events that differ in one word
+refused = "고친 명령을 실행하지 않았습니다: {which}"       # {which}: a reason, such as those in [gate]
 tool = "도구 실행: {which}"
 lost = "모델 연결 오류({which}), 그 호출만 다시 시도함"
 heartbeat = "진행 중… ({which} 경과)"
@@ -497,6 +498,8 @@ answers_in_words = "고르는 대신 이렇게 답합니다"       # what comes 
 cancel = "취소"
 choose = "번호를 적거나 ↑↓ 로 고르고 Enter"
 choose_or_esc = "↑↓ 나 번호로 고르고 Enter · Esc {answer}"       # {answer}: approval.no, question.skip or question.cancel
+change_keys = "Enter 이대로 실행 · Alt+Enter 줄바꿈 · Esc 돌아가기"       # below a command that is being changed
+nothing_to_run = "비어 있는 명령은 실행할 수 없습니다. Esc 로 돌아가거나 명령을 적으세요"
 enter_replies = "Enter 로 답장"       # with words in the prompt that are none of the answers
 click_or_number = "답하려면 번호를 치거나 마우스로 누르세요"
 draft_is_no_answer = "쓰던 글은 이 질문의 답이 되지 않습니다. 답하려면 글을 지우거나 마우스로 누르세요"
@@ -528,6 +531,10 @@ each_time = "이번 한 번만. 세션 동안 허용할 수 없는 호출이라 
 session = "이번 세션 동안 승인"       # what is allowed then stands behind it
 no = "거부"
 not_run = "실행하지 않습니다"
+change = "고쳐서 실행"       # an answer: the person changes the command before it runs
+change_first = "명령을 직접 고친 뒤에 실행합니다"
+changing = "명령 고치기"       # the title while they do
+masked = "가려진 자리({mark})가 들어 있습니다"       # why a changed command is not run, like the reasons in [gate]
 words_passed_on = "실행하지 않고 이 말을 에이전트에게 전합니다"       # what comes of an answer in words, behind question.enter_replies
 
 [approval.terminal]      # in `koda run` and `koda chat`: the question whether a call may run, which is answered with a letter and Enter

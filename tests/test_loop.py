@@ -16,6 +16,7 @@ import koda.agent.loop as loop
 from koda import proc
 from koda.agent.context import count_tokens, text_tokens
 from koda.agent.summary import compose
+from koda.approvals import Changed
 from koda.artifacts import ArtifactStore
 from koda.config import store_of
 from koda.memory import Memory
@@ -92,7 +93,7 @@ def test_a_claim_without_any_tool_is_sent_back_once_then_fails(ws):
 
 def test_a_question_in_front_of_such_a_claim_is_no_work(ws):
     asks = calls(("ask_user", {"question": "어디에 저장할까요?", "options": [{"label": "SQLite"}]}))
-    run = Run(ws, [asks, says("저장 기능을 넣고 테스트까지 돌렸습니다.")], own_tools=make_ask_tool(lambda question, options: None))
+    run = Run(ws, [asks, says("저장 기능을 넣고 테스트까지 돌렸습니다.")], own_tools=make_ask_tool(lambda question, options: None, Workspace(ws)))
     r = run()
     assert (r["verdict"], r["verify_detail"]) == ("fail", "이 요청에서 바뀌거나 실행된 것이 없다.") and run.notes() == ["no_work"] and not run.model.judged
 
@@ -255,6 +256,45 @@ def test_words_instead_of_a_yes_reach_the_agent_before_anything_else_runs(ws):
     *_, first, second, words = run.model.requests[1]
     assert "실행하지 않았다" in first.text and "실행하지 않았다" in second.text and words.text == "npm 말고 pnpm 으로 해"
     assert not run.log.declined and "사용자가 승인 대신 다른 말을 함" in run.log.evidence()
+
+
+def test_the_person_can_change_a_command_before_it_runs(ws):
+    asked = []
+    to = {"touch npm": Changed("touch pnpm"), "rm x": Changed("sudo rm x"), "git push": Changed("git push --force")}
+
+    def approver(name, args, why=""):
+        asked.append((args["command"], args.get("description"), bool(why)))
+        return to.get(args["command"], False)
+
+    commands = [calls(("run_command", {"command": command, "description": "설치"})) for command in to]
+    run = Run(ws, [*commands, says("끝")], approver=approver)
+    run()
+    assert asked == [("touch npm", "설치", False), ("rm x", "설치", False), ("git push", "설치", False), ("git push --force", None, True)]          # koda is heard about the new one as about any other
+    first, second, third = [e for e in run.transcript.entries if e.kind == "tool"]
+    assert (ws / "pnpm").exists() and not (ws / "npm").exists() and "`touch pnpm`" in first.data["content"] and first.data["args"] == {"command": "touch pnpm"}
+    assert "sudo" in second.data["content"] and second.data["fate"] == third.data["fate"] == "never" and [args for _, args, *_ in run.log.calls] == ["touch pnpm"]
+
+
+def test_what_a_running_command_prints_can_be_watched_and_the_agent_reads_nothing_of_it(ws, monkeypatch):
+    from langchain_core.callbacks import BaseCallbackHandler
+    monkeypatch.setattr(proc, "_BRIEF_S", 0.1)
+    monkeypatch.setattr(proc, "_WATCH_S", 0.05)
+    told = []
+
+    class Screen(BaseCallbackHandler):
+        def on_tool_start(self, serialized, input_str, *, run_id=None, **kw):
+            told.append(("start", serialized["name"], run_id))
+
+        def on_custom_event(self, name, data, *, run_id=None, **kw):
+            told.append((name, data, run_id))
+
+    slow = "echo one; sleep 0.4; echo two; sleep 0.4"
+    run = Run(ws, [calls(("run_command", {"command": slow})), calls(("run_command", {"command": slow, "background": True})), calls(("job", {"action": "wait", "id": 1, "seconds": 5})), says("끝")], callbacks=[Screen()])
+    run()
+    by = {run_id: [data for name, data, of in told if name == "koda:output" and of == run_id] for kind, _, run_id in told if kind == "start"}
+    first, started, waited = by.values()
+    assert first[0] == "one" and first[-1] == "one\ntwo" and started == [] and waited[-1] == "one\ntwo"           # each belongs to its call
+    assert not any("koda:output" in text for i in range(4) for text in run.texts(i))
 
 
 def test_waiting_for_an_approval_does_not_block_cancelling(ws):

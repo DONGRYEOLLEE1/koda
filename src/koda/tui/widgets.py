@@ -28,14 +28,13 @@ from ..mcp import child_log_path
 from ..mcpcli import SCOPES
 from ..words import phrase, said
 from .model import DIFF_TOOLS, ToolStart
-from .question import Question, confirmation
+from .question import NEWLINE_KEYS, Question, confirmation
 from .tool_handler import LOOKS, label_of, title_of
 
 
 class PromptArea(TextArea):
     """The prompt. Enter sends, and it grows with its text."""
 
-    _NEWLINE_KEYS = ("alt+enter", "shift+enter", "ctrl+j")      # the last one for terminals that make a plain Enter of the others
     _PICKER_KEYS = ("up", "down", "tab", "enter", "escape")
 
     @dataclass
@@ -118,7 +117,7 @@ class PromptArea(TextArea):
             self.clear()        # here and not in the app: keys of the next request can already be waiting
             self.post_message(self.Submitted(text, reply))
             return
-        if event.key in self._NEWLINE_KEYS:
+        if event.key in NEWLINE_KEYS:
             event.stop()
             event.prevent_default()
             self.insert("\n")
@@ -127,6 +126,7 @@ class PromptArea(TextArea):
 
 
 MAX_EXPLORE = 32        # looks in one line
+_BRIEF_S = 2            # seconds after which the time of a step is shown
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 
 
@@ -163,6 +163,8 @@ class StepLine(Collapsible):
         self._tool_name = name      # Textual has a _name of its own
         self._glyph = glyph
         self._summary = ""
+        self._began, self._secs = time.monotonic(), 0
+        self._output, self._rows = "", 0        # what it has printed until now, and how many lines of that are seen
         self.failed = False
         self._state: bool | None = None
         self._said: tuple[str, bool] | None = None      # what came back, and whether it went well
@@ -188,7 +190,35 @@ class StepLine(Collapsible):
         text = f"{self._glyph} {self._label}"
         if self._summary:
             text += f"  ⎿ {self._summary}"
+        elif not self.ended and self._secs:
+            newest = [line.rstrip() for line in self._output.splitlines() if line.strip()][-self._rows:] if self.collapsed else []
+            text += "\n".join([f" · {elapsed_text(self._secs)}", *(f"  {' ' if n else '⎿'} {line}" for n, line in enumerate(newest))])
         self.title = Content(text)      # brackets in it are no markup
+
+    def tick(self) -> None:
+        """While it runs. One that is over in a moment never shows its time."""
+        secs = int(time.monotonic() - self._began)
+        if not self.ended and secs > max(self._secs, _BRIEF_S - 1):
+            self._secs = secs
+            self._refresh_title()
+
+    def prints(self, output: str, rows: int) -> None:
+        """The end of what has come out until now. So many lines of it are seen below the title, and all of it when the step is open."""
+        if self.ended:
+            return
+        self._output, self._rows, self._secs = output, rows, max(1, int(time.monotonic() - self._began))
+        self._refresh_title()
+        if not self.collapsed:
+            self._show_output()
+
+    def _show_output(self) -> None:
+        self._body.update("\n".join(filter(None, [self._command and f"$ {self._command}", self._output or phrase("step.running")])))
+
+    def _watch_collapsed(self, collapsed: bool) -> None:
+        super()._watch_collapsed(collapsed)
+        if self._output and not self.ended:
+            self._refresh_title()
+            self._show_output()
 
     def set_state(self, ok: bool | None) -> None:
         """None: it runs. False: it was cut off."""
@@ -269,7 +299,7 @@ class ExploreStep(StepLine):
         return draw
 
     def finish_one(self, run_id: str, output: str, ok: bool) -> None:
-        self._outputs[run_id] = output, ok
+        self._outputs[run_id], self._output = (output, ok), ""
         if len(self._outputs) == len(self._calls):
             self.set_state(True)
         parts = []
