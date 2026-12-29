@@ -175,7 +175,25 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 {text}
 
 ## no_report
-하위 에이전트가 보고를 남기지 못했다({why}). 그때까지 한 일은 남아 있다. 바꾼 파일: {files}. 지금 상태를 직접 확인하고 남은 것만 이어서 하라.
+하위 에이전트가 보고를 남기지 못했다({why}). 도구를 {calls}번 호출했고, 그때까지 한 일은 남아 있다. 수정 도구로 바꾼 파일: {files}. 지금 상태를 직접 확인하고 남은 것만 이어서 하라.
+
+## last_words
+하위 에이전트가 마지막으로 한 말이다. 확인되지 않았다: {text}
+
+## piece_done
+하위 에이전트가 끝까지 했다
+
+## piece_limit
+하위 에이전트가 도구 호출 한도에 걸려 여기까지만 하고 보고했다
+
+## piece_circle
+하위 에이전트가 같은 호출만 되풀이해 여기까지만 하고 보고했다
+
+## piece_calls
+도구 호출 {n}번
+
+## piece_files
+수정 도구로 바꾼 파일: {files}
 
 ## jobs_now
 지금 뒤에서 도는 작업

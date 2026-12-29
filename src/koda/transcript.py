@@ -39,7 +39,7 @@ class Entry:
     """One line of the log. n is its position, so other entries can point at it."""
 
     n: int
-    kind: str               # user | note | ai | tool, and entries that are not messages: head | facts | short | SUMMARY | snapshot | end
+    kind: str               # user | note | ai | tool, and entries that are not messages: head | facts | short | SUMMARY | snapshot | edit | agent | end
     data: dict
     at: float = field(default_factory=time.time)
     _message: BaseMessage | None = None

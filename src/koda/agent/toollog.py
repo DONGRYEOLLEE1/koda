@@ -14,7 +14,7 @@ from ..artifacts import redact
 from ..checkpoint import Edit
 from ..facts import Fact, fact, joined
 from ..files import content_id
-from ..notes import SUB_AGENTS
+from ..notes import AT_WORK, SUB_AGENTS
 from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..toolnames import DELETE_TOOLS, LOOK_TOOLS, OWN_TOOLS, SHELL_TOOLS, TALK_TOOLS
@@ -78,12 +78,15 @@ class ToolLog(BaseCallbackHandler):
         self._looks: dict[str, tuple[str, str]] = {}    # edit tools at work: (file, what they have found there)
         self._started: dict[int, int] = {}          # number of a job: how many calls the turn had made when it began
         self._since: dict[int, int] = {}            # position in calls of its result: the same number, -1 for a job of an earlier turn
+        self._whose: dict[str, str] = {}            # calls of sub-agents at work: whose, see notes.AT_WORK
+        self._by: dict[int, str] = {}               # positions in calls of theirs: whose
         self._returns: dict[int, Fact] = {}         # positions in calls of the undo tool, where files went back, and what it says of that
 
     def on_tool_start(self, serialized, input_str, *, run_id=None, inputs=None, **kwargs) -> None:
         name, call, args = (serialized or {}).get("name") or "tool", str(run_id), inputs if isinstance(inputs, dict) else {}
         self.after = ""
         self._pending[call] = name, (said := arguments(name, args))
+        self._whose[call] = AT_WORK.get()
         if name in EDIT_TOOLS:
             if self.root and self._in_project(path := self._place(name, said)):
                 self._looks[call] = path, content_id(self.root / path)
@@ -132,7 +135,7 @@ class ToolLog(BaseCallbackHandler):
         text, ok, beside = _text(output), getattr(output, "status", "") != "error", getattr(output, "artifact", None)
         self._done(run_id)
         if entry := self._pending.pop(str(run_id), None):
-            name, args = entry
+            (name, args), self._by[len(self.calls)] = entry, self._whose.pop(str(run_id), "")
             if beside and name == "job":
                 return self.job_done(*beside)
             if beside and name == "run_command":
@@ -154,6 +157,7 @@ class ToolLog(BaseCallbackHandler):
             return          # it stays among those that were stopped halfway. Older versions of langchain-core do not tell of it
         self._done(run_id)
         if entry := self._pending.pop(str(run_id), None):
+            self._by[len(self.calls)] = self._whose.pop(str(run_id), "")
             self._record(*entry, False, f"{type(error).__name__}: {error}")
 
     def _record(self, name: str, args: str, ok: bool, text: str) -> None:
@@ -188,6 +192,10 @@ class ToolLog(BaseCallbackHandler):
     def edited(self) -> list[str]:
         """Paths changed through the edit tools, in order, each once."""
         return list(dict.fromkeys(self.calls[i][1] for i in self._edits()))
+
+    def edited_by(self, whose: str) -> list[str]:
+        """The same of one sub-agent, see notes.AT_WORK. What its commands have changed nobody knows."""
+        return list(dict.fromkeys(self.calls[i][1] for i in self._edits() if self._by.get(i) == whose))
 
     @property
     def put_back(self) -> list[str]:

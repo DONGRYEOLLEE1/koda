@@ -40,7 +40,7 @@ def test_a_piece_of_work_is_done_and_only_its_report_comes_back(ws):
     assert r["answer"] == "다 고쳤다" and r["verdict"] == "pass" and (ws / "a.py").read_text() == "x = 2\n"
     of_it, main = run.model.requests[1], run.model.requests[3]
     assert "이름은 그대로" in of_it[1].text and "a.py 의 x 를 2 로 바꾼다" in of_it[1].text and "하위 에이전트다" in of_it[0].text
-    assert main[-1].text == "a.py 를 고쳤고 확인했다" and not any("수정함" in m.text for m in main)
+    assert main[-1].text == "a.py 를 고쳤고 확인했다\n\n(koda: 하위 에이전트가 끝까지 했다 · 도구 호출 1번 · 수정 도구로 바꾼 파일: a.py)" and not any("수정함" in m.text for m in main)
     assert "M a.py" in run.model.judged[0] and "edit_file" in run.model.judged[0]            # the verifier sees what it did
     assert "delegate" in run.agent.loop.calls.tools and [in_words(p) for p in run.phases if p.startswith("agent:")] == ["하위 에이전트 · a 고치기 · 시작", "하위 에이전트 · a 고치기 · 끝남 · 도구 1번 · 0초"]
 
@@ -67,7 +67,8 @@ def test_several_work_at_once(ws):
     run = Run(ws, [model])
     assert run()["verdict"] == "pass" and (ws / "a.py").read_text() == (ws / "b.py").read_text() == "x = 2\n"
     assert before[0] == before[1] and run.agent.checkpoints.held(before[0], "a.py") == run.agent.checkpoints.held(before[0], "b.py") == b"x = 1\n"       # one picture from before both
-    assert [m.text for m in run.model.requests[-1] if m.type == "tool"] == ["a 끝", "b 끝"]
+    assert [m.text.partition(" · ")[0] for m in run.model.requests[-1] if m.type == "tool"] == ["a 끝\n\n(koda: 하위 에이전트가 끝까지 했다", "b 끝\n\n(koda: 하위 에이전트가 끝까지 했다"]
+    assert [m.text.rpartition(": ")[2] for m in run.model.requests[-1] if m.type == "tool"] == ["a.py)", "b.py)"]           # each only what it has changed itself
 
 
 def test_one_after_the_other_where_the_setting_says_so(ws):
@@ -123,6 +124,34 @@ def test_a_sub_agent_that_breaks_off_says_what_it_leaves(tmp_path):
     run()
     report = run.texts(3)[-1]
     assert "보고를 남기지 못했다(ValueError: 400" in report and "바꾼 파일: a.py" in report and "남은 것만 이어서" in report and any(":breaks:" in p for p in run.phases)
+    assert "마지막으로 한 말" not in report
+
+
+def test_the_last_words_of_one_that_breaks_off_are_not_lost(ws):
+    look = calls(("read_file", {"path": "a.py"}), text="원인은 a.py 의 첫 줄입니다.")
+    run = Run(ws, [give("a"), look, ValueError("400 the prompt is no good"), says("알았다")])
+    run()
+    assert "마지막으로 한 말이다. 확인되지 않았다: 원인은 a.py 의 첫 줄입니다." in run.texts(3)[-1]
+
+
+def test_a_report_says_what_koda_knows_of_the_work(ws):
+    (ws / "c.py").write_text("x = 3\n")
+    work = calls(("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"}), ("edit_file", {"path": "b.py", "old": "nowhere", "new": ""}), ("delete_path", {"path": "c.py"}), ("run_command", {"command": "touch d.py"}))
+    run = Run(ws, [give("a"), work, says("했다"), says("끝")], max_calls=4)
+    run()
+    assert run.texts(3)[-1] == "했다\n\n(koda: 하위 에이전트가 도구 호출 한도에 걸려 여기까지만 하고 보고했다 · 도구 호출 4번 · 수정 도구로 바꾼 파일: a.py, c.py)"         # no edit that failed, and nothing of what the command did
+    circles = Run(ws, [calls(("explore", {"question": "어디?"})), *[calls(("read_file", {"path": "a.py"}))] * 24, says("못 찾았다"), says("끝")])
+    circles()
+    assert "같은 호출만 되풀이해" in circles.texts(-1)[-1] and "바꾼 파일" not in circles.texts(-1)[-1]           # an explorer changes none
+
+
+def test_what_a_sub_agent_has_cost_is_kept(ws):
+    paid = lambda reply, i, known, o: reply.model_copy(update={"usage_metadata": {"input_tokens": i, "output_tokens": o, "total_tokens": i + o, "input_token_details": {"cache_read": known}}})
+    run = Run(ws, [give("a"), paid(edit("a"), 1000, 0, 50), paid(says("했다"), 1200, 1000, 20), says("끝")])
+    run()
+    entry, = [e for e in run.transcript.entries if e.kind == "agent"]
+    assert entry.data == {"role": "worker", "title": "a 고치기", "ended": "done", "calls": 1, "files": ["a.py"], "tokens": {"input": 1200, "cached": 1000, "output": 70}}
+    assert [m.type for m in run.transcript.view()] == ["human", "ai", "tool", "ai"]          # no server hears of it
 
 
 def test_what_the_user_says_meanwhile_reaches_every_sub_agent(tmp_path):
@@ -182,7 +211,7 @@ def test_one_that_waits_for_its_turn_hears_it_too(ws):
 
     run = Run(ws, [server], inbox=lambda: [said.pop()] if said else [], koda_agents_at_once=1)
     run()
-    reports = [e.data["content"] for e in run.transcript.entries if e.kind == "tool"]
+    reports = [e.data["content"].partition("\n")[0] for e in run.transcript.entries if e.kind == "tool"]
     assert "들었다" in reports and "못 들었다" not in reports
 
 
