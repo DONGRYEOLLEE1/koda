@@ -49,7 +49,7 @@ def test_a_piece_of_work_is_done_and_only_its_report_comes_back(ws):
     assert r["answer"] == "다 고쳤다" and r["verdict"] == "pass" and (ws / "a.py").read_text() == "x = 2\n"
     of_it, main = run.model.requests[1], run.model.requests[3]
     assert "이름은 그대로" in of_it[1].text and "a.py 의 x 를 2 로 바꾼다" in of_it[1].text and "하위 에이전트다" in of_it[0].text
-    assert main[-1].text == "a.py 를 고쳤고 확인했다\n\n(koda: 하위 에이전트가 끝까지 했다 · 도구 호출 1번 · 수정 도구로 바꾼 파일: a.py)" and not any("수정함" in m.text for m in main)
+    assert main[-1].text == "a.py 를 고쳤고 확인했다\n\n(koda: a1 · 끝까지 했다 · 도구 호출 1번 · 수정 도구로 바꾼 파일: a.py)" and not any("수정함" in m.text for m in main)
     assert "M a.py" in run.model.judged[0] and "edit_file" in run.model.judged[0]            # the verifier sees what it did
     assert "delegate" in run.agent.loop.calls.tools and [said for p in run.phases if p.startswith("agent:") and (said := in_words(p))] == ["하위 에이전트 · a 고치기 · 시작", "하위 에이전트 · a 고치기 · 끝남 · 도구 1번 · 0초"]
 
@@ -76,7 +76,7 @@ def test_several_work_at_once(ws):
     run = Run(ws, [model])
     assert run()["verdict"] == "pass" and (ws / "a.py").read_text() == (ws / "b.py").read_text() == "x = 2\n"
     assert before[0] == before[1] and run.agent.checkpoints.held(before[0], "a.py") == run.agent.checkpoints.held(before[0], "b.py") == b"x = 1\n"       # one picture from before both
-    assert [m.text.partition(" · ")[0] for m in run.model.requests[-1] if m.type == "tool"] == ["a 끝\n\n(koda: 하위 에이전트가 끝까지 했다", "b 끝\n\n(koda: 하위 에이전트가 끝까지 했다"]
+    assert [m.text.partition(" · ")[0] for m in run.model.requests[-1] if m.type == "tool"] == ["a 끝\n\n(koda: a1", "b 끝\n\n(koda: a2"]
     assert [m.text.rpartition(": ")[2] for m in run.model.requests[-1] if m.type == "tool"] == ["a.py)", "b.py)"]           # each only what it has changed itself
 
 
@@ -148,7 +148,7 @@ def test_a_report_says_what_koda_knows_of_the_work(ws):
     work = calls(("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"}), ("edit_file", {"path": "b.py", "old": "nowhere", "new": ""}), ("delete_path", {"path": "c.py"}), ("run_command", {"command": "touch d.py"}))
     run = Run(ws, [give("a"), work, says("했다"), says("끝")], max_calls=4)
     run()
-    assert run.texts(3)[-1] == "했다\n\n(koda: 하위 에이전트가 도구 호출 한도에 걸려 여기까지만 하고 보고했다 · 도구 호출 4번 · 수정 도구로 바꾼 파일: a.py, c.py)"         # no edit that failed, and nothing of what the command did
+    assert run.texts(3)[-1] == "했다\n\n(koda: a1 · 도구 호출 한도에 걸려 여기까지만 하고 보고했다 · 도구 호출 4번 · 수정 도구로 바꾼 파일: a.py, c.py)"         # no edit that failed, and nothing of what the command did
     circles = Run(ws, [calls(("explore", {"question": "어디?"})), *[calls(("read_file", {"path": "a.py"}))] * 24, says("못 찾았다"), says("끝")])
     circles()
     assert "같은 호출만 되풀이해" in circles.texts(-1)[-1] and "바꾼 파일" not in circles.texts(-1)[-1]           # an explorer changes none
@@ -158,8 +158,9 @@ def test_what_a_sub_agent_has_cost_is_kept(ws):
     paid = lambda reply, i, known, o: reply.model_copy(update={"usage_metadata": {"input_tokens": i, "output_tokens": o, "total_tokens": i + o, "input_token_details": {"cache_read": known}}})
     run = Run(ws, [give("a"), paid(edit("a"), 1000, 0, 50), paid(says("했다"), 1200, 1000, 20), says("끝")])
     run()
-    entry, = [e for e in run.transcript.entries if e.kind == "agent"]
-    assert entry.data == {"role": "worker", "title": "a 고치기", "ended": "done", "calls": 1, "files": ["a.py"], "tokens": {"input": 1200, "cached": 1000, "output": 70}}
+    begins, ends = [e.data for e in run.transcript.entries if e.kind == "agent"]
+    assert begins == {"id": "a1", "role": "worker", "title": "a 고치기", "call": begins["call"]}
+    assert ends == {"id": "a1", "ended": "done", "calls": 1, "files": ["a.py"], "tokens": {"input": 1200, "cached": 1000, "output": 70}}
     assert [m.type for m in run.transcript.view()] == ["human", "ai", "tool", "ai"]          # no server hears of it
 
 
@@ -201,7 +202,7 @@ def test_a_sub_agent_knows_what_it_has_changed_also_when_it_could_write_no_memo(
     run = Run(tmp_path, [server], work=False, window=32_000, memo=None)
     run()
     summaries = [m.text for r in run.model.requests for m in r if "지금 하고 있는 요청" in m.text]
-    assert summaries and all("지금까지 한 일: 수정한 파일: a.py" in text and "a.py 의 x 를 2 로 바꾼다" in text for text in summaries)
+    assert summaries and all("지금까지 한 일: 수정 도구로 바꾼 파일: a.py" in text and "a.py 의 x 를 2 로 바꾼다" in text for text in summaries)
 
 
 def test_one_that_waits_for_its_turn_hears_it_too(ws):
@@ -275,7 +276,7 @@ def test_one_that_is_stopped_has_not_failed(ws):
             await task
         return run
     run = asyncio.run(main())
-    assert [e["state"] for e in told(run)][-1] == "stopped" and [e.data["ended"] for e in run.transcript.entries if e.kind == "agent"] == ["stopped"]
+    assert [e["state"] for e in told(run)][-1] == "stopped" and [e.data.get("ended") for e in run.transcript.entries if e.kind == "agent"] == [None, "stopped"]
 
 
 def test_an_empty_report_is_a_failure_for_the_screen_too(ws):

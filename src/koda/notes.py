@@ -11,9 +11,11 @@ from langchain_core.runnables import ensure_config
 _KEY = "koda_note"
 ASIDE = "koda:aside"        # tag of the model calls beside the conversation, such as those of a judge: what they write is no answer
 
-SUB_AGENTS = {"explore": "question", "delegate": "task"}        # a tool that sets another agent to work: the argument that tells it what to do
+SUB_AGENTS = {"explore": "question", "delegate": "task", "follow_up": "message"}        # a tool that sets another agent to work: the argument that tells it what to do
 AT_WORK: ContextVar[str] = ContextVar("at_work", default="")    # the sub-agent whose calls these are, see this_call(). "" for the agent the user talks to
 TITLE: ContextVar[str] = ContextVar("title", default="")        # ... and what it is called on the screen
+
+CALL: ContextVar[str] = ContextVar("call", default="")          # the id the model has given to the call that runs
 
 
 def this_call() -> str:

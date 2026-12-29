@@ -18,6 +18,7 @@ from ..config import DEFAULT_CONTEXT_BUDGET, MAX_TOOL_OUTPUT
 from ..credentials import MASK, redact
 from ..denygate import check_command
 from ..facts import fact, joined, said
+from ..notes import CALL
 from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..threads import in_thread
@@ -256,7 +257,7 @@ class Ways:
 def _company(name: str) -> str:
     """Neighbouring calls with the same word run side by side, "" for one that runs alone.
     Sub-agents keep to themselves: one may change the file that is read beside it."""
-    return name if name == "delegate" else "looks" if name in SIDE_BY_SIDE else ""
+    return name if name in ("delegate", "follow_up") else "looks" if name in SIDE_BY_SIDE else ""
 
 
 def _wrong(tool, args: dict) -> str:
@@ -336,6 +337,7 @@ class Calls:
         if self._before_change and self.gate.asks(call):
             await self._before_change()
         ROOM.set(self.output.most)
+        CALL.set(call["id"])
         try:
             async with self._edits if call["name"] in EDIT_TOOLS else nullcontext():
                 self.begun.add(call["id"])

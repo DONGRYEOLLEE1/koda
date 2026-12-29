@@ -202,7 +202,7 @@ def test_explorer_works_apart_and_only_its_summary_comes_back(run):
     r = run(calls(("explore", {"question": "a.py 에 뭐가 있나"})), calls(("read_file", {"path": "a.py"})), says("x = 1 하나다"), says("탐색 결과 x 하나다"))
     explorer, last = run.model.requests[1], run.model.requests[-1]
     assert r["final"] == "탐색 결과 x 하나다" and explorer[1].content == "a.py 에 뭐가 있나" and len(explorer) == 2
-    assert [m.type for m in last] == ["system", "human", "ai", "tool"] and last[-1].content == "x = 1 하나다\n\n(koda: 하위 에이전트가 끝까지 했다 · 도구 호출 1번)"
+    assert [m.type for m in last] == ["system", "human", "ai", "tool"] and last[-1].content.startswith("x = 1 하나다\n\n(koda: a1 · 끝까지 했다")
 
 
 def test_the_agent_can_keep_for_the_next_session_how_a_command_is_run(run):

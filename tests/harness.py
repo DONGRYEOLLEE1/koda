@@ -139,16 +139,18 @@ class Run:
 
     def __init__(self, root, steps, approver=lambda name, args, why="": True, verdicts=("pass",), task="고쳐줘", log=None, transcript=None, structured=True, work=True,
                  unseen=False, memo="메모", window=DEFAULT_CONTEXT_BUDGET, max_calls=1000, retry_s=RETRY_S, jobs=None, seen=None, turns=list, inbox=list,
-                 extra_tools=(), own_tools=(), about=None, store=None, callbacks=(), on_token=None, on_phase=None, **settings):
-        """settings: of ModelSettings."""
+                 extra_tools=(), own_tools=(), about=None, store=None, callbacks=(), session=None, on_token=None, on_phase=None, **settings):
+        """session: one that goes on, with its own transcript. settings: of ModelSettings."""
         assert settings.keys() <= ModelSettings.model_fields.keys(), settings.keys() - ModelSettings.model_fields.keys()
         self.model = ScriptedModel(steps=list(steps), verdicts=list(verdicts), structured=structured, work=work, unseen=unseen, memo=memo)
         self.phases: list[str] = []
         self.tokens: list[str] = []
         self.log = log or ToolLog(root)
-        session, ws = Session(root), Workspace(root)
-        session.transcript = transcript if transcript is not None else Transcript()
-        session.jobs, session.seen, session.turns = jobs or session.jobs, seen or session.seen, turns()
+        if session is None:
+            session = Session(root)
+            session.transcript = transcript if transcript is not None else Transcript()
+        ws = Workspace(root)
+        session.jobs, session.seen, session.turns = jobs or session.jobs, seen or session.seen, turns() or session.turns
         wanted = ModelSettings(_env_file=None, context_budget_tokens=window, koda_max_calls=max_calls, **settings).model_copy(update={"koda_retry_s": retry_s})
         rules = Project(rules=load_project(ws.root).rules)          # without the facts about this machine, so that a prompt is as long on every one
         kit = Kit(Memory(root), rules, store=store, shared=extra_tools, own=own_tools, about=about)
