@@ -41,12 +41,15 @@ class SessionTurn:
         s.transcript.end()
         return True
 
-    def interrupted(self, why: str) -> str:
-        """Stores what a cancelled or failed turn did until then and returns it. "" when it did nothing."""
+    def interrupted(self, why: str, leaving: bool = False) -> str:
+        """Stores what a cancelled or failed turn did until then and returns it. "" when it did nothing.
+        leaving: koda closes, so the request can go back to nobody. It stays begun, and the next koda offers to go on with it."""
         did, log = self.log.digest(), self.session.transcript
         said = log.answer       # it stands on the screen, whatever its check would have said
         if did or said:         # before the note, which ends the request in the log: nobody would store it after that
             self._store(log.asked or self.task, f"{said}\n\n({why})".strip(), "unverified" if said and self.log.checkpoint is not None else None)
+        elif leaving:
+            return ""
         else:
             self.session.forget()
         if did or log.unfinished >= 0:          # else it failed before the agent had it, and a note would speak of the request before

@@ -26,11 +26,39 @@ from koda.tui import keys
     ("\x1b[12618::99;;12618u", "\x1b[12618;;12618u"),       # a letter that is written
     ("\x1b[12618::99;65;12618u", "\x1b[12618;65;12618u"),   # ... with Caps Lock on, which holds nothing down
     ("\x1b[97:65;2;65u", "\x1b[97;2;65u"),                  # a capital comes with two names too
+    ("\x1b[3::99;5;3u", "\x1b[99;5u"),                      # WezTerm names the control character
+    ("\x1b[11:0;2~", "\x1b[11;2~"),                         # iTerm2, for Shift+F1
+    ("\x1b[1089::99;3;8800u", "\x1b[99;3;8800u"),            # Option+C writes ≠
+    ("\x1b[57413::43;5u", "\x1b[57413;5u"),                 # Ctrl and the plus of the keypad
     ("\x1b[12618;5u", "\x1b[12618;5u"),                     # a terminal that does not tell the place
-    ("\x1b[13;2u", "\x1b[13;2u"), ("\x1b[A", "\x1b[A"), ("\x03", "\x03"),
+    ("\x1b[13;2u", "\x1b[13;2u"), ("\x1b[A", "\x1b[A"), ("\x1b\r", "\x1b\r"), ("\x03", "\x03"),
 ])
 def test_a_shortcut_goes_by_the_place_of_its_key(sent, read):
-    assert keys.one_key(sent) == read
+    assert keys.as_textual_reads(sent) == [read]
+
+
+@pytest.mark.parametrize("sent", ["\x1b[59::113;5u", "\x1b[47::113;5u", "\x1b[44::113;5u"], ids=["Greek", "Hebrew", "Bulgarian"])
+def test_a_sign_in_the_place_of_a_letter_goes_by_its_place_unless_the_keyboard_is_latin(sent):
+    # Dvorak has signs there too, and its Ctrl+' must not close koda.
+    keys.driver(linux_driver.LinuxDriver)
+    parser = linux_driver.XTermParser()
+    pressed = lambda text: [e.key for e in parser.feed(text)][-1]
+    assert pressed(sent) == "ctrl+q" and pressed("a") == "a" and pressed(sent) != "ctrl+q" and pressed("ψ") == "ψ" and pressed(sent) == "ctrl+q"
+
+
+@pytest.mark.parametrize("sent, read", [("\x1b[12618::99;5;45376u", ["녀", "\x1b[99;5u"]), ("\x1b[27;;44032u", ["가", "\x1b[27u"]), ("\x1b[9;;44032u", ["가", "\x1b[9u"]), ("\x1b[13;;50836u", ["요", "\x1b[13u"])],
+                         ids=["Ctrl+C", "Esc", "Tab", "Enter of kitty"])
+def test_a_syllable_that_a_key_cuts_off_is_written_first(sent, read):
+    assert keys.as_textual_reads(sent) == read
+
+
+def test_what_is_pasted_presses_no_more_enters_than_before():
+    # A text with the beginning of a message in it: all that Textual reads as that message is typed, and each Enter would send the prompt.
+    text = "\x1b[200~first\x1b[" + "9" * 30 + "\r\n".join(f"line {i}" for i in range(20)) + "\x1b[201~"
+    entered = lambda parser: sum(getattr(e, "key", "") == "enter" for e in (*parser.feed(text), *parser.feed("")))
+    plain = entered(keys._xterm_parser.XTermParser())
+    keys.driver(linux_driver.LinuxDriver)
+    assert entered(linux_driver.XTermParser()) == plain
 
 
 def test_what_the_terminal_sends_becomes_the_keys_koda_knows():
@@ -39,6 +67,21 @@ def test_what_the_terminal_sends_becomes_the_keys_koda_knows():
     pressed = [e for sent in ("\x1b[12618::99;5u", "\x1b[12610::113;5u", "\x1b[97:65;2;65u", "\x1b[12618::99;;12618u", "\x1b[13;2u", "\x03") for e in parser.feed(sent)]
     assert [e.key for e in pressed] == ["ctrl+c", "ctrl+q", "A", "ㅊ", "shift+enter", "ctrl+c"]
     assert [e.character for e in pressed[2:4]] == ["A", "ㅊ"]
+
+
+@pytest.mark.parametrize("sent, read", [("\x1b\r", ["alt+enter"]), ("\x1b[?1;2c", ["left_square_bracket", "question_mark", "1", "semicolon", "2", "c"])], ids=["Option+Enter", "an answer nobody has asked for"])
+def test_what_is_no_message_about_a_key_does_not_end_koda(sent, read):
+    keys.driver(linux_driver.LinuxDriver)
+    parser = linux_driver.XTermParser()
+    assert [e.key for e in (*parser.feed(sent), *parser.feed(""))] == read
+
+
+def test_a_sentence_that_comes_with_one_key_is_written_whole():
+    # Textual gives up after 32 characters of a message, and writes the message itself into the prompt.
+    keys.driver(linux_driver.LinuxDriver)
+    said = "こんにちは、今日はいい天気ですね"
+    message = "\x1b[12367::100;;" + ":".join(str(ord(c)) for c in said) + "u"
+    assert "".join(e.character for e in linux_driver.XTermParser().feed(message)) == said
 
 
 def test_the_terminal_is_asked_for_the_place_of_a_key(monkeypatch):
@@ -53,7 +96,7 @@ def test_the_terminal_is_asked_for_the_place_of_a_key(monkeypatch):
 
 def test_another_driver_and_another_textual_are_left_alone(monkeypatch):
     assert keys.driver(HeadlessDriver) is HeadlessDriver
-    monkeypatch.setattr(linux_driver, "XTermParser", object)
+    monkeypatch.setattr(linux_driver, "XTermParser", object)        # as if it had a parser of another make
     assert keys.driver(linux_driver.LinuxDriver) is linux_driver.LinuxDriver
 
 

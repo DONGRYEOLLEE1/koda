@@ -76,6 +76,7 @@ class TuiTurnRunner:
         self._taking = threading.Lock()
         self.unsaved = False            # whether a turn could not be written when it ended
         self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post), ws.root)
+        self.leaving = False
 
     # These belong to the app: /model and /mcp hold for all sessions.
     @property
@@ -95,6 +96,11 @@ class TuiTurnRunner:
     def cancel_turn(self) -> bool:
         """False when none runs."""
         return _cancel(self._turn)
+
+    def leave(self) -> None:
+        """koda closes, and nothing goes on working while the window is taken apart."""
+        self.leaving = True
+        self.cancel_turn()
 
     def cancel_review(self) -> None:
         _cancel(self._review)
@@ -167,7 +173,7 @@ class TuiTurnRunner:
     def _keep(self, turn: SessionTurn, why: str) -> str:
         try:
             self.session.branch = git_ref(self._ws.root)
-            return turn.interrupted(why)
+            return turn.interrupted(why, self.leaving)
         except Exception:       # the turn still has to end on the screen
             self.unsaved = True
             return turn.log.digest()

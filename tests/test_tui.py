@@ -3414,9 +3414,11 @@ def test_every_part_of_a_question_can_be_seen(tmp_path, size, tool, args):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("typed, answer", [("y", True), ("1", True), ("n", False), ("4", False), ("ㅛ", None), ("5", None), ("11", None)])
-def test_a_question_takes_a_letter_or_its_number(tmp_path, typed, answer):
-    # With a Korean keyboard y is ㅛ, and the number is the same with every one.
+@pytest.mark.parametrize("typed, answer", [("y", True), ("1", True), ("١", True), ("n", False), ("4", False), ("ㅛ", None), ("5", None), ("11", None)])
+def test_a_question_takes_a_letter_or_its_number(tmp_path, monkeypatch, typed, answer):
+    # With a Korean keyboard y is ㅛ, and the number is the same with every one. An Arabic one has digits of its own.
+    monkeypatch.setattr("koda.tui.widgets._A_MOMENT_S", 0)
+
     async def go():
         app, said = _make_app(tmp_path, None), []
         async with app.run_test(size=(100, 30)) as pilot:
@@ -3433,6 +3435,19 @@ def test_a_question_takes_a_letter_or_its_number(tmp_path, typed, answer):
                 assert [scope.label for scope in said] == [app.runner.approver.grants.offers("run_command", args)[0].label]
             else:
                 assert said == [answer]
+    asyncio.run(go())
+
+
+def test_a_number_that_was_on_its_way_to_the_prompt_answers_no_question(tmp_path):
+    # The agent has named three ways, and the person chooses the third as the question comes up. It would allow every command of the session.
+    async def go():
+        app, said = _make_app(tmp_path, None), []
+        async with app.run_test(size=(100, 30)) as pilot:
+            args = {"command": "npm install left-pad"}
+            app.push_screen(ApprovalModal(ApprovalRequest("run_command", args, lambda a: None, app.runner.approver.grants.offers("run_command", args))), said.append)
+            await _asked(pilot)
+            await pilot.press("3", "enter")
+            assert said == [] and "답이 아닙니다" in _static_text(app.screen.query_one("#question_keys"))
     asyncio.run(go())
 
 
@@ -3464,8 +3479,11 @@ def test_a_shortcut_in_other_letters_is_not_passed_over_in_silence(tmp_path):
             told = lambda: [n.message for n in app._notifications if "영문" in n.message]
             await pilot.press("ㅊ")                     # into the prompt
             assert app.query_one("#prompt", PromptArea).text == "ㅊ" and not told()
-            await pilot.press("ctrl+ㅊ")                # a terminal that does not say which key that is
+            await pilot.press("super+ㅊ")               # Cmd+C is for the terminal, which has copied the text
+            assert not told()
+            await pilot.press("ctrl+ㅊ", "ctrl+ㅊ", "ctrl+ㅊ")          # a terminal that does not say which key that is
             assert len(told()) == 1 and "Ctrl+ㅊ" in told()[0]
+            app._pressed.clear()                        # a while later
             app.query_one("#sp_list").focus()           # n and d are shortcuts here
             await pilot.press("ㅜ")
             assert len(told()) == 2 and " ㅜ " in told()[1]

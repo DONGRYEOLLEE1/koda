@@ -17,6 +17,7 @@ from textual.css.query import NoMatches
 from textual.events import Key, MouseDown
 from textual.screen import Screen
 from textual.theme import Theme
+from textual.widget import MountError
 from textual.widgets import Collapsible, Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -1021,7 +1022,8 @@ class KodaTui(App):
     def on_unmount(self) -> None:
         self._activity_timer.stop()
         for run in self._runs.values():     # an app that ends for any reason leaves nothing working without a screen
-            run.runner.cancel_turn()
+            if not run.runner.leaving:      # a second time would break off what the first one has set going
+                run.runner.leave()
             run.runner.cancel_review()
 
     def _spin(self) -> str:
@@ -1802,7 +1804,8 @@ class KodaTui(App):
     def on_key(self, event: Key) -> None:
         """A key that nobody has taken. In silence somebody whose keyboard writes other letters would take koda for dead."""
         held, _, letter = event.key.rpartition("+")
-        if not letter.isascii() and (held or any(len(key) == 1 for key in self.screen.active_bindings)):       # a letter alone is a shortcut only where there are such
+        shortcuts = any(len(key) == 1 for key in self.screen.active_bindings)          # a letter alone is one only where there are such
+        if not letter.isascii() and (held or shortcuts) and "super" not in held and not self._again("other letters"):       # Cmd belongs to the terminal
             self.notify(f"단축키는 영문 글자입니다. 지금 누른 키는 {event.key.capitalize()} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요.", severity="warning")
 
     def _stop(self, run: SessionRun) -> bool:
@@ -1823,7 +1826,7 @@ class KodaTui(App):
             return
         try:
             await super()._on_message(message)
-        except NoMatches:           # they went in the middle of it
+        except (NoMatches, MountError):         # they went in the middle of it
             if not self._close_requested:
                 raise
 
@@ -1831,6 +1834,7 @@ class KodaTui(App):
         """Closes koda. on_unmount stops what is still running, and a turn that is stopped writes itself down."""
         self._close_requested = True
         for run in self._runs.values():
+            run.runner.leave()
             run.runner.save_again()
         self.exit(any(r.session.turns for r in self._runs.values()))
 

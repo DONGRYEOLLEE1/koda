@@ -438,6 +438,9 @@ def todo_text(todos: list[dict], rows: int = 6) -> Text:
     return out
 
 
+_A_MOMENT_S = 0.7
+
+
 class Question(ModalScreen[object]):
     """A dialog that needs an answer: one letter alone or its number, and Enter. The mouse and Esc count at once. The numbers are for those whose keyboard writes no y.
 
@@ -455,6 +458,7 @@ class Question(ModalScreen[object]):
         self._answers = answers
         self._letters = "·".join(letter for letter, *_ in answers)
         self._line = ""         # typed since the last Enter
+        self._since, self._early = time.monotonic(), False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="question"):
@@ -482,10 +486,13 @@ class Question(ModalScreen[object]):
             self._line = self._line[:-1]
         elif event.is_printable:
             event.stop()
+            if not self._line:          # a number typed as this comes up was meant for the prompt: nobody can have read the question
+                self._early = time.monotonic() - self._since < _A_MOMENT_S
             self._line += event.character
         elif event.key == "enter" and self._line:
+            number = int(self._line) if len(self._line) == 1 and self._line.isdecimal() and not self._early else 0         # some keyboards have digits of their own
             for n, (letter, *_, value) in enumerate(self._answers, 1):
-                if self._line.lower() in (letter, str(n)):
+                if self._line.lower() == letter or number == n:
                     self.dismiss(value)
                     return
             self._hand_on("\n")

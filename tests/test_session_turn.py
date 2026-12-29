@@ -527,6 +527,16 @@ def test_turn_that_did_nothing_is_not_kept(session):
     assert Session.load(session.root, session.id).turns == [] and Undo(session).turn is None
 
 
+def test_a_request_without_an_answer_stays_when_koda_closes(session):
+    # Ctrl+Q twice while the model thinks. The prompt it would go back to closes too, and the next koda has to know of it.
+    with session.working():
+        turn = SessionTurn(session, "결제 모듈을 나눠줘")
+        turn.begin()
+        session.transcript.user("결제 모듈을 나눠줘")
+        assert turn.interrupted("사용자가 중단함", leaving=True) == ""
+    assert Session.unfinished(session.root) and [t["task"] for t in Session.load(session.root, session.id).turns] == ["결제 모듈을 나눠줘"]
+
+
 @pytest.mark.parametrize("reopened", [False, True])
 def test_a_turn_whose_end_could_not_be_saved_is_there_once(session, monkeypatch, reopened):
     save = Session.save
