@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from harness import PNG, Run, calls, says
 from langchain_core.tools import tool
 
+from koda.approvals import Changed, SessionApprover
 from koda.artifacts import ArtifactStore, Drawn
 from koda.notes import AT_WORK
 from koda.says import says as in_words
+from koda.session import Session
+from koda.transcript import Transcript
 
 
 @pytest.fixture
@@ -247,6 +252,77 @@ def test_the_pictures_of_a_sub_agent_come_with_its_report(ws):
     assert told == [b"2", b"1"] and len(report.data["pictures"]) == 2 and run.phases.index(next(p for p in run.phases if p.startswith("picture:"))) > run.phases.index(next(p for p in run.phases if '"ends"' in p))
 
 
+def test_the_time_of_one_does_not_count_its_wait_and_its_name_no_secret(ws, monkeypatch):
+    clock, key = [100.0], "sk-proj-" + "Ab3dE6gH9jK2" * 4
+    monkeypatch.setattr("koda.agent.crew.time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def model(messages):
+        if "하나" in messages[1].text or "둘" in messages[1].text:
+            clock[0] += 50
+            return says("했다")
+        return says("끝") if messages[-1].type == "tool" else calls(("delegate", {"title": f"{key} 를 쓰는 곳", "task": "하나"}), ("delegate", {"title": "b", "task": "둘"}))
+
+    run = Run(ws, [model], koda_agents_at_once=1)
+    run()
+    assert [e["seconds"] for e in told(run, "ends")] == [50, 50] and [e["title"].partition(" ")[2] for e in told(run, "ends")] == ["를 쓰는 곳", ""] and key[:20] not in str(run.phases)
+
+
+def test_nobody_is_said_to_wait_for_what_was_allowed_for_the_session(ws):
+    asked = []
+
+    def ask(name, args, offers, stop, why):
+        asked.append(args["path"])
+        return offers[0]            # for the session
+
+    run = Run(ws, [lambda messages: (edit(piece(messages)) if messages[-1].type != "tool" else says("했다")) if piece(messages) else says("끝") if messages[-1].type == "tool" else give("a", "b")], SessionApprover(ask, ws), koda_agents_at_once=1)
+    run()
+    assert asked == ["a.py"] and [e["title"] for e in told(run, "asks", "goes_on")] == ["a 고치기"] * 2 and (ws / "b.py").read_text() == "x = 2\n"
+
+
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+def test_a_report_that_was_cut_off_is_not_told_as_the_end_of_the_work(ws, finish):
+    cut = says("a.py 를 고쳤고 이제")
+    cut.response_metadata = {"finish_reason": finish}
+    run = Run(ws, [lambda messages: cut if piece(messages) else says("끝") if messages[-1].type == "tool" else give("a")])
+    run()
+    report = next(m.text for m in run.model.requests[-1] if m.type == "tool")
+    assert "답이 중간에 끊겨 여기까지만 보고했다" in report and "끝까지 했다" not in report and told(run, "ends")[0]["how"] == "cut"
+
+
+def test_a_full_disk_at_the_end_of_a_sub_agent_costs_no_report(ws, monkeypatch):
+    add = Transcript.add
+
+    def full(self, kind, **data):
+        if kind == "end" and self.path.parent.name == "s" and "agents" in str(self.path) or kind == "agent" and "ended" in data:
+            raise OSError(28, "No space left on device")
+        return add(self, kind, **data)
+    monkeypatch.setattr(Transcript, "add", full)
+    run = Run(ws, [give("a"), edit("a"), says("a 를 고쳤다"), says("끝")], session=Session(ws, "s"))
+    run()
+    assert "a 를 고쳤다" in run.texts(-1)[-1] and "바꾼 파일: a.py" in run.texts(-1)[-1] and told(run, "ends")
+
+
+def test_a_file_outside_of_the_project_is_named_too(ws, tmp_path_factory):
+    out = Path("/tmp") / f"koda-test-{os.getpid()}.md"
+    try:
+        run = Run(ws, [give("a"), calls(("write_file", {"path": str(out), "content": "찾은 것"})), says("적었다"), says("끝")])
+        run()
+        assert f"바꾼 파일: {out}" in run.texts(-1)[-1] and run.log.edited == []
+    finally:
+        out.unlink(missing_ok=True)
+
+
+def test_the_agent_hears_whose_command_the_person_has_changed_and_that_it_has_run(ws):
+    def model(messages):
+        if not piece(messages):
+            return says("끝") if messages[-1].type == "tool" or "이미 실행됐으니" in messages[-1].text else give("a", "b")
+        return calls(("run_command", {"command": "touch theirs"})) if piece(messages) == "a" and not any(m.type == "tool" for m in messages) else says("했다")
+
+    run = Run(ws, [model], lambda name, args, why="": Changed("touch mine") if args.get("command") == "touch theirs" else True, koda_agents_at_once=1)
+    run()
+    assert (ws / "mine").exists() and run.texts(-1)[-1].startswith("$ touch theirs\n→ $ touch mine\n") and 'a 고치기" 가 낸 명령' in run.texts(-1)[-1] and "이미 실행됐으니" in run.texts(-1)[-1]
+
+
 def test_the_screen_hears_what_becomes_of_each(ws):
     answers = {"a.py": True, "b.py": False}
     whose = []
@@ -261,7 +337,7 @@ def test_the_screen_hears_what_becomes_of_each(ws):
     run()
     a, b = [[e for e in told(run) if e["title"] == f"{name} 고치기"] for name in "ab"]
     assert [e["state"] for e in a] == ["begins", "asks", "goes_on", "ends"] and [e["state"] for e in b] == ["waits", "begins", "asks", "goes_on", "ends"]
-    assert a[1]["what"] == "a.py" and (a[-1]["files"], b[-1]["files"]) == (1, 0) and a[-1]["how"] == "done" and whose == [a[0]["key"], b[0]["key"]]       # the question can say who asks
+    assert a[1]["what"] == "a.py" and (a[-1]["files"], b[-1]["files"]) == (["a.py"], []) and a[-1]["how"] == "done" and whose == [a[0]["key"], b[0]["key"]]       # the question can say who asks
 
 
 def test_one_that_is_stopped_has_not_failed(ws):

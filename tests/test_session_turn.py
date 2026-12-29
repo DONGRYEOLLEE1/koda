@@ -10,6 +10,7 @@ import pytest
 from harness import Run, calls, says
 from langchain_core.messages import AIMessage
 
+from koda import words
 from koda.approvals import SessionApprover, preview
 from koda.config import store_of
 from koda.session import Session, SessionBusy
@@ -526,6 +527,18 @@ def test_turn_that_did_nothing_is_not_kept(session):
         turn.begin()
         assert not turn.finish({"final": "", "empty_final": True, "tool_calls": 0})
     assert Session.load(session.root, session.id).turns == [] and Undo(session).turn is None
+
+
+def test_a_turn_without_an_answer_is_told_in_the_language_of_its_reader(session, monkeypatch):
+    with session.working():
+        turn = SessionTurn(session, "고쳐줘")
+        turn.begin()
+        turn.log.calls.append(("read_file", "a.py", True, "1| x"))
+        assert turn.finish({"final": "", "empty_final": True, "tool_calls": 1})
+    again = Session.load(session.root, session.id)
+    assert again.history[1]["content"] == "(응답 없음 · 읽기·검색 등 1번)"
+    monkeypatch.setattr(words, "language", lambda: "en")
+    assert again.history[1]["content"] == "(no answer · 1 look at files and searches)"
 
 
 def test_a_request_without_an_answer_stays_when_koda_closes(session):

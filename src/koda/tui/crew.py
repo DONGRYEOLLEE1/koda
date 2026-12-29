@@ -1,8 +1,10 @@
 """Sub-agents on the screen: a line for each, with its state, its name, what it does or what came of it, and its time. Above several of them stands one that counts."""
 from __future__ import annotations
 
+import os
 import time
 from collections import Counter
+from collections.abc import Awaitable
 
 from rich.cells import cell_len, set_cell_size
 from rich.segment import Segment
@@ -19,13 +21,13 @@ from ..words import phrase
 from .model import ToolEnd, ToolOutput, ToolStart
 from .past import Call, drawn
 from .tool_handler import label_of, title_of
-from .widgets import ProcessGroup, came_of, elapsed_text
+from .widgets import ProcessGroup, StepLine, came_of, elapsed_text
 
 _GLYPHS = {"works": "●", "asks": "?", "waits": "○", "done": "✓", "failed": "✗", "stopped": "■"}      # each differs without its colour as well
 _LOUD = ("asks", "failed", "stopped")       # these are seen whatever is folded
 _ORDER = ("works", "asks", "waits", "done", "failed", "stopped")        # in the line that counts ...
 _LEAST = ("waits", "done", "works")         # ... and what goes first from it where there is no room
-_NAME, _TIME, _CALLS = 14, 7, 9             # cells a name has at least, and the columns behind
+_NAME, _TIME, _CALLS = 14, 7, 9             # cells that a name, the time and the number of calls have at least
 _WIDE = 100         # cells of a line that has room for the number of calls
 _MANY = 9           # lines, from which on those that are done are only counted
 _STEPS = 40         # calls that are kept with their output
@@ -41,9 +43,28 @@ class _Call(Call):
     def __init__(self, start: ToolStart) -> None:
         super().__init__(start.run_id, start.name)
         self.runs, self.about, self._start = True, start.about, start
+        self._began, self._printed = time.monotonic(), ""
 
     def start(self) -> ToolStart:
         return self._start
+
+    def draw(self, last: StepLine | None) -> StepLine:
+        """With its own time, and what it has printed before somebody has opened the steps."""
+        line = super().draw(last)
+        if self.runs and line is not last:
+            line.goes_on(self._began)
+        if self.runs and self._printed:
+            line.prints(self._printed, _NEWEST, self.id)
+        return line
+
+    def prints(self, text: str) -> None:
+        self._printed = text
+        if self.line is not None and self.line.is_attached:
+            self.line.prints(text, _NEWEST, self.id)
+
+    def tick(self) -> None:
+        if self.line is not None:
+            self.line.tick()
 
 
 class _Gone:
@@ -71,19 +92,20 @@ class _Head(Widget):
     def render_line(self, y: int) -> Strip:
         row, width, look = self._row, self.content_size.width, self.get_component_rich_style
         quiet, state, self.took = look("agent--quiet"), look(f"agent--{row.state}"), row.took
-        calls = _CALLS if width >= _WIDE else 0
-        name, took = row.columns(width)
+        name, calls, took = row.columns(width)
         room = max(0, width - 2 - name - 2 - calls - took)
         used = phrase("sub_agent.calls", n=row.used) if calls and row.used else ""
         return Strip([
             Segment(f"{row.glyph} ", state), Segment(fitted(row.title, name) + "  ", look("agent--name")), Segment(fitted(row.says, room), state if row.state in _LOUD else quiet),
             Segment(used.rjust(calls - (cell_len(used) - len(used))) if calls else "", quiet), Segment(self.took.rjust(took), quiet)]).adjust_cell_length(width, quiet)
 
-    def on_click(self, event: Click) -> None:
-        self.action_turn()
+    async def on_click(self, event: Click) -> None:
+        await self.action_turn()
 
-    def action_turn(self) -> None:
-        self._row.turn()
+    async def action_turn(self) -> None:
+        await self._row.turn()
+        if self._row.opened:            # it is read from its beginning
+            self._row.call_after_refresh(self._row.scroll_visible, animate=False)
 
 
 class AgentRow(Vertical):
@@ -93,15 +115,17 @@ class AgentRow(Vertical):
         self.tool, self.title, self._given = tool, title, task
         self.state, self.says = "works", phrase("sub_agent.thinking")
         self.used = 0               # calls
-        self.files = 0              # that its edit tools have changed
+        self.files: list[str] = []          # that its edit tools have changed
         self.spin = ""              # the sign of the spinner, "" where nothing moves
         self._began, self._took = time.monotonic(), -1
+        self._ticked = -1           # the second for which all that stands below it was drawn
         self._at_work: dict[str, _Call] = {}
         self.calls: list[_Call] = []
         self.gone: list[_Gone] = []         # the calls before these
-        self._report = ""
+        self._why = self._report = ""
+        self._asked = 0             # questions that have no answer yet
         self._head = _Head(self)
-        self._opened, self._steps = False, None
+        self.opened, self._steps = False, None
 
     def compose(self) -> ComposeResult:
         yield self._head
@@ -128,11 +152,20 @@ class AgentRow(Vertical):
     def _crew(self) -> CrewGroup | None:
         return self.parent.parent if self.parent is not None and isinstance(self.parent.parent, CrewGroup) else None
 
-    def columns(self, width: int) -> tuple[int, int]:
-        """(cells of the name, cells of the time), the same for all that stand together."""
+    @property
+    def ran(self) -> tuple[float, float] | None:
+        """From when to when, None for one that never came to its turn."""
+        return (self._began, self._began + self.seconds) if self.seconds else None
+
+    def columns(self, width: int) -> tuple[int, int, int]:
+        """Cells of the name, of the number of calls and of the time, the same for all that stand together."""
         rows = crew.rows if (crew := self._crew) else [self]
         took = max(_TIME, *(len(row.took) + 1 for row in rows))
-        return max(min(_NAME, width - 4), min(max(cell_len(row.title) for row in rows), (width - took) * 2 // 5)), took
+        calls = max(_CALLS, *(cell_len(phrase("sub_agent.calls", n=row.used)) + 1 for row in rows)) if width >= _WIDE else 0
+        return max(min(_NAME, width - 4), min(max(cell_len(row.title) for row in rows), (width - took) * 2 // 5)), calls, took
+
+    def draws(self) -> None:
+        self._head.refresh()
 
     def _tell(self, state: str, says: str) -> None:
         if (state, says) != (self.state, self.says):
@@ -143,7 +176,15 @@ class AgentRow(Vertical):
 
     def tick(self, spin: str) -> None:
         """Several times a second. Only the line of one at work moves, and otherwise a line is drawn anew when its time has changed."""
-        if self.state == "works" and spin != self.spin or self.took != self._head.took:
+        if self.seconds != self._ticked:
+            self._ticked = self.seconds
+            if self._steps:
+                self._steps.ticks()
+                for call in self._at_work.values():
+                    call.tick()
+            if crew := self._crew:
+                crew.lines_up()
+        if self.took != self._head.took or self.state == "works" and spin != self.spin:
             self.spin = spin
             self._head.refresh()
 
@@ -151,7 +192,7 @@ class AgentRow(Vertical):
 
     def _does(self) -> None:
         """What it is at now: the call that runs, one of several, or its own thoughts."""
-        if not self.ended:
+        if not self.ended and not self._asked:
             call = next(reversed(self._at_work.values()), None)
             self._tell("works", title_of(call.name, call.about) if call else phrase("sub_agent.thinking"))
 
@@ -159,6 +200,7 @@ class AgentRow(Vertical):
         """An event of the agent about it, see notes.agent_event."""
         state = event["state"]
         self.title = event["title"] or self.title
+        self._asked += {"asks": 1, "goes_on": -1}.get(state, 0)
         if state == "waits":
             self._tell("waits", phrase("sub_agent.waits"))
         elif state == "begins":
@@ -169,9 +211,9 @@ class AgentRow(Vertical):
         elif state == "goes_on":
             self._does()
         else:
-            self.files, self._took, self._report = event["files"], event["seconds"], event["words"]
-            changed = phrase("sub_agent.files", n=self.files) if self.files else ""
-            how = event["why"] if state == "breaks" else phrase(f"sub_agent.{event['how']}") if event["how"] != "done" or not changed else ""
+            self.files, self._took, self._why, self._report = event["files"], event["seconds"], event["why"], event["words"]
+            changed = phrase("sub_agent.files", n=len(self.files)) if self.files else ""
+            how = event["why"].partition("\n")[0] if state == "breaks" else phrase(f"sub_agent.{event['how']}") if event["how"] != "done" or not changed else ""
             self._tell({"stopped": "stopped", "breaks": "failed"}.get(state, "done"), " · ".join(filter(None, [how, changed])))
             self._is_over()
 
@@ -184,13 +226,13 @@ class AgentRow(Vertical):
         self._does()
         if self._steps:
             self._steps.goes_on(call)
-        elif self._opened:
+        elif self.opened:
             self._show_steps()
 
     def prints(self, msg: ToolOutput) -> None:
-        """Only where somebody has opened the steps. The line itself stays quiet."""
-        if self._steps and (call := self._at_work.get(msg.run_id)) and call.line and call.line.is_attached:
-            call.line.prints(msg.text, _NEWEST)
+        """Seen where somebody has opened the steps. The line itself stays quiet."""
+        if call := self._at_work.get(msg.run_id):
+            call.prints(msg.text)
 
     def finishes(self, msg: ToolEnd) -> None:
         if call := self._at_work.pop(msg.run_id, None):
@@ -219,8 +261,8 @@ class AgentRow(Vertical):
             if self._steps:
                 self._steps.goes_on(call)
         self._at_work = {}
-        if self._opened and self._report:
-            self.mount(Markdown(self._report, classes="agent-body"), before=self._steps)
+        if self.opened and (says := self._says_at_the_end()):
+            self.mount(*says, before=self._steps)
         if self._steps:
             self._steps.goes_on()
 
@@ -234,19 +276,21 @@ class AgentRow(Vertical):
     def failures(self) -> int:
         return int(self.state == "failed")
 
-    def turn(self) -> None:
+    def turn(self) -> Awaitable:
         """What it was given to do, its report, and its steps in one line, which goes on while it works."""
-        self._opened = not self._opened
-        if not self._opened:
+        self.opened = not self.opened
+        if not self.opened:
             self._steps = None
-            self.query(".agent-body").remove()
-            return
-        if self._given:
-            self.mount(Static(self._given, markup=False, classes="agent-body agent-task"))
-        if self._report:
-            self.mount(Markdown(self._report, classes="agent-body"))
+            return self.query(".agent-body").remove()
         if self.used:
-            self._show_steps()
+            self._steps = _Steps(self)
+        given = [Static(self._given, markup=False, classes="agent-body agent-task")] if self._given else []
+        return self.mount_all([*given, *self._says_at_the_end(), *filter(None, [self._steps])])
+
+    def _says_at_the_end(self) -> list[Widget]:
+        """Why it broke off, of which its line has room for the beginning, and its report."""
+        why = [Static(self._why, markup=False, classes="agent-body agent-task")] if self._why else []
+        return why + ([Markdown(self._report, classes="agent-body")] if self._report else [])
 
     def _show_steps(self) -> None:
         self._steps = _Steps(self)
@@ -264,10 +308,13 @@ class _Steps(ProcessGroup):
         self.told = self.collapsed = True
         self._away = lambda: [self._older, *drawn(row.calls)]
 
+    def ticks(self) -> None:
+        self.sums_up([*self._row.gone, *self._row.calls], self._row.seconds)
+
     def goes_on(self, call: Call | None = None) -> None:
         """call: it has begun, or its end has come."""
         row = self._row
-        self.sums_up([*row.gone, *row.calls], row.seconds)
+        self.ticks()
         self._older.display = bool(row.gone)
         self._older.update(phrase("sub_agent.older", n=len(row.gone)))
         if self._away or call is None:
@@ -292,6 +339,7 @@ class CrewGroup(Vertical):
         self._place = Vertical(classes="crew-rows")
         self._folded = False
         self.by_hand: bool | None = None        # whether somebody has opened or closed it
+        self._columns = ()          # as they were when all lines were drawn
 
     def compose(self) -> ComposeResult:
         yield from (self._line, self._place)
@@ -306,7 +354,7 @@ class CrewGroup(Vertical):
         return self.by_hand if self.by_hand is not None else not self._folded
 
     def _shows(self, row: AgentRow) -> bool:
-        if len(self.rows) == 1 or self.by_hand or row.state in _LOUD:
+        if len(self.rows) == 1 or self.by_hand or row.opened or row.state in _LOUD:
             return True
         return self.open and (len(self.rows) < _MANY or row.state != "done")
 
@@ -322,7 +370,15 @@ class CrewGroup(Vertical):
     def on_resize(self) -> None:
         self.counts()
 
+    def lines_up(self) -> None:
+        """All lines are drawn anew when one of them has made a column wider."""
+        if self.rows and (now := self.rows[0].columns(self.size.width)) != self._columns:
+            self._columns = now
+            for row in self.rows:
+                row.draws()
+
     def counts(self) -> None:
+        self.lines_up()
         for row in self.rows:
             if row.display != (shows := self._shows(row)):
                 row.display = shows
@@ -337,8 +393,9 @@ class CrewGroup(Vertical):
         first = f"{'▾' if self.open else '▸'} {phrase('sub_agent.all', n=len(self.rows))}"
         ends = []
         if all(row.ended for row in self.rows):
-            files, took = sum(row.files for row in self.rows), max(row._took for row in self.rows)
-            ends = [phrase("sub_agent.files", n=files)] * bool(files) + [elapsed_text(took)]
+            files, ran = {os.path.normpath(file) for row in self.rows for file in row.files}, list(filter(None, (row.ran for row in self.rows)))
+            took = int(max(end for _, end in ran) - min(start for start, _ in ran)) if ran else 0
+            ends = [phrase("sub_agent.files", n=len(files))] * bool(files) + [elapsed_text(took)]
         for state in (None, *_LEAST):
             parts.pop(state, None)
             text = " · ".join([first, *parts.values(), *ends])
@@ -355,4 +412,6 @@ class _Counts(Static):
         self.action_turn()
 
     def action_turn(self) -> None:
-        self.query_ancestor(CrewGroup).turn()
+        crew = self.query_ancestor(CrewGroup)
+        crew.turn()
+        self.call_after_refresh(crew.scroll_visible, animate=False)

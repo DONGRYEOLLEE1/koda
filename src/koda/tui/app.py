@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -13,20 +13,21 @@ from rich.cells import cell_len
 from rich.table import Table
 from rich.text import Text
 from textual import on
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SystemCommand
+from textual.command import CommandPalette
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
-from textual.events import Key, MouseDown, Paste
+from textual.events import Key, MouseDown, Paste, Resize
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widget import MountError, Widget
 from textual.widgets import Collapsible, Footer, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Selection
 
 from ..cli import _err, farewell, open_session
 from .. import claude
-from ..approvals import Changed
 from ..commands import unusable
 from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, switch_model
 from ..gitinfo import git_ref
@@ -41,7 +42,7 @@ from ..textfile import tame
 from ..tools.ask import reply
 from ..tools.sandbox import guard
 from ..tools.undo import Undo, few, listed, places
-from ..words import LANGUAGES, SETTING, asked_for, language, one_of_ours, phrase, said
+from ..words import LANGUAGES, SETTING, asked_for, known, language, one_of_ours, phrase, said
 from ..workspace import Workspace
 from .keys import driver
 from .past import cut_step, finish_step, question, way_of
@@ -93,6 +94,7 @@ from .widgets import (
     elapsed_text,
     in_short,
     line_for,
+    not_run,
     todo_text,
 )
 
@@ -141,6 +143,8 @@ def _pad(s: str, width: int) -> str:
 
 class KodaScreen(Screen):
     """An answer that is being written replaces its paragraphs, and Textual 8.2 breaks when somebody clicks on one that has just gone."""
+
+    AUTO_FOCUS = "#prompt"          # from the first moment, because who has started koda types already. In the list of sessions letters are shortcuts
 
     def _forward_event(self, event) -> None:
         if isinstance(event, MouseDown) and not self.app.mouse_captured:
@@ -246,6 +250,7 @@ class KodaTui(App):
         ("ctrl+o", "view", phrase("keys.picture")),
         Binding("ctrl+c", "ctrl_c", phrase("keys.stop_or_quit"), priority=True, show=False),        # the prompt would take it for a copy
         Binding("escape", "esc", phrase("keys.stop"), show=False),
+        Binding("ctrl+p", "command_palette", phrase("palette.name"), show=False, priority=True, tooltip=phrase("palette.search")),
     ]
     CSS = """
     #body { height: 1fr; }
@@ -256,7 +261,7 @@ class KodaTui(App):
     #conv_stack { width: 1fr; height: 1fr; }
     #session_panel { width: 30; height: 1fr; background: $panel; padding: 0 1; }
     #session_panel.-hidden { display: none; }
-    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line, .crew-line { text-wrap: nowrap; text-overflow: ellipsis; }
+    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line, .crew-line, .not-run { text-wrap: nowrap; text-overflow: ellipsis; }
     #sp_title { height: 1; text-style: bold; color: $accent; margin-bottom: 1; }
     #sp_list { height: 1fr; border: none; background: transparent; padding: 0; }
     #sp_list > .option-list--option { padding: 0 0 1 0; }
@@ -283,13 +288,14 @@ class KodaTui(App):
     .-low .question-keys { display: none; margin: 0; }
     .-low .-says .question-keys { display: block; }
     .conversation { width: 1fr; height: 1fr; padding: 0 1; }
-    #prompt { height: auto; max-height: 10; }
+    #prompt { height: auto; max-height: 10; min-width: 12; }          /* Textual cannot wrap a text into no cells at all */
     #path_picker { height: auto; max-height: 12; border: none; background: $panel; padding: 0 1; }
     #activity { height: 1; padding: 0 1; }
     #statusline { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
     .user-turn { height: auto; padding: 1 2; margin: 1 0; border-left: thick $accent; background: $primary 28%; color: $text; text-style: bold; }
     .user-turn:ansi { background: ansi_white; color: ansi_black; }
     .diff-block { margin: 0 0 1 0; padding: 0 0 0 2; }
+    .not-run { height: 1; padding: 0 0 0 2; margin: 0 0 1 0; color: $text-muted; }
     .pictures { height: auto; margin: 0 0 1 0; padding: 0 0 0 2; color: $text-muted; }
     .pictures:focus { color: $text; }
     .turn-footer { color: $text-muted; margin: 0 0 1 0; }
@@ -385,6 +391,7 @@ class KodaTui(App):
         self._close_requested = False         # not _closing, which is Textual's
         self._thinking_visible = True
         self._gave_way = False                # the panel, to a picture
+        self._narrow = False                  # the window has no room for the panel beside the conversation
         self._spin_i = 0
         self._commands: dict[str, tuple[str, object]] = {
             "/help": (phrase("command.does.help"), self._cmd_help),
@@ -432,6 +439,10 @@ class KodaTui(App):
     async def on_event(self, event) -> None:
         if isinstance(event, Key):
             self._last_key_at = event.time
+            if not event.is_forwarded and self._for_the_prompt(event):
+                if not self.query_one("#main").display:
+                    self._close_viewer()
+                self.screen.set_focus(self._pen)        # at once, because the next letters are on their way: who types while koda starts, or a keyboard that writes whole words
         await super().on_event(event)
 
     # --- the window ---
@@ -471,8 +482,7 @@ class KodaTui(App):
         for part in ("#activity", "#todo", "#path_picker"):
             self.query_one(part).display = False
         self._activity_timer = self.set_interval(0.125, self._tick_activity, pause=True)
-        if self.size.width < _NARROW:       # Ctrl+B opens it
-            self.query_one(SessionPanel).add_class("-hidden")
+        self._makes_way(self.size.width)
         self.refresh_panel()
         prompt = self.query_one("#prompt", PromptArea)
         prompt.commands = self._commands
@@ -484,14 +494,34 @@ class KodaTui(App):
         if self._mcp_dirs:
             self._mcp_work(self._connect_all_mcp)
 
-    def on_resize(self) -> None:
+    def _makes_way(self, width: int) -> None:
+        """The list of sessions, where a window is too narrow for it and the conversation. Ctrl+B opens it there, and it stands as somebody has put it until the window is wide again."""
+        if (narrow := width < _NARROW) != self._narrow:
+            self._narrow, panel = narrow, self.query_one(SessionPanel)
+            if narrow and panel.has_focus_within:
+                self._pen.focus()
+            self._gave_way = self._gave_way and not narrow
+            panel.set_class(narrow, "-hidden")
+
+    def on_resize(self, event: Resize) -> None:
+        self._makes_way(event.size.width)           # self.size is still that of before
         self.call_after_refresh(self._sync_activity)
         self.call_after_refresh(self._refresh_statusline)
         self.call_after_refresh(self._make_room, True)
 
     def get_system_commands(self, screen):
-        """Without Maximize: one widget over the whole window would hide the answer or the prompt."""
-        return [c for c in super().get_system_commands(screen) if c.callback != screen.action_maximize]
+        """In the language of the person, and without Maximize: one widget over the whole window would hide the answer or the prompt. What the keys do is told by /help."""
+        for title, about, callback, *_ in super().get_system_commands(screen):
+            name = title.lower()
+            if callback == screen.action_maximize:
+                continue
+            if known(f"palette.{name}"):
+                title, about = phrase(f"palette.{name}"), phrase(f"palette.{name}_about")
+            yield SystemCommand(title, about, partial(self._cmd_help, "") if name == "keys" else callback)
+
+    def action_command_palette(self) -> None:
+        if not CommandPalette.is_open(self):
+            self.push_screen(CommandPalette(id="--command-palette", placeholder=phrase("palette.search")))
 
     # --- the status line and what takes up the window of the model ---
 
@@ -949,7 +979,7 @@ class KodaTui(App):
         panel.toggle_class("-hidden")
         self._gave_way = False          # from now on it stands as the user wants it
         if panel.has_class("-hidden"):
-            self.query_one("#prompt", PromptArea).focus()
+            self._pen.focus()
 
     @on(SessionPanel.Resume)
     async def _on_panel_resume(self, msg: SessionPanel.Resume) -> None:
@@ -993,7 +1023,7 @@ class KodaTui(App):
     async def _switch_to(self, session_id: str) -> None:
         """An open session goes on as it is, any other is loaded and written on the screen."""
         if session_id == self._active_id:
-            self.query_one("#prompt", PromptArea).focus()
+            self._pen.focus()
             return
         run = self._runs.get(session_id)
         if run is None:
@@ -1035,7 +1065,7 @@ class KodaTui(App):
         self._sync_activity()
         self.refresh_panel()
         self.refresh_bindings()
-        (run.question and run.question.field or prompt).focus()
+        self._pen.focus()
         self._show_asked(run)
 
     # --- the activity bar: what goes on, and for how long ---
@@ -1150,6 +1180,15 @@ class KodaTui(App):
         picker.highlighted = 0
         picker.display = prompt.picker_open = True
 
+    @on(PromptArea.Page)
+    def _on_page(self, msg: PromptArea.Page) -> None:
+        """The last two lines stay in sight. At its end the conversation is followed again."""
+        conv = self._active.conv
+        conv.release_anchor()
+        conv.scroll_relative(y=msg.step * max(1, conv.size.height - 2), animate=False)
+        if conv.scroll_target_y >= conv.max_scroll_y:
+            conv.anchor()
+
     @on(PromptArea.PickerNav)
     def _on_picker_nav(self, msg: PromptArea.PickerNav) -> None:
         prompt = self.query_one("#prompt", PromptArea)
@@ -1230,11 +1269,14 @@ class KodaTui(App):
     async def _cmd_help(self, arg: str) -> None:
         seen, rows = set(), Table.grid(padding=(0, 2, 0, 0))
         rows.add_column(style=f"bold {self._theme_color('text-accent')}", no_wrap=True)
-        rows.add_column()
+        rows.add_column(overflow="fold")          # else a word that fits to the last cell is cut
         for name, (summary, fn) in self._commands.items():
             if fn not in seen:      # /quit is /exit
                 seen.add(fn)
                 rows.add_row(name, Text(summary))
+        rows.add_row("", "")
+        for key in ("send", "new_line", "complete", "page", "steps", "sessions", "picture", "stop", "copy_or_stop", "quit"):
+            rows.add_row(phrase(f"key.{key}"), Text(phrase(f"key.{key}_about")))
         self.push_screen(InfoScreen(phrase("command.title"), rows))
 
     async def _cmd_clear(self, arg: str) -> None:
@@ -1314,7 +1356,7 @@ class KodaTui(App):
         self.notify(phrase("session.renamed", name=s.title))
 
     async def _cmd_memory(self, arg: str) -> None:
-        self.push_screen(InfoScreen(phrase("memory.title"), self._memory.read() or phrase("memory.empty")))
+        self.push_screen(InfoScreen(phrase("memory.title"), self._memory.told() or phrase("memory.empty")))
 
     async def _cmd_remember(self, arg: str) -> None:
         scope, note = parse_remember(arg)
@@ -1350,8 +1392,17 @@ class KodaTui(App):
             self.notify(phrase("theme.unknown", theme=arg), severity="warning")
         else:
             self.theme = arg
-            keep_setting("KODA_THEME", arg)
-            self.notify(phrase("theme.chosen", theme=arg))
+            if self._keeps("KODA_THEME", arg):
+                self.notify(phrase("theme.chosen", theme=arg))
+
+    def _keeps(self, name: str, value: str) -> bool:
+        """For the next koda."""
+        try:
+            keep_setting(name, value)
+        except OSError as e:
+            self.notify(phrase("setting.not_saved", error=e), severity="error")
+            return False
+        return True
 
     async def _cmd_lang(self, arg: str) -> None:
         """The next koda begins with the one that was chosen: this one has said much in its language already."""
@@ -1361,10 +1412,7 @@ class KodaTui(App):
         elif chosen not in LANGUAGES:
             self.notify(phrase("lang.unknown", language=arg, all=", ".join(LANGUAGES)), severity="warning")
         else:
-            try:
-                keep_setting(SETTING, chosen)
-            except OSError as e:
-                self.notify(phrase("lang.not_saved", error=e), severity="error")
+            if not self._keeps(SETTING, chosen):
                 return
             value, where = asked_for()
             overruled = where == SETTING and one_of_ours(value) != chosen
@@ -1593,8 +1641,14 @@ class KodaTui(App):
             await self._show_picture(run, which)
         elif kind == "model":
             self.notify(which, severity="warning")
+        elif kind == "said":
+            await self._says(run, [which])
         elif kind == "refused":
             self.notify(says(msg.phase), severity="warning")
+            await self._close_prose(run)
+            self._group_ends(run)
+            await self._put(run, Static(f"⊘ {says(msg.phase)}", classes="not-run", markup=False))         # the notice goes
+            run.turn.answer_starts()
         elif kind == "memory":
             self.notify(which, title=phrase("memory.noted"))
         elif kind in ("mcp", "note"):
@@ -1643,7 +1697,7 @@ class KodaTui(App):
         viewer, answers = self.query_one(Viewer), isinstance(small, Previews)
         if not viewer.display:
             self._stay(None if answers else small)
-        viewer.show([picture.path for picture in small.shown] if answers else self._pictures(), path)
+        viewer.show([picture.path for picture in small.shown] if answers else self._pictures(), path, [small.name_of(picture) for picture in small.shown] if answers else ())
         self._make_room()
         viewer.focus()
 
@@ -1684,7 +1738,7 @@ class KodaTui(App):
     @on(Viewer.Closed)
     def _close_viewer(self) -> None:
         self._put_away()
-        self.query_one("#prompt", PromptArea).focus()
+        self._pen.focus()
 
     def _put_away(self) -> None:
         viewer, conv = self.query_one(Viewer), self._active.conv
@@ -1793,8 +1847,9 @@ class KodaTui(App):
         text = phrase("turn.failed", error=msg.error)
         did = f"\n{phrase('turn.did_before', did=msg.did)}" if msg.did else ""
         await run.conv.mount(Static(Text(f"{text}{did}", style=f"bold {self._theme_color('error')}"), classes="turn-footer"))
+        if run is not self._active or not self._follows(run.conv):          # else it stands in front of them, and a notice would hide the prompt with their request in it
+            self.notify(text, severity="error")
         run.conv.anchor()
-        self.notify(text, severity="error")
         self._end_turn(run)
         self._give_back(run, msg.unanswered)
 
@@ -1808,11 +1863,13 @@ class KodaTui(App):
     @on(Delivered)
     async def _on_delivered(self, msg: Delivered) -> None:
         """The words of the user stand where the agent has read them."""
-        run = self._run_of(msg)
+        await self._says(self._run_of(msg), msg.texts)
+
+    async def _says(self, run: SessionRun, texts: Sequence[str]) -> None:
         await self._close_prose(run)
         run.turn.group = run.turn.pictures = None
         self._keep_up(run)
-        for text in msg.texts:
+        for text in texts:
             await run.conv.mount(question(text, added=True))
         run.turn.answer_starts()
 
@@ -1929,7 +1986,7 @@ class KodaTui(App):
                 row.prints(msg)
         elif step := run.turn.steps.get(msg.run_id):
             self._keep_up(run)
-            step.prints(msg.text, 2 if self.size.height < _LOW else 5)
+            step.prints(msg.text, 2 if self.size.height < _LOW else 5, msg.run_id)
 
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:
@@ -1947,6 +2004,8 @@ class KodaTui(App):
             turn.detail = ""
         if step is None:
             return
+        if run.conv.is_anchored and not self._follows(run.conv):
+            step.keeps_its_height()
         finish_step(step, msg.run_id, msg.output, msg.ok)
         if not msg.ok:
             self._refresh_statusline()       # the call may have found out that a server has ended
@@ -1990,11 +2049,13 @@ class KodaTui(App):
                 value = None
             elif not approves and value is False:
                 self.call_later(self._keep_question, run, msg.question)
-            elif isinstance(value, Changed):            # also something the user has said. From the result of a tool alone the agent would not believe it
-                run.queue.append(reply(f"$ {msg.args['command']}", f"$ {value.command}"))
+            elif approves and value in (False, None) and not msg.who:           # what a sub-agent may not do stands in its report
+                self.call_later(self._keep_refusal, run, msg)
             msg.resolve(value)
 
         self._ask(run, partial(approval if approves else enquiry, msg), answered)
+        if approves and msg.changing is not None:
+            run.question.call_after_refresh(run.question.changes_again, msg.changing)
         if len(self.screen_stack) > 1:
             self.notify(phrase("question.below_window"), severity="warning")
 
@@ -2005,6 +2066,12 @@ class KodaTui(App):
         await self._put(run, Markdown(question, classes="answer"))
         run.turn.answer_starts()
 
+    async def _keep_refusal(self, run: SessionRun, msg: ApprovalRequest) -> None:
+        await self._close_prose(run)
+        self._group_ends(run)
+        await self._put(run, not_run(msg.tool, msg.args))
+        run.turn.answer_starts()
+
     def _ask(self, run: SessionRun, question: Callable[[Callable], Question], then: Callable[[object], None]) -> None:
         """Asks above the prompt of a session, one question at a time. What the person asks for goes first: it takes the place of a question of koda's own,
         and one of the agent comes back behind it."""
@@ -2012,6 +2079,8 @@ class KodaTui(App):
         prompt, back = self.query_one("#prompt", PromptArea), self.focused
 
         def answered(value) -> None:
+            if run.question.field is not None:
+                prompt.rests()          # a second Enter behind that of the field is not for what stands in the prompt
             run.question = None
             then(value)
             self.call_later(self._draft_back, run)          # the prompt is still being cleared of the answer
@@ -2045,13 +2114,14 @@ class KodaTui(App):
                 run.question.display = run.question is asked
         prompt.question = asked
         if asked is not None:
-            here = self.focused in (None, prompt)       # from anywhere else it takes no keys away: Enter opens a picture there, or a session
+            focused = self.focused if self.app_focus else self._last_focused_on_app_blur         # Textual takes the focus away while another program is in front, and gives it back
+            here = focused in (None, prompt, asked.field)           # from anywhere else it takes no keys away: Enter opens a picture there, or a session
             if not self.query_one("#main").display:
                 self._put_away()            # what they were looking at has gone, and the next Enter can still have been for it
                 self.set_focus(None)
                 here = False
             elif here:
-                prompt.focus()
+                self._pen.focus()
             asked.comes_up(prompt.text, here)
         self._sync_activity()
 
@@ -2063,8 +2133,10 @@ class KodaTui(App):
 
     def _give_way(self, run: SessionRun) -> None:
         if run.question is not None:
-            if self.focused is not None and self.focused is run.question.field:
-                self.query_one("#prompt", PromptArea).focus()
+            if (field := run.question.field) is not None:
+                run.question.request.changing = field.text          # it comes back with its card
+                if self.focused is field:
+                    self.query_one("#prompt", PromptArea).focus()
             run.question.gives_way()
             run.question = None
 
@@ -2087,7 +2159,7 @@ class KodaTui(App):
 
     def _copy_selection(self) -> bool:
         """False when nothing is selected."""
-        text = self.screen.get_selected_text()
+        text = self.screen.get_selected_text() or isinstance(self.focused, TextArea) and self.focused.selected_text
         if not text:
             return False
         self.copy_to_clipboard(text)
@@ -2116,6 +2188,8 @@ class KodaTui(App):
         """Copies a selection. Otherwise the first press stops the answer on the screen, and a second one leaves."""
         if self._copy_selection():
             self.screen.clear_selection()
+            if isinstance(self.focused, TextArea):
+                self.focused.selection = Selection.cursor(self.focused.cursor_location)
             return
         if self._again("ctrl+c"):
             self._leave()
@@ -2132,7 +2206,9 @@ class KodaTui(App):
             self._close_viewer()
             return
         if run.question is not None:
-            if prompt.has_focus:
+            if run.question.field is not None:
+                run.question.asks_again()           # as the card says
+            elif prompt.has_focus:
                 run.question.action_refuse()
             else:
                 prompt.focus()
@@ -2144,28 +2220,39 @@ class KodaTui(App):
         else:
             self.notify(phrase("leave.esc_again"), timeout=_AGAIN_S)
 
+    @property
+    def _pen(self) -> TextArea:
+        """What takes the words of the person: the prompt, or the field in which they change a command."""
+        asked = self._active.question
+        return asked and asked.field or self.query_one("#prompt", PromptArea)
+
+    def _shortcuts(self) -> bool:
+        """Whether a letter alone is a shortcut where the focus is."""
+        return any(len(key) == 1 for key in self.screen.active_bindings)
+
+    def _for_the_prompt(self, event: Key) -> bool:
+        """A letter that nothing takes where the focus is."""
+        focused = self.focused
+        if not event.is_printable or event.key.rpartition("+")[0] or len(self.screen_stack) != 1 or isinstance(focused, TextArea) or not self.query("#prompt"):
+            return False
+        if isinstance(focused, Question) and focused.means(event.character):
+            return False
+        answers = (asked := self._active.question) is not None and asked.field is None and event.character.isdecimal()
+        return answers or not self._shortcuts()
+
     def on_key(self, event: Key) -> None:
         """A key that nobody has taken. In silence somebody whose keyboard writes other letters would take koda for dead."""
         held, _, letter = event.key.rpartition("+")
-        shortcuts = any(len(key) == 1 for key in self.screen.active_bindings)          # a letter alone is one only where there are such
-        answers = self._active.question is not None and event.character is not None and event.character.isdecimal()
-        if event.is_printable and not held and (answers or not shortcuts) and len(self.screen_stack) == 1:
-            prompt = self.query_one("#prompt", PromptArea)       # typed while something else in the window had the focus
-            if not self.query_one("#main").display:
-                self._close_viewer()
-            prompt.focus()
-            prompt.insert(event.character)
-        elif not letter.isascii() and (held or shortcuts) and "super" not in held and not self._again("other letters"):       # Cmd belongs to the terminal
+        if not letter.isascii() and (held or self._shortcuts()) and "super" not in held and not self._again("other letters"):       # Cmd belongs to the terminal
             self.notify(phrase("keys.other_letters", key=event.key.capitalize()), severity="warning")
 
     def on_paste(self, event: Paste) -> None:
         """What is pasted, or a file that is dropped on the terminal, while something without a text has the keys."""
-        prompt = self.query_one("#prompt", PromptArea)
         if len(self.screen_stack) == 1 and not isinstance(self.focused, TextArea):
             if not self.query_one("#main").display:
                 self._close_viewer()
-            prompt.focus()
-            prompt.insert(event.text)
+            self._pen.focus()
+            self._pen.insert(event.text)
 
     def _stop(self, run: SessionRun) -> bool:
         """Stops the answer that is being written. False when there is none."""

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import asdict
 
 from langchain_core.tools import ToolException, tool
@@ -55,8 +56,8 @@ class Crew:
 
     async def hand_over(self, role: str, task: str, title: str = "") -> tuple[str, Kept]:
         """The report on a piece of work, and the pictures it has made. role: its prompt. An explorer only reads, a worker has all tools for files and commands."""
-        title = " ".join((title or task).split())[:_TITLE]
-        agent, key, began = self._agent, this_call(), time.monotonic()
+        title = " ".join(redact(title or task)[0].split())[:_TITLE]
+        agent, key = self._agent, this_call()
         pictures: dict[str, None] = {}
         told = lambda state, **more: agent.on_phase(agent_event(state, key, title, **more))
         waits = lambda call: told("asks", what=short(arguments(call["name"], call["args"]))) if call else told("goes_on")
@@ -74,6 +75,7 @@ class Crew:
             told("waits")
         async with self._places:
             id, log = self._stored.new(role, title)
+            began = time.monotonic()
             told("begins")
             AT_WORK.set(key)        # for this call alone: a tool runs in a context of its own
             TITLE.set(title)
@@ -88,15 +90,18 @@ class Crew:
             report = broke = why = ""
             limits, ended = loop.calls.limits, "stopped"
             try:
-                report = (await loop.run(Turn(words), [Check("empty", answered)])).answer
-                ended = "silent" if not report else "limit" if limits.spent else "circle" if limits.over else "done"
+                stop = await loop.run(Turn(words), [Check("empty", answered)])
+                report = stop.answer
+                ended = "silent" if not report else "cut" if stop.finish in ("length", "content_filter") else "limit" if limits.spent else "circle" if limits.over else "done"
             except Exception as e:
-                broke, why, ended = f"{type(e).__name__}: {str(e)[:300]}", redact(explain(e, agent.settings).splitlines()[0])[0], "broken"
+                broke, why, ended = f"{type(e).__name__}: {str(e)[:300]}", redact(explain(e, agent.settings))[0], "broken"
             finally:
                 files, last = changed(), report or next((text for e in reversed(log.entries[loop.turn.start:]) if e.kind == "ai" and (text := text_of(e.data["content"]).strip())), "")
-                log.end()
-                agent.session.transcript.add("agent", id=id, ended=ended, calls=limits.used, files=files, tokens=asdict(loop.tokens))
-                told(_FOR_THE_SCREEN.get(ended, "ends"), calls=limits.used, seconds=round(time.monotonic() - began), files=len(files), how=ended,
+                with suppress(OSError):         # a full disk must not cost a report that is there
+                    log.end()
+                with suppress(OSError):
+                    agent.session.transcript.add("agent", id=id, ended=ended, calls=limits.used, files=files, tokens=asdict(loop.tokens))
+                told(_FOR_THE_SCREEN.get(ended, "ends"), calls=limits.used, seconds=round(time.monotonic() - began), files=files, how=ended,
                      why=why or phrase("sub_agent.no_report") * (ended == "silent"), words=redact(last[:_SHOWN])[0])
         named = ", ".join(files) or "없음"
         if not report:
@@ -112,17 +117,23 @@ class Crew:
         pieces: dict[str, dict] = {}            # what the log of the session says of each
         open_calls: dict[str, str] = {}         # call -> id
         lost: list[str] = []
-        for e in self._agent.session.transcript.entries:
-            if e.kind == "agent":
-                pieces[e.data["id"]] = {"ended": "killed", **pieces.get(e.data["id"], {}), **e.data}
-                if call := e.data.get("call"):
-                    open_calls[call] = e.data["id"]
-            elif e.kind == "tool" and e.data["name"] in SUB_AGENTS and (id := open_calls.pop(e.data["call"], "")) and e.data.get("fate") == "cut":
-                lost.append(id)
+        log = self._agent.session.transcript
+        for e in log.entries:
+            if e.kind == "agent" and "call" in e.data:          # it begins, and an id can come again once the files of an old session are gone
+                pieces[e.data["id"]], open_calls[e.data["call"]] = {"ended": "killed", **e.data}, e.data["id"]
+            elif e.kind == "agent":
+                pieces[e.data["id"]] = {**pieces.get(e.data["id"], {}), **e.data}
+            elif e.kind == "tool" and e.data["name"] in SUB_AGENTS:
+                id = open_calls.pop(e.data["call"], "")
+                if e.data.get("fate") == "cut":
+                    if not id:          # it was still waiting for its turn
+                        args, id = log.call_of(e).get("args") or {}, f"waiting {e.n}"
+                        pieces[id] = {"id": id, "ended": "waiting", "title": " ".join(str(args.get("title") or args.get(SUB_AGENTS[e.data["name"]]) or "").split())[:_TITLE]}
+                    lost.append(id)
             elif e.kind == "note" and e.data["note"] == "crew":
                 lost.clear()
         out = []
         for piece in map(pieces.get, lost):
-            report = self._stored.report(piece["id"]) if piece["ended"] not in ("killed", *_FOR_THE_SCREEN) else ""
+            report = self._stored.report(piece["id"]) if piece["ended"] not in ("killed", "waiting", *_FOR_THE_SCREEN) else ""
             out += [f"- {piece['title']} · {_state(piece['ended'])}", *([self._agent.fitted(report)] if report else [])]
         return "\n".join(out)

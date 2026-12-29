@@ -4,4 +4,5 @@
 - OS: {system}
 - git 저장소의 최상위 폴더: {repository}
 - 모델: {model}
+- 사용자의 화면: {language} 로 나온다. 도구 인자 `title`, `description`, `question` 은 거기에 보이니 사용자가 요청에 쓴 언어나 {language} 로 적는다
 {shell}

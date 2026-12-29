@@ -185,7 +185,7 @@ class TuiTurnRunner:
 
         asked: list[str] = []
         for i, e in enumerate(entries[start:], start):
-            if e.kind == "user":
+            if e.kind == "user" and not e.data.get("decided"):
                 asked.append(e.data["text"])
             elif e.kind == "ai" and not e.data["calls"] and self.session.transcript.counts(e):
                 asked = []

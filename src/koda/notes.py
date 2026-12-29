@@ -26,7 +26,8 @@ def this_call() -> str:
 
 
 def agent_event(state: str, key: str, title: str, **more) -> str:
-    """What becomes of a sub-agent, for the screen. state: "waits" for its turn, "begins", "asks" and waits for the answer, "goes_on" after it, "ends", "breaks" or is "stopped"."""
+    """What becomes of a sub-agent, for the screen. state: "waits" for its turn, "begins", "asks" and waits for the answer, "goes_on" after it, "ends", "breaks" or is "stopped".
+    With the last three come calls, seconds, files (their names), how, why (a text for the person) and words (its report)."""
     return "agent:" + json.dumps({"state": state, "key": key, "title": title, **more}, ensure_ascii=False)
 
 

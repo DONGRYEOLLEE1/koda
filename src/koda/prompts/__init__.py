@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from pathlib import Path
+from string import Formatter
 
 _DIR = Path(__file__).parent
 LANGUAGE = "ko"         # of the prompts, and of what the tools give back
@@ -27,6 +28,17 @@ def _sections(file: str) -> dict[str, str]:
 def section(file: str, name: str, /, **fields) -> str:
     """One of the short texts of a file with its {fields} filled in."""
     return _sections(file)[name].format(**fields)
+
+
+@lru_cache(maxsize=None)
+def _shape(file: str, name: str) -> re.Pattern:
+    line = (_sections(file)[name] if name else load_prompt(file)).partition("\n")[0]
+    return re.compile("".join(re.escape(text) + ".*?" * (field is not None) for text, field, *_ in Formatter().parse(line)))
+
+
+def is_section(text: str, file: str, name: str = "") -> bool:
+    """Whether a text begins like this one, whatever stood in its fields. Of a result only its text is kept, and the screen has to know what it was."""
+    return bool(_shape(file, name).match(text))
 
 
 def note_text(name: str, /, **fields) -> str:

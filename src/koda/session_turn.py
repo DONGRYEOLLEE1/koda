@@ -30,16 +30,16 @@ class SessionTurn:
         s = self.session
         if result.get("title") and not s.title_manual:      # a name given with /rename during the turn stays
             s.title = result["title"]
-        answer, verdict = result["final"], result.get("verdict")
+        answer, verdict, ended = result["final"], result.get("verdict"), None
         if result.get("empty_final"):
             if not result.get("tool_calls"):
                 s.transcript.end()
                 s.forget()
                 return False
-            answer = f"({said(joined(' · ', filter(None, [fact('did_no_answer'), self.log.digest()])))})"
+            answer, ended = "", joined(" · ", filter(None, [fact("did_no_answer"), self.log.digest()]))
         if verdict == "fail":           # an answer alone can claim work that is not there
             self._tell("doubt", note_text("rejected", why=result.get("verify_detail", "")[:600]))
-        self._store(result.get("task") or self.task, answer, verdict)           # with what the user has added meanwhile
+        self._store(result.get("task") or self.task, answer, verdict, ended)            # with what the user has added meanwhile
         s.transcript.end()
         return True
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +35,7 @@ class Crew:
     def __getattr__(self, state):
         def told(key, **more):
             if state in ("ends", "breaks", "stopped"):
-                more = {"calls": 0, "seconds": 9, "files": 0, "how": "done", "why": "", "words": ""} | more
+                more = {"calls": 0, "seconds": 9, "files": [], "how": "done", "why": "", "words": ""} | more
             self._tell(agent_event(state, key, self._titles[key], **more))
         return told
 
@@ -89,8 +91,8 @@ async def five(crew, reply, wait):
     crew.call("a", 1, about="단위 테스트 실행", ends=False)
     crew.call("b", 1, about="의존성 설치", ends=False)
     crew.asks("b", what="npm install")
-    crew.breaks("c", how="broken", why="서버 연결이 끊김", files=1)
-    crew.ends("d", files=2, seconds=41)
+    crew.breaks("c", how="broken", why="서버 연결이 끊김\n주소를 확인하세요", files=["a.py"])
+    crew.ends("d", files=["a.py", "b.py"], seconds=41)
     await wait()
 
 
@@ -139,9 +141,9 @@ def test_a_group_folds_when_the_agent_goes_on_but_for_those_that_need_a_look(tmp
         crew.set_to_work("a", "b", "c")
         for key in "abc":
             crew.begins(key)
-        crew.ends("a", files=6, seconds=130)
+        crew.ends("a", files=["1", "2", "3", "4", "5", "./6"], seconds=130)
         crew.breaks("b", how="silent", why="보고를 남기지 않음")
-        crew.ends("c", how="limit", seconds=5)
+        crew.ends("c", how="limit", seconds=5, files=["6"])           # a file that two have changed is one
         await wait()
         reply()
         await wait()
@@ -166,6 +168,88 @@ def test_a_group_folds_when_the_agent_goes_on_but_for_those_that_need_a_look(tmp
         line.on_click()
         assert not any(crew.display for crew in app.query(CrewGroup))
     played(tmp_path, NAMES, play, look, (160, 40))
+
+
+def test_what_somebody_has_opened_stays_and_says_why_it_broke_off(tmp_path):
+    async def play(crew, reply, wait):
+        crew.set_to_work("a", "b")
+        crew.begins("a")
+        crew.begins("b")
+        crew.ends("a", words="## 보고\n\n" + "\n\n".join(f"문단 {n}" for n in range(60)))
+        crew.breaks("b", how="broken", why="모델 서버의 답 400: this model takes 32768 tokens\n서버를 --max-model-len 65536 으로 켜세요", words="여기까지")
+        await wait()
+        reply()
+
+    async def look(app, pilot, go_on):
+        assert await _wait(pilot, lambda: app.query(AgentRow) and all(r.ended for r in app.query(AgentRow)))
+        first, second = app.query(AgentRow)
+        await second._head.action_turn()
+        assert await _wait(pilot, lambda: len(second.query(".agent-body")) == 3) and "--max-model-len" in _static_text(second.query(".agent-body")[1]) and "--max-model-len" not in second.says
+        await second._head.action_turn()
+        await first._head.action_turn()
+        await pilot.pause(0.2)
+        assert app._active.conv.region.contains_region(first._head.region) and "문단 3" in _drawn(app) and "문단 59" not in _drawn(app)         # read from its beginning
+        go_on()
+        assert await _wait(pilot, lambda: app.query_one(CrewGroup)._folded)
+        await pilot.pause()
+        assert first.display and first.query("Markdown")
+        await first._head.action_turn()
+        app.query_one(CrewGroup).counts()
+        assert not first.display
+    played(tmp_path, NAMES, play, look)
+
+
+def test_it_waits_for_the_person_until_every_question_has_its_answer(tmp_path):
+    async def play(crew, reply, wait):
+        crew.set_to_work("a", "b")
+        crew.begins("a")
+        crew.asks("a", what="cat x")
+        crew.asks("a", what="cat y")
+        crew.call("a", 1, "read_file", "a.py")          # beside it, in the same reply
+        await wait()
+        crew.goes_on("a")
+        await wait()
+        crew.goes_on("a")
+        await wait()
+
+    async def look(app, pilot, go_on):
+        assert await _wait(pilot, lambda: app.query(AgentRow) and app.query(AgentRow)[0].calls)
+        row = app.query(AgentRow)[0]
+        assert row.state == "asks" and "cat y" in row.says
+        go_on()
+        await pilot.pause(0.1)
+        assert row.state == "asks"
+        go_on()
+        assert await _wait(pilot, lambda: row.state == "works")
+        go_on()
+    played(tmp_path, NAMES, play, look)
+
+
+def test_the_columns_have_room_for_all_that_stand_together(tmp_path):
+    async def play(crew, reply, wait):
+        crew.set_to_work("d")
+        crew.begins("d")
+        for n in range(3):
+            crew.call("d", n)
+        crew.ends("d", calls=3, seconds=125)
+        await wait()
+        crew.set_to_work("a")
+        crew.begins("a")
+        for n in range(1001):
+            crew.call("a", n)
+        await wait()
+
+    async def look(app, pilot, go_on):
+        assert await _wait(pilot, lambda: app.query(AgentRow) and app.query_one(AgentRow).ended)
+        assert rows(app)[0].endswith("2m 05s")
+        go_on()
+        assert await _wait(pilot, lambda: len(rows(app)) == 3 and app.query(AgentRow)[1].used == 1001)
+        await pilot.pause(0.3)
+        lines = [line for line in _drawn(app).splitlines() if "도구" in line]
+        assert "도구 1001번" in lines[1] and lines[1].rstrip().endswith("s") and lines[0].rstrip().endswith("2m 05s")
+        assert [cell_len(line[:line.index("도구") + len(line[line.index("도구"):].split("번")[0])]) for line in lines][0] == [cell_len(line[:line.index("도구") + len(line[line.index("도구"):].split("번")[0])]) for line in lines][1]          # one below the other
+        go_on()
+    played(tmp_path, NAMES, play, look, (150, 34))
 
 
 def test_from_nine_on_those_that_are_done_are_only_counted(tmp_path):
@@ -213,6 +297,39 @@ def test_an_opened_line_shows_the_task_the_report_and_the_steps_in_one_line(tmp_
         assert await _wait(pilot, lambda: len(steps.query(StepLine)) == 40) and "앞의 20번" in _static_text(steps.query(".agent-task").first())
         await pilot.press("enter")
         assert await _wait(pilot, lambda: not row.query(".agent-body"))
+    played(tmp_path, NAMES, play, look)
+
+
+def test_the_steps_of_one_at_work_are_opened_in_the_middle_of_its_only_command(tmp_path, monkeypatch):
+    clock = [100.0]
+    for module in ("koda.tui.widgets.time", "koda.tui.crew.time"):
+        monkeypatch.setattr(module, SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    async def play(crew, reply, wait):
+        crew.set_to_work("a")
+        crew.begins("a")
+        crew.call("a", 1, about="빌드", ends=False)
+        crew._post(ToolOutput("a-1", "resolving\ncompiling", agent="a"))
+        await wait()
+        crew._post(ToolEnd("a-1", "exit_code=0\nbuilt", name="run_command", agent="a"))
+        await wait()
+        crew.ends("a", calls=1, words="했다")
+
+    async def look(app, pilot, go_on):
+        assert await _wait(pilot, lambda: app.query(AgentRow) and app.query_one(AgentRow).used)
+        clock[0] += 7
+        row = app.query_one(AgentRow)
+        row.turn()
+        assert await _wait(pilot, lambda: row.query("_Steps Contents"))
+        row.query_one(ProcessGroup).collapsed = False
+        line = lambda: str(row.query_one(StepLine).title)
+        assert await _wait(pilot, lambda: row.query(StepLine) and line() == "⏺ 명령 · 빌드 · 7s\n  ⎿ resolving\n    compiling")       # since it began, and with what was printed before anybody looked
+        clock[0] += 4           # it prints nothing meanwhile
+        assert await _wait(pilot, lambda: "· 11s" in line() and str(row.query_one(ProcessGroup).title).endswith("· 11s"))
+        go_on()
+        assert await _wait(pilot, lambda: line() == "⏺ 명령 · 빌드  ⎿ built")
+        go_on()
+        await _wait(pilot, _turn_done(app))
     played(tmp_path, NAMES, play, look)
 
 
@@ -283,7 +400,7 @@ def test_two_with_the_same_task_have_a_line_each_and_the_question_says_whose_it_
             assert await _wait(pilot, lambda: app._active.question is not None and [r.state for r in app.query(AgentRow)] == ["asks", "asks"])          # one question at a time, and both wait
             await pilot.pause()
             assert "2 승인 대기" in rows(app)[0] and {line.split(" · ")[-1].split(" ")[1] for line in rows(app)[1:]} == {"one", "two"}
-            assert _static_text(app.query_one(".question-body")).startswith("하위 에이전트: 같은 일\n$ touch ")
+            assert str(app._active.question.border_title) == "승인 필요 · 명령 · 같은 일" and _static_text(app.query_one(".question-body")).startswith("$ touch ")
             assert await _wait(pilot, lambda: "답을 기다리는 중" in _static_text(app.query_one("#activity")))
             for left in (1, 0):
                 await pilot.press("y", "enter")

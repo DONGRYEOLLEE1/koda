@@ -104,6 +104,7 @@ class Loop:
         self.config = {"callbacks": list(callbacks)}
         self._aside = {**self.config, "tags": [ASIDE]}
         self.inbox, self.facts, self.did, self._new_head = inbox, facts, did, new_head
+        calls.on_change = lambda id, args: transcript.add("change", call=id, args=args)          # for the next koda, should this one be killed in it
         self.unseen, self.retry_s = unseen, retry_s
         self.turn = Turn("")
         self._bad = 0               # replies in a row nobody could use
@@ -203,6 +204,8 @@ class Loop:
         for text in texts:
             self.turn.added.append(text)
             self.transcript.user(text)
+            if about := getattr(text, "about", ""):
+                self.transcript.note("whose", about)
         return bool(texts)
 
     # --- one reply ---

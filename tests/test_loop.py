@@ -14,6 +14,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.loop as loop
 from koda import proc
+from koda.agent.calls import change_in_words
 from koda.agent.context import count_tokens, text_tokens
 from koda.agent.summary import compose
 from koda.approvals import Changed
@@ -272,7 +273,38 @@ def test_the_person_can_change_a_command_before_it_runs(ws):
     assert asked == [("touch npm", "설치", False), ("touch x", "설치", False), ("git push", "설치", False), ("git push --force", None, True)]          # koda is heard about the new one as about any other
     first, second, third = [e for e in run.transcript.entries if e.kind == "tool"]
     assert (ws / "pnpm").exists() and not (ws / "npm").exists() and "`touch pnpm`" in first.data["content"] and first.data["args"] == {"command": "touch pnpm"}
-    assert "sudo" in second.data["content"] and second.data["fate"] == third.data["fate"] == "never" and [args for _, args, *_ in run.log.calls] == ["touch pnpm"]
+    assert "sudo" in second.data["content"] and second.data["fate"] == third.data["fate"] == "declined" and [args for _, args, *_ in run.log.calls] == ["touch pnpm"]
+    assert run.texts(1)[-1] == "$ touch npm\n→ $ touch pnpm" and [p for p in run.phases if p.startswith("said:")] == ["said:$ touch npm\n→ $ touch pnpm"]          # it has run, so it is something the user has said
+    assert "`git push --force`" in run.texts(3)[-1] and not any("→" in text for i in (2, 3) for text in run.texts(i)[-1:])         # and what they did not let run in the end is not
+
+
+def test_a_changed_command_that_is_stopped_is_told_as_the_one_that_ran(ws):
+    async def main():
+        run = Run(ws, [calls(("run_command", {"command": "touch theirs", "description": "올리기"})), says("끝")], approver=lambda name, args, why="": Changed("touch begun; sleep 30"))
+        task = asyncio.create_task(run.go())
+        while not (ws / "begun").exists():
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return run
+
+    run = asyncio.run(main())
+    result, = [e.data for e in run.transcript.entries if e.kind == "tool"]
+    killed = Transcript()           # koda was killed instead
+    killed.user("해줘")
+    killed.ai(calls(("run_command", {"command": "touch theirs"})))
+    killed.add("change", call=killed.entries[-1].data["calls"][0]["id"], args={"command": "touch mine"})
+    killed.mend()
+    assert "`touch mine`" in killed.entries[-2].data["content"] and killed.entries[-2].data["args"] == {"command": "touch mine"}
+    assert result["fate"] == "cut" and result["args"] == {"command": "touch begun; sleep 30"} and "네가 낸 명령은 실행되지 않았다" in result["content"] and "touch begun" in result["content"]
+
+
+def test_of_a_long_command_only_what_was_changed_is_told():
+    long = "\n".join(["cat > a.py <<'EOF'", *(f"line {n}" for n in range(4000)), "EOF"])
+    said = change_in_words(long, long.replace("a.py", "b.py").replace("line 3999\n", "line 3999\nmore\n"))
+    assert change_in_words("npm i", "pnpm i") == "$ npm i\n→ $ pnpm i" and said.startswith("$ cat > a.py <<'EOF' line 0") and "\n→ - cat > a.py" in said and "+ cat > b.py" in said and len(said) < 4000
+    assert change_in_words(long, long.replace("line 7\n", "line seven\n")).endswith("→ - line 7\n+ line seven")
 
 
 def test_what_a_running_command_prints_can_be_watched_and_the_agent_reads_nothing_of_it(ws, monkeypatch):

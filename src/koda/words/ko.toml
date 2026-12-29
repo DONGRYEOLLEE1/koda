@@ -28,6 +28,8 @@ not_http = "http:// 또는 https:// 로 시작해야 합니다"
 no_address = "주소로 읽을 수 없습니다. 대괄호의 짝을 확인하세요"
 unknown_model = "MODEL={model} 을(를) 어디에 물어야 하는지 알 수 없습니다. OPENAI_BASE_URL 에 그 주소를 적으세요"
 no_json = "JSON 이 아닙니다: {error}"
+no_home = "홈 폴더가 없습니다"      # a setting is kept there
+not_saved = "저장하지 못했습니다: {error}"
 schema_or_function_calling = "'json_schema' 나 'function_calling' 이어야 합니다"
 one_of_providers = "provider 는 {providers} 중 하나여야 합니다"
 custom_needs_address = "provider=custom 에는 base_url 이 필요합니다"
@@ -132,6 +134,40 @@ stop_or_quit = "중단/종료"
 stop = "중단"
 other_letters = "단축키는 영문 글자입니다. 지금 누른 키는 {key} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요."       # a notice, after a shortcut on a keyboard that writes other letters
 
+[palette]      # the list behind Ctrl+P
+name = "명령 찾기"       # in the line at the bottom of the window
+search = "명령 찾기…"
+theme = "테마"
+theme_about = "화면의 색을 바꿉니다"
+quit = "종료"
+quit_about = "저장하고 끝냅니다"
+keys = "명령과 키"
+keys_about = "쓸 수 있는 명령과 단축키"
+screenshot = "화면 저장"
+screenshot_about = "지금 화면을 SVG 파일로 저장합니다"
+
+[key]      # what the keys do, below the commands in /help
+send = "Enter"
+send_about = "보내기. 작업 중에 보낸 말은 다음 단계에서 전해집니다"
+new_line = "Ctrl+J"
+new_line_about = "줄바꿈. 터미널에 따라 Alt+Enter 나 Shift+Enter 도 됩니다"
+complete = "/  @"
+complete_about = "명령 이름과 파일 이름 고르기"
+page = "PgUp PgDn"
+page_about = "대화를 한 쪽씩 넘겨 보기"
+steps = "Tab"
+steps_about = "대화에 있는 단계로 옮겨 가기. Enter 로 펼치고 접습니다"
+sessions = "Ctrl+B"
+sessions_about = "세션 목록 펼치기와 접기"
+picture = "Ctrl+O"
+picture_about = "가장 최근 이미지를 크게 보기"
+stop = "Esc Esc"
+stop_about = "답변 중단"
+copy_or_stop = "Ctrl+C"
+copy_or_stop_about = "고른 글 복사. 고른 것이 없으면 답변 중단, 한 번 더 누르면 종료"
+quit = "Ctrl+Q"
+quit_about = "종료"
+
 [window]      # what Esc does in a window over the conversation
 close = "닫기"
 cancel = "취소"
@@ -192,7 +228,7 @@ mcp_failed = "mcp {n} (실패 {failed})"       # ... and how many servers are no
 context = "컨텍스트"
 
 [command]      # koda's own commands, such as /undo
-title = "사용 가능한 명령  (ESC 닫기)"
+title = "명령과 키  (Esc 닫기)"
 unknown = "알 수 없는 명령: {command} (/help 로 목록 확인)"
 not_now = "{command} 는 답변이 끝난 뒤에 쓸 수 있습니다."
 failed = "{command} 을(를) 끝내지 못했습니다: {kind}: {error}"
@@ -221,7 +257,7 @@ undo = "/undo 뒤에는 skip 만 쓸 수 있습니다. 실행하지 않았습니
 thinking = "/thinking 뒤에는 show 또는 hide 만 쓸 수 있습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
 
 [status]      # /status
-title = "상태  (ESC 닫기)"
+title = "상태  (Esc 닫기)"
 see_context = "컨텍스트 사용량은 /context 로 본다."
 no_title = "(아직 없음)"
 no_branch = "(없음)"
@@ -256,7 +292,7 @@ running = "뒤에서 도는 것"
 memory = "메모리"
 
 [context]      # /context: what takes up the window of the model
-title = "컨텍스트  (ESC 닫기)"
+title = "컨텍스트  (Esc 닫기)"
 used = "{used} / {all} 토큰"
 one_cell = "한 칸 = {tokens} 토큰"       # of the picture above
 counted = "서버가 마지막 답에서 센 값"
@@ -282,12 +318,12 @@ no_key = "{address} 의 키가 없어 바꾸지 않았습니다. key=… 를 함
 switched = "모델 전환: {model} · {address}"
 not_switched = "전환 실패: {error}"
 not_checked = "모델 서버를 확인하지 못했습니다: {kind}: {error}"
-title = "모델 전환  (Enter 선택 · ESC 닫기)"
+title = "모델 전환  (Enter 선택 · Esc 닫기)"
 now = "현재: {model}"
 settings = "{provider} 설정"
 name = "모델명"
 api_key = "API 키 (비우면 기존 값 유지)"
-form_keys = "Enter 다음 칸 · 마지막 칸에서 Enter 적용 · ESC 뒤로"
+form_keys = "Enter 다음 칸 · 마지막 칸에서 Enter 적용 · Esc 뒤로"
 
 [thinking]      # of the model: how hard it thinks, and whether its thoughts are shown
 by_model = "모델이 정한 대로"       # in /status, like the next one
@@ -308,7 +344,6 @@ now = "화면의 언어: {language} (바꾸기: /lang {others})"
 unknown = "없는 언어입니다: {language}. 고를 수 있는 것: {all}"
 chosen = "화면의 언어: {language}. 다음에 켤 때부터 적용됩니다."
 overruled = "저장했지만 환경변수 KODA_LANG={value} 가 먼저입니다. 그것을 지워야 바뀝니다."
-not_saved = "저장하지 못했습니다: {error}"
 ko = "한국어"
 en = "영어"
 
@@ -352,13 +387,13 @@ saved = "세션 저장됨: {session}  (재개: koda --resume {session})"
 not_saved = "세션을 저장하지 못했습니다: {session}"
 turns = "{n}턴"       # how many requests it has had, behind its id
 answering = "답변 중"       # behind one that is at work on a request
-keys = "n 새로 · Enter 전환 · d 삭제 · ^B 접기"
+keys = "Enter 전환 · n 새로\nd 삭제 · ^B 접기"
 new = "새 세션"       # new and delete: what a key does. delete is also the yes to the question that comes then
 untitled = "새 세션"       # one in which nothing has been said yet
 empty = "대화 없음"       # in place of the time of its last answer
 waits = "답을 기다림"       # for an answer of the person
 failed = "실패"       # its last request
-pick = "재개할 세션을 고르세요 (Enter 선택 · ESC 닫기)"
+pick = "재개할 세션을 고르세요 (Enter 선택 · Esc 닫기)"
 no_request = "(질의 없음)"
 begins = "새 세션: {session}"
 goes_on = "세션 재개: {session} (턴 {n}개 로드)"
@@ -409,6 +444,7 @@ reason = "판정: {reason}"
 session = "세션 {session}"       # begins the line `--- … | verdict: pass ---`, which scripts read as well
 judged = "판정 근거: {reason}"
 empty = "빈 응답입니다. 다시 요청해 보세요. (사유: {reason})"
+filtered = "(koda: 모델 서비스의 내용 필터가 여기서 답을 끊었습니다. 요청을 다르게 적거나 다른 모델을 써 보세요.)"       # behind the beginning of an answer
 
 [chat]      # `koda chat`
 commands = "명령: /help /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)"
@@ -442,12 +478,14 @@ remember = "기억해 두기"
 skill = "스킬 읽기"
 todo_write = "할 일 목록"
 ask_user = "질문"
-cut = " …(생략)"
+cut = "…(생략)"
 error = "오류: {text}"
 
 [step]      # the line of a call in the conversation, and what a click on it opens
 running = "실행 중…"       # in place of the output, until there is one
 no_output = "(출력 없음)"
+for_the_model = "에이전트에게 전한 글({language}):"      # on top of an output that koda has written for the model, for whoever reads another language
+not_run = "실행하지 않음"        # behind a call the person has refused, or answered in words
 cut_off = "(중단됨)"       # in place of an output that never came
 looks = "탐색"       # in front of calls that only look and share a line: `탐색 · 읽기 a.py, b.py · 검색 main`
 thought = "사고"       # one of the model, in front of their number: `사고 3`
@@ -459,7 +497,8 @@ fold = "접기·펼치기"       # what Enter does
 done = "됨"
 failed = "실패"
 nothing = "없음"
-goes_on = "뒤에서 계속 돈다"
+goes_on = "뒤에서 계속 실행 중"
+stopped = "멈춤"
 hits = "{n}건"
 edited = "수정함: {path} (+{added}/-{gone})"
 
@@ -470,6 +509,7 @@ asks = "승인을 기다리는 중 · {what}"
 done = "끝남"
 limit = "호출 한도에 걸려 여기까지"
 circle = "같은 것만 되풀이해 여기까지"
+cut = "보고가 중간에 끊김"
 stopped = "중단됨"
 no_report = "보고를 남기지 않음"
 files = "파일 {n}개 수정"
@@ -513,7 +553,8 @@ answers_in_words = "고르는 대신 이렇게 답합니다"       # what comes 
 cancel = "취소"
 choose = "번호를 적거나 ↑↓ 로 고르고 Enter"
 choose_or_esc = "↑↓ 나 번호로 고르고 Enter · Esc {answer}"       # {answer}: approval.no, question.skip or question.cancel
-change_keys = "Enter 이대로 실행 · Alt+Enter 줄바꿈 · Esc 돌아가기"       # below a command that is being changed
+change_keys = "Enter 이대로 실행 · Ctrl+J 줄바꿈 · Esc 돌아가기"       # below a command that is being changed
+enter_goes_back = "Enter 고치던 명령으로 · Esc 돌아가기"      # the same, while the prompt has the keys
 nothing_to_run = "비어 있는 명령은 실행할 수 없습니다. Esc 로 돌아가거나 명령을 적으세요"
 enter_replies = "Enter 로 답장"       # with words in the prompt that are none of the answers
 click_or_number = "답하려면 번호를 치거나 마우스로 누르세요"
@@ -629,8 +670,11 @@ full = """기억이 가득 찼습니다. 필요 없는 줄을 지우고 다시 �
 에이전트에게 말로 시켜도 됩니다. 예: "기억에서 낡은 항목을 정리해줘". 자리를 늘리려면 KODA_MEMORY_MAX_CHARS 를 정하세요."""
 not_kept = "기억하지 못했습니다: {why}"
 removed = "(지움) {text}"
-title = "메모리  (ESC 닫기)"
+title = "메모리  (Esc 닫기)"
 empty = "(비어 있음)"
+of_user = "사용자"        # heads what is remembered in every project
+of_project = "이 프로젝트"
+none = "(없음)"
 items = "{n}개 항목"
 saved_user = "기억함(사용자)."       # for all projects of the user
 saved_project = "기억함(이 프로젝트)."
@@ -663,7 +707,7 @@ log = "MCP 서버 로그: {path}"
 none_loaded = "MCP 로드 실패({kind}). 로컬 도구만 씁니다."
 
 [mcp.window]      # the window of /mcp
-title = "MCP 서버  (a 추가 · x 삭제 · r 재연결 · d 이 세션 · A 영구 · ESC 닫기)"
+title = "MCP 서버  (a 추가 · x 삭제 · r 재연결 · d 이 세션 · A 영구 · Esc 닫기)"
 connecting = "연결 중"       # connecting, connected, failed and off: the state of a server, in a column for 4 letters
 connected = "연결됨"
 failed = "실패"
@@ -682,7 +726,7 @@ toggle = "이 세션 켜기/끄기"
 persist = "영구 켜기/끄기"
 delete_title = "서버 삭제"
 delete_what = "'{server}' 을(를) 설정 파일에서 지웁니다."
-add_title = "MCP 서버 추가  (Enter 추가 · ESC 취소)"
+add_title = "MCP 서버 추가  (Enter 추가 · Esc 취소)"
 add_hint = '문서의 {{"mcpServers": {{…}}}} 스니펫, 원격 URL, 또는 실행 명령을 붙여 넣으세요.'
 name = "서버 이름 (스니펫에는 이미 들어 있습니다)"
 
@@ -750,6 +794,8 @@ did_edited = "수정한 파일: {files}"
 did_ran = "실행한 명령 {n}개, 마지막은 `{last}` → {came}"
 did_halfway = "도중에 멈춘 호출(어디까지 됐는지 모른다): {calls}"
 did_looked = "읽기·검색 등 {n}번"
+did_goes_on = "뒤에서 계속 실행 중"
+did_not_finish = "끝까지 실행되지 않음"
 did_no_answer = "응답 없음"
 end_stopped = "사용자가 중단함"
 end_failed = "오류로 끝남: {error}"

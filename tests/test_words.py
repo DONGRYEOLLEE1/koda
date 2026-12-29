@@ -11,12 +11,16 @@ import sys
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
+
 import koda
-from koda import words
+from koda import project, words
 from koda.facts import again, fact, joined, said, stored
+from koda.memory import Memory
 from koda.notes import agent_event
-from koda.prompts import _sections
+from koda.prompts import _sections, load_prompt, note_text, section
 from koda.says import says
+from koda.tui import widgets
 from koda.words import LANGUAGES, phrase, texts
 
 SRC = Path(koda.__file__).parent
@@ -129,6 +133,64 @@ def test_the_language_is_the_first_that_somebody_has_set(monkeypatch, home, tmp_
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("KODA_LANG=en\n" if asked == "ko" else "KODA_LANG=ko\n")          # a repository does not choose the language of its reader
     assert words.one_of_ours(words.asked_for()[0]) == asked
+
+
+def test_the_agent_knows_in_which_language_the_screen_is(monkeypatch, tmp_path):
+    """Else the names it gives to commands and sub-agents are in the language of its prompts."""
+    assert "- 사용자의 화면: 한국어 로 나온다." in project.load_project(tmp_path).environment
+    for module in (words, project):
+        monkeypatch.setattr(module, "language", lambda: "en")
+    assert "요청에 쓴 언어나 English 로 적는다" in project.load_project(tmp_path).environment
+
+
+_RUNS = section("command", "started", job=1, pid=2, until=section("command", "until_answer"))
+_ENDED = section("command", "job_result", code=1, job=1, command='"pytest"', seconds=9, output="collected 3 items\n1 failed, 2 passed")
+
+
+@pytest.mark.parametrize("tool, output, ok, korean, english", [
+    ("run_command", f"exit_code=0\ncollected 24 items\n24 passed in 6.1s\n{note_text('began_earlier')}", True, "24 passed in 6.1s", "24 passed in 6.1s"),
+    ("run_command", section("command", "ended", code=2, output=section("command", "no_output")), True, "exit_code=2 · (출력 없음)", "exit_code=2 · (no output)"),
+    ("run_command", _RUNS, True, "뒤에서 계속 실행 중", "goes on in the background"),
+    ("run_command", section("command", "stopped", seconds=9, command="x", output="y"), False, "시간 초과(9s)로 중단했다: x", "failed"),
+    ("job", _ENDED, True, "exit_code=1 · 1 failed, 2 passed", "exit_code=1 · 1 failed, 2 passed"),
+    ("job", section("command", "job_output", job=section("command", "job_runs", job=1, seconds=9, command="x"), output="y"), True, "뒤에서 계속 실행 중", "goes on in the background"),
+    ("job", section("command", "job_stopped", job="작업 1", output="y"), True, "멈춤", "stopped"),
+    ("mcp__a__b", "Error: ToolException: no ticket K-7", False, "Error: ToolException: no ticket K-7", "Error: ToolException: no ticket K-7"),
+    ("mcp__a__b", "Error: ServerGone: " + load_prompt("server_gone").format(name="a", why="gone"), False, None, "failed"),
+    ("write_file", "생성함: a.py", True, "생성함: a.py", "done")])
+def test_the_line_of_a_step_says_what_came_of_it_in_the_language_of_its_reader(monkeypatch, tool, output, ok, korean, english):
+    assert korean is None or widgets.came_of(tool, output, ok) == korean
+    for module in (words, widgets):
+        monkeypatch.setattr(module, "language", lambda: "en")
+    assert widgets.came_of(tool, output, ok) == english and widgets.came_of(tool, phrase("step.cut_off"), False) == "(stopped)"
+    opened = widgets._opened(tool, output, ok)          # what koda has told the agent is named as that, and the output of a program stands alone
+    assert opened.startswith("What the agent was told, in Korean:\n") == (tool in ("run_command", "write_file") and "exit_code" not in output and output != _RUNS)
+
+
+def test_what_is_remembered_is_shown_under_the_words_of_its_reader(monkeypatch, home, tmp_path):
+    memory = Memory(tmp_path)
+    assert memory.told() == ""
+    memory.remember("we use pnpm")
+    assert memory.told() == memory.read()
+    monkeypatch.setattr(words, "language", lambda: "en")
+    assert memory.told().startswith("### You\n(nothing)\n\n### This project\n- ") and "사용자" in memory.read()
+
+
+def test_the_language_is_read_from_a_file_like_every_other_setting(monkeypatch, home):
+    for name in ("KODA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    (home / ".koda").mkdir()
+    env = home / ".koda/.env"
+    env.write_bytes("# 내 설정\nkoda_lang=ko\n".encode("cp949"))
+    assert words.asked_for() == ("ko", "~/.koda/.env")
+    env.unlink()
+    os.mkfifo(env)          # nobody writes into it, and it would be waited for without an end
+    assert words.asked_for() == ("", "")
+
+
+def test_the_first_hint_is_whole_in_a_usual_window():
+    """In a terminal of 80 columns the prompt has 74 cells."""
+    assert {name: cell_len(texts(name)["prompt.hint"]) <= 74 for name in LANGUAGES} == dict.fromkeys(LANGUAGES, True)
 
 
 def test_koda_can_be_walked_through_in_english(tmp_path):

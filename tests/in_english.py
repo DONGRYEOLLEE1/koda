@@ -52,7 +52,7 @@ async def windows(ws: Path) -> None:
     async with app.run_test(size=(130, 44), notifications=True) as pilot:
         screen(app, "the first screen")
         for command in ("/help", "/status", "/context", "/mcp", "/model", "/memory", "/lang", "/lang xx", "/theme", "/theme x", "/rename", "/rename A name", "/undo", "/undo x", "/resume", "/resume none", "/compact", "/nothing",
-                        "/remember we use pnpm", "/thinking", "/lang ko", "/lang en", "/model effort=low", "/clear"):
+                        "/remember we use pnpm", "/memory", "/thinking", "/lang ko", "/lang en", "/model effort=low", "/clear"):
             await _submit(pilot, command)
             await pilot.pause(0.05)
             screen(app, command)
@@ -143,7 +143,7 @@ async def narrow(ws: Path) -> None:
             app._begin(run)
             for n, state in enumerate(("begins", "asks", "waits", "breaks", "ends")):
                 app.post_message(ToolStart(f"k{n}", "delegate", f"Fix part {n}", starts=f"k{n}"))
-                run.runner.post(A.PhaseEvent(agent_event(state, f"k{n}", f"Fix part {n}", what="npm install", why="The server broke off", files=2, seconds=70, how="done", words="", calls=3)))
+                run.runner.post(A.PhaseEvent(agent_event(state, f"k{n}", f"Fix part {n}", what="npm install", why="The server broke off", files=["a.py", "b.py"], seconds=70, how="done", words="", calls=3)))
             run.queue.extend(["one", "two"])
             await _wait(pilot, lambda: len(app.query("AgentRow")) == 5 and app.query("AgentRow").last().ended)
             app._refresh_statusline()
@@ -220,7 +220,7 @@ def command_line(ws: Path) -> None:
 
 
 def main() -> None:
-    A._TYPING_PAUSE_S, Q._A_MOMENT_S = 0.02, 0
+    A._TYPING_PAUSE_S, Q.A_MOMENT_S = 0.02, 0
     for scene in (windows, work, narrow, lost):
         ws = Path(tempfile.mkdtemp()).resolve()
         asyncio.run(asyncio.wait_for(scene(ws), 60))

@@ -91,3 +91,27 @@ def test_they_go_with_their_session(ws):
     assert (session.sub_agents.folder / "a1.jsonl").is_file() and [p.name for p in Session.files(ws)] == ["s.json"]
     Session.delete(ws, "s")
     assert not session.sub_agents.folder.exists()
+
+
+def test_those_that_were_still_waiting_are_told_as_not_begun(ws):
+    session, three = Session(ws, "s"), calls(*(("delegate", {"title": f"일 {n}", "task": f"할 일 {n}"}) for n in range(3)))
+    run = Run(ws, [lambda messages: calls(("run_command", {"command": "sleep 30"})) if "할 일" in messages[1].text else three], session=session, koda_agents_at_once=1)
+    stopped(run, lambda: any(name == "run_command" for name, _ in run.log._pending.values()))
+    run = Run(ws, [says("끝")], session=session)
+    run()
+    note = next(m.text for m in run.model.requests[0] if "보고가 너에게 전해지지 않은" in m.text)
+    assert "\n- 일 0 · 사용자가 중단했다\n- 일 1 · 시작하지 않았다\n- 일 2 · 시작하지 않았다)" in note
+
+
+def test_an_id_that_comes_again_says_nothing_of_the_one_before(ws):
+    session = Session(ws, "s")
+    Run(ws, [EXPLORE, says("x 하나다"), says("끝")], session=session)()
+    shutil.rmtree(session.sub_agents.folder)            # after 90 days
+    log = session.transcript
+    log.user("b 도")
+    log.ai(calls(("delegate", {"title": "b 고치기", "task": "b"})))
+    log.add("agent", id="a1", role="worker", title="b 고치기", call=log.entries[-1].data["calls"][0]["id"])
+    log.mend()          # koda was killed in it
+    run = Run(ws, [says("끝")], session=session)
+    run()
+    assert "- b 고치기 · koda 가 꺼져 끊겼다" in str(run.texts(0)) and "끝까지 했다" not in str(run.texts(0)[-3:])

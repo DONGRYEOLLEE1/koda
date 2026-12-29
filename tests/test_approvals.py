@@ -131,6 +131,10 @@ def narrow(command, root):
     return Grants(root).offers(*run(command))[0]
 
 
+def test_what_is_allowed_for_the_session_is_named_without_control_characters(tmp_path):
+    assert "\\u202e" in narrow("touch 'a\u202eb'", tmp_path).label and "\u202e" not in narrow("touch 'a\u202eb'", tmp_path).label
+
+
 @pytest.mark.parametrize("command, shown", [
     ("pytest -q tests/a.py 2>&1 | tail -5", "pytest -q"), ("python -m pytest -q", "python -m pytest -q"), ("uv run tests/a.py", "uv run tests/a.py"), (".venv/bin/python -m pytest", ".venv/bin/python -m pytest"), ("npm run build", "npm run build"), ("DEBUG=1 npm test", "DEBUG=1 npm test"),
     ("./tests/a.py test", "./tests/a.py test"), ("mix test", "mix test"), ("kubectl -n staging get pods", "kubectl -n staging get pods"), ("make -C api test", "make -C api test"), ("git add tests/a.py", "git add"), ("git commit -m 'a b'", "git commit -m 'a b'"),

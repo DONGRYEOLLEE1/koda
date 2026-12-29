@@ -10,6 +10,7 @@ from .config import koda_home
 from .prompts import load_prompt, section
 from .tools.sandbox import writable_places
 from .tools.shell import command_env
+from .words import language, phrase
 
 RULE_FILES = ("AGENTS.md", "CLAUDE.md")     # the first one a directory has
 
@@ -53,5 +54,5 @@ def load_project(root: Path, model: str = "", max_rules: int = 16_000) -> Projec
     top = next((p for p in (root, *root.parents) if (p / ".git").exists()), None)
     system = "macOS, BSD userland" if platform.system() == "Darwin" else platform.system()
     about_the_shell = "\n".join(filter(None, [writable_places(), *_asleep(root)]))
-    environment = load_prompt("environment").format(root=root, system=system, repository=top or "없음", model=model or "-", shell=about_the_shell)
+    environment = load_prompt("environment").format(root=root, system=system, repository=top or "없음", model=model or "-", language=phrase(f"lang.{language()}"), shell=about_the_shell)
     return Project(environment.strip(), _rules(root, top, max_rules))

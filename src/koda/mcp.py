@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from . import trust
 from .artifacts import redact
 from .config import _env_files, koda_home, read_env, store_of
-from .facts import fact, said
+from .facts import Fact, fact
 from .prompts import load_prompt
 from .textfile import tame
 from .transcript import _sendable
@@ -487,6 +487,8 @@ def _describe(e: BaseException) -> str:
     """An error for the user and for the agent."""
     while isinstance(e, BaseExceptionGroup):        # of anyio, around the error that began it all
         e = e.exceptions[0]
+    if e.args and isinstance(e.args[0], Fact):
+        return e.args[0]
     if isinstance(e, ValidationError):          # its own text repeats the values
         return "; ".join(f"{'.'.join(map(str, p['loc']))}: {p['msg']}" for p in e.errors())
     response = getattr(e, "response", None)     # of httpx

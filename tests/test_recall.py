@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.title as R
 from koda.config import ModelSettings
+from koda.facts import fact
 from koda.memory import Memory
 from koda.session import Session
 from koda.tools.memory import make_memory_tool
@@ -168,6 +169,8 @@ def test_recall_finds_what_is_there(tmp_path):
     assert "나머지 절반" in tool.invoke({"step": n}) and tool.invoke({"query": "나머지 절반"}).startswith(f"[{n}]")
     over = t.note("over", "(koda: 뒤에서 돌던 작업이 그 사이 끝났다. exit_code=2 error TS2339)").n
     assert tool.invoke({"query": "TS2339"}).startswith(f"[{over}]")
+    lost = t.note("crew", "(koda: 전해지지 않은 보고. RETRY_LIMIT 은 7 이다)").n
+    assert tool.invoke({"query": "RETRY_LIMIT"}).startswith(f"[{lost}]")
     limit = t.note("limit", "(koda: 호출 상한에 닿았다)").n
     assert "상한" in tool.invoke({"step": limit}) and "없다" in tool.invoke({"query": "호출 상한"})       # what koda says is not what was found out
 
@@ -177,13 +180,14 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     old.title = "로그인 수정"
     old.add_turn("로그인 버그를 고쳐줘", "세션 만료 시간을 30분으로 바꿨습니다.", "pass", record="수정한 파일: auth.py")
     old.add_turn("하나 더", "만료 시간을 못 고쳤습니다.", "fail")
+    old.add_turn("만료 시간을 환경변수로", "", record="실행한 명령 1개", ended=fact("end_stopped"))
     old.save()
     s = conversation(tmp_path)
     s.add_turn("만료 시간", "답")
     s.save()
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
-    assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and len(found.splitlines()) == 2       # not the running session
+    assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and "(사용자가 중단함)" in found and len(found.splitlines()) == 3       # not the running session
 
 
 def test_recall_says_where_else_something_is(tmp_path):

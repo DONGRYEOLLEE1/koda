@@ -11,7 +11,10 @@ import koda.tui.app as A
 import koda.tui.question as Q
 from test_tui import _asked, _click, _make_app, _no_memory_llm, _panel_key, _panel_open, _result, _said, _static_text, _submit, _turn_done, _wait  # noqa: F401
 from textual.containers import VerticalScroll
-from textual.events import Click, Key, Paste
+from textual.events import AppBlur, AppFocus, Click, Key, Paste
+from textual.geometry import Region
+from textual.strip import Strip
+from textual.widgets.text_area import Selection
 
 from harness import Run, calls, says
 
@@ -22,7 +25,7 @@ from koda.tui.model import ApprovalRequest, ToolEnd, ToolStart, UserQuestion
 from koda.tools.ask import make_ask_tool
 from koda.tui.pictures import Previews
 from koda.tui.question import Choice, Question, approval, confirmation, enquiry
-from koda.tui.widgets import McpScreen, PromptArea, SessionPanel
+from koda.tui.widgets import DiffBlock, McpScreen, PromptArea, SessionPanel
 from koda.workspace import Workspace
 
 
@@ -30,7 +33,7 @@ from koda.workspace import Workspace
 def _at_once(monkeypatch):
     """Without the pauses for a person, but for the tests that are about them."""
     monkeypatch.setattr(A, "_TYPING_PAUSE_S", 0.05)
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 0)
 
 
 def asking(record, *commands):
@@ -255,7 +258,7 @@ def test_the_question_waits_until_nobody_types(tmp_path, monkeypatch):
 
 
 def test_an_enter_that_was_on_its_way_answers_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0.6)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 0.6)
     record = []
 
     async def act(app, pilot):
@@ -271,7 +274,7 @@ def test_an_enter_that_was_on_its_way_answers_nothing(tmp_path, monkeypatch):
 @pytest.mark.parametrize("typed", ["3", "y"])
 def test_what_is_typed_before_anybody_can_have_read_the_question_is_no_answer(tmp_path, monkeypatch, typed):
     # The agent has named three ways, and "3" is the answer to that. As one to the question it would allow every command of the session.
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0.4)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 0.4)
     record = []
 
     async def act(app, pilot):
@@ -289,7 +292,7 @@ def test_what_is_typed_before_anybody_can_have_read_the_question_is_no_answer(tm
 
 def test_a_second_enter_behind_a_half_written_request_allows_nothing(tmp_path, monkeypatch):
     # The first one sends the request, and leaves an empty prompt below a card on which the yes is marked.
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0.4)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 0.4)
     record, go_on = [], []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
@@ -385,7 +388,7 @@ def test_a_command_of_koda_is_no_answer(tmp_path):
 
 def test_a_click_that_was_on_its_way_and_the_second_of_two_answer_nothing(tmp_path, monkeypatch):
     # The card comes up in the place of what somebody is just clicking on, a picture for example.
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 60)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 60)
     record = []
 
     async def act(app, pilot):
@@ -548,6 +551,24 @@ def test_a_question_behind_a_window_is_announced(tmp_path):
 
 
 # --- without an answer ---
+
+def test_what_was_refused_or_answered_in_words_stays_in_the_conversation(tmp_path):
+    record = []
+
+    async def go():
+        app = _make_app(tmp_path, asking(record, "npm install", "touch x", "make"))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "해줘")
+            for keys in (("n", "enter"), (*"pnpm", "enter"), ("y", "enter")):
+                await _asked(pilot)
+                asked = card(app)
+                await pilot.press(*keys)
+                assert await _wait(pilot, lambda: card(app) is not asked)
+            assert await _wait(pilot, _turn_done(app))
+            assert [_static_text(w) for w in app._active.conv.query(".not-run")] == ["⊘ 명령 · npm install  ⎿ 실행하지 않음", "⊘ 명령 · touch x  ⎿ 실행하지 않음"]
+    asyncio.run(go())
+    assert record == [False, None, "pnpm", True]
+
 
 def test_ctrl_c_at_a_question_is_no_refusal(tmp_path):
     from harness import Run, calls, says
@@ -773,7 +794,7 @@ def test_a_long_command_says_that_there_is_more_and_can_be_read_above_a_draft(tm
 
 def test_a_card_behind_a_window_counts_from_when_it_can_be_seen(tmp_path, monkeypatch):
     # One Enter too many in the window in front of it would allow what nobody has read.
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0.5)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 0.5)
     record = []
 
     async def go():
@@ -904,8 +925,7 @@ def test_a_command_is_changed_in_its_card_and_run_with_enter(tmp_path, keys, ran
             assert text == "" and "비어 있는 명령" in hint(app) and card(app).field is not None and not record
             await pilot.press("escape", "escape")
         elif ran is not True:
-            await _wait(pilot, lambda: len(record) == 2)
-            assert record == [Changed(text), f"$ touch x\n→ $ {text}"] and (text == ran or "pnpm" in text)            # and the agent hears it from the user
+            assert await _wait(pilot, lambda: record == [Changed(text)]) and (text == ran or "pnpm" in text)
         assert await _wait(pilot, lambda: prompt.has_focus and prompt.text == "")
     played(tmp_path, record, act)
     assert record == ([False] if ran is None else [True] if ran is True else record)
@@ -932,16 +952,15 @@ def test_the_second_half_of_a_double_enter_runs_nothing(tmp_path, monkeypatch):
     record = []
 
     async def act(app, pilot):
-        monkeypatch.setattr(Q, "_A_MOMENT_S", 30)
+        monkeypatch.setattr(Q, "A_MOMENT_S", 30)
         card(app)._since -= 60
         await pilot.press("e", "enter", "enter", "enter")
         await pilot.pause()
         assert card(app).field is not None and not record           # as it stood, nobody has changed it
-        await pilot.press("escape")
-        monkeypatch.setattr(Q, "_A_MOMENT_S", 0)
-        await pilot.press("escape")
+        await pilot.press("2", "enter")         # and who has written something means it, however quick they are
+        assert await _wait(pilot, lambda: record)
     played(tmp_path, record, act)
-    assert record == [False]
+    assert record == [Changed("touch x2")]
 
 
 def test_what_stands_in_the_prompt_has_nothing_to_do_with_a_change(tmp_path):
@@ -960,6 +979,152 @@ def test_what_stands_in_the_prompt_has_nothing_to_do_with_a_change(tmp_path):
         assert await _wait(pilot, lambda: record and record[0] == Changed("touch x && ls")) and prompt.text == "아직 쓰는 중"
         prompt.clear()
     played(tmp_path, record, act)
+
+
+def test_while_a_command_is_changed_all_that_is_written_goes_to_it_and_esc_does_what_the_card_says(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        prompt, conv = app.query_one("#prompt"), app._active.conv
+        await pilot.press("e", "enter")
+        assert await _wait(pilot, lambda: card(app).field is not None and card(app).field.has_focus)
+        for how in "typed", "pasted":           # somebody has copied something out of the conversation, which takes the keys
+            conv.focus()
+            await pilot.pause()
+            await pilot.press("1") if how == "typed" else app.post_message(Paste("/tmp"))
+            assert await _wait(pilot, lambda: card(app).field.has_focus)
+        assert await _wait(pilot, lambda: card(app).field.text == "touch x1/tmp") and prompt.text == ""
+        prompt.focus()
+        assert await _wait(pilot, lambda: "Enter 고치던 명령으로" in hint(app))
+        await pilot.press("enter")
+        assert await _wait(pilot, lambda: card(app).field.has_focus)
+        prompt.focus()
+        await pilot.pause()
+        await pilot.press("escape")
+        assert await _wait(pilot, lambda: card(app).field is None) and not record
+        await pilot.press("escape")
+    played(tmp_path, record, act)
+    assert record == [False]
+
+
+def test_an_enter_from_elsewhere_does_not_run_a_half_changed_command(tmp_path, monkeypatch):
+    record = []
+
+    async def act(app, pilot):
+        await pilot.press("e", "enter", *"2")
+        assert await _wait(pilot, lambda: card(app).field.text == "touch x2")
+        monkeypatch.setattr(Q, "A_MOMENT_S", 30)
+        app._show_question()            # back from another session, with one Enter too many
+        await pilot.press("enter", "enter")
+        await pilot.pause()
+        assert card(app).field is not None and not record
+        monkeypatch.setattr(Q, "A_MOMENT_S", 0)
+        await pilot.press("escape", "escape")
+    played(tmp_path, record, act)
+
+
+def test_a_half_changed_command_comes_back_when_koda_has_asked_something_of_its_own(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        await pilot.press("e", "enter", *"2")
+        assert await _wait(pilot, lambda: card(app).field.text == "touch x2")
+        app._ask(app._active, lambda then: confirmation("지우기", "a", "삭제", then), lambda answer: None)
+        assert await _wait(pilot, lambda: card(app).request is None)
+        await pilot.press("escape")
+        assert await _wait(pilot, lambda: card(app) is not None and card(app).field is not None and card(app).field.text == "touch x2" and card(app).field.has_focus)
+        await pilot.press("3", "enter")
+    played(tmp_path, record, act)
+    assert record == [Changed("touch x23")]
+
+
+def test_a_second_enter_behind_a_changed_command_sends_nothing(tmp_path, monkeypatch):
+    record = []
+    monkeypatch.setattr("koda.tui.widgets.A_MOMENT_S", 30)
+
+    async def act(app, pilot):
+        prompt = app.query_one("#prompt")
+        prompt.text = "쓰던 글"
+        await _click(pilot, "#change")
+        assert await _wait(pilot, lambda: card(app).field is not None and card(app).field.has_focus)
+        await pilot.press("2", "enter", "enter")
+        assert await _wait(pilot, lambda: record == [Changed("touch x2")])
+        await pilot.press("enter")
+        assert prompt.text == "쓰던 글"
+        prompt.clear()
+    played(tmp_path, record, act)
+    assert record == [Changed("touch x2")]
+
+
+def test_what_is_selected_in_the_field_is_copied_and_stops_nothing(tmp_path):
+    record, copied = [], []
+
+    async def act(app, pilot):
+        app.copy_to_clipboard = copied.append
+        await pilot.press("e", "enter")
+        assert await _wait(pilot, lambda: card(app).field is not None and card(app).field.has_focus)
+        card(app).field.selection = Selection((0, 0), (0, 5))
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert copied == ["touch"] and app._active.busy and card(app).field.text == "touch x"
+        await pilot.press("escape", "escape")
+    played(tmp_path, record, act)
+    assert record == [False]
+
+
+def test_the_conversation_goes_on_being_followed_when_the_field_goes(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        conv = app._active.conv
+        diff = DiffBlock("수정함: a.py (+40/-0)", "@@ -1 +1 @@\n" + "\n".join(f"+line {n}" for n in range(60)))
+        await conv.mount(diff)
+        conv.anchor()
+        await pilot.press("e", "enter")
+        assert await _wait(pilot, lambda: card(app).field is not None and card(app).field.has_focus)
+        field = card(app).field
+        await pilot.press("2", "enter")
+        assert await _wait(pilot, lambda: record) and await _wait(pilot, lambda: not field.is_attached)
+        await pilot.pause(0.1)
+        assert app._follows(conv) and conv.is_vertical_scroll_end and app.query_one("#prompt").has_focus
+        assert field.render_lines(Region(0, 0, 9, 2)) == [Strip.blank(9)] * 2           # Textual can draw it once more without its styles
+    played(tmp_path, record, act)
+
+
+def test_a_card_that_comes_up_while_another_program_is_in_front_takes_no_keys(tmp_path):
+    record = []
+
+    async def go():
+        app = _make_app(tmp_path, asking(record))
+        async with app.run_test(size=(120, 34)) as pilot:
+            app.query_one("#prompt").text = "해줘"
+            await app._start_turn(app._active, "해줘")
+            app.query_one("#prompt").clear()
+            app.query_one("#sp_list").focus()
+            app.post_message(AppBlur())
+            await _asked(pilot)
+            app.post_message(AppFocus())
+            assert await _wait(pilot, lambda: app.query_one("#sp_list").has_focus)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not record
+            app.query_one("#prompt").focus()
+            await pilot.press("escape")
+            assert await _wait(pilot, lambda: record == [False])
+    asyncio.run(go())
+
+
+def test_only_the_left_button_answers(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        for button in (2, 3):
+            await pilot.click("#approve .choice-title", button=button)
+        await pilot.pause()
+        assert not record and card(app).is_attached
+        await pilot.press("escape")
+    played(tmp_path, record, act)
+    assert record == [False]
 
 
 def test_a_stop_takes_the_field_with_it(tmp_path):
@@ -982,6 +1147,26 @@ def test_only_a_command_that_can_be_seen_as_it_is_can_be_changed(tool, args, cha
     assert [answer.id for answer in asked._answers] == ["approve", *["change"] * change, "deny"]
 
 
+@pytest.mark.parametrize("before, now, seen", [((100, 14), (100, 40), 12), ((100, 24), (100, 40), 12), (None, (90, 10), 1), (None, (90, 8), 1)])
+def test_the_command_is_on_the_card_whatever_becomes_of_the_window(tmp_path, before, now, seen):
+    """Nobody can agree to what they do not see."""
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=before or now) as pilot:
+            request = ApprovalRequest("run_command", {"command": "\n".join(f"echo {n}" for n in range(12))}, print, who="문서의 설치 방법 갱신")
+            app._ask(app._active, lambda then: approval(request, then), lambda answer: None)
+            await _asked(pilot)
+            await pilot.pause(0.1)
+            if before:
+                await pilot.resize_terminal(*now)
+                await pilot.pause(0.2)
+            screen = "\n".join("".join(s.text for s in strip) for strip in app.screen._compositor.render_strips())
+            assert sum(f"echo {n}" in screen for n in range(12)) >= seen and "$ echo 0" in screen
+            if now[1] >= 20:
+                assert "승인 필요 · 명령 · 문서의 설치 방법 갱신" in screen
+    asyncio.run(go())
+
+
 def test_the_card_of_a_sub_agent_says_whose_command_is_changed(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
@@ -991,7 +1176,7 @@ def test_the_card_of_a_sub_agent_says_whose_command_is_changed(tmp_path):
             await _asked(pilot)
             card(app).give(Q.CHANGE)
             await pilot.pause()
-            assert _static_text(card(app).query_one(".question-body")) == "하위 에이전트: 서버 고치기\n주의: 원격에 올린다" and card(app).field.text == "git push"
+            assert _static_text(card(app).query_one(".question-body")) == "주의: 원격에 올린다" and card(app).field.text == "git push" and str(card(app).border_title) == "명령 고치기 · 서버 고치기"
     asyncio.run(go())
 
 

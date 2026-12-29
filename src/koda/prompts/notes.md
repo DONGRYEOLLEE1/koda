@@ -56,9 +56,6 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 ## bad_json
 도구 인자가 올바른 JSON 이 아니라 실행하지 않았다. 따옴표와 역슬래시를 이스케이프해 같은 호출을 다시 하라.
 
-## filtered
-모델 서비스의 내용 필터가 여기서 답을 끊었다. 요청을 다르게 적거나 다른 모델을 써야 한다.
-
 ## interrupted
 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라.
 
@@ -143,6 +140,12 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 ## rewritten
 사용자가 승인하면서 명령을 고쳤다. 바로 뒤에 오는 사용자의 말이 그것이다. 위의 결과는 고친 명령 `{command}` 의 것이고, 네가 낸 명령은 실행되지 않았다. 사용자가 그렇게 정했으니 네 명령을 다시 내지 마라.
 
+## rewritten_in_vain
+사용자가 네 명령을 `{command}` 로 고쳤고, 위의 말은 그 명령에 대한 것이다. 네가 낸 명령도 실행되지 않았다.
+
+## rewritten_cut
+사용자가 네 명령을 `{command}` 로 고쳐서 실행하게 했다. 끊긴 것은 그 명령이고, 네가 낸 명령은 실행되지 않았다.
+
 ## no_image
 '{path}' 은(는) 이미지 파일이 아니다. PNG, JPEG, WebP 를 준다.
 
@@ -180,6 +183,9 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 너와 다른 에이전트들이 일하는 동안 사용자가 이렇게 말했다. 네가 맡은 일에 해당하는 것만 따르고, 새로 시키는 일은 본 에이전트가 한다.
 {text}
 
+## of_a_piece
+이것은 하위 에이전트 "{title}" 가 낸 명령이었다. 사용자가 고친 명령이 그 자리에서 이미 실행됐으니 다시 실행하지 마라.
+
 ## no_report
 하위 에이전트가 보고를 남기지 못했다({why}). 도구를 {calls}번 호출했고, 그때까지 한 일은 남아 있다. 수정 도구로 바꾼 파일: {files}. 지금 상태를 직접 확인하고 남은 것만 이어서 하라.
 
@@ -198,6 +204,9 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 ## piece_circle
 같은 호출만 되풀이해 여기까지만 하고 보고했다
 
+## piece_cut
+답이 중간에 끊겨 여기까지만 보고했다
+
 ## piece_silent
 보고 없이 끝났다
 
@@ -206,6 +215,9 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 
 ## piece_stopped
 사용자가 중단했다
+
+## piece_waiting
+시작하지 않았다
 
 ## piece_killed
 koda 가 꺼져 끊겼다

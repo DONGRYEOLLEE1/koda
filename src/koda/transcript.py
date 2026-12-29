@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 
 from .notes import note, note_kind
 from .prompts import note_text
+from .textfile import both_ends
 
 
 def hide(folder: Path) -> None:
@@ -28,6 +29,14 @@ def hide(folder: Path) -> None:
 
 
 MESSAGES = ("user", "note", "ai", "tool")
+
+
+class Decided(str):
+    """Words of the user that they have not typed: what they have made of a command. They count like all others, and only a stopped turn does not give them back to the prompt."""
+
+    about = ""          # what an agent has to know besides, when the command was that of another one
+
+
 SUMMARY = "record"          # the kind of the entry that holds a summary of the old conversation, as the logs on the disk have it
 ENDS = 1_000                # characters that stay of a long text once it is out of sight: of an old result, or of an old request in a summary
 _HALF = re.compile("[\ud800-\udfff]")
@@ -185,7 +194,7 @@ class Transcript:
         return self.path is not None and self.path.is_file() and self.path.stat().st_size != self._size
 
     def user(self, text: str) -> Entry:
-        return self.add("user", text=text)
+        return self.add("user", text=text, **({"decided": True} if isinstance(text, Decided) else {}))
 
     def note(self, kind: str, text: str, **more) -> Entry:
         return self.add("note", note=kind, text=text, **more)
@@ -295,10 +304,15 @@ class Transcript:
 
     def close_calls(self, begun: Container[str] | None = None) -> None:
         """Calls without a result get one, because no server takes a call without it. begun: the ids of those that have run, None when nobody knows."""
+        last = self.last("ai")
+        changed = {e.data["call"]: e.data["args"] for e in self.entries[last.n:] if e.kind == "change"} if last else {}         # by the person, before they ran
         for call in self.open_calls():
             ran = begun is None or call["id"] in begun
-            self.tool(ToolMessage(note_text("interrupted" if ran else "not_begun"), tool_call_id=call["id"], name=call["name"], status="error",
-                                  additional_kwargs={"fate": "cut" if ran else "never"}))
+            text, more = note_text("interrupted" if ran else "not_begun"), {"fate": "cut" if ran else "never"}
+            if ran and (args := changed.get(call["id"])):
+                text += "\n" + note_text("rewritten_cut", command=both_ends(" ".join(str(args.get("command")).split()), 300))
+                more["args"] = args
+            self.tool(ToolMessage(text, tool_call_id=call["id"], name=call["name"], status="error", additional_kwargs=more))
 
     def open_calls(self) -> list[dict]:
         """Calls of the last reply without a result."""

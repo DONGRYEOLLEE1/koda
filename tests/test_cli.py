@@ -166,7 +166,7 @@ def test_a_full_disk_at_the_end_of_a_turn_does_not_end_the_chat(cli, tmp_path, m
         raise KeyboardInterrupt         # stopped before anything was done, so there is nothing to save
 
     monkeypatch.setattr(Session, "save", sometimes)
-    monkeypatch.setattr(Memory, "read", odd)
+    monkeypatch.setattr(Memory, "told", odd)
     monkeypatch.setattr(Memory, "remember", lambda *a: sometimes(None))
     assert cli(["chat"], [_result("답"), second], stdin="하나\n/remember 표로\n/memory\n둘\n/exit\n", terminal=True) == 0
     said = capsys.readouterr().err
