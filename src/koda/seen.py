@@ -20,10 +20,6 @@ class Seen:
         """For the session, so that a koda that goes on with it need not read again what it has written itself."""
         return {str(file): content for file, content in list(self._ids.items())[-_MOST:]}
 
-    def known(self) -> dict[str, str]:
-        """The same with the files it has seen a part of: what may have changed since."""
-        return {**{str(file): content for file, (content, *_) in list(self._pages.items())[-_MOST:]}, **self.kept()}
-
     def note(self, file: Path, content: str = "") -> None:
         """content: its content_id from before it was read, where somebody may have changed it in between."""
         self._pages.pop(file, None)

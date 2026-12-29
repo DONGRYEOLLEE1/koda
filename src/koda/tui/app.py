@@ -26,6 +26,7 @@ from textual.widgets.option_list import Option
 
 from ..cli import _err, farewell, open_session
 from .. import claude
+from ..approvals import Changed
 from ..commands import unusable
 from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, switch_model
 from ..gitinfo import git_ref
@@ -1989,6 +1990,8 @@ class KodaTui(App):
                 value = None
             elif not approves and value is False:
                 self.call_later(self._keep_question, run, msg.question)
+            elif isinstance(value, Changed):            # also something the user has said. From the result of a tool alone the agent would not believe it
+                run.queue.append(reply(f"$ {msg.args['command']}", f"$ {value.command}"))
             msg.resolve(value)
 
         self._ask(run, partial(approval if approves else enquiry, msg), answered)

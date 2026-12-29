@@ -904,8 +904,8 @@ def test_a_command_is_changed_in_its_card_and_run_with_enter(tmp_path, keys, ran
             assert text == "" and "비어 있는 명령" in hint(app) and card(app).field is not None and not record
             await pilot.press("escape", "escape")
         elif ran is not True:
-            await _wait(pilot, lambda: record)
-            assert record == [Changed(text)] and (text == ran or "pnpm" in text)
+            await _wait(pilot, lambda: len(record) == 2)
+            assert record == [Changed(text), f"$ touch x\n→ $ {text}"] and (text == ran or "pnpm" in text)            # and the agent hears it from the user
         assert await _wait(pilot, lambda: prompt.has_focus and prompt.text == "")
     played(tmp_path, record, act)
     assert record == ([False] if ran is None else [True] if ran is True else record)
@@ -957,7 +957,7 @@ def test_what_stands_in_the_prompt_has_nothing_to_do_with_a_change(tmp_path):
         await pilot.press("ctrl+b", "ctrl+b")           # the list of sessions comes and goes
         card(app).field.focus()
         await pilot.press("enter")
-        assert await _wait(pilot, lambda: record == [Changed("touch x && ls")]) and prompt.text == "아직 쓰는 중"
+        assert await _wait(pilot, lambda: record and record[0] == Changed("touch x && ls")) and prompt.text == "아직 쓰는 중"
         prompt.clear()
     played(tmp_path, record, act)
 

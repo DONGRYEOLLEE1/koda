@@ -141,7 +141,7 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 사용자가 '{tool}' 을 승인하거나 거부하는 대신 할 말을 적었다. 이 호출은 실행하지 않았다. 바로 뒤에 오는 사용자의 말을 읽고 거기에 맞게 하라. 이 호출을 하지 말라는 말이 아니고 아직 필요하면 다시 하라. 그때 다시 묻는다.
 
 ## rewritten
-사용자가 네가 낸 명령을 고쳐서 실행하게 했다. 위의 결과는 고친 명령 `{command}` 의 것이다. 네 명령은 실행되지 않았다.
+사용자가 승인하면서 명령을 고쳤다. 바로 뒤에 오는 사용자의 말이 그것이다. 위의 결과는 고친 명령 `{command}` 의 것이고, 네가 낸 명령은 실행되지 않았다. 사용자가 그렇게 정했으니 네 명령을 다시 내지 마라.
 
 ## no_image
 '{path}' 은(는) 이미지 파일이 아니다. PNG, JPEG, WebP 를 준다.
@@ -181,10 +181,13 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 {text}
 
 ## no_report
-하위 에이전트 {agent} 이(가) 보고를 남기지 못했다({why}). 도구를 {calls}번 호출했고, 그때까지 한 일은 남아 있다. 수정 도구로 바꾼 파일: {files}. 지금 상태를 직접 확인하고 남은 것만 이어서 하라.
+하위 에이전트가 보고를 남기지 못했다({why}). 도구를 {calls}번 호출했고, 그때까지 한 일은 남아 있다. 수정 도구로 바꾼 파일: {files}. 지금 상태를 직접 확인하고 남은 것만 이어서 하라.
 
 ## last_words
 하위 에이전트가 마지막으로 한 말이다. 확인되지 않았다: {text}
+
+## piece
+하위 에이전트
 
 ## piece_done
 끝까지 했다
@@ -207,28 +210,8 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 ## piece_killed
 koda 가 꺼져 끊겼다
 
-## piece_cut
-앞에서 맡은 일은 끝나기 전에 멈췄다. 이어서 할 때는 지금 상태부터 본다.
-
-## files_changed
-네가 읽은 뒤로 내용이 바뀌었거나 없어진 파일이 {n}개 있다. 필요하면 다시 읽어라: {files}
-
-## no_such_agent
-'{agent}' 라는 하위 에이전트는 없다. 이어서 시킬 수 있는 것:
-{agents}
-
-## agent_at_work
-{agent} 은(는) 아직 앞의 일을 하고 있다. 그 보고를 받은 뒤에 시켜라.
-
-## agent_unreadable
-{agent} 의 기록을 읽지 못했다({error}). 새로 맡겨라.
-
-## crew_now
-follow_up 으로 이어서 시킬 수 있는 하위 에이전트:
-{agents}
-
 ## crew_over
-앞에서 맡긴 일 가운데 보고가 너에게 전해지지 않은 것이다. 멈춘 것은 필요하면 follow_up 으로 이어서 시킨다. 보고는 지금도 맞는지 확인하고 써라.
+앞에서 맡긴 일 가운데 보고가 너에게 전해지지 않은 것이다. 끝난 것은 그 보고가 아래에 있다. 지금도 맞는지 확인하고 써라.
 {agents}
 
 ## piece_calls

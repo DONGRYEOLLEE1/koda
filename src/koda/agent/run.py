@@ -264,12 +264,10 @@ class Agent:
     # --- the state of things ---
 
     def _running(self) -> str:
-        """For a summary: what goes on in the background, what there is to do, and who can be given more of it."""
+        """For a summary: what goes on in the background, and what there is to do."""
         jobs = "\n".join(f"- {j}" for j in self.jobs.all())
         todos = last_list(self.loop.transcript.entries[self.loop.turn.start:]) if self.loop.turn.task else []
-        crew = self.crew.listed()
-        return "\n\n".join(filter(None, [
-            jobs and note_text("jobs_now", jobs=jobs), crew and note_text("crew_now", agents=crew), todos and note_text("list_now", todos=as_list(todos))]))
+        return "\n\n".join(filter(None, [jobs and note_text("jobs_now", jobs=jobs), todos and note_text("list_now", todos=as_list(todos))]))
 
     def _did(self) -> dict[int, str]:
         """For a summary: what koda has seen each request do, by its entry in the log."""
