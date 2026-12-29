@@ -528,6 +528,24 @@ def test_who_comes_back_from_another_window_can_answer_at_once(tmp_path, monkeyp
     assert record == [True]
 
 
+def test_no_line_of_a_card_is_missing_at_any_width_and_it_comes_to_rest(tmp_path):
+    """Textual measures with the free column of a scroll bar and draws without it, and without its frame a card has more room for each line."""
+    async def act(app, pilot):
+        for size in [(58, 20), (64, 20), (60, 20), (48, 22), (46, 24), (74, 24), (104, 24), (84, 30), (114, 30)]:
+            await pilot.resize_terminal(*size)
+            await pilot.pause(0.3)
+            asked, shapes = app._active.question, []
+            for _ in range(5):
+                shapes.append((asked.has_class("-tight"), asked.outer_size.height))
+                await asyncio.sleep(0.02)
+            parts = [*asked.query(Choice), *[asked._keys] * asked._keys.display]
+            assert len(set(shapes)) == 1 and all(asked.content_region.contains_region(part.region) and part.region.height == part.virtual_region.height for part in parts), size
+            assert asked._more or not asked._body.max_scroll_y, size
+        await pilot.press("escape")
+    played(tmp_path, record := [], act, "npm install dayjs --save-exact")
+    assert record == [False]
+
+
 def test_a_card_is_as_high_as_what_it_says(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         await in_thread(approver, "edit_file", {"path": "a.py", "diff": "@@ -1,2 +1,2 @@\n a\n-b\n+c"})
@@ -770,6 +788,9 @@ def test_a_number_that_is_the_name_of_an_answer_is_heard_as_that(tmp_path, label
 
     async def act(app, pilot):
         await pilot.press(*typed, "enter")
+        if hears == typed and typed not in labels and not any(label.startswith(typed) for label in labels):         # somebody can have thought better of the first number
+            assert not record and f"'{typed}' 을(를) 답으로 보낼까요?" in hint(app) and app.query_one("#prompt").text == typed
+            await pilot.press("enter")
         assert await _wait(pilot, lambda: record)
     played(tmp_path, [], act, agent=fake)
     assert record[0].split("→")[-1].strip() == hears
@@ -1638,3 +1659,8 @@ def test_a_picture_that_is_none_goes_back_to_the_agent(tmp_path):
     run = Run(tmp_path, [pick("a.png"), pick("gone.png"), pick("a.txt"), says("끝")], own_tools=make_ask_tool(lambda *a: asked.append(a), Workspace(tmp_path)))
     run()
     assert not asked and "이미지 파일이 아니다" in run.texts(1)[-1] and "없음: gone.png" in run.texts(2)[-1] and "확장자" in run.texts(3)[-1]
+
+
+def test_the_card_of_a_deletion_says_that_nothing_is_deleted(tmp_path):
+    asked = approval(ApprovalRequest("delete_path", {"path": "old.txt"}, print), print)
+    assert [answer.about for answer in asked._answers][1] == "지우지 않습니다"

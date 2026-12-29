@@ -19,7 +19,7 @@ from ..words import phrase
 from .model import ToolStart, tamed
 from .pictures import Pictures, is_new
 from .tool_handler import LOOKS, about, label_of, shown
-from .widgets import DiffBlock, ExploreStep, Markdown, ProcessGroup, StepLine, WorkLine, doubted_line, in_short, line_for, not_run, passed_over, shrunk_line, undone_line, went_wrong
+from .widgets import DiffBlock, doubted_line, ExploreStep, in_short, line_for, Markdown, NotRun, passed_over, ProcessGroup, shrunk_line, StepLine, undone_line, went_wrong, WorkLine
 
 STOPPED = phrase("step.cut_off")
 
@@ -223,7 +223,7 @@ def way_of(session: Session, turn: dict) -> Way:
                     continue
                 if fate == "declined":
                     ends(e.at)
-                    out.append(not_run(name, call["args"]))
+                    out.append(NotRun(name, call["args"]))
                     continue
                 if name == ask.NAME:
                     question_text = str(call["args"].get("question") or "").strip()

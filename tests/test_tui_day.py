@@ -778,3 +778,47 @@ def test_what_the_agent_has_noted_is_told_at_the_end_and_over_no_card(tmp_path):
             await pilot.press("escape")
             assert await _wait(pilot, _turn_done(app)) and [n.message for n in app._notifications] == ["node 가 없다"]
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("width, line", [
+    (140, "▸ ⏺ 명령 · 바꾼 뒤에 전체 테스트를 다시 돌려 확인하기  ⎿ exit_code=1 · 3 failed, 21 passed · 0s"),
+    (90, "▸ ⏺ 명령 · 바꾼 뒤에 전체 테스트를 다시 돌려…  ⎿ exit_code=1 · 3 failed, 21 passed · 0s"),
+    (40, "▸ ⏺ 명령 · 바…  ⎿ exit_code=1 · 3 fai…")])
+def test_a_line_that_is_too_long_still_says_how_it_ended(tmp_path, width, line):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        await in_thread(approver, "run_command", {"command": "python3 -m pytest -q 2>/dev/null && ./publish.sh --all --verbose"})
+        post(ToolStart("1", "run_command", "바꾼 뒤에 전체 테스트를 다시 돌려 확인하기", "pytest -q"))
+        post(ToolEnd("1", "exit_code=1\n.....\n3 failed, 21 passed", name="run_command"))
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(width, 34)) as pilot:
+            await _submit(pilot, "해줘")
+            assert await _wait(pilot, lambda: app._active.question is not None)
+            await pilot.press("escape")
+            assert await _wait(pilot, _turn_done(app))
+            await pilot.pause(0.1)
+            refused, ran = [row for row in _drawn(app).splitlines() if "⎿" in row]
+            assert refused.rstrip().endswith("⎿ 실행하지 않음") and ran.strip().startswith(line), (refused, ran)
+    asyncio.run(go())
+
+
+def test_a_notice_that_is_about_something_else_waits_for_the_answer(tmp_path):
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        if task == "묻는 일":
+            await in_thread(approver, "run_command", {"command": "touch x"})
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(100, 24)) as pilot:
+            await _submit(pilot, "묻는 일")
+            assert await _wait(pilot, lambda: app._active.question is not None)
+            app._tell_beside("다른 세션이 끝났습니다")
+            await pilot.pause(0.1)
+            assert not app._notifications
+            await pilot.press("escape")
+            assert await _wait(pilot, lambda: [n.message for n in app._notifications] == ["다른 세션이 끝났습니다"])
+    asyncio.run(go())

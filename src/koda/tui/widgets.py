@@ -30,7 +30,7 @@ from textual.screen import ModalScreen
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Collapsible, Input, OptionList, Static, TextArea
+from textual.widgets import Collapsible, Input, OptionList, Static, TextArea, _collapsible
 from textual.widgets.markdown import MarkdownFence
 from textual.widgets.option_list import Option, OptionDoesNotExist
 
@@ -42,7 +42,7 @@ from ..mcpcli import SCOPES
 from ..prompts import LANGUAGE, is_section, section
 from ..session import Session
 from ..textfile import tame, visible
-from ..toolnames import EDIT_TOOLS, SHELL_TOOLS
+from ..toolnames import DELETE_TOOLS, EDIT_TOOLS, SHELL_TOOLS
 from ..words import language, phrase, said
 from .colors import QUIET
 from .diff import Diff, DiffView, chosen_ground
@@ -292,6 +292,29 @@ def went_wrong(output: str, ok: bool) -> bool:
     return not ok or bool(m and m.group(1) != "0")
 
 
+_CAME = "  ⎿ "          # between what a step was about and what came of it
+
+
+def _with_its_end(line: Content, width: int) -> Content:
+    """Of one line that is longer than its place: how it ended is what somebody looks for who scrolls back, so what it was about gives way."""
+    about, sign, came = line.plain.rpartition(_CAME)
+    room = max(width * 2 // 5, width - cell_len(sign + came))
+    return line if not sign or width < 1 or "\n" in line.plain or cell_len(about) <= room else Content(f"{set_cell_size(about, room - 1).rstrip()}…{sign}{came}")
+
+
+class CollapsibleTitle(_collapsible.CollapsibleTitle):
+    """Of a step, and of several."""
+
+    def render(self) -> Content:
+        return _with_its_end(self.visual, self.content_size.width)
+
+    @classmethod
+    def of(cls, line: Collapsible) -> None:
+        """In place of the title that Textual has given it, which cuts a long line at its end."""
+        old = line._title
+        line._title = cls(label=old.label, collapsed_symbol=old.collapsed_symbol, expanded_symbol=old.expanded_symbol, collapsed=old.collapsed)
+
+
 class StepLine(Collapsible):
     """One step: `⏺ title ⎿ first line of what came back`. A click opens the whole output. How it stands is told by the color alone."""
 
@@ -310,6 +333,7 @@ class StepLine(Collapsible):
         self._body = DiffView(f"$ {command}" if command else phrase("step.running"), markup=False)
         # Textual sets -collapsed when it mounts the widget. Until then the output would count, and the view jump by its height.
         super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run -collapsed")
+        CollapsibleTitle.of(self)
         self._refresh_title()
 
     @property
@@ -328,7 +352,7 @@ class StepLine(Collapsible):
     def _refresh_title(self) -> None:
         text = f"{self._glyph} {self._label}"
         if self._summary:
-            text += f"  ⎿ {self._summary}"
+            text += f"{_CAME}{self._summary}"
         elif not self.ended and self._secs:
             text += "\n".join([f" · {elapsed_text(self._secs)}", *(f"  {' ' if n else '⎿'} {line}" for n, line in enumerate(self._newest() if self.collapsed else []))])
         self.title = Content(text)      # brackets in it are no markup
@@ -498,10 +522,16 @@ def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
     return line
 
 
-def not_run(tool: str, args: dict) -> Static:
+class NotRun(Static):
     """A call that the person did not let run. Its card has gone, and later nobody could see what it was."""
-    what = " ".join(visible(shown(str(args.get("command") or ""))).split()) or about(tool, args)
-    return Static(Content(f"⊘ {title_of(tool, what)}  ⎿ {phrase('step.not_made' if tool in EDIT_TOOLS else 'step.not_run')}"), classes="not-run")
+
+    def __init__(self, tool: str, args: dict) -> None:
+        what = " ".join(visible(shown(str(args.get("command") or ""))).split()) or about(tool, args)
+        said = phrase("step.not_made") if tool in EDIT_TOOLS else phrase("step.not_deleted") if tool in DELETE_TOOLS else phrase("step.not_run")
+        super().__init__(Content(f"⊘ {title_of(tool, what)}{_CAME}{said}"), classes="not-run")
+
+    def render(self) -> Content:
+        return _with_its_end(self.visual, self.content_size.width)
 
 
 def passed_over() -> Static:
@@ -624,6 +654,7 @@ class ProcessGroup(Steps):
         self._folding = self.told = False
         self.last: StepLine | None = None
         super().__init__(title=phrase("step.group_running"), collapsed=False, collapsed_symbol="▸", expanded_symbol="▾")
+        CollapsibleTitle.of(self)
 
     @property
     def full(self) -> bool:

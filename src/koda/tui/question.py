@@ -15,7 +15,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.events import Click, Key
-from textual.geometry import Region
+from textual.geometry import Region, Size
 from textual.message import Message
 from textual.strip import Strip
 from textual.timer import Timer
@@ -23,7 +23,7 @@ from textual.widgets import Static, TextArea
 
 from ..approvals import Changed, preview
 from ..textfile import visible
-from ..toolnames import EDIT_TOOLS, SHELL_TOOLS
+from ..toolnames import DELETE_TOOLS, EDIT_TOOLS, SHELL_TOOLS
 from ..words import phrase
 from .diff import Diff, DiffView
 from .model import ApprovalRequest, UserQuestion
@@ -96,7 +96,20 @@ class _Command(TextArea):
         return super().render_lines(crop) if self.is_attached and self._component_styles else [Strip.blank(crop.width)] * crop.height
 
 
-class Question(Vertical):
+class _Measured:
+    """As high as its content, with a column that is kept free for its scroll bar. Textual measures the content with that column and draws it without, and where a
+    line fits into the one and not into the other the last line would be missing."""
+
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
+        free = self.styles.scrollbar_size_vertical if self.styles.scrollbar_gutter == "stable" else 0
+        return super().get_content_height(container, viewport, max(1, width - free))
+
+
+class _Asked(_Measured, VerticalScroll):
+    """What a question is about."""
+
+
+class Question(_Measured, Vertical):
     """The mark stands at the answer that Enter would give now, and nowhere when Enter would do something else."""
 
     class Back(Message):
@@ -124,11 +137,12 @@ class Question(Vertical):
         self._first = self._was_at = first
         self._at: int | None = first            # the answer the keys have chosen, None behind a number that is none
         self._typed = ""            # on the card, and stands nowhere as a text. _was_at: where the mark stood before that
+        self._sure_of = ""          # the text of which was asked whether it is the answer
         self._numbers = not any(answer.title[:1].isdecimal() for answer in answers)         # a number alone chooses. Not where "12" is an answer, and "1" its beginning
         width = max(cell_len(answer.title) for answer in answers)
         said, change = Static(body, classes="question-body", markup=False), DiffView(classes="question-body", markup=False)
         change.update(Diff(diff, self))
-        self._body = VerticalScroll(*[said] * bool(body), *[change] * bool(diff), can_focus=False)
+        self._body = _Asked(*[said] * bool(body), *[change] * bool(diff), can_focus=False)
         self._share = 20 if previews else 50 if diff else 35            # of the window that the body has at most, in percent. A change is what has to be read here, and not what the agent has said before
         self._choices = [Choice(n, answer, width) for n, answer in enumerate(answers, 1)]
         self._keys = Static("", classes="question-keys", markup=False)
@@ -138,6 +152,7 @@ class Question(Vertical):
         self._found = ""            # what stood in it when it came into view
         self._rows = 0              # of the window
         self._more = False          # there is more of the text than can be seen
+        self._tight_in: tuple | None = None         # the place in which it has given up its frame
         self._timer: Timer | None = None
         self._since = time.monotonic()
         self._in_front = 0.0        # when the terminal came there, from behind another window
@@ -188,7 +203,9 @@ class Question(Vertical):
             place, width = self.parent.size.height, max(1, max(part.outer_size.width for part in (*self._choices, *filter(None, [self._field]))))
             keys = lambda more, tight: Content(hint).get_height(self._keys.styles, width) if (hint := self._hint(more, tight)) else 0
             room = place - answers - _FRAME - keys(False, False)
-            tight = self._rows < LOW or room < min(text, _LEAST)
+            here = (self.parent.size, self._field is not None)
+            tight = self._rows < LOW or room < min(text, _LEAST) or self._tight_in == here          # without the frame there is more room for each line, which can be enough for the frame, and so on for ever
+            self._tight_in = here if tight else None
             if tight:
                 room = place - answers - 1 - keys(False, True)
             if text > (most := min(room, self._rows * self._share // 100)):         # to say so can take another line
@@ -252,6 +269,10 @@ class Question(Vertical):
     def _is_no_number(self, text: str) -> bool:
         """Of an answer, where nothing else can be meant: no agent makes anything of "59" in place of a yes or a no."""
         return text.strip().isdecimal() and isinstance(self.request, ApprovalRequest) and self._meant(text) is None
+
+    def _is_all_numbers(self, text: str) -> bool:
+        """Of answers, one behind the other: "12" is so many days, or somebody who has thought better of the 1."""
+        return self._numbers and text.isdecimal() and all(self._meant(digit) is not None for digit in text)
 
     def on_focus(self) -> None:
         self._focused = True
@@ -351,6 +372,10 @@ class Question(Vertical):
             self._draw()
         elif not self._in_words:
             self._said = phrase("question.no_answer")
+            self._draw()
+            return None
+        elif self._sure_of != text and self._is_all_numbers(text.strip()):
+            self._sure_of, self._said = text, phrase("question.is_that_it", typed=text.strip())
             self._draw()
             return None
         else:
@@ -468,7 +493,12 @@ class Question(Vertical):
         self._confirm(time.monotonic())
 
     def _confirm(self, at: float) -> None:
-        if (n := self._marked) is not None and not self._too_soon(at) and (self._focused or at - self._back >= A_MOMENT_S):
+        if (n := self._marked) is None:
+            return
+        if self._too_soon(at):
+            self._said = phrase("question.once_more")
+            self._draw()
+        elif self._focused or at - self._back >= A_MOMENT_S:
             self.give(self._answers[n].value)
 
     def action_refuse(self) -> None:
@@ -522,7 +552,7 @@ def approval(request: ApprovalRequest, then: Callable[[object], None]) -> Questi
     return Question(
         title, Content("\n").join(map(Content.styled, lines, styles)),
         [Answer(phrase("approval.yes"), phrase("approval.once" if scopes else "approval.each_time"), "approve", True, "y"),
-         Answer(phrase("approval.no"), phrase("approval.not_made" if request.tool in EDIT_TOOLS else "approval.not_run"), "deny", False, "n"), *change, *scopes],         # the no has one place on all cards, and what allows most is the last
+         Answer(phrase("approval.no"), phrase("approval.not_made") if request.tool in EDIT_TOOLS else phrase("approval.not_deleted") if request.tool in DELETE_TOOLS else phrase("approval.not_run"), "deny", False, "n"), *change, *scopes],         # the no has one place on all cards, and what allows most is the last
         then, no=1, in_words=phrase("approval.words_passed_on"), request=request, command=command, about=Content("\n").join(map(Content.styled, above, styles)) if above else None, diff=diff)
 
 

@@ -90,6 +90,7 @@ from .widgets import (
     McpScreen,
     Older,
     ModelScreen,
+    NotRun,
     ProcessGroup,
     PromptArea,
     ReasoningStep,
@@ -105,7 +106,6 @@ from .widgets import (
     in_short,
     line_for,
     named,
-    not_run,
     doubted_line,
     passed_over,
     shrunk_line,
@@ -199,7 +199,7 @@ class TurnView:
     away: bool = False          # the model server is gone, and koda waits for it
     stopping: bool = False      # the user has stopped it
     failed: bool = False
-    noted: list[str] = field(default_factory=list)          # by the agent, for later sessions. The person is told at the end: before, the notice would cover the card that comes next
+    noted: list[str] = field(default_factory=list)          # by the agent, for later sessions. The person is told at the end, or the notice would cover the card that comes next
 
     # what stands in the conversation, without the question
     widgets: list = field(default_factory=list)
@@ -314,7 +314,7 @@ class KodaTui(App):
     .question VerticalScroll { height: auto; margin: 0 0 1 0; }
     .question-body, .choice, .choice Static, .question-keys { height: auto; }
     .choice-number { width: 7; }
-    .choice-title { max-width: 50%; }
+    .choice-title { max-width: 50%; padding: 0 1 0 0; }
     .choice-about { width: 1fr; }
     .choice.-chosen .choice-title { text-style: bold; }
     .choice:hover { background: $foreground 8%; }
@@ -364,13 +364,13 @@ class KodaTui(App):
     #mcp_add_hint { color: $text-quiet; margin-bottom: 1; }
     InfoScreen { align: center middle; }
     ModelScreen { align: center middle; }
-    #model_dialog { width: 80%; max-width: 100; height: auto; border: thick $primary; background: $surface; padding: 1 2; }
+    #model_dialog { width: 90%; max-width: 100; height: auto; border: thick $primary; background: $surface; padding: 1 2; }
     #model_title, #model_form_title { margin-bottom: 1; text-style: bold; }
     #model_providers { height: auto; }
     #model_form { height: auto; }
     #model_form Input { margin-bottom: 1; }
     #model_hint { color: $text-quiet; }
-    #info_dialog { width: 80%; max-width: 100; height: auto; max-height: 80%; border: thick $primary;
+    #info_dialog { width: 90%; max-width: 100; height: auto; max-height: 80%; border: thick $primary;
                    background: $surface; padding: 1 2; }
     #info_title { margin-bottom: 1; text-style: bold; }
     #info_scroll { height: auto; max-height: 100%; }
@@ -423,6 +423,7 @@ class KodaTui(App):
         self._mcp_lock = asyncio.Lock()       # changes in a row come one after the other, or each would start servers the other knows nothing of
 
         self._runs: dict[str, SessionRun] = {}
+        self._untold: list[tuple[str, str]] = []            # notices that wait, see _tell_beside()
         self._active_id = session.id
         self._new_run(session)
 
@@ -527,6 +528,13 @@ class KodaTui(App):
         if severity != "information":
             timeout = timeout or _WARNING_S
         super().notify(message, title=title, severity=severity, timeout=timeout, markup=markup)
+
+    def _tell_beside(self, message: str, title: str = "") -> None:
+        """A notice that has nothing to do with what somebody is just asked. It would cover the card, so it waits for the answer."""
+        if self._active.question is None:
+            self.notify(message, title=title)
+        else:
+            self._untold.append((message, title))
 
     def on_mount(self) -> None:
         self.register_theme(KODA_DARK)
@@ -1574,7 +1582,7 @@ class KodaTui(App):
 
     @on(MemorySaved)
     def _on_memory_saved(self, msg: MemorySaved) -> None:
-        self.notify(msg.note, title=phrase("memory.noted"))
+        self._tell_beside(msg.note, phrase("memory.noted"))
 
     def _review_when_quiet(self, run: SessionRun) -> None:
         """Looks once through the session for what later ones should know, when nothing has happened for a while after a turn."""
@@ -2021,7 +2029,7 @@ class KodaTui(App):
         await self._ends(run, TurnEnd(kept, empty), back)
         if run is not self._active:
             run.unread = True
-            self.notify(phrase("session.answered", session=named(run.session.summary())))
+            self._tell_beside(phrase("session.answered", session=named(run.session.summary())))
             self.refresh_panel()
         await self._start_queued(run)
         if not run.busy:
@@ -2038,7 +2046,7 @@ class KodaTui(App):
         await run.conv.mount(end)
         self._tell_undone(run)          # the agent can have taken back an earlier request
         if run.turn.noted:
-            self.notify("\n".join(run.turn.noted), title=phrase("memory.noted"))
+            self._tell_beside("\n".join(run.turn.noted), phrase("memory.noted"))
         self._end_turn(run)
         self._then(run, back)
 
@@ -2307,7 +2315,7 @@ class KodaTui(App):
     async def _keep_refusal(self, run: SessionRun, msg: ApprovalRequest) -> None:
         await self._close_prose(run)
         self._group_ends(run)
-        await self._put(run, not_run(msg.tool, msg.args))
+        await self._put(run, NotRun(msg.tool, msg.args))
         run.turn.answer_starts()
 
     def _ask(self, run: SessionRun, question: Callable[[Callable], Question], then: Callable[[object], None]) -> None:
@@ -2365,6 +2373,10 @@ class KodaTui(App):
             elif here:
                 self._pen.focus()
             asked.comes_up(prompt.text, here)
+        elif self._untold:
+            for message, title in self._untold:
+                self.notify(message, title=title)
+            self._untold = []
         self._sync_activity()
 
     def sees_question(self) -> None:
