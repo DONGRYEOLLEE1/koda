@@ -11,10 +11,10 @@ import re
 from collections.abc import Iterable, Iterator
 
 from .credentials import code_names_secret, names_secret, names_secret_for_sure
-from .prompts import section
+from .facts import Fact, fact
 from .shellwords import SHELLS, Command, Walk, Word, git_call, program, read_line
 
-Hit = tuple[str, str]      # ("deny" | "confirm", reason). No approval lets a deny through. A confirm is put to a person each time, and --yolo refuses it
+Hit = tuple[str, Fact]      # ("deny" | "confirm", reason). No approval lets a deny through. A confirm is put to a person each time, and --yolo refuses it
 
 _PRINTERS = {"echo", "printf"}                          # their arguments are text
 _ELEVATE = {"sudo", "su", "doas"}
@@ -88,10 +88,10 @@ class _Gate:
         self.hits: list[Hit] = []
 
     def deny(self, key: str, **about: str) -> None:
-        self.hits.append(("deny", section("gate", key, **about)))
+        self.hits.append(("deny", fact(f"gate.{key}", **about)))
 
     def confirm(self, key: str, **about: str) -> None:
-        self.hits.append(("confirm", section("gate", key, **about)))
+        self.hits.append(("confirm", fact(f"gate.{key}", **about)))
 
     # --- where a path points ---
 

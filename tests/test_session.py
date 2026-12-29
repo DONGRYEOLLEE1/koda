@@ -136,7 +136,7 @@ def test_turn_that_koda_did_not_survive_gets_its_end_from_whoever_goes_on(tmp_pa
             pass
     once_more = Session.load(tmp_path, "early")
     [turn] = once_more.turns
-    assert "koda 가 꺼졌다" in turn["answer"] and turn["undo"] is None and "koda 가 꺼졌다" in once_more.transcript.view()[-1].content
+    assert "koda 가 꺼졌다" in once_more.history[-1]["content"] and turn["undo"] is None and "koda 가 꺼졌다" in once_more.transcript.view()[-1].content
     assert Session.unfinished(tmp_path) == ""
 
 
@@ -212,7 +212,7 @@ def test_what_the_user_has_read_before_koda_was_killed_is_kept(tmp_path):
                 else:
                     s.transcript.user(text) if kind == "user" else s.transcript.note(kind, text)
         with s.working():
-            return s.turns[-1]["answer"].partition("\n\n(답이 끝나기 전에")[0], s.turns[-1]["verdict"]
+            return s.turns[-1]["answer"], s.turns[-1]["verdict"]
 
     changed = [("user", "2 로"), ("snapshot", ""), ("ai", "바꿨다")]
     assert shown(("user", "뭐야?"), ("ai", "설정이다")) == ("설정이다", None)

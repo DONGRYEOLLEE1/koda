@@ -7,20 +7,22 @@ from dataclasses import dataclass
 from textual.message import Message
 
 from ..textfile import tame
+from ..words import said
 
 DIFF_TOOLS = frozenset({"edit_file", "multi_edit", "patch_file"})       # their output is a diff
 
 
 def tamed(value):
+    """For the screen: in the words for the person, and with nothing in it that a terminal would obey."""
     if isinstance(value, dict):
         return {tamed(k): tamed(v) for k, v in value.items()}
     if type(value) in (list, tuple):
         return type(value)(map(tamed, value))
-    return tame(value) if isinstance(value, str) else value
+    return tame(said(value)) if isinstance(value, str) else value
 
 
 class SessionMessage(Message):
-    """Belongs to one session, whose id runner.post fills in. Nothing in it gets to the terminal as a control sequence."""
+    """Belongs to one session, whose id runner.post fills in."""
 
     session_id = ""
 

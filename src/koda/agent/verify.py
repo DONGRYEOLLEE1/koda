@@ -8,6 +8,7 @@ from typing import Literal
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from ..facts import fact
 from ..llm import astructured, explain, no_default, structured
 from ..prompts import load_prompt
 from ..textfile import both_ends
@@ -31,11 +32,11 @@ async def judge(model, text: str, config=None) -> tuple[str, str]:
     try:
         v = await structured(model, Verdict, [SystemMessage(load_prompt("verifier")), HumanMessage(text)], config)
     except Exception as e:
-        return "unverified", f"검증을 실행하지 못했다. {explain(e).splitlines()[0]}"
+        return "unverified", fact("verdict_not_judged", why=explain(e).splitlines()[0])
     if v is None:
-        return "unverified", "검증을 실행하지 못했다"
+        return "unverified", fact("verdict_no_judge")
     if v.verdict == "fail":
-        return ("fail", f"{v.reasoning}\n미충족: {v.missing.strip()}") if v.missing.strip() else ("unverified", v.reasoning)
+        return ("fail", fact("verdict_missing", reasoning=v.reasoning, missing=v.missing.strip())) if v.missing.strip() else ("unverified", v.reasoning)
     return v.verdict, v.reasoning
 
 

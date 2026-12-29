@@ -24,6 +24,7 @@ from .approvals import SessionApprover, preview
 from . import claude
 from .commands import unusable
 from .config import ModelSettings, clear_out, gone_settings, known_as, load_model_settings, move_old_home, origin, take_store
+from .facts import fact
 from .files import readable
 from .llm import explain
 from .memory import Memory, parse_remember, project_of
@@ -33,7 +34,8 @@ from .session import Session, SessionBusy
 from .says import says
 from .session_turn import SessionTurn
 from .textfile import printable, tame, visible
-from .tools.undo import OTHERS, Undo, few, listed, places
+from .tools.undo import Undo, few, listed, places
+from .words import phrase, said
 from .workspace import Workspace
 
 _SIGNS = {"agent": "◆", "todo": "☐", "memory": "+", "think": "· 🤔"}
@@ -233,7 +235,7 @@ class _Replies(BaseCallbackHandler):
 _YES = ("y", "yes")
 _NO = ("", "n", "no")
 _FOR_THE_SESSION = "as"         # letters, one for each scope that is offered
-_NO_ANSWER = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."
+_NO_ANSWER = phrase("question.wrong_letter")
 
 
 def _can_ask() -> bool:
@@ -280,14 +282,15 @@ class TerminalAsk:
     def refuse(self, name, args, why="") -> bool:
         """For a batch: an answer read from stdin would be the next request."""
         self.write_first()
-        _err(f"[승인 거부] 비대화형 모드에서 --yolo 없이 위험 도구 '{name}' 는 실행하지 않습니다.")
+        _err(phrase("approval.terminal.refused", tool=name))
         return False
 
     def _question(self, name, args, offers, stop, why):
         scopes = dict(zip(_FOR_THE_SESSION, offers))
-        choices = " · ".join(["y 이번 한 번", *(f"{key} 이번 세션 동안 {scope.label} 허용" for key, scope in scopes.items()), "Enter 거부"])
+        for_the_session = [phrase("approval.terminal.session", key=key, what=scope.label) for key, scope in scopes.items()]
+        choices = " · ".join([phrase("approval.terminal.once"), *for_the_session, phrase("approval.terminal.no")])
         self._set_aside()
-        sys.stderr.write(f"\n[승인 필요] {name}\n{preview(name, args, why)}\n  {choices}: ")
+        sys.stderr.write(f"\n{phrase('approval.terminal.title', tool=name)}\n{preview(name, args, why)}\n  {choices}: ")
         while True:
             sys.stderr.flush()
             answer = self._read(stop).strip().lower()
@@ -359,8 +362,8 @@ def _look_around(ws: Workspace, trusted: bool = False) -> None:
         if not (was := known_as(folder)):
             continue
         if not _can_ask():
-            _err(f"이 폴더의 예전 이름이 {was} 라면, 거기서 쓰던 세션과 기억은 터미널에서 koda 를 열어 이어받을 수 있습니다. 여기서 세션을 시작하기 전에 하세요.")
-        elif _agrees(f"이 폴더의 예전 이름이 {visible(was)} 인가요? 그러면 거기서 쓰던 세션과 기억을 이어서 씁니다."):
+            _err(phrase("folder.if_it_was_renamed", path=was))
+        elif _agrees(phrase("folder.was_it_renamed", path=visible(was))):
             take_store(was, folder)
             trust.moved(was, folder)
     threading.Thread(target=clear_out, args=(ws.root,), daemon=True).start()
@@ -375,7 +378,7 @@ def _look_around(ws: Workspace, trusted: bool = False) -> None:
             trust.settle(folder, True)
         if not said:
             left_out = ", ".join(dict.fromkeys(what.split()[0] for what, *_ in trust.brought(folder)))
-            _err(f"이 폴더가 정한 설정은 쓰지 않습니다: {left_out}  (보고 정하려면: koda trust, 이번만 쓰려면: --trust)")
+            _err(phrase("trust.not_used", files=left_out))
 
 
 def _folders(root: Path) -> list[Path]:
@@ -385,9 +388,8 @@ def _folders(root: Path) -> list[Path]:
 
 def _ask_to_trust(folder: Path) -> bool:
     items = trust.brought(folder)
-    _err(f"\n{visible(str(folder))} 에는 koda 가 시작하면서 따를 설정이 있습니다.\n{trust.shown(items)}\n"
-         f"모두 {len(items)}가지입니다. 직접 만들었거나 믿을 수 있는 폴더일 때만 허용하세요. 남에게서 받은 폴더라면 모르는 프로그램이 실행되고 키와 코드가 새 나갈 수 있습니다.")
-    yes = _agrees("허용할까요?")
+    _err(f"\n{phrase('trust.found', folder=visible(str(folder)))}\n{trust.shown(items)}\n{phrase('trust.careful', n=len(items))}")
+    yes = _agrees(phrase("trust.allow"))
     _settle(folder, yes, items)
     return yes and bool(trust.answer(folder))       # it can have changed while the question stood there
 
@@ -398,35 +400,36 @@ def _settle(folder: Path, yes: bool, items: list) -> bool:
         try:
             here, left = Memory(folder).take_over()
         except OSError as e:
-            _err(f"예전 기억을 옮기지 못했습니다: {e}")
+            _err(phrase("memory.not_moved", error=e))
         else:
             if left:
-                _err(f"예전 기억 {here + left}개 중 {left}개는 길거나 자리가 없어 옮기지 않았습니다: {folder / '.koda'}")
+                _err(phrase("memory.left_behind", all=here + left, n=left, path=folder / ".koda"))
         if Session.take_over(folder):       # they are not there any more, and that is no change to ask about
             items = [i for i in items if i[0] != ".koda"] + [i for i in trust.brought(folder) if i[0] == ".koda"]
     if not (kept := trust.settle(folder, yes, items)):
-        _err("홈 폴더에 쓸 수 없어 이 답은 이번 실행에만 남습니다. 다음에도 쓰려면 실행할 때 --trust 를 붙이세요.")
+        _err(phrase("trust.not_kept"))
     return kept
 
 
 def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> Session | None:
     """The session to go on with, or a new one. None when there is none of that name. go_on: the newest one."""
     if go_on and not session_id and not (session_id := Session.newest(ws.root)):
-        _err("이 폴더에는 이어서 할 세션이 없습니다")
+        _err(phrase("session.none_to_go_on"))
         return None
     if not session_id:
         if left := Session.unfinished(ws.root):
-            _err(f"지난번에 답이 나오기 전에 꺼진 세션이 있습니다: \"{left}\"  (이어서 하려면 --continue)")
+            _err(phrase("session.unanswered", session=left))
         return Session(ws.root)
     try:
         session = Session.load(ws.root, session_id)
     except FileNotFoundError:
-        _err(f"세션 없음: {session_id} (목록: {', '.join(Session.list_ids(ws.root)) or '없음'})")
+        ids = ", ".join(Session.list_ids(ws.root))
+        _err(phrase("session.not_found", session=session_id, sessions=ids) if ids else phrase("session.no_sessions", session=session_id))
         return None
     except Exception as e:      # a file that is broken or not koda's
-        _err(f"세션 파일을 읽지 못했습니다: {session_id} ({type(e).__name__}: {e})")
+        _err(phrase("session.unreadable", session=session_id, kind=type(e).__name__, error=e))
         return None
-    _err(f"세션 재개: {session.id} (턴 {len(session.turns)}개 로드)")
+    _err(phrase("session.goes_on", session=session.id, n=len(session.turns)))
     return session
 
 
@@ -436,9 +439,9 @@ def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, fail
         with turn.session.working():        # until it is stored. In between another window would take it for one that was cut off
             return _play(turn, ws, approver, ask, failed, **mcp)
     except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
-        _err(f"\n{e}")
+        _err(f"\n{said(e)}")
     except OSError as e:
-        _err(f"\n{failed}: 세션을 저장할 곳에 쓸 수 없습니다: {e}")
+        _err("\n" + phrase(f"turn.fails.{failed}", why=phrase("turn.cannot_store", error=e)))
     return None, False, None
 
 
@@ -471,26 +474,26 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
     except (Exception, KeyboardInterrupt) as e:
         stopped = isinstance(e, KeyboardInterrupt)
         with _undisturbed():
-            _err("\n중단됨" if stopped else f"\n{failed}: {explain(e, mcp['settings'])}")
+            _err("\n" + (phrase("leave.stopped") if stopped else phrase(f"turn.fails.{failed}", why=explain(e, mcp["settings"]))))
             log = turn.session.transcript
             # A second press can have broken off what the first had the agent stop. Before the agent had the request nothing of this turn runs.
             if stopped and log.unfinished >= 0:
                 asyncio.run(turn.session.jobs.stop_slow())
             try:
-                did = turn.interrupted("사용자가 중단함" if stopped else f"오류로 끝남: {type(e).__name__}")
+                did = turn.interrupted(fact("end_stopped") if stopped else fact("end_failed", error=type(e).__name__))
                 saved = True if did else None
             except OSError as full:         # the disk may be why the turn broke off
                 did, saved = turn.log.digest(), False
-                _err(f"세션에 기록하지 못했습니다: {full}")
+                _err(phrase("turn.not_recorded", error=full))
             if did:
-                _err(f"그때까지 한 일: {did}")
+                _err(phrase("turn.did_before", did=did))
         return None, stopped, saved
     with _undisturbed():
         try:
             saved = turn.finish(result) or None
         except Exception as e:      # the work is done and its answer on the screen, so only the record is missing
             saved = False
-            _err(f"\n답은 나왔지만 세션에 저장하지 못했습니다: {type(e).__name__}: {e}")
+            _err("\n" + phrase("turn.answer_not_saved", kind=type(e).__name__, error=e))
     return result, bool(result.get("stopped")), saved
 
 
@@ -515,12 +518,12 @@ def _cmd_run(args) -> int:
     approver = _auto_approver if args.yolo else SessionApprover(ask, ws.root)
     settings = load_model_settings()
     result, stopped, _ = _run_turn(
-        SessionTurn(session, printable(args.task)), ws, approver, ask, "실행 실패",
+        SessionTurn(session, printable(args.task)), ws, approver, ask, "run",
         mcps_dir=None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), settings=settings,
     )
     if result is None:
         if session.turns:
-            _err(f"이어서 하려면: koda run --resume {session.id} \"계속\"  또는  koda chat --resume {session.id}")
+            _err(phrase("session.how_to_go_on", session=session.id))
         farewell()
         return 130 if stopped else 2
     _close(result, _say, session.id)        # on stdout, where scripts read the session
@@ -533,30 +536,30 @@ def _cmd_run(args) -> int:
 def _close(result: dict, say, session_id: str = "") -> None:
     """The lines below an answer, as far as there is something to say."""
     verdict = result.get("verdict")
-    if head := " | ".join(filter(None, [session_id and f"세션 {session_id}", verdict and f"verdict: {verdict}"])):
+    if head := " | ".join(filter(None, [session_id and phrase("answer.session", session=session_id), verdict and f"verdict: {verdict}"])):
         say(f"\n--- {head} ---\n")
     if result.get("verify_detail"):
-        say(f"판정 근거: {result['verify_detail']}\n")
+        say(phrase("answer.judged", reason=result["verify_detail"]) + "\n")
     if result.get("trace_url"):
         say(f"langfuse trace: {result['trace_url']}\n")
     if result.get("empty_final"):
-        _err(f"빈 응답입니다. 다시 요청해 보세요. (사유: {result.get('empty_reason') or 'unknown'})")
+        _err(phrase("answer.empty", reason=result.get("empty_reason") or "unknown"))
 
 
 def _review(session: Session, memory: Memory, settings) -> None:
-    _err("다음 세션에 남길 것이 있는지 보는 중… (Ctrl-C 로 건너뛰기)")
+    _err(phrase("memory.looking"))
     try:
         for scope, note in asyncio.run(asyncio.wait_for(review_session(session, memory, settings), 30)):
-            _err(f"  + 기억({scope}): {note}")
+            _err("  + " + phrase("memory.found", scope=scope, note=note))
         session.save()
     except (Exception, KeyboardInterrupt):
-        _err("  건너뜀")
+        _err("  " + phrase("memory.passed_over"))
 
 
 def farewell() -> None:
     """What the agent has started goes with koda, and its answer may have said that it runs on."""
     for command in proc.still_up():
-        _err(f"koda 와 함께 껐습니다: {command}")
+        _err(phrase("leave.ended_too", command=command))
 
 
 def _err(msg: str) -> None:
@@ -585,78 +588,81 @@ def _preflight_config(need_server: bool = False) -> int | None:
         for wrong in e.errors():
             field = str(wrong["loc"][0]) if wrong["loc"] else ""
             field = ModelSettings.names().get(field, (field,))[0]
-            shown = f"{field}={wrong['input']} " if field else ""          # without a field it is all settings, with the keys
-            _err(f"설정값이 잘못됐습니다: {shown}({wrong['msg'].removeprefix('Value error, ')})")
+            why = wrong["msg"].removeprefix("Value error, ")
+            if field:
+                _err(phrase("setting.wrong", name=field, value=wrong["input"], why=why))
+            else:           # the value would be all settings, with the keys
+                _err(phrase("setting.wrong_together", why=why))
             if where := origin(field):
-                _err(f"  읽은 곳: {where}")
+                _err("  " + phrase("setting.read_in", place=where))
         return 2
     if settings.primary == "cloud" and not settings.cloud_key:
         key_env = settings.names()[settings.key_field][0]
-        _err(f"API 키가 없습니다. 모델 '{settings.model}' 을(를) {settings.base_url} 에서 쓰려면 그곳의 키를 넘기세요:")
-        _err(f"  export {key_env}=...    # 이 터미널에서만. 계속 쓰려면 ~/.koda/.env 에 {key_env}=... 한 줄로 적어 두세요")
+        _err(phrase("api_key.missing", model=settings.model, address=settings.base_url))
+        _err(f"  export {key_env}=...    # {phrase('api_key.only_here', name=key_env)}")
         if settings.api_key:
-            _err(f"  # 지금 있는 OPENAI_API_KEY 는 {settings.api_key_host} 의 키라서 다른 곳으로 보내지 않습니다")
+            _err("  # " + phrase("api_key.of_another", host=settings.api_key_host))
         if where := origin("model"):
-            _err(f"  # 모델 이름은 여기서 읽었습니다: {where}")
-        _err("  # 모델 전환은 MODEL=gpt-6-luna / MODEL=claude-sonnet-5-6 / MODEL=deepseek-flash 처럼 모델명만 바꾸면 된다 (base_url·파라미터는 자동)")
-        _err("  # 로컬 서버(llama.cpp, vLLM 등)를 쓰려면: PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1")
+            _err("  # " + phrase("api_key.model_from", place=where))
+        _err("  # " + phrase("api_key.other_model"))
+        _err("  # " + phrase("api_key.local_server"))
         return 2
     if settings.provider == "anthropic" and (said := claude.missing()):
         _err(said)
         return 2
     if settings.primary == "local" and not probe(settings.local_base_url, settings.local_api_key).up:
-        _err(f"로컬 모델 서버가 응답하지 않습니다: {settings.local_base_url}")
-        _err("  서버를 켜거나 LOCAL_OPENAI_BASE_URL 을 확인하세요. 클라우드 모델을 쓰려면 PRIMARY 를 지우세요.")
+        _err(phrase("start.no_model_server", address=settings.local_base_url))
+        _err("  " + phrase("start.check_model_server"))
         return 2 if need_server else None
     return None
 
 
 def _show(lines: list[str]) -> None:
-    _err("\n".join(f"  {line}" for line in lines))
+    _err("\n".join(f"  {said(line)}" for line in lines))
 
 
 def _undo(session, arg: str = "") -> None:
     undo, asks, others = Undo(session), sys.stdin.isatty(), False
     if undo.turn is None:
-        _err("되돌릴 수정이 없습니다.")
+        _err(phrase("undo.nothing_to_undo"))
         return
     try:
         if arg == "skip":
             undo.skip()
-            _err(f"이 턴은 그대로 둡니다 ({undo.words}). 다시 /undo 하면 그 앞 턴을 되돌립니다.")
+            _err(phrase("undo.passed_over", request=undo.words))
             return
         plan = undo.plan()
-        _err(f"되돌릴 요청: {undo.words}")
+        _err(phrase("undo.about", request=undo.words))
         if plan.own and asks:
             _show(listed(plan.own, plan.stays))
-            if not _agrees("되돌릴까요?"):
-                _err("그대로 둡니다.")
+            if not _agrees(phrase("undo.ask")):
+                _err(phrase("undo.declined"))
                 return
         if plan.others and asks:
-            _err(OTHERS)
+            _err(phrase("undo.others"))
             _show(listed(plan.others, {} if plan.own else plan.stays))
-            others = _agrees("이것도 되돌릴까요?")
+            others = _agrees(phrase("undo.ask_others"))
         restored, left = undo.run(others)
     except SessionBusy as e:
-        _err(str(e))
+        _err(said(e))
         return
     except (OSError, ValueError) as e:
         if arg == "skip":
-            _err(f"건너뛰지 못했습니다: {e}")
+            _err(phrase("undo.not_passed_over", error=e))
             return
         restored, left = [], {}
-        _err(f"되돌릴 수 없는 턴입니다 ({undo.words}): {e}")
+        _err(phrase("undo.no_way_back_for", request=undo.words, error=e))
     if restored:
-        _err(f"되돌림: {few(readable(c.path) for c in restored)}")
+        _err(phrase("undo.went_back", files=few(readable(c.path) for c in restored)))
         if undo.aside:
-            _err(f"되돌리기 직전의 파일은 {undo.aside} 에 있습니다.")
+            _err(phrase("undo.put_aside", folder=undo.aside))
     if left:
-        _err(f"그대로 둔 파일: {few(places(left))}")
+        _err(phrase("undo.left_alone", files=few(places(left))))
     if not restored:
-        _err("되돌린 파일이 없습니다. 이 턴을 건너뛰고 그 앞 턴을 되돌리려면 /undo skip")
+        _err(phrase("undo.nothing_went_back"))
 
 
-_CHAT_COMMANDS = "명령: /help /undo /compact /remember [user|project] <내용> /memory /exit  (Ctrl-C 답변 중단, Ctrl-D 종료)"
+_CHAT_COMMANDS = phrase("chat.commands")
 
 
 def _chat_command(line: str, session: Session, ws: Workspace, memory: Memory, settings, mcp_tools: list) -> bool:
@@ -670,22 +676,22 @@ def _chat_command(line: str, session: Session, ws: Workspace, memory: Memory, se
     elif name == "/compact":
         try:
             before, after = asyncio.run(compact(session, ws, settings, mcp_tools=mcp_tools))
-            _err(f"문맥 압축: 약 {before:,} → {after:,} 토큰")
+            _err(phrase("compact.now", before=before, after=after))
         except SessionBusy as e:
-            _err(str(e))
+            _err(said(e))
         except (Exception, KeyboardInterrupt) as e:
-            _err(f"문맥 압축을 끝내지 못했습니다({type(e).__name__}). 대화는 그대로입니다.")
+            _err(phrase("compact.not_done", kind=type(e).__name__))
     elif name == "/remember":
         scope, note = parse_remember(arg)
         try:
-            _err(f"기억함({scope})." if memory.remember(note, scope) else "이미 기억하고 있습니다.")
+            _err(phrase("memory.saved", scope=scope) if memory.remember(note, scope) else phrase("memory.known"))
         except (OSError, ValueError) as e:
             _err(memory.refused(e))
     elif name == "/memory":
         try:
-            _err(memory.read() or "(비어 있음)")
+            _err(memory.read() or phrase("memory.empty"))
         except (OSError, ValueError) as e:
-            _err(f"메모리를 읽지 못했습니다: {e}")
+            _err(phrase("memory.unreadable", error=e))
     else:
         return False
     return True
@@ -711,7 +717,7 @@ def _cmd_chat(args) -> int:
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
     if not (args.resume or args.go_on):
-        _err(f"새 세션: {session.id}")
+        _err(phrase("session.begins", session=session.id))
     opened_with = len(session.turns)
 
     mcp_tools: list = []        # loaded once: the list of tools stands at the front of every prompt
@@ -719,7 +725,7 @@ def _cmd_chat(args) -> int:
         try:
             mcp_tools = asyncio.run(load_mcp_tools(mcp_dirs(ws.root, args.mcps_dir), on_log=lambda m: _err(f"  · {m}"), cwd=ws.root))
         except Exception as e:
-            _err(f"  · MCP 로드 실패({type(e).__name__}). 로컬 도구만 씁니다.")
+            _err("  · " + phrase("mcp.none_loaded", kind=type(e).__name__))
     if interactive:
         _err(_CHAT_COMMANDS)
 
@@ -736,7 +742,7 @@ def _cmd_chat(args) -> int:
                 line = sys.stdin.readline()
         except KeyboardInterrupt:       # often a second press for an answer that the first one has stopped already
             if interactive:
-                _err("\n(끝내려면 Ctrl-D 또는 /exit)")
+                _err("\n" + phrase("chat.how_to_leave"))
                 continue
             code = 130
             break
@@ -747,14 +753,14 @@ def _cmd_chat(args) -> int:
             continue
         name = line.split()[0]
         if interactive and name.startswith("/") and "/" not in name[1:]:        # a slip is no request, but one can begin with a path
-            _err(_CHAT_COMMANDS if name == "/help" else f"알 수 없는 명령: {name}\n{_CHAT_COMMANDS}")
+            _err(_CHAT_COMMANDS if name == "/help" else f"{phrase('chat.unknown_command', command=name)}\n{_CHAT_COMMANDS}")
             continue
 
-        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "턴 실패", mcp_tools=mcp_tools, settings=settings)
+        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "turn", mcp_tools=mcp_tools, settings=settings)
         if saved is not None:
             unsaved = not saved         # what a turn could not write goes with the next that can
         if stopped and ask.typed:       # as the terminal itself forgets on Ctrl+C what was typed ahead
-            _err("실행하지 않은 요청: " + " · ".join(t.strip() for t in ask.typed))
+            _err(phrase("chat.not_run", requests=" · ".join(t.strip() for t in ask.typed)))
             ask.typed.clear()
         if not interactive:
             _say("\n")
@@ -763,7 +769,7 @@ def _cmd_chat(args) -> int:
         if interactive:
             continue
         if stopped or result is None:       # the rest was written for a run that went well
-            _err("남은 요청은 실행하지 않습니다.")
+            _err(phrase("chat.rest_not_run"))
             code = 130 if stopped else 2
             break
         code = max(code, _exit_code(result), key=(0, _UNVERIFIED, 1).index)
@@ -775,9 +781,9 @@ def _cmd_chat(args) -> int:
             session.save()
             unsaved = False
     if unsaved:
-        _err(f"세션을 저장하지 못했습니다: {session.id}")
+        _err(phrase("session.not_saved", session=session.id))
     elif session.turns:
-        _err(f"세션 저장됨: {session.id}  (재개: koda chat --resume {session.id})")
+        _err(phrase("session.saved_chat", session=session.id))
     farewell()
     return code
 
@@ -787,15 +793,17 @@ def _cmd_trust(args) -> int:
     code = 0
     for folder in _folders(Workspace(args.workspace).root):
         if not (what := trust.shown(items := trust.brought(folder))):
-            print(f"{folder}: koda 에 정해 둔 것이 없습니다.")
+            print(phrase("trust.nothing", folder=folder))
         elif args.yes or args.no:
             kept = _settle(folder, args.yes, items)
-            print(f"{folder}: {('허용했습니다' if args.yes else '쓰지 않습니다') if kept else '저장하지 못했습니다'}\n{what}")
+            said = phrase("trust.now_allowed" if args.yes else "trust.now_refused", folder=folder) if kept else phrase("trust.not_saved", folder=folder)
+            print(f"{said}\n{what}")
             code = code if kept else 1
         elif sys.stdin.isatty():
             _ask_to_trust(folder)
         else:
-            print(f"{folder}: {({True: '허용함', False: '쓰지 않음', None: '아직 정하지 않음'})[trust.answer(folder)]}\n{what}")
+            states = {True: phrase("trust.allowed", folder=folder), False: phrase("trust.refused", folder=folder), None: phrase("trust.undecided", folder=folder)}
+            print(f"{states[trust.answer(folder)]}\n{what}")
             code = 0 if trust.answer(folder) else 1
     return code
 
@@ -807,13 +815,13 @@ _INSTALL = 'uv tool install --python 3.13 --force "koda[tui] @ git+https://githu
 def _cmd_tui(args) -> int:
     """Textual is an extra, so it is loaded here and nowhere else."""
     if not (sys.stdin.isatty() and sys.__stderr__.isatty()):        # it reads keys from the one and draws on the other, and would wait for ever
-        _err('koda 의 화면에는 터미널이 필요합니다(ssh -t …, docker run -it …). 터미널 없이 쓰려면: koda run "할 일"')
+        _err(phrase("start.no_terminal"))
         return 2
     try:
         from .tui.app import run_tui
     except ModuleNotFoundError as e:
         if (e.name or "").split(".")[0] == "textual":
-            _err(f"textual 미설치. TUI extra 로 설치: {_INSTALL}  (개발: uv sync --extra tui)")
+            _err(phrase("start.no_textual", command=_INSTALL))
             return 2
         raise
     _look_around(Workspace(args.workspace), args.trust)
@@ -829,33 +837,33 @@ def main(argv=None) -> int:
         """In front of the subcommand and behind it. again: for behind, where an option nobody gave must not undo the one in front."""
         o = argparse.ArgumentParser(add_help=False)
         o.add_argument("--workspace", **{"default": ".", **again})
-        o.add_argument("--yolo", action="store_true", help="위험 도구 자동 승인", **again)
-        o.add_argument("--resume", metavar="SESSION_ID", help="저장된 세션 재개", **again)
-        o.add_argument("-c", "--continue", dest="go_on", action="store_true", help="이 폴더에서 마지막으로 쓴 세션 재개", **again)
-        o.add_argument("--mcps-dir", help="프로젝트 MCP 설정 폴더 (기본: <workspace>/mcps). 전역 ~/.koda/mcps 는 항상 함께 읽는다", **again)
-        o.add_argument("--trust", action="store_true", help="이 폴더가 정한 mcps/ 와 .env 를 이번 실행에만 허용", **again)
-        o.add_argument("--no-mcp", action="store_true", help="외부 MCP 로드 생략(로컬만, 빠름)", **again)
+        o.add_argument("--yolo", action="store_true", help=phrase("help.option.yolo"), **again)
+        o.add_argument("--resume", metavar="SESSION_ID", help=phrase("help.option.resume"), **again)
+        o.add_argument("-c", "--continue", dest="go_on", action="store_true", help=phrase("help.option.continue"), **again)
+        o.add_argument("--mcps-dir", help=phrase("help.option.mcps_dir"), **again)
+        o.add_argument("--trust", action="store_true", help=phrase("help.option.trust"), **again)
+        o.add_argument("--no-mcp", action="store_true", help=phrase("help.option.no_mcp"), **again)
         return o
 
-    p = argparse.ArgumentParser(prog="koda", parents=[options()], description="로컬 LLM 기반 coding-agent koda")
+    p = argparse.ArgumentParser(prog="koda", parents=[options()], description=phrase("help.koda"))
     p.add_argument("--version", action="version", version=f"koda {__version__}")
     p.set_defaults(func=_cmd_tui)
     sub = p.add_subparsers(dest="cmd")
     behind = options(default=argparse.SUPPRESS)
 
-    pr = sub.add_parser("run", parents=[behind], help="작업 실행 (단계 표시, langfuse 추적)")
+    pr = sub.add_parser("run", parents=[behind], help=phrase("help.command.run"))
     pr.add_argument("task")
     pr.set_defaults(func=_cmd_run)
 
-    pc = sub.add_parser("chat", parents=[behind], help="멀티턴 대화 REPL (세션 저장/재개, 영구 메모리)")
+    pc = sub.add_parser("chat", parents=[behind], help=phrase("help.command.chat"))
     pc.set_defaults(func=_cmd_chat)
 
-    pt = sub.add_parser("tui", parents=[behind], help=f"Textual TUI 조종석 (사람용 · extra 필요: {_INSTALL})")
+    pt = sub.add_parser("tui", parents=[behind], help=phrase("help.command.tui", command=_INSTALL))
     pt.set_defaults(func=_cmd_tui)
 
-    pw = sub.add_parser("trust", parents=[behind], help="폴더가 koda 에 정해 둔 것(mcps/, .env, 예전 .koda)을 보고 허용하거나 거둔다")
-    pw.add_argument("--yes", action="store_true", help="묻지 않고 허용 (스크립트용)")
-    pw.add_argument("--no", action="store_true", help="허용을 거둔다")
+    pw = sub.add_parser("trust", parents=[behind], help=phrase("help.command.trust"))
+    pw.add_argument("--yes", action="store_true", help=phrase("help.option.yes"))
+    pw.add_argument("--no", action="store_true", help=phrase("help.option.no"))
     pw.set_defaults(func=_cmd_trust)
 
     from .mcpcli import register as _register_mcp
@@ -879,12 +887,12 @@ def main(argv=None) -> int:
         with suppress(OSError, ValueError, AttributeError):
             os.set_blocking(stream.fileno(), True)
     if not os.path.isdir(args.workspace):       # a slip must not make a new project of that name
-        _err(f"작업할 폴더가 없습니다: {args.workspace}\n  --workspace 에 있는 폴더를 적으세요. 새 폴더라면 먼저 만드세요.")
+        _err(phrase("start.no_folder", path=args.workspace))
         return 2
     try:
         return args.func(args)
     except KeyboardInterrupt:
-        _err("\n중단됨")
+        _err("\n" + phrase("leave.stopped"))
         return 130
     finally:
         close_mcp()

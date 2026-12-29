@@ -13,12 +13,13 @@ from ..session import Session
 from ..textfile import tame
 from ..tools import ask, todo
 from ..transcript import FAILED, Entry, text_of
+from ..words import phrase
 from .model import ToolStart
 from .pictures import Pictures, is_new
 from .tool_handler import LOOKS, about, label_of, shown
 from .widgets import ExploreStep, ProcessGroup, StepLine, WorkLine, elapsed_text, in_short, line_for, went_wrong
 
-STOPPED = "(중단됨)"
+STOPPED = phrase("step.cut_off")
 
 
 def finish_step(step: StepLine, run_id: str, output: str, ok: bool) -> None:
@@ -174,5 +175,5 @@ def way_of(session: Session, turn: dict) -> Way:
     ends(0)
     if len(out) > 1 and calls:
         took = max((e.at for e in entries if e.kind != "tool" or _fate(e) != "cut"), default=log[start].at) - log[start].at
-        out.append(WorkLine(f"{elapsed_text(int(took))} 작업함 · {in_short(calls)}", [w for w in out if not w.has_class("user-turn")]))
+        out.append(WorkLine(phrase("turn.worked", time=elapsed_text(int(took)), steps=in_short(calls)), [w for w in out if not w.has_class("user-turn")]))
     return Way(log[start].data["text"], out, lines)

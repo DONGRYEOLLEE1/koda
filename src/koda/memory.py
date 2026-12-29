@@ -15,9 +15,11 @@ from pathlib import Path
 
 from .artifacts import redact
 from .config import koda_home, load_model_settings, mark, store_of
+from .facts import fact, said
 from .files import _ask_git
 from .prompts import load_prompt
 from .textfile import tame
+from .words import phrase
 
 SCOPES = ("user", "project")
 _LINE = re.compile(r"(?:[-*] )?(?:(\d{4}-\d\d-\d\d) )?(.+)")      # a line somebody wrote by hand counts too
@@ -115,7 +117,7 @@ class Memory:
 
     def _file(self, scope: str) -> Path | None:
         if scope not in SCOPES:
-            raise ValueError(f"범위는 {' 또는 '.join(SCOPES)} 여야 한다: {scope}")
+            raise ValueError(f"no such scope: {scope}")
         return self._files.get(scope)
 
     def entries(self, scope: str) -> list[tuple[str, str]]:
@@ -155,9 +157,9 @@ class Memory:
         path = self._file(scope)
         text = " ".join(tame(text).split())
         if path is None:
-            raise ValueError("홈 폴더가 없거나 쓸 수 없어 저장할 곳이 없다")
+            raise ValueError(fact("memory_no_home"))
         if redact(text)[1]:
-            raise ValueError("비밀값처럼 보이는 것이 들어 있어 저장하지 않는다")
+            raise ValueError(fact("memory_secret"))
         with _changing(path):
             entries = self.entries(scope)
             part, hits = _find(entries, replaces)
@@ -170,7 +172,7 @@ class Memory:
                     raise WouldLose("항목은 통째로 바뀐다. 이 항목에서 text 에 없는 내용도 함께 사라지니, 남길 것은 text 에 같이 적어 다시 불러라. "
                                     f"모두 버릴 것이면 replaces 에 항목 전체를 적는다. 지금 항목:\n- {old}")
             elif not text:
-                raise ValueError("저장할 내용이 비어 있다")
+                raise ValueError(fact("memory_empty"))
             known = text.casefold() in [t.casefold() for _, t in entries]
             if known and not part:
                 return False
@@ -190,7 +192,6 @@ class Memory:
     def refused(self, e: Exception) -> str:
         """Why an entry was not kept, for the user."""
         if isinstance(e, MemoryFull):
-            files = " 또는 ".join(str(p) for p in self._files.values() if p.is_file())
-            return (f"기억이 가득 찼습니다. 필요 없는 줄을 지우고 다시 하세요: {files}\n"
-                    "에이전트에게 말로 시켜도 됩니다. 예: \"기억에서 낡은 항목을 정리해줘\". 자리를 늘리려면 KODA_MEMORY_MAX_CHARS 를 정하세요.")
-        return f"기억하지 못했습니다: {e}"
+            files = phrase("memory.or").join(str(p) for p in self._files.values() if p.is_file())
+            return phrase("memory.full", files=files)
+        return phrase("memory.not_kept", why=e)

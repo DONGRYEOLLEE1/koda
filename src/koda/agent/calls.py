@@ -17,6 +17,7 @@ from ..artifacts import ROOM, Drawn, Kept
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_TOOL_OUTPUT
 from ..credentials import MASK, redact
 from ..denygate import check_command
+from ..facts import fact, joined, said
 from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..threads import in_thread
@@ -82,7 +83,7 @@ class Gate:
         if not self.asks(call):
             return None
         lost = await in_thread(self._takes_away, call) if self._takes_away else []
-        gone = f"{', '.join(lost)} 에는 이 요청 전부터 커밋하지 않은 내용이 있고, 이 명령으로 작업 폴더에서 함께 없어진다" if lost else ""
+        gone = fact("takes_away", files=", ".join(lost)) if lost else ""
         if self._auto:
             if self._told.issuperset(lost):
                 return None
@@ -101,7 +102,7 @@ class Gate:
             if (shown := await in_thread(tell, call["args"]) if tell else call["args"]) is None:
                 return True
             _, reason = call["name"] in SHELL_TOOLS and check_command(command_text(shown), self.root) or ("", "")
-            why = ". ".join(filter(None, [gone, reason]))           # the user may not know what a command of git throws away
+            why = said(joined(". ", filter(None, [gone, reason])))           # the user may not know what a command of git throws away
             return await in_thread(self._approver, call["name"], shown, *filter(None, [why]))
         except asyncio.CancelledError:
             if stop := getattr(self._approver, "cancel", None):

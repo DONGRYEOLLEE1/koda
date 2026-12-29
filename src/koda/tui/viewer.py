@@ -9,6 +9,7 @@ from textual.content import Content
 from textual.message import Message
 from textual.strip import Strip
 
+from ..words import phrase
 from .pictures import Drawing, Picture, cells_for, show_outside
 
 _SETTLED_S = 0.12       # A window that is being dragged has many sizes, and the terminal gets the picture anew for each
@@ -28,7 +29,7 @@ class _Large(Drawing):
         if columns:
             out = self.picture.pieces(y, columns, rows) if y < rows else []
         else:
-            out = [Segment("이 이미지는 터미널에 그릴 수 없습니다. Enter 를 누르면 원본이 열립니다." if self.picture is not None and not y else "", self.rich_style)]
+            out = [Segment(phrase("viewer.too_large") if self.picture is not None and not y else "", self.rich_style)]
         return Strip(out).adjust_cell_length(self.size.width, self.rich_style)
 
 
@@ -38,7 +39,7 @@ class Viewer(VerticalScroll):
     class Closed(Message):
         pass
 
-    BINDINGS = [("left", "older", "이전 이미지"), ("right", "newer", "다음 이미지"), ("enter", "outside", "원본 열기"), ("escape", "close", "닫기")]
+    BINDINGS = [("left", "older", phrase("viewer.older")), ("right", "newer", phrase("viewer.newer")), ("enter", "outside", phrase("viewer.outside")), ("escape", "close", phrase("viewer.close"))]
 
     def __init__(self) -> None:
         self._large = _Large()
@@ -49,8 +50,7 @@ class Viewer(VerticalScroll):
         self._place = (0, 0)        # in which the picture was drawn
         self._read: Path | None = None          # the one that is being looked at, however far down
         self._settling = None
-        self.border_subtitle = Content.from_markup(
-            "[@click=older]←[/] [@click=newer]→[/] 넘기기 · [@click=outside]Enter 원본 열기[/] · [@click=close]Esc 닫기[/]")
+        self.border_subtitle = Content.from_markup(phrase("viewer.keys"))
 
     @property
     def path(self) -> Path | None:
@@ -96,7 +96,7 @@ class Viewer(VerticalScroll):
     def _tell(self) -> None:
         picture = self._large.picture
         size = " · {}×{}".format(*picture.size) if picture is not None and picture.path == self.path and picture.size else ""
-        self.border_title = Content(f"이미지 {self._at + 1}/{len(self._paths)} · {self.path.stem}{size}")
+        self.border_title = Content(phrase("viewer.title", at=self._at + 1, all=len(self._paths), name=self.path.stem, size=size))
 
     def _settle(self) -> None:
         if self._settling is not None:

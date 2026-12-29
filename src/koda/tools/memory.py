@@ -6,6 +6,7 @@ from langchain_core.tools import ToolException, tool
 
 from ..letters import foreign
 from ..memory import Memory, quoted
+from ..words import phrase
 
 
 def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str) -> list:
@@ -34,7 +35,7 @@ def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str
             raise ToolException(str(e)) from e
         if not saved:
             return "이미 기억하고 있다."
-        on_saved(scope, text or f"(지움) {replaces}")
+        on_saved(scope, text or phrase("memory.removed", text=replaces))
         return "기억했다. 하던 일을 계속하라." + (f' 대신한 항목: "{old}"' if old and text else "")
 
     return [remember]

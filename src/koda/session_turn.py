@@ -5,9 +5,11 @@ from contextlib import suppress
 
 from .agent.toollog import ToolLog
 from .checkpoint import way_back
+from .facts import Fact, fact, joined, said
 from .prompts import note_text
 from .session import Session
 from .textfile import both_ends
+from .words import phrase
 
 
 class SessionTurn:
@@ -34,20 +36,20 @@ class SessionTurn:
                 s.transcript.end()
                 s.forget()
                 return False
-            answer = f"({' · '.join(filter(None, ['응답 없음', self.log.digest()]))})"
+            answer = f"({said(joined(' · ', filter(None, [fact('did_no_answer'), self.log.digest()])))})"
         if verdict == "fail":           # an answer alone can claim work that is not there
             self._tell("doubt", note_text("rejected", why=result.get("verify_detail", "")[:600]))
         self._store(result.get("task") or self.task, answer, verdict)           # with what the user has added meanwhile
         s.transcript.end()
         return True
 
-    def interrupted(self, why: str, leaving: bool = False) -> str:
+    def interrupted(self, why: Fact, leaving: bool = False) -> str:
         """Stores what a cancelled or failed turn did until then and returns it. "" when it did nothing.
         leaving: koda closes, so the request can go back to nobody. It stays begun, and the next koda offers to go on with it."""
         did, log = self.log.digest(), self.session.transcript
-        said = log.answer       # it stands on the screen, whatever its check would have said
-        if did or said:         # before the note, which ends the request in the log: nobody would store it after that
-            self._store(log.asked or self.task, f"{said}\n\n({why})".strip(), "unverified" if said and self.log.checkpoint is not None else None)
+        answer = log.answer       # it stands on the screen, whatever its check would have said
+        if did or answer:         # before the note, which ends the request in the log: nobody would store it after that
+            self._store(log.asked or self.task, answer, "unverified" if answer and self.log.checkpoint is not None else None, why)
         elif leaving:
             return ""
         else:
@@ -55,7 +57,7 @@ class SessionTurn:
         if did or log.unfinished >= 0:          # else it failed before the agent had it, and a note would speak of the request before
             seen = both_ends(log.writing.strip(), 3000)
             self._tell("stopped", note_text("stopped", why=why, done=did or "(없음)", seen=seen or "(없음)"))
-        return did or said and "답변"
+        return said(did) or answer and phrase("turn.answer")
 
     def _tell(self, kind: str, text: str) -> None:
         """A note for the next request."""
@@ -63,10 +65,10 @@ class SessionTurn:
             self.session.transcript.close_calls()       # behind a note a result would come too late for its call
             self.session.transcript.note(kind, text)
 
-    def _store(self, task: str, answer: str, verdict: str | None) -> None:
+    def _store(self, task: str, answer: str, verdict: str | None, ended: Fact | None = None) -> None:
         log, undo = self.log, None
         if log.checkpoint is not None:
             with self.session.moving:       # an undo that was cancelled still goes on in its thread
                 undo = way_back(self.session.root, log.checkpoint, log.edits, log.ran, log.after)
-        self.session.add_turn(task, answer, verdict, record=log.digest(), undo=undo)
+        self.session.add_turn(task, answer, verdict, record=log.digest(), undo=undo, ended=ended)
         self.session.save()

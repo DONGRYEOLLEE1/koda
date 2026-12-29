@@ -33,6 +33,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 
 from ..screen.store import image_size, png_size
+from ..words import phrase
 
 _PIECE = "\U0010eeee"
 _MARKS = [chr(n) for part in """305 30D-30E 310 312 33D-33F 346 34A-34C 350-352 357 35B 363-36F 483-487 592-595 597-599 59C-5A1 5A8-5A9 5AB-5AC 5AF 5C4 610-617 657-65B 65D-65E
@@ -107,7 +108,7 @@ def is_new(path: str, shown: dict[str, str]) -> bool:
 
 def show_outside(app, paths: list[Path]) -> None:
     if not open_outside(paths):
-        app.notify("\n".join(map(str, paths)), title="이미지 파일")
+        app.notify("\n".join(map(str, paths)), title=phrase("picture.files"))
 
 
 def _tell(app, sequence: str) -> None:
@@ -209,13 +210,13 @@ class Pictures(Drawing):
         pictures: Pictures
         path: Path
 
-    BINDINGS = [("enter", "open", "이미지 크게 보기")]
+    BINDINGS = [("enter", "open", phrase("picture.enlarge"))]
     FOCUS_ON_CLICK = False      # who has looked at one goes on writing
     can_focus = True
 
     def __init__(self, paths: Iterable[Path] = ()) -> None:
         super().__init__(classes="pictures")
-        self.tooltip = "누르면 크게 보입니다"
+        self.tooltip = phrase("picture.click_enlarges")
         self._first = paths
         self._places: dict[int, list[list[_Place]]] = {}        # by the width there is
         self.shown: list[Picture] = []
@@ -298,7 +299,7 @@ class Pictures(Drawing):
         picture, columns, height, width = place
         if row == rows:
             size = " · {}×{}".format(*picture.size) if picture.size else ""
-            name = picture.path.stem if columns else f"▣ {picture.path.name}{size} · 눌러서 열기"
+            name = picture.path.stem if columns else phrase("picture.click_opens", name=picture.path.name, size=size)
             return [Segment(set_cell_size(name, width) if cell_len(name) <= width else set_cell_size(name, width - 1) + "…", quiet)]
         if row >= height:
             return [Segment(" " * width, quiet)]

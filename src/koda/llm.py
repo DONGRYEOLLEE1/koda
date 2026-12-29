@@ -21,6 +21,7 @@ from langchain_openai.chat_models._client_utils import _default_socket_options
 from . import claude
 from .claude import ClaudeChat, is_json
 from .config import ModelSettings, host_of, provider_of, switch_model
+from .words import known, phrase
 
 
 def _thinking_of(piece) -> str:
@@ -122,7 +123,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
 # --- what a server does not take ---
 
 BARE = ("*",)           # everything is left out but what a server has to take
-THOUGHTS = "앞선 생각"     # what the model has thought in this conversation, or another one before /model. The user reads the word
+THOUGHTS = "koda:thoughts"     # what the model has thought in this conversation, or another one before /model
 _NEEDED = {"model", "messages", "input", "tools", "tool_choice", "stream", "store", "response_format", "text", "text_format"}
 _unread: set[str] = set()       # the first thought of each conversation whose thoughts its server has refused
 _left_out: dict[tuple, tuple] = {}          # kind of request (address, model, and how it is asked to think) -> what its server does not take, until koda ends
@@ -164,8 +165,8 @@ async def ask(send, kind: tuple, optional: tuple, forced: bool, tell=None, thoug
         if learnt := tuple(name for name in left_out if name != THOUGHTS):
             _left_out[kind] = learnt
         if tell:
-            what = "선택 항목 전부" if left_out == BARE else ", ".join(left_out)
-            tell(f"서버가 받지 않아 요청에서 뺍니다: {what}. 서버의 답: {_message(refused)[:200]}")
+            what = phrase("server.all_options") if left_out == BARE else ", ".join(phrase("server.thoughts") if name == THOUGHTS else name for name in left_out)
+            tell(phrase("server.left_out", what=what, answer=_message(refused)[:200]))
     return answer
 
 
@@ -257,32 +258,21 @@ def asked_to_wait(exc: BaseException) -> float:
     return 0.0
 
 
-_WHAT_TO_DO = {
-    400: "모델 이름과 주소({where})가 맞는지 확인하세요.",
-    401: "키가 틀렸거나 이 주소({where})의 키가 아닙니다. API 키를 확인하세요.",
-    402: "계정의 잔액이 모자랍니다. 충전한 뒤 이어서 하세요.",
-    403: "이 키로는, 또는 이 지역에서는 쓸 수 없는 모델입니다.",
-    404: "모델 이름과 주소({where})를 확인하세요. chat completions 만 있는 서버라면 OPENAI_USE_RESPONSES_API=false 가 필요합니다.",
-    413: "요청이 서버가 받는 크기보다 큽니다. /compact 로 대화를 줄이세요.",
-    429: "요청 한도에 걸렸습니다. 잠시 뒤 이어서 하세요.",
-}
-
-
 def explain(exc: BaseException, settings: ModelSettings | None = None) -> str:
     """The line the user reads when a turn fails."""
     kinds, where = _kinds(exc), settings.in_use[1] if settings else ""
     if kinds & {"APITimeoutError", "StreamChunkTimeoutError"}:
-        return "모델 서버가 정해진 시간 동안 아무것도 보내지 않았습니다. 더 오래 걸리는 서버라면 MODEL_SILENCE_S(초)를 늘리세요."
+        return phrase("server.silent")
     if kinds & {"APIConnectionError", "ConnectError"}:
         local = settings is not None and settings.primary == "local"
-        return f"모델 서버에 연결하지 못했습니다{f' ({where})' if where else ''}. " + ("서버가 떠 있는지 확인하세요." if local else "네트워크와 주소를 확인하세요.")
+        return phrase("server.not_reached_local" if local else "server.not_reached", where=f" ({where})" if where else "")
     status, said = _status(exc), " ".join(_message(exc).split())[:600]
     if status is None:
         return f"{type(exc).__name__}: {said}"
-    advice = _WHAT_TO_DO.get(status, "").format(where=where or "MODEL 의 서버")
+    advice = phrase(f"server.advice.{status}", where=where or phrase("server.of_the_model")) if known(f"server.advice.{status}") else ""
     if wait := asked_to_wait(exc):
-        advice = f"서버가 {datetime.now() + timedelta(seconds=wait):%H:%M} 뒤에 다시 물으라고 합니다. 그때 이어서 하세요."
-    return f"모델 서버의 답 {status}: {said}" + (f"\n{advice}" if advice else "")
+        advice = phrase("server.later", at=f"{datetime.now() + timedelta(seconds=wait):%H:%M}")
+    return phrase("server.answered", status=status, answer=said) + (f"\n{advice}" if advice else "")
 
 
 # --- connections ---
@@ -302,9 +292,9 @@ def _client() -> httpx.AsyncClient | None:
     if os.environ.get("OPENAI_PROXY"):      # LangChain makes a client for it, and refuses another beside it
         return None
     if loop not in _clients:
-        for known in list(_clients):
-            if known.is_closed():
-                _clients.pop(known, None)
+        for older in list(_clients):
+            if older.is_closed():
+                _clients.pop(older, None)
         # With LangChain's options the system notices that the other end is gone. httpx follows the proxies of the system only with its own transport.
         own = {} if getproxies() else {"transport": httpx.AsyncHTTPTransport(socket_options=_default_socket_options())}
         _clients[loop] = httpx.AsyncClient(timeout=None, follow_redirects=True, **own)
@@ -370,21 +360,21 @@ def match_local_server(settings: ModelSettings) -> tuple[ModelSettings, Served, 
         return settings, Served(), ""
     found, name, said = probe(settings.local_base_url, settings.local_api_key), settings.local_model, ""
     if not found.up:
-        return settings, Served(), f"로컬 모델 서버가 응답하지 않는다: {settings.local_base_url}"
+        return settings, Served(), phrase("server.no_local", address=settings.local_base_url)
     if not found.models:
         return settings, Served(), ""
     model = next((m for m in found.models if m.id in (name, f"{name}:latest")), None)
     if model is None:
         if len({m.root for m in found.models}) > 1:
-            return settings, Served(), f"서버에 {name} 이(가) 없다. LOCAL_MODEL_NAME 으로 고를 수 있는 것: {', '.join(m.id for m in found.models[:5])}"
+            return settings, Served(), phrase("server.no_such_model", model=name, models=", ".join(m.id for m in found.models[:5]))
         model = found.models[0]
         if name != "local":             # the default name means "whatever is served"
-            said = f"설정한 모델 {name} 대신 서버가 띄운 {model.id} 을(를) 쓴다"
+            said = phrase("server.other_model", wanted=name, served=model.id)
     changes: dict = {"local_model": model.id}
     if model.context and model.context < settings.context_budget_tokens:
         changes["context_budget_tokens"] = model.context
     if 0 < model.context < _SMALL_WINDOW:
-        said = ". ".join(filter(None, [said, f"서버의 컨텍스트 창이 {model.context:,}토큰뿐이라 조금만 길어져도 일을 이어 가기 어렵다. {_SMALL_WINDOW:,} 이상으로 띄우는 것을 권한다"]))
+        said = ". ".join(filter(None, [said, phrase("server.small_window", n=model.context, least=_SMALL_WINDOW)]))
     return settings.model_copy(update=changes), model, said
 
 

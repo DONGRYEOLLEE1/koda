@@ -21,9 +21,11 @@ from pydantic import ValidationError
 from . import trust
 from .artifacts import redact
 from .config import _env_files, koda_home, read_env, store_of
+from .facts import fact, said
 from .prompts import load_prompt
 from .textfile import tame
 from .transcript import _sendable
+from .words import phrase
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _ADDRESS = re.compile(r"(\w[\w+.-]*://)(?:[^\s/@'\"]*@)?([^\s/?#'\"]+)[^\s'\"]*")
@@ -70,7 +72,7 @@ def filled(spec, values: dict | None = None) -> dict:
     """A definition with its variables, the transport its address or command stands for, and `npx -y pkg` in one line taken apart.
     Other programs say `type` for the transport and `disabled` for what koda calls enabled."""
     if not isinstance(spec, dict):
-        raise ValueError("{…} 꼴이 아니다")
+        raise ValueError(fact("server_no_object"))
     spec = _expand(spec, _env_values() if values is None else values)
     kind = spec.pop("type", "") or ("http" if "url" in spec else "stdio" if "command" in spec else "")
     if kind := spec.get("transport", kind):
@@ -107,13 +109,13 @@ def _data(path: Path):
 def read_servers(path: Path) -> dict:
     """{name: definition} as the file has them. ValueError with the reason when it has none."""
     if not path.is_file():
-        raise ValueError("파일이 아니다")         # whoever opens a pipe waits without end
+        raise ValueError(fact("server_no_file"))         # whoever opens a pipe waits without end
     data = _data(path)
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     if not servers:
-        raise ValueError("mcpServers 항목이 없다")
+        raise ValueError(fact("server_no_servers"))
     if not isinstance(servers, dict):
-        raise ValueError('mcpServers 는 {"서버 이름": {…}} 꼴이어야 한다')
+        raise ValueError(fact("server_wrong_shape"))
     return servers
 
 
@@ -122,22 +124,22 @@ def definitions_in(folder: Path, values: dict | None = None) -> tuple[dict[str, 
     if values is None:          # and not when it is empty: _env_values() asks trust.py, and that asks here
         values = _env_values()
     found: dict[str, dict] = {}
-    wrong = {f.name: "형식 오류: .json 파일만 읽는다" for f in folder.glob("*.y*ml")}         # koda 0.2 read them too. This goes with 0.4
+    wrong = {f.name: fact("server_only_json") for f in folder.glob("*.y*ml")}         # koda 0.2 read them too. This goes with 0.4
     for f in sorted(folder.glob("*.json")):
         try:
             servers = read_servers(f)
         except Exception as e:
-            wrong[f.name] = f"형식 오류: {e}"
+            wrong[f.name] = fact("server_bad_file", why=e)
             continue
         for name, spec in servers.items():
             if tame(name) != name:
-                wrong[tame(name)] = f"형식 오류: {f.name} 의 이 서버 이름에 쓸 수 없는 문자가 있다"
+                wrong[tame(name)] = fact("server_bad_name", file=f.name)
                 continue
             wrong.pop(name, None)
             try:
                 found[name] = merged(found.get(name, {}), filled(spec, values))
             except ValueError as e:         # also a command with a quote that is not closed
-                wrong[name] = f"형식 오류: {f.name} 의 이 서버 설정을 읽지 못했다({e})"
+                wrong[name] = fact("server_bad_entry", file=f.name, why=e)
     return found, wrong
 
 
@@ -252,7 +254,7 @@ def server_of(name: str, spec: dict, cwd: str | Path | None = None, scope: str =
     if cwd and spec.get("transport") == "stdio":
         spec = {"cwd": str(cwd), **spec}
     missing = sorted(set(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False))))
-    error = f"환경변수 미설정: {', '.join(missing)}" if missing else ""
+    error = fact("server_no_variables", names=", ".join(missing)) if missing else ""
     return McpServer(name, scope, spec, error=error, broken=bool(missing), enabled=bool(spec.get("enabled", True)))
 
 
@@ -266,7 +268,7 @@ def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
         if scope == "project" and folder.name == "mcps" and (cwd is None or folder.parent == Path(cwd).resolve()) and not trust.answer(folder.parent):
             # Starting a server runs whatever its definition names, and it can have come with the repository. Not one the user has named with --mcps-dir.
             asked = [name for name, spec in definitions.items() if spec != {"enabled": False}]
-            wrong |= dict.fromkeys(asked, "허용 필요: 이 폴더가 정한 서버라 묻기 전에는 시작하지 않는다. 터미널에서 `koda trust` 로 보고 허용한다")
+            wrong |= dict.fromkeys(asked, fact("server_not_allowed"))
         for name, spec in definitions.items():
             whose, old, why = found.get(name, (scope, {}, ""))
             own = spec.get("url") or spec.get("command")
@@ -382,7 +384,7 @@ async def _open(server: McpServer) -> None:
     try:
         await asyncio.wait({opened, task}, timeout=server.startup_timeout, return_when=asyncio.FIRST_COMPLETED)
         if not opened.done():
-            raise task.done() and task.result() or TimeoutError(f"{server.startup_timeout}초 안에 준비되지 않았다. 설정의 startup_timeout 으로 바꿀 수 있다")
+            raise task.done() and task.result() or TimeoutError(fact("server_slow", seconds=server.startup_timeout))
         client, tools = opened.result()
         named = {name_of(server.name, t.name): t for t in tools}
         server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop), ""
@@ -434,7 +436,7 @@ async def _call(server: McpServer, name: str, args: dict):
             await _open(server)
         session = server._session
     if session is None or name not in session.calls:
-        raise ServerGone(server, "사용자가 껐다" if not server.enabled else server.error or "이 도구가 없어졌다")
+        raise ServerGone(server, fact("server_off") if not server.enabled else server.error or fact("server_no_tool"))
     try:
         return await _answer(session, session.calls[name](**args))
     except Exception as e:
@@ -542,5 +544,5 @@ async def load_mcp_tools(dirs, on_log=None, cwd: str | Path | None = None) -> li
     for s in await connect_mcp(dirs, cwd):
         tools += s.tools
         if on_log:
-            on_log(f"MCP '{s.name}' 로드 실패(건너뜀): {s.error}" if s.error else f"MCP '{s.name}': 도구 {len(s.tools)}개")
+            on_log(phrase("mcp.not_loaded", server=s.name, why=s.error) if s.error else phrase("mcp.loaded", server=s.name, n=len(s.tools)))
     return tools

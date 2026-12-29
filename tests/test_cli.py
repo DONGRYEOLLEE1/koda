@@ -125,8 +125,8 @@ def test_a_turn_is_stored_when_nobody_reads_what_koda_says_about_it(cli, tmp_pat
     monkeypatch.setattr(sys, "stderr", pipe)
     assert cli(argv, [step], stdin="하나\n둘\n") == code
     pipe.close()            # as Python does when it ends. What nobody has taken would make 120 of the exit code
-    [turn] = Session.load(tmp_path, Session.list_ids(tmp_path)[0]).turns
-    assert answer in turn["answer"] and turn["record"] == "수정한 파일: a.py"
+    session = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
+    assert answer in session.history[-1]["content"] and session.turns[-1]["record"] == "수정한 파일: a.py" and len(session.turns) == 1
 
 
 def test_a_conversation_nobody_can_read_any_more_ends(cli, tmp_path, monkeypatch):

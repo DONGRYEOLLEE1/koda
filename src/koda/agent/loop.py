@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from langchain_core.messages import SystemMessage, ToolMessage
 
 from ..config import RETRY_S
+from ..facts import fact
 from ..llm import asked_to_wait, ends_well, is_overflow, is_transient, remember_window
 from ..notes import ASIDE, note
 from ..prompts import note_text
@@ -121,7 +122,7 @@ class Loop:
                 self.on_phase("note:fell_back")
                 if turn.verdict != "fail":      # the answer was sent back for a reason, so it is not shown as if all were well
                     turn.verdict = "unverified"
-                    turn.verify_detail = f"답을 고치던 중 모델 호출이 실패해({type(e).__name__}) 그 전의 답을 보인다. 뒤에 나온 결과는 이 답에 들어 있지 않다."
+                    turn.verify_detail = fact("verdict_fell_back", error=type(e).__name__)
                 return best
             silent = stop.empty and best is not None and "empty" in turn.objections
             if silent:      # not before it was asked: the older answer can be the one that was refused
@@ -142,7 +143,7 @@ class Loop:
                     break
             else:
                 if silent and turn.verdict is None:
-                    turn.verdict, turn.verify_detail = "unverified", "뒤에 나온 결과를 보고 모델이 답하지 않아 그 전의 답을 보인다."
+                    turn.verdict, turn.verify_detail = "unverified", fact("verdict_no_second_answer")
                 return stop
 
     # --- until the next stop ---

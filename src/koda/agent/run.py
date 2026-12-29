@@ -17,6 +17,7 @@ from ..artifacts import ArtifactStore, Kept
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
 from ..diffscan import fair_share
+from ..facts import fact
 from ..letters import strange
 from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, window_of
 from ..mcp import load_mcp_tools
@@ -45,6 +46,7 @@ from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Transcript, text_of
+from ..words import phrase
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output
 from .context import Context
@@ -150,7 +152,7 @@ def _what_goes(ws: Workspace):
         if not path.is_dir() or path.is_symlink():
             return shown
         files = sum(1 for _, _, names in os.walk(path) for _ in names)
-        return {"about": f"폴더와 그 안의 파일 {files:,}개를 지운다", **shown}
+        return {"about": phrase("approval.folder", n=files), **shown}
     return about
 
 
@@ -389,7 +391,7 @@ class Agent:
         if log.checkpoint is None and not (log.refused or self._work_wanted):
             return ""
         if log.checkpoint is None and log.only_talked:      # a script that only sees the exit code must not take this for done
-            turn.verdict, turn.verify_detail = "fail" if log.idle else "unverified", "이 요청에서 바뀌거나 실행된 것이 없다."
+            turn.verdict, turn.verify_detail = "fail" if log.idle else "unverified", fact("verdict_nothing_done")
             return ""
         if not self.settings.koda_verify:
             return ""
@@ -397,7 +399,7 @@ class Agent:
         try:
             changed, diff = await asyncio.to_thread(self._evidence, log.checkpoint)
         except Exception as e:          # nor must a fault of koda's own cost the answer
-            turn.verdict, turn.verify_detail = "unverified", f"변경 내용을 확인하지 못했다: {e if isinstance(e, OSError) else type(e).__name__}"
+            turn.verdict, turn.verify_detail = "unverified", fact("verdict_no_evidence", why=e if isinstance(e, OSError) else type(e).__name__)
             return ""
         by_file = re.split(r"(?m)^(?=diff --git )", diff)
         turn.verdict, turn.verify_detail = await verify(
@@ -508,7 +510,7 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
             try:
                 mcp_tools = await load_mcp_tools(mcps_dir, on_log=lambda m: on_phase(f"mcp:{m}"), cwd=ws.root)
             except Exception as e:
-                on_phase(f"mcp:로드 실패 {type(e).__name__}")
+                on_phase(f"mcp:{phrase('server.none_loaded', error=type(e).__name__)}")
     kit = _kit(session, ws, settings, models, log, mcp_tools, on_phase, ask)
     return Agent(session, ws, settings, models, kit, approver, on_token, on_phase, log, inbox, callbacks)
 

@@ -31,6 +31,7 @@ from uuid import uuid4
 from .credentials import names_secret, redact
 from .config import store_of
 from .diffscan import fair_share
+from .facts import fact, stored
 from .files import (
     GIT_TIMEOUT_S,
     LARGE_BYTES,
@@ -184,12 +185,12 @@ def way_back(root: Path, before: str | None, edits: dict[str, list[Edit]], ran: 
     after: a snapshot from the end of the turn, when there is one already.
     """
     if not before:
-        return {"why": "git 이 없거나 폴더가 너무 커서, 턴을 시작할 때의 파일을 기록하지 못했다"}
+        return {"why": stored(fact("no_way_back_start"))}
     try:
         checkpoints = Checkpoints(root)
         record = checkpoints.record(before, after or checkpoints.take(like=before), edits, ran)
     except Exception as e:          # nor must a fault of koda's own cost the user the turn
-        return {"why": f"턴이 끝난 뒤의 파일을 기록하지 못했다: {str(e) or type(e).__name__}"}
+        return {"why": stored(fact("no_way_back_end", why=e if str(e) else type(e).__name__))}
     return {"record": record} if record else None
 
 
@@ -228,7 +229,7 @@ class Checkpoints:
         try:
             r = subprocess.run(["git", *_SETTINGS, *args], cwd=str(self.root), env=env, stdout=stdout, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT_S, **given)
         except subprocess.TimeoutExpired:
-            raise TimeoutError(f"git {args[0]} 이(가) {GIT_TIMEOUT_S}초 안에 끝나지 않았다") from None
+            raise TimeoutError(fact("git_slow", command=args[0], seconds=GIT_TIMEOUT_S)) from None
         if r.returncode:
             raise OSError(r.stderr.decode("utf-8", "replace").strip()[:300])
         return r.stdout or b""
@@ -243,7 +244,7 @@ class Checkpoints:
         self.dir.mkdir(parents=True, exist_ok=True)
         with open(self.dir / "koda.lock", "w") as f:
             if not locked(f, GIT_TIMEOUT_S):
-                raise TimeoutError(f"다른 koda 가 {self.dir} 을(를) 쓰고 있다")
+                raise TimeoutError(fact("store_busy", folder=self.dir))
             (self.dir / "index.lock").unlink(missing_ok=True)
             yield
 
@@ -281,7 +282,7 @@ class Checkpoints:
                     (self.dir / "index").unlink(missing_ok=True)        # it is damaged, or names objects of a repository that is gone
         if like is None:
             return ""
-        raise OSError("작업 뒤의 상태를 기록하지 못했다")
+        raise OSError(fact("no_way_back_after"))
 
     def _take(self, borrow: bool, ask: bool) -> str:
         """borrow: takes what the project's own repository has already read. ask: see _holds()."""
@@ -330,7 +331,7 @@ class Checkpoints:
         names, until = sorted(files), time.monotonic() + GIT_TIMEOUT_S
         for i in range(0, len(names), _BATCH):
             if time.monotonic() > until:
-                raise TimeoutError(f"파일 {len(names)}개를 {GIT_TIMEOUT_S}초 안에 읽지 못했다")
+                raise TimeoutError(fact("files_slow", n=len(names), seconds=GIT_TIMEOUT_S))
             part = self._lines(names[i:i + _BATCH], b"\0")
             self._git("update-index", "--add", "--remove", "--replace", "-z", "--stdin", stdin=part, borrow=borrow)
 
@@ -480,7 +481,7 @@ class Checkpoints:
         except TimeoutError:
             raise
         except (OSError, ValueError):
-            raise OSError("이 턴의 기록이 더는 남아 있지 않다") from None
+            raise OSError(fact("no_way_back_gone")) from None
         if "files" in kept:         # by koda 0.2.0, which kept the changes themselves and took them all for the turn's own
             files = [Change(*c, was=kept.get("renamed", {}).get(c[0], "")) for c in kept["files"] if c[1] != c[2] and "folder" not in c]
             moved = {now: old for now, old, *_ in [*kept.get("moves", []), *kept.get("over", {}).items()]}
