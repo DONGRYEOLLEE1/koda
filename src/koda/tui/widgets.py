@@ -332,6 +332,7 @@ class StepLine(Collapsible):
         elif not self.ended and self._secs:
             text += "\n".join([f" · {elapsed_text(self._secs)}", *(f"  {' ' if n else '⎿'} {line}" for n, line in enumerate(self._newest() if self.collapsed else []))])
         self.title = Content(text)      # brackets in it are no markup
+        self._title._layout_updates += 1            # Textual 8.2 counts two changes in a row as one, and could go on with the height it has measured between them
 
     def _newest(self) -> list[str]:
         """The last lines of what it prints. Of the very last one, which may go on, the end: a row of dots would seem to stand still."""

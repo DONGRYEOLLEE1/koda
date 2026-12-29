@@ -15,6 +15,7 @@ pytest.importorskip("textual")
 
 from rich.console import Console, Group
 from textual.events import Key
+from textual.widget import Widget
 from textual.widgets import Static
 from textual.widgets.text_area import Selection
 
@@ -1609,6 +1610,24 @@ def test_the_end_of_what_a_running_command_prints_stands_below_its_line(tmp_path
     asyncio.run(go())
 
 
+def test_what_a_command_prints_is_seen_however_the_layout_falls(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(100, 34)) as pilot:
+            step = StepLine("명령 · 테스트", "run_command", "⏺", "pytest")
+            await app._active.conv.mount(step)
+            await pilot.pause()
+            step.prints("eins", 5)
+            for _ in range(3):          # other things on the screen have changed, and are laid out before Textual gets to this one
+                for widget in filter(lambda it: isinstance(it, Widget), step.ancestors_with_self):
+                    widget._clear_arrangement_cache()
+                app.screen._refresh_layout(app.screen.size)
+            step.prints("eins\nzwei\ndrei", 5)
+            await pilot.pause()
+            assert step.region.height == 4 and _drawn(app).splitlines()[-1].strip() == "drei"
+    asyncio.run(go())
+
+
 def test_looks_that_run_side_by_side_keep_apart_what_they_print(tmp_path, monkeypatch):
     from types import SimpleNamespace
     clock = [100.0]
@@ -2518,14 +2537,11 @@ def test_edit_diff_is_shown_in_conversation_not_folded(tmp_path):
         async with app.run_test(size=(120, 40)) as pilot:
             app.post_message(ToolStart("r1", "edit_file", "calc.py"))
             app.post_message(ToolEnd("r1", "수정함: calc.py (+1/-1)", name="edit_file", diff="@@ -1 +1 @@\n-x = 1\n+x = 10"))
-            assert await _wait(pilot, lambda: bool(app.query(DiffBlock)))
+            assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock"])             # which says what the line of a step would say
             block = app.query_one(DiffBlock)
-            assert block.parent is app._active.conv                       # 과정 그룹 안이 아니라 대화 직속
-            assert _conv_types(app) == ["DiffBlock"]             # which says what the line of a step would say
             # 다음 도구는 diff 아래 새 그룹으로 (시간순 유지)
             app.post_message(ToolStart("r2", "read_file", "calc.py"))
-            assert await _wait(pilot, lambda: len(app.query(ProcessGroup)) == 1)
-            assert _conv_types(app) == ["DiffBlock", "ProcessGroup"]
+            assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock", "ProcessGroup"])
             # 턴이 끝나 과정이 접혀도 diff 는 그대로 보인다
             app.post_message(ToolEnd("r2", "내용", ok=True, name="read_file"))
             for w in app._active.turn.widgets:
