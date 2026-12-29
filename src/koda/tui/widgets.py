@@ -438,8 +438,11 @@ def todo_text(todos: list[dict], rows: int = 6) -> Text:
     return out
 
 
+_A_MOMENT_S = 0.7
+
+
 class Question(ModalScreen[object]):
-    """A dialog that needs an answer: one letter alone, and Enter. The mouse and Esc count at once.
+    """A dialog that needs an answer: one letter alone or its number, and Enter. The mouse and Esc count at once. The numbers are for those whose keyboard writes no y.
 
     It can come up while the user types. So its buttons never take the focus, or the Enter at the end of a request would press one, and what is
     longer than an answer goes on to the prompt.
@@ -455,6 +458,7 @@ class Question(ModalScreen[object]):
         self._answers = answers
         self._letters = "·".join(letter for letter, *_ in answers)
         self._line = ""         # typed since the last Enter
+        self._since, self._early = time.monotonic(), False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="question"):
@@ -464,10 +468,10 @@ class Question(ModalScreen[object]):
             with Vertical(id="question_answers"):
                 if self._note:
                     yield Static(self._note, id="question_note", markup=False)
-                yield Static(f"{self._letters} 중 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
+                yield Static(f"번호나 글자({self._letters}) 하나를 누르고 Enter 로 답합니다.", id="question_keys", markup=False)
                 with Horizontal():
-                    for letter, words, variant, id, _ in self._answers:
-                        button = Button(f"{words} ({letter})", variant=variant, id=id)
+                    for n, (letter, words, variant, id, _) in enumerate(self._answers, 1):
+                        button = Button(f"{n}·{letter} {words}", variant=variant, id=id)
                         button.can_focus = False
                         yield button
 
@@ -481,15 +485,19 @@ class Question(ModalScreen[object]):
         if event.key == "backspace":
             self._line = self._line[:-1]
         elif event.is_printable:
+            event.stop()
+            if not self._line:          # a number typed as this comes up was meant for the prompt: nobody can have read the question
+                self._early = time.monotonic() - self._since < _A_MOMENT_S
             self._line += event.character
         elif event.key == "enter" and self._line:
-            for letter, *_, value in self._answers:
-                if self._line.lower() == letter:
+            number = int(self._line) if len(self._line) == 1 and self._line.isdecimal() and not self._early else 0         # some keyboards have digits of their own
+            for n, (letter, *_, value) in enumerate(self._answers, 1):
+                if self._line.lower() == letter or number == n:
                     self.dismiss(value)
                     return
             self._hand_on("\n")
             # In the row of the hint: another one would push the question out of a small window.
-            self.query_one("#question_keys", Static).update(f"답이 아닙니다. {self._letters} 중 하나만 누르고 Enter")
+            self.query_one("#question_keys", Static).update(f"답이 아닙니다. 번호나 글자({self._letters}) 하나만 누르고 Enter")
 
     def _hand_on(self, end: str = "") -> None:
         """More than a letter was meant for the prompt behind this dialog. A dialog in between can have been asking for a key."""
