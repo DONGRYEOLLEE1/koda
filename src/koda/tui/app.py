@@ -119,6 +119,7 @@ _IDLE_ONLY = ("/compact", "/undo")      # they touch the history and the files t
 _WANT_WORDS = ("/rename", "/remember")
 _TYPING_PAUSE_S = 1.0       # without a key before a question comes up, or letters meant for the prompt would answer it
 _REVIEW_AFTER_S = 20.0      # of quiet before a session is looked through for things to remember. The next request would share a local server with that
+_BETWEEN_CARDS_S = 1.5      # after an answer until a notice comes that has waited for it. The next card is often right behind
 _AGAIN_S = 2.0              # in which a second Ctrl+C or Esc belongs to the first
 _WARNING_S = 8.0            # how long a warning or an error stays. Textual's own time is for a word in passing
 _ON_SCREEN = 50             # requests a conversation shows at most
@@ -349,6 +350,7 @@ class KodaTui(App):
     #session_dialog { width: 90%; max-width: 110; height: auto; max-height: 80%; border: thick $primary;
                       background: $surface; padding: 1 2; }
     #session_title { margin-bottom: 1; }
+    #session_list { text-wrap: nowrap; text-overflow: ellipsis; }
     McpScreen { align: center middle; }
     #mcp_dialog { width: 90%; max-width: 110; height: auto; max-height: 80%; border: thick $primary;
                   background: $surface; padding: 1 2; }
@@ -423,7 +425,8 @@ class KodaTui(App):
         self._mcp_lock = asyncio.Lock()       # changes in a row come one after the other, or each would start servers the other knows nothing of
 
         self._runs: dict[str, SessionRun] = {}
-        self._untold: list[tuple[str, str]] = []            # notices that wait, see _tell_beside()
+        self._untold: list[tuple[str, str, str]] = []           # notices that wait, see _tell_beside(), and those of them that were told last
+        self._told: list[tuple[str, str, str]] = []
         self._active_id = session.id
         self._new_run(session)
 
@@ -531,10 +534,22 @@ class KodaTui(App):
 
     def _tell_beside(self, message: str, title: str = "") -> None:
         """A notice that has nothing to do with what somebody is just asked. It would cover the card, so it waits for the answer."""
-        if self._active.question is None:
-            self.notify(message, title=title)
-        else:
-            self._untold.append((message, title))
+        self._untold.append((message, title, "information"))
+        self._tell_untold()
+
+    def _tell_untold(self) -> None:
+        if self._untold and self._active.question is None:
+            self._told, self._untold = self._untold, []
+            for message, title, severity in self._told:
+                self.notify(message, title=title, severity=severity)
+
+    def _notices_give_way(self) -> None:
+        """To a card that comes up. Behind it come back those that somebody has to know, and has hardly had the time to read."""
+        for notice in list(self._notifications):
+            its = notice.message, notice.title, notice.severity
+            if notice.time_left > 1 and (its in self._told or notice.severity != "information"):
+                self._untold.append(its)
+        self.clear_notifications()
 
     def on_mount(self) -> None:
         self.register_theme(KODA_DARK)
@@ -2372,11 +2387,10 @@ class KodaTui(App):
                 here = False
             elif here:
                 self._pen.focus()
+            self._notices_give_way()
             asked.comes_up(prompt.text, here)
         elif self._untold:
-            for message, title in self._untold:
-                self.notify(message, title=title)
-            self._untold = []
+            self.set_timer(_BETWEEN_CARDS_S, self._tell_untold)
         self._sync_activity()
 
     def sees_question(self) -> None:

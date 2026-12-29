@@ -546,6 +546,29 @@ def test_no_line_of_a_card_is_missing_at_any_width_and_it_comes_to_rest(tmp_path
     assert record == [False]
 
 
+def test_a_card_with_pictures_looks_from_the_start_as_it_stays(tmp_path, monkeypatch):
+    # The pictures have their places only once they know their width, and for a moment there seemed to be no room for the frame.
+    from test_pictures import png
+    monkeypatch.setattr("koda.tui.pictures.drawn_by", lambda app: True)
+    monkeypatch.setattr("koda.tui.pictures._tell", lambda app, sequence: None)
+    files = [png(tmp_path / f"{n}.png", 1280, 800) for n in range(2)]
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        await in_thread(kw["ask"], "어느 쪽이 좋아요?", [("왼쪽", "글이 먼저 보입니다", str(files[0])), ("가운데", "", str(files[1]))])
+        return _result(final="끝")
+
+    async def act(app, pilot):
+        asked, looks = app._active.question, []
+        for size in (None, (99, 30), (100, 30)):
+            if size:
+                await pilot.resize_terminal(*size)
+            await pilot.pause(0.3)
+            looks.append((asked.has_class("-tight"), asked._keys.display, asked.outer_size.height))
+        assert looks[0] == looks[2] and not looks[0][0] and looks[0][1], looks
+        await pilot.press("escape")
+    played(tmp_path, [], act, agent=fake, size=(100, 30))
+
+
 def test_a_card_is_as_high_as_what_it_says(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         await in_thread(approver, "edit_file", {"path": "a.py", "diff": "@@ -1,2 +1,2 @@\n a\n-b\n+c"})
@@ -790,6 +813,8 @@ def test_a_number_that_is_the_name_of_an_answer_is_heard_as_that(tmp_path, label
         await pilot.press(*typed, "enter")
         if hears == typed and typed not in labels and not any(label.startswith(typed) for label in labels):         # somebody can have thought better of the first number
             assert not record and f"'{typed}' 을(를) 답으로 보낼까요?" in hint(app) and app.query_one("#prompt").text == typed
+            await pilot.press("backspace", typed[-1], "enter")          # what it says is done, but one digit too few was deleted
+            assert not record and "답으로 보낼까요?" in hint(app)
             await pilot.press("enter")
         assert await _wait(pilot, lambda: record)
     played(tmp_path, [], act, agent=fake)

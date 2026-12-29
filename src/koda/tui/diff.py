@@ -110,12 +110,13 @@ class Diff(Visual):
         self.rows, self._on = rows(diff), on
         self.title: Content | None = None           # a line above it
         self._digits = max((len(str(row.number)) for row in self.rows if row.number), default=1)
-        self._width, self._lines = 0, []
+        self._made: dict[int, list[_Line]] = {}         # for the last two widths, because a card is measured with its frame and without
+        self._lines: list[_Line] = []           # those that stand on the screen
 
     def _made_for(self, width: int) -> list[_Line]:
-        if width != self._width:
-            self._width, self._lines = width, [line for row in self.rows for line in _folded(row, self._room(width))]
-        return self._lines
+        if width not in self._made:
+            self._made = {**dict([*self._made.items()][-1:]), width: [line for row in self.rows for line in _folded(row, self._room(width))]}
+        return self._made[width]
 
     def _room(self, width: int) -> int:
         return max(8, width - self._digits - 4)
@@ -131,7 +132,8 @@ class Diff(Visual):
         looks = {sign: _Look(*(base + its for its in look)) for sign, look in _looks(self._on.app.theme_variables).items()}
         chosen = chosen_ground(self._on) if options.selection else Style()
         strips = self.title.render_strips(width, 1, style, options) if self.title else []
-        for y, line in enumerate(self._made_for(width), len(strips)):
+        self._lines = self._made_for(width)
+        for y, line in enumerate(self._lines, len(strips)):
             row, look = line.row, looks[line.row.sign]
             front = " " * (self._digits + 4) if line.start else f" {row.number or '':>{self._digits}} {row.sign if row.sign != '…' else '⋯'} "
             first, last = _chosen(line, options.selection.get_span(y) if options.selection else None)

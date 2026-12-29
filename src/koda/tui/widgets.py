@@ -296,10 +296,14 @@ _CAME = "  ⎿ "          # between what a step was about and what came of it
 
 
 def _with_its_end(line: Content, width: int) -> Content:
-    """Of one line that is longer than its place: how it ended is what somebody looks for who scrolls back, so what it was about gives way."""
+    """Of one line that is longer than its place: how it ended is what somebody looks for who scrolls back, so what it was about gives way, and of a path the folders."""
     about, sign, came = line.plain.rpartition(_CAME)
     room = max(width * 2 // 5, width - cell_len(sign + came))
-    return line if not sign or width < 1 or "\n" in line.plain or cell_len(about) <= room else Content(f"{set_cell_size(about, room - 1).rstrip()}…{sign}{came}")
+    if not sign or width < 1 or "\n" in line.plain or cell_len(about) <= room:
+        return line
+    does, dot, what = about.rpartition(" · ")
+    short = f"{does}{dot}{end_of(what, max(8, room - cell_len(does + dot)))}" if "/" in what and " " not in what else f"{set_cell_size(about, room - 1).rstrip()}…"
+    return Content(f"{short}{sign}{came}")
 
 
 class CollapsibleTitle(_collapsible.CollapsibleTitle):
@@ -1360,17 +1364,28 @@ class SessionPicker(ModalScreen[str | None]):
         super().__init__()
         self._sessions = sessions
 
-    @staticmethod
-    def _label(s: dict) -> Content:
-        return Content.assemble((named(s)[:60], "bold"), f"  ◌ {phrase('session.left')}" * (s["state"] == "left"), (f"  {ago(s['updated'])} · {phrase('session.turns', n=s['turns'])} · {s['id']}", "$text-quiet"))
+    def _rows(self, width: int) -> list[Content]:
+        """Each session in one line: a long name gives way, and in a narrow window the number that only `/resume <number>` asks for."""
+        left = [f"  ◌ {phrase('session.left')}" * (s["state"] == "left") for s in self._sessions]
+        about = [f"{ago(s['updated'])} · {phrase('session.turns', n=s['turns'])}" + f" · {s['id']}" * (width >= 80) for s in self._sessions]
+        most = max(12, width - max(map(cell_len, about), default=0) - 2)
+        names = [name if cell_len(name) <= (room := most - cell_len(mark)) else f"{set_cell_size(name, max(1, room - 1)).rstrip()}…" for name, mark in zip(map(named, self._sessions), left)]
+        column = max((cell_len(name + mark) for name, mark in zip(names, left)), default=0) + 2
+        return [Content.assemble((name, "bold"), mark, " " * (column - cell_len(name + mark)), (what, "$text-quiet")) for name, mark, what in zip(names, left, about)]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session_dialog"):
             yield Static(phrase("session.pick"), id="session_title", markup=False)
-            yield OptionList(*(Option(self._label(s), id=s["id"]) for s in self._sessions), id="session_list")
+            yield OptionList(*(Option(row, id=s["id"]) for row, s in zip(self._rows(80), self._sessions)), id="session_list")
 
     def on_resize(self) -> None:
         _fits_below_its_title(self.query_one("#session_list"))
+        self.call_after_refresh(self._fit)
+
+    def _fit(self) -> None:
+        listed = self.query_one("#session_list", OptionList)
+        for n, row in enumerate(self._rows(listed.scrollable_content_region.width - 2)):
+            listed.replace_option_prompt_at_index(n, row)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option.id)

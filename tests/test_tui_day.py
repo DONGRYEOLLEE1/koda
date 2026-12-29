@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage
 from rich.cells import cell_len
 from test_tui import _conv_types, _drawn, _footers, _make_app, _panel_ids, _panel_key, _panel_row, _result, _said, _static_text, _submit, _turn_done, _wait
 from textual.color import Color
+from textual.content import Content
 from textual.theme import BUILTIN_THEMES
 from textual.visual import RenderOptions
 from textual.widgets import Markdown
@@ -28,7 +29,7 @@ from koda.tui.app import KODA_DARK
 from koda.tui.diff import Diff, _folded
 from koda.tui.model import ToolEnd, ToolStart
 from koda.tui.question import Question
-from koda.tui.widgets import DiffBlock, ProcessGroup, SessionPicker, StepLine, TurnEnd, Welcome
+from koda.tui.widgets import DiffBlock, ProcessGroup, SessionPicker, StepLine, TurnEnd, Welcome, _with_its_end
 
 
 def drawn(change: Diff, width: int) -> list[str]:
@@ -805,20 +806,58 @@ def test_a_line_that_is_too_long_still_says_how_it_ended(tmp_path, width, line):
     asyncio.run(go())
 
 
-def test_a_notice_that_is_about_something_else_waits_for_the_answer(tmp_path):
+def test_a_notice_that_is_about_something_else_lies_on_no_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "_BETWEEN_CARDS_S", 0.4)
+
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        if task == "묻는 일":
-            await in_thread(approver, "run_command", {"command": "touch x"})
+        for n in range(3):
+            await in_thread(approver, "run_command", {"command": f"touch {n}"})
+            await asyncio.sleep(0.1 if n == 0 else 0.7)
         return _result(final="끝")
 
     async def go():
         app = _make_app(tmp_path, fake)
         async with app.run_test(size=(100, 24)) as pilot:
+            told = lambda: [n.message for n in app._notifications]
+            card = lambda: app._active.question is not None and app._active.question.request.args["command"]
             await _submit(pilot, "묻는 일")
-            assert await _wait(pilot, lambda: app._active.question is not None)
+            assert await _wait(pilot, lambda: card() == "touch 0")
             app._tell_beside("다른 세션이 끝났습니다")
+            app.notify("서버에 연결하지 못했습니다", severity="warning")
             await pilot.pause(0.1)
-            assert not app._notifications
+            assert told() == ["서버에 연결하지 못했습니다"]          # that may be about what stands there
+            for n in (1, 2):
+                await pilot.press("escape")         # the next card comes at once, and the one behind it when the notices stand there already
+                assert await _wait(pilot, lambda: card() == f"touch {n}")
+                await pilot.pause(0.1)
+                assert told() == []
             await pilot.press("escape")
-            assert await _wait(pilot, lambda: [n.message for n in app._notifications] == ["다른 세션이 끝났습니다"])
+            assert await _wait(pilot, lambda: sorted(told()) == ["다른 세션이 끝났습니다", "서버에 연결하지 못했습니다"])
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("line, width, seen", [
+    ("⏺ Edit · packages/frontend/src/components/schedule/ScheduleEditor.tsx  ⎿ failed · the place to change was not found", 78, "⏺ Edit · …ule/ScheduleEditor.tsx  ⎿ failed · the place to change was not found"),
+    ("⏺ 명령 · 테스트 전부 돌리기 a/b  ⎿ exit_code=0 · 21 passed", 40, "⏺ 명령 · 테스트…  ⎿ exit_code=0 · 21 passed"),
+    ("⏺ 읽기 · a.py  ⎿ 12줄", 40, "⏺ 읽기 · a.py  ⎿ 12줄"), ("⏺ 읽기 · 끝이 없는 긴 이름의 무엇", 20, "⏺ 읽기 · 끝이 없는 긴 이름의 무엇")])
+def test_of_a_path_the_folders_give_way(line, width, seen):
+    assert _with_its_end(Content(line), width).plain == seen
+
+
+@pytest.mark.parametrize("width, number", [(120, True), (80, False), (60, False)])
+def test_each_session_has_one_line_in_the_list(tmp_path, width, number):
+    names = ["README.md 를 다시 쓰기", "한 줄짜리 셸 명령을 하나만 주고 그것이 무엇을 하는지 설명도 함께 해줘", "짧다"]
+    for n, name in enumerate(names):
+        _saved(tmp_path, f"id{n}", name, left=n == 2)
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(width, 24)) as pilot:
+            await _submit(pilot, "/resume")
+            assert await _wait(pilot, lambda: isinstance(app.screen, SessionPicker))
+            await pilot.pause(0.1)
+            rows = ["".join(s.text for s in strip) for strip in app.screen._compositor.render_strips()]
+            told = [row for row in rows if "요청 1개" in row]
+            assert len(told) == 3 and len({cell_len(row[:row.index("방금")]) for row in told}) == 1 and ("id0" in "".join(told)) is number, told
+            assert any("하던 일 남음" in row and "짧다" in row for row in told) and sum("…" in row for row in told) == (width == 60 or width == 80)
     asyncio.run(go())

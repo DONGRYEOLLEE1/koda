@@ -37,6 +37,7 @@ DELETES = ("backspace", "ctrl+h", "delete", "ctrl+w", "alt+backspace", "ctrl+bac
 LOW = 20            # lines of a window in which not everything can stand at once
 _LEAST = 3          # of what is asked that are seen, if that is possible at all
 _FRAME = 4          # of the frame, and of the empty lines around the answers
+_SIDES = 4          # cells beside a line: the frame, the space behind it and the free column of the scroll bar
 _DRAWN_S = 0.15     # after which a new size has been drawn
 A_MOMENT_S = 0.7       # What is typed this soon after a question has come up was meant for something else: nobody can have read it
 
@@ -137,7 +138,7 @@ class Question(_Measured, Vertical):
         self._first = self._was_at = first
         self._at: int | None = first            # the answer the keys have chosen, None behind a number that is none
         self._typed = ""            # on the card, and stands nowhere as a text. _was_at: where the mark stood before that
-        self._sure_of = ""          # the text of which was asked whether it is the answer
+        self._sure_of, self._sure_at = "", 0.0          # the text of which was asked whether it is the answer, and when
         self._numbers = not any(answer.title[:1].isdecimal() for answer in answers)         # a number alone chooses. Not where "12" is an answer, and "1" its beginning
         width = max(cell_len(answer.title) for answer in answers)
         said, change = Static(body, classes="question-body", markup=False), DiffView(classes="question-body", markup=False)
@@ -152,7 +153,6 @@ class Question(_Measured, Vertical):
         self._found = ""            # what stood in it when it came into view
         self._rows = 0              # of the window
         self._more = False          # there is more of the text than can be seen
-        self._tight_in: tuple | None = None         # the place in which it has given up its frame
         self._timer: Timer | None = None
         self._since = time.monotonic()
         self._in_front = 0.0        # when the terminal came there, from behind another window
@@ -195,28 +195,39 @@ class Question(_Measured, Vertical):
 
     def _make_room(self) -> None:
         """The answers go before the text, which can be turned. Where that leaves next to nothing of the text, the card does without its frame first. All of it
-        comes from heights that do not change by what is done here, or the card would never come to rest. In cells, because Textual leaves out any other limit in
-        what is docked and as high as its content."""
-        high = lambda parts: sum(part.outer_size.height + part.styles.margin.height for part in parts if part.display)
-        answers, text = high([*self._previews, *self._choices, *filter(None, [self._field])]), high(self._body.children) if self._body.display else 0
-        if answers and self._rows and self.is_attached:
-            place, width = self.parent.size.height, max(1, max(part.outer_size.width for part in (*self._choices, *filter(None, [self._field]))))
-            keys = lambda more, tight: Content(hint).get_height(self._keys.styles, width) if (hint := self._hint(more, tight)) else 0
-            room = place - answers - _FRAME - keys(False, False)
-            here = (self.parent.size, self._field is not None)
-            tight = self._rows < LOW or room < min(text, _LEAST) or self._tight_in == here          # without the frame there is more room for each line, which can be enough for the frame, and so on for ever
-            self._tight_in = here if tight else None
+        is measured for the width that a line would have, and not looked up: what Textual tells is the size of before. And what the card looks like now has no
+        say in it, because without its frame it has more room for each line, would find that there is room for the frame again, and so on for ever."""
+        if self._rows and self.is_attached and all(choice.is_mounted for choice in self._choices):
+            tight = self._rows < LOW
+            if not tight:
+                room, text, width = self._measured(False)
+                tight = room - self._high(self._hint(False, False), width) < min(text, _LEAST)
             if tight:
-                room = place - answers - 1 - keys(False, True)
-            if text > (most := min(room, self._rows * self._share // 100)):         # to say so can take another line
-                most = min(most, place - answers - (1 if tight else _FRAME) - keys(True, tight))
-            self._more, self._body.styles.max_height = text > most, max(1, most)
+                room, text, width = self._measured(True)
+            most = min(room - self._high(self._hint(False, tight), width), self._rows * self._share // 100)
+            if text > most:         # to say so can take another line
+                most = min(most, room - self._high(self._hint(True, tight), width))
+            self._more, self._body.styles.max_height = text > most, max(1, most)            # in cells, because Textual leaves out any other limit in what is docked and as high as its content
             self.set_class(tight, "-tight")
         hint = self._hint(self._more, self.has_class("-tight"))
         self._keys.update(hint)
         self._keys.display = bool(hint)
         if (at := self._marked) is not None and (choice := self._choices[at]).is_attached and choice.display:
             self.scroll_to_widget(choice, animate=False)            # where the answers alone are higher than the window
+
+    def _measured(self, tight: bool) -> tuple[int, int, int]:
+        """(the lines that are left for the text and the last line, the lines of the text, the cells of a line). tight: in a card without its frame."""
+        place, seen = self.parent.size, self.screen.size
+        width = max(1, place.width - (_SIDES if not tight else _SIDES - 2))
+        high = lambda part, width: part.get_content_height(Size(width, seen.height), seen, width) + part.styles.margin.height
+        answers = sum(high(part, width) for part in (*self._previews, *self._choices) if part.display)
+        if self._field is not None:
+            answers += min(self._field.wrapped_document.height, 3) if tight else min(self._field.wrapped_document.height, 8) + 1            # as the styles have it
+        text = sum(high(part, width - 1) for part in self._body.children) if self._body.display else 0          # with a scroll bar of its own
+        return place.height - answers - (1 if tight else _FRAME), text, width
+
+    def _high(self, hint: str, width: int) -> int:
+        return Content(hint).get_height(self._keys.styles, width) if hint else 0
 
     # --- what stands in the prompt ---
 
@@ -250,7 +261,7 @@ class Question(_Measured, Vertical):
     def prompt_has(self, written: str) -> None:
         if written != self._written:        # an answer that was none has been cleared away, and what was said of it stays
             early = not self._written and self._too_soon(time.monotonic())
-            self._written, self.older, self._said = written, bool(written) and (self.older or early), ""
+            self._written, self.older, self._said, self._sure_of = written, bool(written) and (self.older or early), "", ""
             self._draft = self._draft and bool(written)
             self._draw()
 
@@ -374,9 +385,10 @@ class Question(_Measured, Vertical):
             self._said = phrase("question.no_answer")
             self._draw()
             return None
-        elif self._sure_of != text and self._is_all_numbers(text.strip()):
-            self._sure_of, self._said = text, phrase("question.is_that_it", typed=text.strip())
-            self._draw()
+        elif self._is_all_numbers(text.strip()) and (self._sure_of != text or at - self._sure_at < A_MOMENT_S):
+            if self._sure_of != text:
+                self._sure_of, self._sure_at, self._said = text, time.monotonic(), phrase("question.is_that_it", typed=text.strip())
+                self._draw()
             return None
         else:
             self._replied = True
