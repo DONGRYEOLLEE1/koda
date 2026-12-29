@@ -147,6 +147,11 @@ class Memory:
         kept = {scope: _lines(self.entries(scope)) for scope in SCOPES}
         return load_prompt("memory").format(**{place: text or "(없음)" for place, text in kept.items()}) if any(kept.values()) else ""
 
+    def told(self) -> str:
+        """The same for the person."""
+        kept = {scope: _lines(self.entries(scope)) for scope in SCOPES}
+        return "\n\n".join(f"### {phrase(f'memory.of_{scope}')}\n{text or phrase('memory.none')}" for scope, text in kept.items()) if any(kept.values()) else ""
+
     def holding(self, part: str, scope: str) -> str:
         """The one entry with these words in it, which `replaces` would take away as a whole. "" when there is none, or more than one."""
         _, hits = _find(entries := self.entries(scope), part)

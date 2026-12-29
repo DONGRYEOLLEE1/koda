@@ -9,9 +9,10 @@ from datetime import datetime
 from langchain_core.tools import ToolException, tool
 
 from ..artifacts import redact
+from ..facts import again
 from ..transcript import Transcript, text_of
 
-_FINDINGS = ("job", "over", "verify", "doubt", "memo")      # notes that hold a result, or what the agent has written down
+_FINDINGS = ("job", "over", "crew", "verify", "doubt", "memo")      # notes that hold a result, or what the agent has written down
 _HITS = 8
 _AROUND = 160       # characters in front of a hit, and as many from there on
 
@@ -92,7 +93,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
                 data = json.loads(p.read_text(encoding="utf-8"))
                 day = datetime.fromtimestamp(data.get("updated_at") or p.stat().st_mtime).strftime("%Y-%m-%d")
                 for t in reversed(data.get("turns") or []):
-                    text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"한 일: {t['record']}" if t.get("record") else ""]))
+                    text = "\n".join(filter(None, [f"요청: {t.get('task', '')}", f"답: {t.get('answer', '')}", f"({again(t['ended'])})" if t.get("ended") else "", f"한 일: {t['record']}" if t.get("record") else ""]))
                     if fit := _find(text, words):
                         doubt = " · 검증 실패" if t.get("verdict") == "fail" else ""
                         hits.append((fit, f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}"))

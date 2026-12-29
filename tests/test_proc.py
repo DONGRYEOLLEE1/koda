@@ -319,3 +319,15 @@ def test_an_output_without_a_line_break_begins_behind_what_could_be_half_a_secre
     key = "sk-" + "a1B2" * 12
     asyncio.run(proc.Jobs().run("x", ["bash", "-c", f"printf '%s' '{key}'; head -c 4070 /dev/zero | tr '\\0' .; sleep 0.6"], tmp_path, dict(os.environ), 20, watch=watch))
     assert seen and "a1B2" not in seen[0] and set(seen[0]) == {"."}
+
+
+@pytest.mark.parametrize("printed, seen", [
+    (b"old line\n" * 500 + b"downloading\n" + b"".join(b"\r|####      | %d/400" % n for n in range(400)), "|####      | 399/400"),         # a bar writes each of its states over the last
+    ("주문을 처리했습니다".encode()[:-1], "주문을 처리했습니"), ("주문을 처리했습니다\n".encode("cp949"), "주문을 처리했습니다"),
+    (b"done\nconnecting to postgres://orders:Zk3vQ9wLr7Tb", "done\nconnecting to …"), (b"connecting to postgres://orders:secret@db\n", "connecting to postgres://orders:secret@db"),
+    (b"....................F", "....................F"), (b"[##########", "[##########"), (b"", "")])
+def test_what_is_still_being_written_is_shown_as_far_as_it_can_be_read(tmp_path, printed, seen):
+    command = proc.Command("true", ["true"], tmp_path, dict(os.environ))
+    os.write(command._out.fileno(), printed)
+    assert command.newest() == seen
+    command.close()

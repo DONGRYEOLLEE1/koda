@@ -64,6 +64,7 @@ class ApprovalRequest(SessionMessage):
     offers: Sequence = ()
     why: str = ""
     who: str = ""
+    changing: str | None = None         # what the person has made of the command so far, while something else is asked
 
 
 @dataclass

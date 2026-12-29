@@ -689,7 +689,7 @@ def _chat_command(line: str, session: Session, ws: Workspace, memory: Memory, se
             _err(memory.refused(e))
     elif name == "/memory":
         try:
-            _err(memory.read() or phrase("memory.empty"))
+            _err(memory.told() or phrase("memory.empty"))
         except (OSError, ValueError) as e:
             _err(phrase("memory.unreadable", error=e))
     else:

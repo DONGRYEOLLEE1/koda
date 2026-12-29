@@ -12,6 +12,8 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 pytest.importorskip("textual")
 
+from textual.events import Key
+from textual.widgets import Static
 from textual.widgets.text_area import Selection
 
 import koda.tui.runner as turn_mod
@@ -21,7 +23,8 @@ from koda.memory import Memory
 from koda.config import store_of
 from koda.session import Session
 from koda.tui.app import KodaTui
-from koda.tui.model import PhaseEvent, ReasoningEnd, TokenChunk, ToolEnd, ToolStart
+from koda.tui.model import PhaseEvent, ReasoningEnd, TokenChunk, ToolEnd, ToolOutput, ToolStart, TurnFailed
+from koda.tui.past import cut_step
 from koda.approvals import preview
 from koda.tui.question import Question
 from koda.tui.tool_handler import ToolActivityHandler, about, title_of
@@ -34,7 +37,7 @@ from koda.tui.widgets import (
     ReasoningStep,
     StepLine,
     WorkLine,
-    first_line,
+    gist,
 )
 from koda.workspace import Workspace
 
@@ -111,7 +114,7 @@ def _footers(app) -> list[str]:
 @pytest.fixture(autouse=True)
 def _no_pause_for_a_person(monkeypatch):
     """See test_question.py for the tests that are about it."""
-    monkeypatch.setattr("koda.tui.question._A_MOMENT_S", 0)
+    monkeypatch.setattr("koda.tui.question.A_MOMENT_S", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -348,6 +351,39 @@ def test_turn_failed_recovers(tmp_path):
             footer = "\n".join(_footers(app))
             assert "턴 실패: RuntimeError: boom" in footer
             assert not app.query_one("#prompt").disabled
+            assert not _said(app, "boom")           # it stands in front of the person, and a notice would hide the prompt
+            await app._active.conv.mount(Static("\n".join(map(str, range(90)))), before=0)
+            await _submit(pilot, "한 번 더")
+            assert await _wait(pilot, lambda: len(_footers(app)) == 2)
+            app._active.conv.scroll_home(animate=False)
+            await pilot.pause()
+            app._active.conv.release_anchor()
+            app._active.runner.post(TurnFailed("boom"))
+            assert await _wait(pilot, lambda: _said(app, "boom"))           # who reads further up hears of it
+    asyncio.run(go())
+
+
+def test_the_conversation_is_paged_from_the_prompt(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(90, 24)) as pilot:
+            conv, prompt = app._active.conv, app.query_one("#prompt", PromptArea)
+            await conv.mount(Static("\n".join(f"line {n}" for n in range(100))))
+            conv.anchor()
+            await pilot.pause()
+            end = conv.scroll_offset.y
+            await pilot.press("pageup")
+            await pilot.pause()
+            assert end - conv.scroll_offset.y == conv.size.height - 2 and not app._follows(conv) and prompt.has_focus
+            await pilot.press("pageup", "pagedown", "pagedown")
+            await pilot.pause()
+            assert conv.scroll_offset.y == end and app._follows(conv)         # at the end it is followed again
+            prompt.text = "\n".join(map(str, range(40)))
+            await pilot.pause()
+            stands = conv.scroll_offset.y
+            await pilot.press("pageup")             # a long text has pages of its own
+            await pilot.pause()
+            assert conv.scroll_offset.y == stands
     asyncio.run(go())
 
 
@@ -622,8 +658,8 @@ def test_tool_step_mounts_in_group_and_finishes(tmp_path):
             app.post_message(ToolEnd("r1", "exit_code=0\n3 passed\n", ok=True, name="run_command"))
             assert await _wait(pilot, lambda: app.query_one(StepLine).has_class("-ok"))
             assert "⎿ 3 passed" in step.title.plain and "3 passed" in _static_text(step._body)
-            assert first_line("exit_code=0\n..      [100%]\n") == ".. [100%]"   # 공백 정규화
-            assert first_line("exit_code=1\n\nboom") == "exit_code=1 · boom"
+            assert gist("exit_code=0\n..      [100%]\n") == ".. [100%]"   # 공백 정규화
+            assert gist("exit_code=1\ncollected 2 items\n\n1 failed, 1 passed\n(koda: 위의 수정보다 먼저 시작한 명령이다)") == "exit_code=1 · 1 failed, 1 passed"        # a program says at its end how it went
             assert app._active.turn.steps == {}                  # 매칭 후 dict 에서 pop
     asyncio.run(go())
 
@@ -771,6 +807,7 @@ def test_maximize_command_removed_even_with_tool_block(tmp_path):
             assert title.allow_maximize is True   # 전제: 이 위젯은 원래 maximize 가능
             maximize = app.screen.action_maximize
             ours = list(app.get_system_commands(app.screen))
+            assert [c.title for c in ours] == ["테마", "종료", "명령과 키", "화면 저장"] and all(re.search("[가-힣]", c.help) for c in ours)
             assert all(c.callback != maximize for c in ours)                  # 우리 override: 제거됨
             base = list(super(type(app), app).get_system_commands(app.screen))
             assert any(c.callback == maximize for c in base)                  # 대조: 기본은 제공함
@@ -820,7 +857,9 @@ def test_ctrl_c_once_cancels_turn_twice_exits(tmp_path):
             assert await _wait(pilot, lambda: app._active.busy and app.runner._turn is not None and "긴 답변" in _written(app._active))
             inp = app.query_one("#prompt", PromptArea)
             inp.text = "hi"
-            inp.selection = Selection((0, 0), (0, 2))          # TextArea 내부 선택은 화면 선택이 아니라 copy 로 빠지지 않는다
+            inp.selection = Selection((0, 0), (0, 2))
+            await pilot.press("ctrl+c")         # copies what is selected, as docs/tui.md says of all that is dragged over
+            assert app._active.busy and app.clipboard == "hi" and not inp.selected_text
             await pilot.press("ctrl+c")
             assert await _wait(pilot, lambda: not app._active.busy and cancelled == ["긴 질문"])
             footers = _footers(app)
@@ -1510,7 +1549,6 @@ def test_steps_fold_into_a_sentence_when_the_agent_speaks(tmp_path):
 def test_the_end_of_what_a_running_command_prints_stands_below_its_line(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from koda.tui.model import ToolOutput
     clock = [100.0]
     monkeypatch.setattr("koda.tui.widgets.time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
 
@@ -1539,10 +1577,91 @@ def test_the_end_of_what_a_running_command_prints_stands_below_its_line(tmp_path
             app.post_message(ToolOutput("1", "late"))
             await pilot.pause()
             assert "late" not in _drawn(app)
+            app.post_message(ToolStart("3", "run_command", "점검"))
+            assert await _wait(pilot, lambda: row()[-1] == "⏺ 명령 · 점검")
+            app.post_message(ToolOutput("3", "." * 400 + "F"))
+            assert await _wait(pilot, lambda: row()[-1].endswith(".F")) and row()[-1].startswith("⎿ …")          # of a line without an end what comes last
+            cut_step(app._active.turn.steps.pop("3"), "3")
+            assert await _wait(pilot, lambda: row()[-1] == "⏺ 명령 · 점검  ⎿ (중단됨)") and _static_text(app.query(StepLine).last()._body).endswith(".F")       # why it was stopped can still be read
             await pilot.resize_terminal(100, 16)            # where not everything can stand at once
             app.post_message(ToolStart("2", "job", ""))
             app.post_message(ToolOutput("2", text))
             assert await _wait(pilot, lambda: row()[-1].startswith("tests/test_7.py")) and row()[-3].startswith("⏺ 뒤에서 도는 명령 확인")
+    asyncio.run(go())
+
+
+def test_looks_that_run_side_by_side_keep_apart_what_they_print(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    clock = [100.0]
+    monkeypatch.setattr("koda.tui.widgets.time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(100, 34)) as pilot:
+            row = lambda: [line.strip() for line in _drawn(app).splitlines()]
+            app._begin(app._active)
+            for n, name in enumerate(("하나", "둘", "셋")):
+                app.post_message(ToolStart(str(n), "run_readonly_command", name, f"cat {n}"))
+            app.post_message(ToolEnd("2", "exit_code=0\n답은 42", name="run_readonly_command"))
+            app.post_message(ToolOutput("0", "alpha 1\nalpha 2"))
+            assert await _wait(pilot, lambda: row()[-2:] == ["⎿ alpha 1", "alpha 2"])
+            app.post_message(ToolOutput("1", "beta 1"))
+            assert await _wait(pilot, lambda: row()[-2:] == ["⎿ 하나: alpha 2", "둘: beta 1"])
+            step = app.query_one(ExploreStep)
+            step.collapsed = False
+            await pilot.pause()
+            body = _static_text(step._body)
+            assert body.index("alpha 2") < body.index("beta 1") < body.index("답은 42")          # what is there already can be read
+            step.collapsed = True
+            for n in "01":
+                app.post_message(ToolEnd(n, "exit_code=0\nx", name="run_readonly_command"))
+            assert await _wait(pilot, lambda: step.ended and row()[-1].endswith("조사 하나, 둘, 셋"))
+            clock[0] += 9           # a look that joins later has a time of its own
+            app.post_message(ToolStart("3", "read_file", "a.py"))
+            clock[0] += 1
+            await pilot.pause(0.3)
+            assert row()[-1].endswith("읽기 a.py")
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("up", [0, 1])
+def test_the_view_stays_where_somebody_reads_when_a_command_ends(tmp_path, up):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(90, 24)) as pilot:
+            conv = app._active.conv
+            await conv.mount(Static("\n".join(f"line {n}" for n in range(60))))
+            app._begin(app._active)
+            app.post_message(ToolStart("1", "run_command", "테스트"))
+            app.post_message(ToolOutput("1", "a\nb\nc\nd\ne"))
+            assert await _wait(pilot, lambda: "⎿ a" in _drawn(app))
+            conv.scroll_end(animate=False)
+            await pilot.pause()
+            if up:
+                conv.release_anchor()
+                conv.scroll_relative(y=-up, animate=False)
+                await pilot.pause()
+            before = conv.scroll_offset.y
+            app.post_message(ToolEnd("1", "exit_code=0\nok", name="run_command"))
+            assert await _wait(pilot, lambda: "⎿ ok" in _drawn(app))
+            await pilot.pause()
+            assert (conv.scroll_offset.y == before) == bool(up) and conv.is_vertical_scroll_end == (not up)
+    asyncio.run(go())
+
+
+def test_a_running_command_that_is_opened_shows_its_newest_lines(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(90, 24)) as pilot:
+            await app._active.conv.mount(Static("\n".join(f"line {n}" for n in range(60))))
+            app._active.conv.anchor()
+            app._begin(app._active)
+            app.post_message(ToolStart("1", "run_command", "빌드"))
+            app.post_message(ToolOutput("1", "\n".join(f"step {n}" for n in range(80))))
+            assert await _wait(pilot, lambda: "step 79" in _drawn(app))
+            await pilot.click(app.query_one(StepLine).query_one("CollapsibleTitle"), offset=(6, 0))
+            await pilot.pause(0.3)
+            assert not app.query_one(StepLine).collapsed and "step 79" in _drawn(app) and "step 70" in _drawn(app)
     asyncio.run(go())
 
 
@@ -1933,6 +2052,7 @@ def test_notifications_with_brackets_do_not_crash(tmp_path):
                 await pilot.press("escape")
                 return body
             helped = await shown("/help")
+            assert "Ctrl+B" in helped and "PgUp PgDn" in helped         # what the keys do stands there too
             assert "/undo\n" in helped and "/quit" not in helped and "[provider=" in helped      # /model 단축 문법의 [provider=…] 가 목록에 실린다
             app.runner.memory.remember("[대괄호] 가 든 메모리 [b]굵게[/b]")
             assert "[대괄호] 가 든 메모리 [b]굵게[/b]" in await shown("/memory")
@@ -2843,7 +2963,6 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
 @pytest.mark.parametrize("second", ["#confirm_yes", "#confirm_no"])
 def test_undo_shows_the_files_and_puts_them_back(tmp_path, second):
     from koda.checkpoint import Checkpoints
-    from textual.widgets import Static
     (tmp_path / "a.py").write_text("x = 1\n")
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
@@ -3354,12 +3473,69 @@ def test_quit_in_the_palette_asks_as_the_key_does(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test() as pilot:
             app._begin(app._active)
-            quit, = [c.callback for c in app.get_system_commands(app.screen) if c.title == "Quit"]
+            quit, = [c.callback for c in app.get_system_commands(app.screen) if c.title == "종료"]
             await quit()
             await pilot.pause()
             assert app.return_value is None and _said(app, "한 번 더 누르면")
             await quit()
             assert await _wait(pilot, lambda: app.return_value is not None)
+    asyncio.run(go())
+
+
+def test_koda_survives_a_window_that_gets_very_narrow(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 30)) as pilot:
+            panel, prompt = app.query_one("#session_panel"), app.query_one("#prompt")
+            assert panel.display
+            app.query_one("#sp_list").focus()
+            for width in (99, 60, 35, 34, 33, 32, 29):
+                await pilot.resize_terminal(width, 30)
+                await pilot.pause()
+                assert not panel.display and prompt.has_focus and app._exception is None
+            await pilot.press("ctrl+b")             # by hand it can be opened there all the same
+            for width in (34, 33, 29, 60):
+                await pilot.resize_terminal(width, 30)
+                await pilot.pause()
+                assert panel.display and app._exception is None
+            await pilot.resize_terminal(120, 30)
+            await pilot.pause()
+            assert panel.display
+    asyncio.run(go())
+
+
+def test_what_is_typed_while_koda_starts_is_written_as_it_was_typed(tmp_path, monkeypatch):
+    words, mounts = "do not 멈추지 말고", KodaTui.on_mount          # d and n are shortcuts in the list of sessions
+
+    def on_mount(app):
+        for letter in words[:9]:
+            app.post_message(Key(letter, letter))
+        mounts(app)
+        for letter in words[9:]:
+            app.post_message(Key(letter, letter))
+    monkeypatch.setattr(KodaTui, "on_mount", on_mount)
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", PromptArea)
+            assert await _wait(pilot, lambda: len(prompt.text) == len(words)) and prompt.text == words and app._active.question is None
+    asyncio.run(go())
+
+
+def test_letters_that_come_at_once_keep_their_order_when_the_prompt_gets_the_keys(tmp_path):
+    """A keyboard for Chinese or Japanese writes several with one key."""
+    async def go():
+        app, words = _make_app(tmp_path, None), "今日は天気がいいから散歩に行く"
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", PromptArea)
+            app._active.conv.focus()
+            await pilot.pause()
+            for n, letter in enumerate(words):
+                if n == 6:
+                    prompt.focus()
+                app.post_message(Key(letter, letter))
+            assert await _wait(pilot, lambda: len(prompt.text) == len(words)) and prompt.text == words
     asyncio.run(go())
 
 

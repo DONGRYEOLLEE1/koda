@@ -11,7 +11,7 @@ class Fact(str):
     """As a text it is what the model reads."""
 
     said: str               # what the person reads
-    known_as: list | None   # its name and fields, for a file: whoever reads that later may want another language
+    known_as: list | None   # its name and fields, or what stands between its parts and the parts, for a file: whoever reads that later may want another language
 
 
 def _with(text: str, said: str, known_as: list | None = None) -> Fact:
@@ -28,7 +28,7 @@ def fact(name: str, /, **fields) -> Fact:
 
 def joined(by: str, parts: Iterable[str]) -> Fact:
     parts = list(parts)
-    return _with(by.join(parts), by.join(map(said, parts)))
+    return _with(by.join(parts), by.join(map(said, parts)), [by, [stored(part) for part in parts]])
 
 
 def stored(what: object) -> object:
@@ -38,4 +38,7 @@ def stored(what: object) -> object:
 
 
 def again(kept: object) -> object:
-    return fact(kept[0], **{field: again(value) for field, value in kept[1].items()}) if isinstance(kept, list) else kept
+    if not isinstance(kept, list):
+        return kept
+    name, more = kept
+    return joined(name, map(again, more)) if isinstance(more, list) else fact(name, **{field: again(value) for field, value in more.items()})

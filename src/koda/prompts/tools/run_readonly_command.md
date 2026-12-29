@@ -9,4 +9,4 @@
 Args:
     command: 한 줄 셸 명령(파이프·글롭 허용). 예 `grep -rn TODO src | head`
     timeout: 초 단위 실행 상한
-    description: 이 명령이 하는 일을 사용자가 알아볼 한 구절, 사용자가 쓰는 언어로
+    description: 이 명령이 하는 일을 사용자가 알아볼 한 구절. 사용자가 요청에 쓴 언어로 적는다

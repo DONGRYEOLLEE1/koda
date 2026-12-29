@@ -332,7 +332,7 @@ class Grants:
         kinds = [_kinds(words, self._root) for words in _more_than_reads(command, self._root) or []]
         said = dict.fromkeys(f"`{_begins(shlex.join(both[0]))} …`" for both in kinds if both)
         if kinds and all(kinds) and len(said) <= _MOST_IN_A_QUESTION:
-            narrow = Scope("commands", phrase("approval.commands", commands=", ".join(said)), tuple(k for both in kinds for k in both))
+            narrow = Scope("commands", phrase("approval.commands", commands=visible(", ".join(said))), tuple(k for both in kinds for k in both))
         return [narrow, Scope("shell", phrase("approval.all_commands"))]
 
 
@@ -361,18 +361,22 @@ class SessionApprover:
 
     def __call__(self, name: str, args: dict, why: str = "") -> bool | Changed | None:
         stop = self._stop
-        if not why and self.grants.covers(name, args):
+        if self.allowed(name, args, why):
             return True
         with self._one:     # explorers that work side by side can ask at the same moment, and then an answer could reach the wrong question
             if stop.is_set():
                 return False
-            if not why and self.grants.covers(name, args):      # by the answer to the question before
+            if self.allowed(name, args, why):       # by the answer to the question before
                 return True
             answer = self._ask(name, args, self.grants.offers(name, args), stop, why)
             if isinstance(answer, Scope):
                 self.grants.add(answer)
                 return True
             return answer if answer is None or isinstance(answer, Changed) else answer is True
+
+    def allowed(self, name: str, args: dict, why: str = "") -> bool:
+        """For the session, so nobody is asked."""
+        return not why and self.grants.covers(name, args)
 
     @property
     def asking(self) -> bool:

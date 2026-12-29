@@ -6,6 +6,12 @@ What koda has to tell both the model and the person, as the model reads it. The 
 ## did_ran
 실행한 명령 {n}개, 마지막은 `{last}` → {came}
 
+## did_goes_on
+뒤에서 계속 돈다
+
+## did_not_finish
+끝까지 돌지 못했다
+
 ## did_halfway
 도중에 멈춘 호출(어디까지 됐는지 모른다): {calls}
 

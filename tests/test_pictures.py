@@ -328,6 +328,8 @@ def test_the_viewer_turns_and_follows_the_newest(tmp_path, ghostty, monkeypatch)
             await pilot.pause()
             assert view.scroll_offset.y == 0
             view.hide()
+            await pilot.press("left")           # it was on its way when the viewer was closed
+            view.action_newer()
             assert not ghostty.kept and view.path is None
     asyncio.run(go())
 
@@ -455,7 +457,7 @@ def test_an_enter_for_a_picture_that_a_card_has_pushed_away_is_no_yes(tmp_path, 
     from koda.tui.question import Choice
     monkeypatch.setattr("koda.tui.app.drawn_by", lambda app: True)
     monkeypatch.setattr("koda.tui.app._TYPING_PAUSE_S", 0.05)
-    monkeypatch.setattr("koda.tui.question._A_MOMENT_S", 0)
+    monkeypatch.setattr("koda.tui.question.A_MOMENT_S", 0)
     go_on, record, home = [], [], png(tmp_path / "home.png", 1280, 800)
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
@@ -601,7 +603,7 @@ def test_pictures_belong_to_the_steps_they_stand_below(tmp_path, ghostty):
 def test_answers_with_pictures_stand_side_by_side_and_open_large(tmp_path, ghostty, monkeypatch):
     from test_question import Choice, Previews, Q, _asked, card, in_thread
     from test_tui import _make_app, _result, _submit, _turn_done, _wait
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0)
+    monkeypatch.setattr(Q, "A_MOMENT_S", 0)
     monkeypatch.setattr("koda.tui.app._TYPING_PAUSE_S", 0.05)
     files, record = [png(tmp_path / f"{name}.png", 900, 600) for name in ("left", "right")], []
 
@@ -622,7 +624,7 @@ def test_answers_with_pictures_stand_side_by_side_and_open_large(tmp_path, ghost
             assert "1 왼쪽 정렬" in names and "2 가운데" in names and card(app).max_scroll_y == 0 and card(app).query(Choice).last().region.bottom <= card(app).region.bottom
             await pilot.click(shown, offset=(line[0].width + 5, 2))
             large = app.query_one(Viewer)
-            assert await _wait(pilot, lambda: large.display and large.path == files[1])
+            assert await _wait(pilot, lambda: large.display and large.path == files[1]) and "2 가운데" in str(large.border_title)        # the number that answers, and not that of the picture
             await pilot.press("left")
             assert await _wait(pilot, lambda: large.path == files[0])
             await pilot.press("escape")

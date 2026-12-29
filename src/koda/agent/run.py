@@ -21,7 +21,7 @@ from ..letters import strange
 from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, window_of
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
-from ..notes import ASIDE
+from ..notes import ASIDE, AT_WORK, TITLE
 from ..proc import servers_in
 from ..project import Project, load_project
 from ..prompts import load_prompt, note_text
@@ -43,7 +43,7 @@ from ..tools.todo import as_list, in_words, last_list, make_todo_tool
 from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
-from ..transcript import Transcript, text_of
+from ..transcript import Decided, Transcript, text_of
 from ..words import phrase
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output
@@ -204,6 +204,12 @@ class _Ears:
         self._inbox, self._said = inbox, []
         self._known = 0         # how much of it the agent has heard
 
+    def decided(self, text: str, about: str) -> None:
+        """Something they have said with their hands. about: see Decided."""
+        words = Decided(text)
+        words.about = about
+        self._said.append(words)
+
     def heard(self) -> list[str]:
         self._said += self._inbox()
         new, self._known = self._said[self._known:], len(self._said)
@@ -217,7 +223,7 @@ class _Ears:
             nonlocal at
             self._said += self._inbox()
             new, at = self._said[at:], len(self._said)
-            return [note_text("said_meanwhile", text=text) for text in new]
+            return [note_text("said_meanwhile", text="\n".join(filter(None, [text, getattr(text, "about", "")]))) for text in new]
         return heard
 
 
@@ -247,6 +253,11 @@ class Agent:
         """Of a sub-agent. It has no skills."""
         return Head(transcript, (), self.kit.project, self.kit.memory, role)
 
+    def _decided(self, words: str) -> None:
+        """The person has changed a command, and it has run. From the result of the tool alone the agent would not believe that they wanted it."""
+        self.ears.decided(words, note_text("of_a_piece", title=TITLE.get()) if AT_WORK.get() else "")
+        self.on_phase(f"said:{words}")
+
     def new_loop(self, system: str, transcript: Transcript, tools: list, on_token, on_phase, inbox, seen: Seen, on_wait=lambda call: None, **more) -> Loop:
         def unseen(files: list[str]) -> None:
             for path in files:
@@ -254,7 +265,7 @@ class Agent:
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"))
+        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided)
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens)

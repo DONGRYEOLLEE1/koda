@@ -13,6 +13,7 @@ from langchain_core.messages.ai import add_ai_message_chunks
 from langchain_core.messages.utils import message_chunk_to_message
 
 from ..prompts import note_text
+from ..words import phrase
 from ..transcript import has_answer, own_content, part_of, text_of
 from .calls import tool_error
 
@@ -65,7 +66,7 @@ async def receive(stream, on_token, on_phase, watch: bool = True) -> AIMessage:
         return chunks[-1]
     message = message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
     if filtered(message) and not message.tool_calls:
-        why = "\n\n" * bool(written) + note_text("filtered")
+        why = "\n\n" * bool(written) + phrase("answer.filtered")
         on_token(why)
         meta = {**message.response_metadata, "finish_reason": "content_filter"}
         return AIMessage(written + why, response_metadata=meta, usage_metadata=message.usage_metadata)

@@ -17,7 +17,7 @@ from ..words import phrase
 from .model import ToolStart
 from .pictures import Pictures, is_new
 from .tool_handler import LOOKS, about, label_of, shown
-from .widgets import ExploreStep, ProcessGroup, StepLine, WorkLine, elapsed_text, in_short, line_for, went_wrong
+from .widgets import ExploreStep, ProcessGroup, StepLine, WorkLine, elapsed_text, in_short, line_for, not_run, went_wrong
 
 STOPPED = phrase("step.cut_off")
 
@@ -30,8 +30,9 @@ def finish_step(step: StepLine, run_id: str, output: str, ok: bool) -> None:
 
 
 def cut_step(step: StepLine, run_id: str) -> None:
-    """A call whose end never came."""
-    finish_step(step, run_id, STOPPED, ok=False)
+    """A call whose end never came. What it has printed is often why somebody has stopped it."""
+    printed = step.printed_by(run_id) if isinstance(step, ExploreStep) else step.printed
+    finish_step(step, run_id, f"{STOPPED}\n{printed}".rstrip(), ok=False)
     step.set_state(False)
 
 
@@ -69,7 +70,11 @@ class Call:
 
     @property
     def title(self) -> object:
-        return drawn([self])[0].title
+        """In the words of its line, whether that stands somewhere or not."""
+        shown = self.line
+        text = drawn([self])[0].title
+        self.line = shown
+        return text
 
     def start(self) -> ToolStart:
         raise NotImplementedError
@@ -93,7 +98,8 @@ class _Past(Call):
         super().__init__(str(number), name)
         self._args = args
         if result:
-            self.ends(result.data["content"], result.data.get("ok", True))
+            said, ok = result.data["content"], result.data.get("ok", True)
+            self.ends(said if ok or not said.startswith(FAILED) else phrase("tool.error", text=said.removeprefix(FAILED)), ok)
 
     def start(self) -> ToolStart:
         return ToolStart(self.id, self.name, about(self.name, self._args), shown(str(self._args.get("command") or "")))
@@ -183,6 +189,10 @@ def way_of(session: Session, turn: dict) -> Way:
                 name, result = call["name"], results.get((e.n, call["id"]))
                 fate = _fate(result)
                 if fate == "never" or name == todo.NAME:
+                    continue
+                if fate == "declined":
+                    ends(e.at)
+                    out.append(not_run(name, call["args"]))
                     continue
                 if name == ask.NAME:
                     question_text = str(call["args"].get("question") or "").strip()

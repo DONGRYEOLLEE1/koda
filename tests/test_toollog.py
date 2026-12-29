@@ -8,6 +8,7 @@ from langchain_core.messages import ToolMessage
 
 from koda.agent.toollog import ToolLog
 from koda.files import content_id
+from koda.prompts import section
 
 
 def _failed(text):
@@ -214,3 +215,5 @@ def test_what_the_tool_of_a_server_was_called_with_is_shown_without_its_password
 def test_the_digest_says_what_was_done():
     log = _log(_EDIT, _sh("ruff check ."), ("read_file", {"path": "b.py"}, "1| x"), _sh("pytest -q", 1))
     assert log.digest() == "수정한 파일: a.py · 실행한 명령 2개, 마지막은 `pytest -q` → exit_code=1 · 읽기·검색 등 1번" and ToolLog().digest() == ""
+    started = section("command", "started", job=1, pid=2, until=section("command", "until_answer"))         # which goes on with what the agent has to do now
+    assert _log(("run_command", {"command": "npm run dev"}, started)).digest() == "실행한 명령 1개, 마지막은 `npm run dev` → 뒤에서 계속 돈다"

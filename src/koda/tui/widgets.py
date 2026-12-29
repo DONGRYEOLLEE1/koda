@@ -10,13 +10,14 @@ from functools import partial
 from itertools import groupby
 from typing import Protocol
 
+from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
-from textual.events import Click, Paste
+from textual.events import Click, Key, Paste
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widget import Widget
@@ -26,12 +27,12 @@ from textual.widgets.option_list import Option, OptionDoesNotExist
 from ..config import PROVIDER_PROFILES
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
-from ..prompts import LANGUAGE, section
-from ..toolnames import SHELL_TOOLS
+from ..prompts import LANGUAGE, is_section, section
+from ..toolnames import EDIT_TOOLS, SHELL_TOOLS
 from ..words import language, phrase, said
 from .model import DIFF_TOOLS, ToolStart
-from .question import NEWLINE_KEYS, Question, confirmation
-from .tool_handler import LOOKS, label_of, title_of
+from .question import A_MOMENT_S, NEWLINE_KEYS, Question, confirmation
+from .tool_handler import LOOKS, about, label_of, shown, title_of
 
 
 class PromptArea(TextArea):
@@ -50,10 +51,21 @@ class PromptArea(TextArea):
 
         key: str
 
+    @dataclass
+    class Page(Message):
+        """Through the conversation, -1 for up and 1 for down."""
+
+        step: int
+
     # Set by the app.
     picker_open = False         # the keys of the list go to it then
     commands: Container[str] = ()       # koda's own
     question: Question | None = None        # what is asked above. With nothing written here it takes the keys
+    _rests_until = 0.0
+
+    def rests(self) -> None:
+        """Enter does nothing for a moment."""
+        self._rests_until = time.monotonic() + A_MOMENT_S
 
     def slash_token(self) -> tuple[str, tuple[int, int]] | None:
         """(the command that is being typed, where it begins)."""
@@ -75,12 +87,13 @@ class PromptArea(TextArea):
             return None
         return query, (row, i)
 
-    def _answers(self, question: Question, key: str) -> bool:
+    def _answers(self, question: Question, event: Key) -> bool:
         """Whether a key was for the question."""
+        key = event.key
         if key == "enter":
             if question.request is None and next(iter(self.text.split()), "") in self.commands:
                 return False        # the person asks koda for something else
-            if taken := question.takes(self.text):
+            if taken := question.takes(self.text, event.time):
                 self.clear()
             return taken is not False
         if key in ("pageup", "pagedown"):
@@ -108,7 +121,11 @@ class PromptArea(TextArea):
             event.prevent_default()
             self.post_message(self.PickerNav(event.key))
             return
-        if self.question is not None and self._answers(self.question, event.key):
+        if self.question is not None and self._answers(self.question, event):
+            event.stop()
+            event.prevent_default()
+            return
+        if event.key == "enter" and event.time < self._rests_until:
             event.stop()
             event.prevent_default()
             return
@@ -124,12 +141,18 @@ class PromptArea(TextArea):
             event.prevent_default()
             self.insert("\n")
             return
+        if event.key in ("pageup", "pagedown") and not self.max_scroll_y:         # it has pages of its own only where not all of its text can be seen
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Page(-1 if event.key == "pageup" else 1))
+            return
         await super()._on_key(event)
 
 
 MAX_EXPLORE = 32        # looks in one line
 _BRIEF_S = 2            # seconds after which the time of a step is shown
 _EXIT = re.compile(r"^exit_code=(-?\d+)\n")
+_REMARK = "(koda: "     # below an output, for the model
 
 
 def elapsed_text(secs: int) -> str:
@@ -141,34 +164,54 @@ def elapsed_text(secs: int) -> str:
     return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
 
 
-def first_line(output: str) -> str:
-    """What an output says in one line. Of a command that failed the exit code comes first."""
+def _end_of(line: str, width: int) -> str:
+    """As much of the end of a line as there are cells for it. width: 0 and less where nobody knows it yet."""
+    if width < 2 or cell_len(line) <= width:
+        return line
+    start, room = len(line), width - 1
+    while start and room >= (cells := cell_len(line[start - 1])):
+        start, room = start - 1, room - cells
+    return f"…{line[start:]}"
+
+
+def gist(output: str) -> str:
+    """An output in one line: its first. A program says at its end how it went, so of a command it is the last, and the exit code goes first when it has failed."""
     m = _EXIT.match(output)
-    body = output[m.end():] if m else output
-    head = next((" ".join(line.split()) for line in body.splitlines() if line.strip()), "")
-    if m and m.group(1) != "0":
-        head = f"exit_code={m.group(1)}" + (f" · {head}" if head else "")
-    return head
+    lines = [" ".join(line.split()) for line in (output[m.end():] if m else output).splitlines() if line.strip()]
+    if not m:
+        return lines[0] if lines else ""
+    last = next((line for line in reversed(lines) if not line.startswith(_REMARK)), "").replace(section("command", "no_output"), phrase("step.no_output"))
+    return " · ".join(filter(None, [f"exit_code={m[1]}" if m[1] != "0" else "", last]))
 
 
 def came_of(tool: str, output: str, ok: bool, about: str = "") -> str:
     """What came of a call, in one line. koda has written its results for the model, so whoever reads another language gets that in words of their own.
     What a file, a program or a server has said stays as it is. about: see ToolStart."""
-    line = first_line(output)
-    if language() == LANGUAGE or tool.startswith("mcp__") or not line:
+    line = gist(output)
+    if line in ("", phrase("step.cut_off")):
+        return line
+    if tool in (*SHELL_TOOLS, "job") and ok and not _EXIT.match(output):
+        return phrase("came_of.goes_on") if any(is_section(output, "command", name) for name in ("goes_on", "started", "job_runs")) else \
+            phrase("came_of.stopped") if is_section(output, "command", "job_stopped") else phrase("came_of.done")
+    if language() == LANGUAGE or _EXIT.match(output) or tool.startswith("mcp__") and not is_section(line.partition(": ")[2].partition(": ")[2], "server_gone"):
         return line
     if not ok:
         return phrase("came_of.failed")
     if tool in DIFF_TOOLS and (counts := re.search(r"\(\+(\d+)/-(\d+)\)$", line)):
         return phrase("came_of.edited", path=about, added=counts[1], gone=counts[2])
-    if tool in SHELL_TOOLS:
-        ended = _EXIT.match(output)
-        return phrase("came_of.goes_on") if not ended else line.replace(section("command", "no_output"), phrase("step.no_output"))
     if tool == "search_text":
         return phrase("came_of.hits", n=int(re.findall(r"\d+", line.partition("]")[0])[-1]))
     if tool in ("read_file", "list_files"):         # a remark of koda stands in brackets, in place of lines or names
         return phrase("came_of.nothing") if line.startswith("(") and line.endswith(")") else line
     return line if tool == "analyze_image" else phrase("came_of.done")
+
+
+def _opened(tool: str, output: str, ok: bool) -> str:
+    """The output below a step that was opened. Where it is koda that speaks to the model there, whoever reads another language is told so."""
+    if not output or _EXIT.match(output):
+        return output.replace(section("command", "no_output"), phrase("step.no_output")) or phrase("step.no_output")
+    own = language() != LANGUAGE and not output.startswith(phrase("step.cut_off")) and not tool.startswith("mcp__") and (not ok or tool in EDIT_TOOLS)
+    return f"{phrase('step.for_the_model', language=phrase(f'lang.{LANGUAGE}'))}\n{output}" if own else output
 
 
 def went_wrong(output: str, ok: bool) -> bool:
@@ -214,9 +257,13 @@ class StepLine(Collapsible):
         if self._summary:
             text += f"  ⎿ {self._summary}"
         elif not self.ended and self._secs:
-            newest = [line.rstrip() for line in self._output.splitlines() if line.strip()][-self._rows:] if self.collapsed else []
-            text += "\n".join([f" · {elapsed_text(self._secs)}", *(f"  {' ' if n else '⎿'} {line}" for n, line in enumerate(newest))])
+            text += "\n".join([f" · {elapsed_text(self._secs)}", *(f"  {' ' if n else '⎿'} {line}" for n, line in enumerate(self._newest() if self.collapsed else []))])
         self.title = Content(text)      # brackets in it are no markup
+
+    def _newest(self) -> list[str]:
+        """The last lines of what it prints. Of the very last one, which may go on, the end: a row of dots would seem to stand still."""
+        lines = [line.rstrip() for line in self._output.splitlines() if line.strip()][-self._rows:]
+        return [*lines[:-1], _end_of(lines[-1], self.size.width - 6)] if lines else []
 
     def tick(self) -> None:
         """While it runs. One that is over in a moment never shows its time."""
@@ -225,14 +272,19 @@ class StepLine(Collapsible):
             self._secs = secs
             self._refresh_title()
 
-    def prints(self, output: str, rows: int) -> None:
-        """The end of what has come out until now. So many lines of it are seen below the title, and all of it when the step is open."""
+    def prints(self, output: str, rows: int, run_id: str = "") -> None:
+        """The end of what has come out until now. So many lines of it are seen below the title, and all of it when the step is open. run_id: the call, where several share a line."""
         if self.ended:
             return
         self._output, self._rows, self._secs = output, rows, max(1, int(time.monotonic() - self._began))
         self._refresh_title()
         if not self.collapsed:
             self._show_output()
+
+    def goes_on(self, began: float) -> None:
+        """It has been at work since then, and is drawn only now."""
+        self._began = began
+        self.tick()
 
     def _show_output(self) -> None:
         self._body.update("\n".join(filter(None, [self._command and f"$ {self._command}", self._output or phrase("step.running")])))
@@ -242,6 +294,19 @@ class StepLine(Collapsible):
         if self._output and not self.ended:
             self._refresh_title()
             self._show_output()
+
+    def scroll_visible(self, *args, **kwargs) -> None:
+        """Textual moves the view to the beginning of what was opened. Of a step that runs its end is what somebody wants to see."""
+        if self.ended:
+            super().scroll_visible(*args, **kwargs)
+
+    @property
+    def printed(self) -> str:
+        return self._output
+
+    def keeps_its_height(self) -> None:
+        """When it ends its last lines go. Whoever reads above it must not be moved by that."""
+        self.styles.min_height = self.size.height
 
     def set_state(self, ok: bool | None) -> None:
         """None: it runs. False: it was cut off."""
@@ -271,7 +336,7 @@ class StepLine(Collapsible):
         if self._tool_name in DIFF_TOOLS and body.startswith("@@"):
             self._body.update(Group(Text(self._summary), _diff(body)))
         else:
-            self._body.update((f"$ {self._command}\n" if self._command else "") + (output or phrase("step.no_output")))
+            self._body.update((f"$ {self._command}\n" if self._command else "") + _opened(self._tool_name, output, ok))
 
 
 def _diff(text: str) -> Syntax:
@@ -284,6 +349,7 @@ class ExploreStep(StepLine):
     def __init__(self) -> None:
         self._calls: dict[str, tuple[str, str, str]] = {}       # by the id: (tool, what it is about, command)
         self._outputs: dict[str, tuple[str, bool]] = {}
+        self._live: dict[str, str] = {}         # what those that run have printed
         super().__init__(phrase("step.looks"))
 
     @property
@@ -300,6 +366,8 @@ class ExploreStep(StepLine):
         return len(self._calls) < MAX_EXPLORE and not self.has_class("-fail")
 
     def add(self, run_id: str, tool: str, about: str, command: str = "") -> None:
+        if self.ended:          # the time of the looks before it is not its own
+            self._began, self._secs = time.monotonic(), 0
         self._calls[run_id] = tool, about, command
         self.set_state(None)
         parts = [phrase("step.looks")]
@@ -321,15 +389,36 @@ class ExploreStep(StepLine):
             return step
         return draw
 
-    def finish_one(self, run_id: str, output: str, ok: bool) -> None:
-        self._outputs[run_id], self._output = (output, ok), ""
-        if len(self._outputs) == len(self._calls):
-            self.set_state(True)
+    def prints(self, output: str, rows: int, run_id: str = "") -> None:
+        if run_id in self._calls and run_id not in self._outputs:
+            self._live[run_id] = output
+            super().prints(output, rows)
+
+    def printed_by(self, run_id: str) -> str:
+        return self._live.get(run_id, "")
+
+    def _newest(self) -> list[str]:
+        """Of several that print at the same time the last line of each, with its name."""
+        lines = {run_id: last for run_id, text in self._live.items() if (last := next((line.rstrip() for line in reversed(text.splitlines()) if line.strip()), ""))}
+        if len(lines) < 2:
+            self._output = next(iter(self._live.values()), "")
+            return super()._newest()
+        return [f"{self._calls[run_id][1]}: {line}" for run_id, line in lines.items()][-self._rows:]
+
+    def _show_output(self) -> None:
         parts = []
         for key, (tool, what, command) in self._calls.items():
-            body, _ = self._outputs.get(key, (phrase("step.running"), True))
-            parts.append(f"--- {title_of(tool, what)}\n" + (f"$ {command}\n" if command else "") + (body or phrase("step.no_output")))
+            body = _opened(tool, *self._outputs[key]) if key in self._outputs else self._live.get(key) or phrase("step.running")
+            parts.append(f"--- {title_of(tool, what)}\n" + (f"$ {command}\n" if command else "") + body)
         self._body.update("\n".join(parts))
+
+    def finish_one(self, run_id: str, output: str, ok: bool) -> None:
+        self._outputs[run_id] = output, ok
+        self._live.pop(run_id, None)
+        if len(self._outputs) == len(self._calls):
+            self.set_state(True)
+        self._refresh_title()
+        self._show_output()
 
 
 def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
@@ -339,6 +428,12 @@ def line_for(call: ToolStart, last: StepLine | None) -> StepLine:
     line = last if isinstance(last, ExploreStep) and last.open else ExploreStep()
     line.add(call.run_id, call.name, call.about, call.command)
     return line
+
+
+def not_run(tool: str, args: dict) -> Static:
+    """A call that the person did not let run. Its card has gone, and later nobody could see what it was."""
+    what = " ".join(shown(str(args.get("command") or "")).split()) or about(tool, args)
+    return Static(Content(f"⊘ {title_of(tool, what)}  ⎿ {phrase('step.not_run')}"), classes="not-run")
 
 
 class ReasoningStep(StepLine):
@@ -478,6 +573,8 @@ class ProcessGroup(Steps):
     def summarize(self) -> None:
         """Folds the group, once: whoever opens it again wants to read it."""
         if not self.told:
+            for step in self.steps():
+                step.styles.min_height = None
             self._folding = not self.collapsed
             self._tell(self.steps(), int(time.monotonic() - self._t0))
 

@@ -22,11 +22,13 @@ from ..notes import CALL
 from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..threads import in_thread
+from ..tools.ask import reply
 from ..toolnames import EDIT_TOOLS, OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS, SIDE_BY_SIDE
 from ..tools.filesystem import CUT_MARK
 from ..tools.sandbox import can_seal
 from ..transcript import _sendable
 from ..words import phrase
+from .toollog import short
 
 
 def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
@@ -39,23 +41,28 @@ def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
 class Gate:
     """Which calls may run. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at a shell command before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None, on_refused=lambda why: None):
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None, on_refused=lambda why: None, on_changed=lambda words: None):
         """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, a Changed, or None for other words: see SessionApprover.
         about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing.
         takes_away(call): the files whose uncommitted content a call would throw away along with its own changes.
-        on_wait: hears of a call for which a person is asked, and with None that they have answered. on_refused: why a command that they have changed does not run."""
+        on_wait: hears of a call for which a person is asked, and with None that they have answered. on_refused: why a command that they have changed does not run.
+        on_changed: what they have made of a command, once that has run."""
         self._approver, self._about, self._takes_away = approver, about or {}, takes_away
         self.root, self._log = root, log
         self._auto = getattr(approver, "auto", False)                   # --yolo: nobody is there to be asked
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
-        self._on_wait, self._on_refused = on_wait, on_refused
+        self._on_wait, self._on_refused, self.on_changed = on_wait, on_refused, on_changed
         self._told: set[str] = set()                                    # files the agent has been warned about
         self._in_words = False      # the user has answered to a call of this reply with something else than yes or no
 
     def _refuse(self, call: dict, text: str, why: str = "koda") -> ToolMessage:
         if self._log is not None:
             self._log.refuse(call, why)
-        return tool_error(call, text)
+        if not call.get("changed"):
+            return tool_error(call, text, "never" if why == "koda" else "declined")
+        refused = tool_error(call, f"{text}\n{note_text('rewritten_in_vain', command=short(command_text(call['args'])))}", "declined")
+        refused.additional_kwargs["args"] = call["args"]
+        return refused
 
     def _blocked(self, call: dict) -> ToolMessage | None:
         """No approval, --yolo included, gets past a deny."""
@@ -99,8 +106,8 @@ class Gate:
             return self._refuse(call, note_text("would_discard", what=gone))
         agreed = None if self._in_words else await self._agreed(call, gone)
         if isinstance(agreed, Changed):
+            call["changed"] = call.get("changed") or command_text(call["args"])            # what the agent wanted
             call["args"] = {name: value for name, value in call["args"].items() if name != "description"} | {"command": agreed.command}         # what the agent has said of its own is not said of this one
-            call["changed"] = True
             return await self.refusal(call)
         if agreed is None:      # what the user has written can be about all that comes after, so the agent reads it first
             self._in_words = True
@@ -117,14 +124,27 @@ class Gate:
             why = said(joined(". ", filter(None, [gone, reason])))           # the user may not know what a command of git throws away
             if call.get("changed") and not why:
                 return True         # they have written it themselves
-            self._on_wait(call)
+            if asked := not getattr(self._approver, "allowed", lambda *call: False)(call["name"], shown, why):
+                self._on_wait(call)
             answer = await in_thread(self._approver, call["name"], shown, *filter(None, [why]))
-            self._on_wait(None)
+            if asked:
+                self._on_wait(None)
             return answer
         except asyncio.CancelledError:
             if stop := getattr(self._approver, "cancel", None):
                 stop()
             raise
+
+
+def change_in_words(before: str, after: str) -> str:
+    """What the person has made of a command, as something they have said. Of a long one only the lines that differ: a whole script twice would fill the window, and the screen."""
+    if len(before) + len(after) < 600 and before.count("\n") + after.count("\n") < 4:
+        return reply(f"$ {before}", f"$ {after}")
+    old, new = before.splitlines(), after.splitlines()
+    first = next((n for n, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+    same = next((n for n, (a, b) in enumerate(zip(reversed(old[first:]), reversed(new[first:]))) if a != b), min(len(old), len(new)) - first)
+    lines = lambda sign, them: both_ends("\n".join(f"{sign} {line}" for line in them[first:len(them) - same]), 1500)
+    return reply(f"$ {short(before)}", "\n".join(filter(None, [lines("-", old), lines("+", new)])))
 
 
 # --- limits ---
@@ -298,6 +318,7 @@ class Calls:
         self._config = {"callbacks": list(callbacks)}
         self._before_change, self._edits = before_change, edits or nullcontext()
         self.begun: set[str] = set()        # calls of the last reply that a tool has got, however that has ended
+        self.on_change = lambda id, args: None          # hears of a call that begins with what the person has made of its arguments
 
     async def run(self, calls: list[dict], done) -> None:
         """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones,
@@ -352,13 +373,16 @@ class Calls:
         try:
             async with self._edits if call["name"] in EDIT_TOOLS else nullcontext():
                 self.begun.add(call["id"])
+                if call.get("changed"):
+                    self.on_change(call["id"], call["args"])
                 result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
         except Exception as e:      # the model can react to an error; without this one missing permission ends the whole turn
             result = tool_error(call, f"{type(e).__name__}: {e}", "")
         if not isinstance(result, ToolMessage):
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
         result = self.output.fit(result)
-        if call.get("changed"):
-            result.content += "\n" + note_text("rewritten", command=command_text(call["args"]))
+        if before := call.get("changed"):         # now it is something the person has said. A command they did not let run in the end is none, nor one that koda has kept back
+            result.content += "\n" + note_text("rewritten", command=short(command_text(call["args"])))
             result.additional_kwargs["args"] = call["args"]
+            self.gate.on_changed(change_in_words(before, command_text(call["args"])))
         return self._ways.noted(call, result) if self._ways else result

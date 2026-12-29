@@ -15,7 +15,9 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.events import Click, Key
+from textual.geometry import Region
 from textual.message import Message
+from textual.strip import Strip
 from textual.widgets import Static, TextArea
 
 from ..approvals import Changed, preview
@@ -29,7 +31,7 @@ from .tool_handler import label_of
 _MUTED = "$foreground 60%"      # Textual draws $text-muted at full strength inside of a text
 CHANGE = object()       # an answer that is none yet: the person wants to change the command first
 NEWLINE_KEYS = ("alt+enter", "shift+enter", "ctrl+j")      # the last one for terminals that make a plain Enter of the others
-_A_MOMENT_S = 0.7       # What is typed this soon after a question has come up was meant for something else: nobody can have read it
+A_MOMENT_S = 0.7       # What is typed this soon after a question has come up was meant for something else: nobody can have read it
 
 
 class Answer(NamedTuple):
@@ -57,8 +59,8 @@ class Choice(Horizontal):
             "❯ " if chosen else "  ", (f" {self._n} ", "bold $text on $warning" if chosen else "$foreground 80% on $foreground 12%")))
 
     def on_click(self, event: Click) -> None:
-        if event.chain == 1:        # the second click of two was for what stood here before
-            self.query_ancestor(Question).clicked(self.answer.value)
+        if event.chain == 1 and event.button == 1:          # the second click of two was for what stood here before, and another button for the menu of the terminal
+            self.query_ancestor(Question).clicked(self.answer.value, event.time)
 
 
 class _Command(TextArea):
@@ -76,11 +78,15 @@ class _Command(TextArea):
         event.stop()
         event.prevent_default()
         if event.key == "enter":
-            self._card.runs(self.text)
+            self._card.runs(self.text, event.time)
         elif event.key == "escape":
             self._card.asks_again()
         else:
             self.insert("\n")
+
+    def render_lines(self, crop: Region) -> list[Strip]:
+        """Textual can draw the window once more after the field has gone, and without its styles that would end koda."""
+        return super().render_lines(crop) if self.is_attached and self._component_styles else [Strip.blank(crop.width)] * crop.height
 
 
 class Question(Vertical):
@@ -111,9 +117,12 @@ class Question(Vertical):
         self._previews = [Previews(previews)] if previews else []
         self._title, self._whole, self._about, self._command = Content(title), body, about, command
         self._field: _Command | None = None         # with the command, while it is changed
+        self._found = ""            # what stood in it when it came into view
+        self._rows = 0              # of the window
         self._since = time.monotonic()
         self._written = ""          # what stands in the prompt
         self.older = False          # it was begun before the question came up, so it answers nothing
+        self._prompted = False      # the prompt has the keys while a command is changed
         self._here = True           # the keys come here. Somebody can be looking at a picture meanwhile, or at the list of sessions
         self._said = ""
         self._replied = False       # with words, which are on their way. A second Enter behind them is no yes
@@ -127,10 +136,11 @@ class Question(Vertical):
 
     def fit(self, rows: int) -> None:
         """Into a window of so many. In cells, because Textual leaves out any other limit in what is docked and as high as its content."""
+        self._rows = rows
         self._body.styles.max_height = max(1, rows * (20 if self._previews else 35) // 100)
         for previews in self._previews:
             previews.fit(rows)
-        self.call_after_refresh(self._make_room)
+        self.call_after_refresh(self.call_after_refresh, self._make_room)       # after the first drawing the text still scrolls as far as in the window before
 
     def _make_room(self) -> None:
         """The answers go before the text, which can be turned."""
@@ -143,15 +153,17 @@ class Question(Vertical):
     def comes_up(self, written: str, here: bool) -> None:
         """It is on the screen from now on, above a prompt with these words in it. here: the prompt has the keys."""
         self._since, self.older, self._written, self._here = time.monotonic(), bool(written), written, here
+        self._found = self._field.text if self._field is not None else ""
         self._draw()
 
     def gets_keys(self, here: bool) -> None:
-        self._here = here
+        """here: the prompt has them."""
+        self._here = self._prompted = here
         self._draw()
 
     def prompt_has(self, written: str) -> None:
         if written != self._written:        # an answer that was none has been cleared away, and what was said of it stays
-            early = self.request is not None and not self._written and time.monotonic() - self._since < _A_MOMENT_S
+            early = self.request is not None and not self._written and self._too_soon(time.monotonic())
             self._written, self.older, self._said = written, bool(written) and (self.older or early), ""
             self._draw()
 
@@ -169,7 +181,8 @@ class Question(Vertical):
 
     def _draw(self) -> None:
         if self._field is not None:
-            self._keys.update(self._said or phrase("question.change_keys"))
+            elsewhere = phrase("question.enter_replies") if self._written.strip() else phrase("question.enter_goes_back")
+            self._keys.update(self._said or (phrase("question.change_keys") if not self._prompted else elsewhere))
             self.add_class("-says")
             return
         at = None if self.older or not self._here else self._meant(self._written) if self._written.strip() else self._at
@@ -191,7 +204,7 @@ class Question(Vertical):
         self._keys.update(keys + more)
         self.set_class(at is None or bool(self._said), "-says")         # also where there is no room for what is usual
 
-    def takes(self, text: str) -> bool | None:
+    def takes(self, text: str, at: float) -> bool | None:
         """Enter in the prompt: True when its text was for the card, False when it is for the agent, None when it is for nobody and stays.
         Where letters answer, one that does not was meant to, with another keyboard on."""
         self.prompt_has(text)       # the news of its last letter can be behind this key
@@ -201,7 +214,7 @@ class Question(Vertical):
         if self._field is not None and not text.strip():
             self._field.focus()
         elif not text.strip():
-            self.action_confirm()
+            self._confirm(at)
         elif (n := self._meant(text)) is not None:
             self.give(self._answers[n].value)
         elif len(text.strip()) == 1 and any(answer.letter for answer in self._answers):
@@ -223,19 +236,25 @@ class Question(Vertical):
     def gives_way(self) -> None:
         """Without an answer. Whoever has asked asks again, or no longer wants to know."""
         self._given = True
+        self._lets_go()
         self.remove()
 
     # --- answers ---
 
-    def clicked(self, value: object) -> None:
-        if self.request is None or time.monotonic() - self._since >= _A_MOMENT_S:       # else the button was on its way down to what stood here before
+    def clicked(self, value: object, at: float) -> None:
+        if self.request is None or not self._too_soon(at):
             self.give(value)
+
+    def _too_soon(self, at: float) -> bool:
+        """Nobody can have read the card by then, so what they have pressed was for what stood here before. at: when that was, and not when it has its turn, because the screen can have been busy since."""
+        return at - self._since < A_MOMENT_S
 
     def give(self, value: object) -> None:
         if value is CHANGE:
             self._changes(True)
         elif not self._given and not (self._replied and value is not None):
             self._given = True
+            self._lets_go()
             self.remove()
             self._then(value)
 
@@ -257,40 +276,64 @@ class Question(Vertical):
         self._body.display = body is not None
         for choice in self._choices:
             choice.display = not on
-        self.border_title = Content(phrase("approval.changing")) if on else self._title
+        self.border_title = Content(" · ".join(filter(None, [phrase("approval.changing"), visible(self.request.who)]))) if on else self._title
         self._since, self._said = time.monotonic(), ""
         if on:
-            self._field = _Command(self._command, self)
+            self._field, self._found = _Command(self._command, self), self._command
             self.mount(self._field, before=self._keys)
             self._field.focus()
         else:
+            self._lets_go()
             self._field.remove()
             self._field = None
         self.refresh_bindings()
         self._draw()
+        if self._rows:
+            self.fit(self._rows)
+
+    def _lets_go(self) -> None:
+        """Textual gives the focus of what goes to the last thing in the conversation that can take it, and moves the view there."""
+        if self._field is not None and self._field.has_focus:
+            self.screen.set_focus(None)
+
+    def changes_again(self, command: str) -> None:
+        """Something else was asked in between."""
+        if self.is_attached and not self._given:
+            self._changes(True)
+            self._field.text = self._found = command
+            self._field.move_cursor(self._field.document.end)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        event.stop()
+        if self._said:          # it was about the command as it stood
+            self._said = ""
+            self._draw()
 
     def asks_again(self) -> None:
         """The person has thought better of it. Nothing runs, and nothing is refused."""
         self._changes(False)
         self.post_message(self.Back())
 
-    def runs(self, command: str) -> None:
-        """As it stands now. The one the agent has written is a plain yes, but not with the second half of a double Enter."""
+    def runs(self, command: str, at: float) -> None:
+        """As it stands now. The one the agent has written is a plain yes. Not with the second half of a double Enter, here or where the person was before: who has written something meanwhile means it."""
+        if self._too_soon(at) and command == self._found:
+            return
         command = command.rstrip()
         if not command:
             self._said = phrase("question.nothing_to_run")
             self._draw()
-        elif command != self._command.rstrip():
-            self.give(Changed(command))
-        elif time.monotonic() - self._since >= _A_MOMENT_S:
-            self.give(True)
+        else:
+            self.give(True if command == self._command.rstrip() else Changed(command))
 
     def action_move(self, step: int) -> None:
         self._at, self._said = (self._at + step) % len(self._answers), ""
         self._draw()
 
     def action_confirm(self) -> None:
-        if self.request is None or time.monotonic() - self._since >= _A_MOMENT_S:
+        self._confirm(time.monotonic())
+
+    def _confirm(self, at: float) -> None:
+        if self.request is None or not self._too_soon(at):
             self.give(self._answers[self._at].value)
 
     def action_refuse(self) -> None:
@@ -300,6 +343,10 @@ class Question(Vertical):
         """Through a text that is longer than its place. False when all of it is seen."""
         self._body.scroll_page_down() if step > 0 else self._body.scroll_page_up()
         return bool(self._body.max_scroll_y)
+
+    def means(self, letter: str) -> bool:
+        """Whether it chooses an answer."""
+        return self._meant(letter) is not None
 
     def on_key(self, event: Key) -> None:
         """When it has the focus itself."""
@@ -313,15 +360,15 @@ def approval(request: ApprovalRequest, then: Callable[[object], None]) -> Questi
     """May this call run? True for this once, an approvals.Scope for the session, False for no."""
     scopes = [Answer(phrase("approval.session"), scope.label, f"approve_session_{letter}", scope, letter) for letter, scope in zip("as", request.offers)]
     colors = {"+ ": "$text-success", "- ": "$text-error"} if request.tool in EDIT_TOOLS else {"$ ": "bold"}
-    lines = preview(request.tool, request.args, request.why, request.who).split("\n")
-    styles = [_MUTED if request.who and not n else colors.get(line[:2], "") for n, line in enumerate(lines)]
+    lines = preview(request.tool, request.args, request.why).split("\n")
+    styles = [colors.get(line[:2], "") for line in lines]
     if request.tool in SHELL_TOOLS and str(request.args.get("description") or "").split():
         styles[-1] = _MUTED         # what the agent says of its command, see preview()
     command = str(request.args.get("command") or "") if request.tool in SHELL_TOOLS else ""
     change = [Answer(phrase("approval.change"), phrase("approval.change_first"), "change", CHANGE, "e")] if command and visible(command) == command else []
-    above = lines[:bool(request.who) + bool(request.why)]
+    above = lines[:bool(request.why)]
     return Question(
-        phrase("approval.title", tool=label_of(request.tool)), Content("\n").join(map(Content.styled, lines, styles)),
+        " · ".join(filter(None, [phrase("approval.title", tool=label_of(request.tool)), visible(request.who)])), Content("\n").join(map(Content.styled, lines, styles)),
         [Answer(phrase("approval.yes"), phrase("approval.once" if scopes else "approval.each_time"), "approve", True, "y"), *scopes, *change,
          Answer(phrase("approval.no"), phrase("approval.not_run"), "deny", False, "n")],
         then, in_words=phrase("approval.words_passed_on"), request=request, command=command, about=Content("\n").join(map(Content.styled, above, styles)) if above else None)

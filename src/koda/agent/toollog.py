@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import asyncio
 import json
 import os
@@ -15,7 +16,7 @@ from ..checkpoint import Edit
 from ..facts import Fact, fact, joined
 from ..files import content_id
 from ..notes import AT_WORK, SUB_AGENTS
-from ..prompts import note_text
+from ..prompts import is_section, note_text
 from ..textfile import both_ends, printable
 from ..toolnames import DELETE_TOOLS, LOOK_TOOLS, OWN_TOOLS, SHELL_TOOLS, TALK_TOOLS
 from ..toolnames import EDIT_TOOLS as _EDITS
@@ -54,6 +55,12 @@ def short(text: str) -> str:
 def _first_line(text: str) -> str:
     """What a tool says first: a shell the exit code, an edit what it has changed, a failure its reason."""
     return short(next((line for line in text.splitlines() if line.strip()), "(출력 없음)"))
+
+
+def _came(said: str) -> str:
+    """What came of a command, for the record of a turn: its result can go on with what the model has to do next."""
+    ended = re.match(r"exit_code=-?\d+", said)
+    return ended[0] if ended else fact("did_goes_on" if any(is_section(said, "command", name) for name in ("goes_on", "started")) else "did_not_finish")
 
 
 _STOPPED = {"koda": "koda가 막음", "declined": "사용자가 막음", "in_words": "사용자가 승인 대신 다른 말을 함"}      # why a call never ran
@@ -194,8 +201,8 @@ class ToolLog(BaseCallbackHandler):
         return list(dict.fromkeys(self.calls[i][1] for i in self._edits()))
 
     def edited_by(self, whose: str) -> list[str]:
-        """The same of one sub-agent, see notes.AT_WORK. What its commands have changed nobody knows."""
-        return list(dict.fromkeys(self.calls[i][1] for i in self._edits() if self._by.get(i) == whose))
+        """Of one sub-agent, see notes.AT_WORK, also outside of the project. What its commands have changed nobody knows."""
+        return list(dict.fromkeys(path for i, (name, path, ok, _) in enumerate(self.calls) if name in EDIT_TOOLS and ok and self._by.get(i) == whose))
 
     @property
     def put_back(self) -> list[str]:
@@ -204,13 +211,13 @@ class ToolLog(BaseCallbackHandler):
 
     def digest(self) -> Fact:
         """What this turn has done, for the record of it. Written by koda, so it cannot claim work that did not happen."""
-        ran = [(args, _first_line(said)) for name, args, _, said in self.calls if name == "run_command"]
+        ran = [(args, said) for name, args, _, said in self.calls if name == "run_command"]
         halfway = [short(args) for name, args in self._pending.values() if name not in LOOK_TOOLS | TALK_TOOLS and name not in SUB_AGENTS]
         others = sum(name != "run_command" and name not in EDIT_TOOLS | TALK_TOOLS for name, *_ in self.calls) - len(self._returns)
         return joined(" · ", filter(None, [
             self.edited and fact("did_edited", files=short(", ".join(self.edited))),
             *self.put_back,
-            ran and fact("did_ran", n=len(ran), last=short(ran[-1][0]), came=ran[-1][1]),
+            ran and fact("did_ran", n=len(ran), last=short(ran[-1][0]), came=_came(ran[-1][1])),
             halfway and fact("did_halfway", calls=", ".join(halfway)),
             others and fact("did_looked", n=others)]))
 

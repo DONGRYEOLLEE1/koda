@@ -45,7 +45,7 @@
 - `PROJECT_RULES_MAX_CHARS`(16000): 규칙 파일(`AGENTS.md`, `CLAUDE.md`)을 모두 합친 글자 수의 상한. 창이 32,000토큰이면 긴 규칙이 자리의 1/3 을 차지할 수 있으니 그럴 때 줄인다.
 - `KODA_MEMORY_MAX_CHARS`(2500): 사용자에 대한 기억과 프로젝트에 대한 기억이 각각 가질 수 있는 글자 수. 모두 매 요청의 프롬프트에 실린다.
 - `KODA_THEME`(`koda-dark`): TUI 의 색. `/theme <이름>` 으로 고르면 `~/.koda/.env` 에 적어 두어 다음에도 쓴다.
-- `KODA_LANG`(시스템의 언어): 화면과 `--help` 에 나오는 koda 의 말. `en` 이나 `ko` 다. 환경변수 `KODA_LANG`, `~/.koda/.env` 의 `KODA_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG` 가운데 먼저 있는 것을 따르고, 다른 언어면 영어로 나온다. `/lang <이름>` 으로 고르면 `~/.koda/.env` 에 적어 두며 다음에 켤 때부터 적용된다. 프로젝트의 `.env` 로는 바뀌지 않는다. 에이전트의 답은 이 설정과 상관없이 요청의 언어를 따른다.
+- `KODA_LANG`(시스템의 언어): 화면과 `--help` 에 나오는 koda 의 말. `en` 이나 `ko` 다. 환경변수 `KODA_LANG`, `~/.koda/.env` 의 `KODA_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG` 가운데 먼저 있는 것을 따르고, 다른 언어면 영어로 나온다. `/lang <이름>` 으로 고르면 `~/.koda/.env` 에 적어 두며 다음에 켤 때부터 적용된다. 프로젝트의 `.env` 로는 바뀌지 않는다. 에이전트의 답은 이 설정과 상관없이 요청의 언어를 따른다. `koda run` 이 쓴 글을 읽는 스크립트는 부를 때 `KODA_LANG` 을 정해 둔다. `cron` 처럼 언어가 정해지지 않은 환경에서 돌 수 있기 때문이다. 종료 코드는 어디서나 같다.
 - `LANGFUSE_*`: [features.ko.md 의 추적](features.ko.md#추적-langfuse).
 
 ## 비전 모델

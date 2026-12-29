@@ -26,12 +26,13 @@ def asked_for() -> tuple[str, str]:
 
 def saved() -> str:
     """What the user's own .env says."""
-    from dotenv import dotenv_values
+    from ..envfile import read_env
 
     try:
-        return (dotenv_values(Path.home() / ".koda" / ".env").get(SETTING) or "").strip()
-    except (OSError, RuntimeError, ValueError):         # no home folder, or a file that is no text
+        home = Path.home()
+    except RuntimeError:        # nobody has one
         return ""
+    return next((value.strip() for name, value in read_env(home / ".koda" / ".env").items() if name.upper() == SETTING), "")
 
 
 def one_of_ours(value: str) -> str:

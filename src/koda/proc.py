@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import codecs
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +28,7 @@ _READ_BYTES = 2 * 1024 * 1024       # of an output, as much as anybody reads: th
 _POLL_S = 0.1
 _WATCHED_BYTES, _WATCH_S = 4096, 0.25          # of an output that somebody watches, and how often they get it
 _BRIEF_S = 1.0      # a command that is over by then is not worth a look
+_HELD = 12          # letters of a word that could be half a secret
 Watch = Callable[[str], Awaitable[None]]
 _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -60,6 +63,22 @@ def _decode(data: bytes) -> str:
     """Colours and progress-bar rewrites are dropped."""
     shown = b"\n".join(raw.rstrip(b"\r").rsplit(b"\r", 1)[-1] for raw in data.split(b"\n"))
     return "\n".join(_ANSI.sub("", line) for line in printable(decode_lines(shown)).split("\n")).strip("\n")
+
+
+def _whole_letters(data: bytes) -> bytes:
+    """Without the first bytes of a letter whose others are still to come."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    with suppress(UnicodeDecodeError):          # another encoding
+        decoder.decode(data)
+        return data[:len(data) - len(decoder.getstate()[0])]
+    return data
+
+
+def _so_far(text: str, ended: bool) -> str:
+    """The last word of a line that goes on waits for the rest of it where it could be the first half of a secret, which nobody would know. Bars and rows of dots do not."""
+    word = "" if ended or text[-1:].isspace() else (text.split(None) or [""])[-1]
+    held = len(word) >= _HELD and any(map(str.isalpha, word)) and any(letter.isdecimal() or letter in ":/_-" for letter in word)
+    return text[:len(text) - len(word)] + "…" if held else text
 
 
 _PROC = Path("/proc")
@@ -283,8 +302,11 @@ class Command:
     def newest(self) -> str:
         """The end of what it has printed, for somebody who watches it."""
         start = max(0, self._size() - _WATCHED_BYTES)
-        text = _decode(os.pread(self._out.fileno(), _WATCHED_BYTES, start))
-        return text.partition("\n")[2] or text[_WATCHED_BYTES // 8:] if start else text         # not half a line at its beginning, or at least not half a secret, which nobody would know
+        data = os.pread(self._out.fileno(), _WATCHED_BYTES, start)
+        if start:           # not half a line at its beginning, nor half a state of a progress bar, which writes each over the one before. Else at least not half a secret, which nobody would know
+            whole = re.split(rb"[\r\n]", data, maxsplit=1)[1:]
+            data = whole[0] if whole and whole[0].strip() else data[_WATCHED_BYTES // 8:]
+        return _so_far(_decode(_whole_letters(data)), data.endswith((b"\r", b"\n")))
 
     def trim(self) -> None:
         """Keeps the output of a program that prints without end from filling the disk."""

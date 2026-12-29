@@ -18,6 +18,7 @@ from langchain_core.tools import StructuredTool
 import koda.mcp as M
 from koda import trust
 from koda.config import store_of
+from koda.facts import Fact
 from koda.mcp import connect_mcp, mcp_dirs, mcp_servers
 
 
@@ -122,6 +123,7 @@ def test_a_server_that_fails_leaves_the_others_alone(tmp_path, monkeypatch):
     assert [t.name for t in by["ok"].tools] == ["mcp__ok__echo"] and not by["ok"].error
     assert by["bad"].tools == by["late"].tools == by["odd"].tools == [] and by["bad"].error == "ConnectionError: refused"
     assert "0.1초 안에" in by["late"].error and "startup_timeout" in by["late"].error and by["odd"].error.startswith("TypeError")
+    assert isinstance(by["late"].error, Fact)           # so that the person hears it in a language of their own
     said = []
     assert [t.name for t in asyncio.run(M.load_mcp_tools(tmp_path, on_log=said.append))] == ["mcp__ok__echo"]
     assert "MCP 'bad' 로드 실패(건너뜀): ConnectionError: refused" in said

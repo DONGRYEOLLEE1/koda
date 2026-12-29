@@ -65,6 +65,12 @@ def test_calls_that_never_ran_are_no_failures(tmp_path):
     assert played.shows() == ["만듭니다.", "읽습니다.", "⏺ 탐색 · 읽기 a.py · 0s", "0s 작업함 · 읽기 1"]
 
 
+def test_what_the_person_did_not_let_run_can_still_be_seen(tmp_path):
+    played = Played(tmp_path).did("run_command", "오류: (koda: 승인하지 않았다)", "설치합니다.", ok=False, fate="declined", command="npm install", description="설치").did("edit_file", "오류", ok=False, fate="declined", path="a.py", old="1", new="2")
+    first, *lines = played.way().widgets
+    assert [_static_text(line) for line in lines] == ["⊘ 명령 · npm install  ⎿ 실행하지 않음", "⊘ 수정 · a.py  ⎿ 실행하지 않음"]
+
+
 def test_a_call_that_was_cut_off_says_so_and_its_time_counts_for_nothing(tmp_path):
     # koda was killed in the middle of it, and somebody went on the next day.
     played = Played(tmp_path).did("run_command", "exit_code=0", "먼저 이것.", command="ls")

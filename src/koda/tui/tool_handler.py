@@ -59,8 +59,12 @@ def title_of(tool: str, what: str = "") -> str:
 
 
 def shown(text: str) -> str:
-    """What the screen gets of a text. Cut before it is masked: an output can be megabytes long, and koda stands still while a pattern runs over it."""
-    return redact(text[:_SHOWN])[0] + (phrase("tool.cut") if len(text) > _SHOWN else "")
+    """What the screen gets of a text: of a long one both ends, because a program says at its end how it went. Cut before it is masked: an output can be megabytes long,
+    and koda stands still while a pattern runs over it. And between lines, or half a key would be left that no pattern knows."""
+    if len(text) > _SHOWN:
+        head, tail = text[:_SHOWN // 2], text[-_SHOWN // 2:]
+        text = f"{head[:head.rfind('\n')] if '\n' in head else head}\n{phrase('tool.cut')}\n{tail[tail.find('\n') + 1:]}"
+    return redact(text)[0]
 
 
 class ToolActivityHandler(BaseCallbackHandler):

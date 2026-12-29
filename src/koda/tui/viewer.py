@@ -1,6 +1,7 @@
 """A picture beside the conversation, as large as there is room for it."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from rich.segment import Segment
@@ -46,6 +47,7 @@ class Viewer(VerticalScroll):
         super().__init__(self._large, id="viewer")
         self.display = False
         self._paths: list[Path] = []
+        self._names: Sequence[str] = ()
         self._at = 0
         self._place = (0, 0)        # in which the picture was drawn
         self._read: Path | None = None          # the one that is being looked at, however far down
@@ -57,9 +59,9 @@ class Viewer(VerticalScroll):
         """The picture that is shown."""
         return self._paths[self._at] if self.display and self._paths else None
 
-    def show(self, paths: list[Path], path: Path | None = None) -> None:
-        """This one of them, or the newest."""
-        self._paths, self._at = paths, paths.index(path) if path in paths else len(paths) - 1
+    def show(self, paths: list[Path], path: Path | None = None, names: Sequence[str] = ()) -> None:
+        """This one of them, or the newest. names: of answers to a question, which have a number and no name of a file."""
+        self._paths, self._names, self._at = paths, names, paths.index(path) if path in paths else len(paths) - 1
         self.display = True
         self._draw()
 
@@ -96,7 +98,7 @@ class Viewer(VerticalScroll):
     def _tell(self) -> None:
         picture = self._large.picture
         size = " · {}×{}".format(*picture.size) if picture is not None and picture.path == self.path and picture.size else ""
-        self.border_title = Content(phrase("viewer.title", at=self._at + 1, all=len(self._paths), name=self.path.stem, size=size))
+        self.border_title = Content(phrase("viewer.title", at=self._at + 1, all=len(self._paths), name=self._names[self._at] if self._names else self.path.stem, size=size))
 
     def _settle(self) -> None:
         if self._settling is not None:
@@ -113,6 +115,8 @@ class Viewer(VerticalScroll):
         self.take_back()
 
     def _turn(self, step: int) -> None:
+        if self.path is None:           # a key that was on its way when it was closed
+            return
         self._at = min(max(self._at + step, 0), len(self._paths) - 1)
         self._tell()
         self._settle()          # who turns quickly past ten pictures wants the last one

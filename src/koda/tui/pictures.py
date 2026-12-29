@@ -350,6 +350,6 @@ class Previews(Pictures):
         self.lay_out()
 
     def _place(self, picture: Picture, width: int) -> _Place:
-        """All of them side by side, to be compared."""
+        """All of them side by side, to be compared. What cannot be drawn has a line of its own, which says how it opens."""
         many = max(1, len(self.shown))
-        return super()._place(picture, max(12, (width - _GAP * (many - 1)) // many))
+        return super()._place(picture, max(12, (width - _GAP * (many - 1)) // many) if picture.drawn else width)

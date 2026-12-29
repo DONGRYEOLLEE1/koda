@@ -9,7 +9,6 @@ import time
 import unicodedata
 from contextlib import suppress
 from functools import lru_cache
-from io import StringIO
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -17,6 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import AliasChoices, Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from .envfile import read_env
 from .words import phrase
 
 
@@ -142,27 +142,14 @@ def _env_files(env_file: str | None = None) -> tuple[str, ...]:
     return tuple(files)
 
 
-def read_env(path: str | Path, interpolate: bool = True) -> dict[str, str]:
-    """{NAME: value} of a .env file, nothing when it cannot be read. The app it belongs to may have written it in any encoding."""
-    from dotenv import dotenv_values
-
-    from .textfile import NotTextError, decode
-    try:
-        if not Path(path).is_file():        # a link to a device has no end
-            return {}
-        text, _ = decode(Path(path).read_bytes())
-    except (OSError, NotTextError):
-        return {}
-    return {name: value for name, value in dotenv_values(stream=StringIO(text), interpolate=interpolate).items() if value is not None}
-
-
 def keep_setting(name: str, value: str) -> None:
     """Writes a setting into the user's own .env, for every koda that starts from now on. The rest of the file stays as it is."""
     from dotenv import set_key
 
-    if home := koda_home():
-        home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        set_key((home / ".env").resolve(), name, value)         # resolved, or a link into somebody's dotfiles would become a file
+    if (home := koda_home()) is None:
+        raise OSError(phrase("setting.no_home"))
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    set_key((home / ".env").resolve(), name, value)         # resolved, or a link into somebody's dotfiles would become a file
 
 
 # --- providers ---
