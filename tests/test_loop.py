@@ -4,21 +4,24 @@ import asyncio
 import os
 import re
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from harness import Run, calls, says
+from harness import PNG, Run, calls, says
 from langchain_core.messages import AIMessage, ToolMessage
 
 import koda.agent.loop as loop
 from koda import proc
 from koda.agent.context import count_tokens, text_tokens
 from koda.agent.summary import compose
+from koda.artifacts import ArtifactStore
 from koda.config import store_of
 from koda.memory import Memory
 from koda.prompts import note_text
 from koda.seen import Seen
+from koda.tools.ask import make_ask_tool
 from koda.tools.memory import make_memory_tool
 from koda.tools.recall import make_recall_tool
 from koda.transcript import SUMMARY, Transcript
@@ -85,6 +88,13 @@ def test_a_claim_without_any_tool_is_sent_back_once_then_fails(ws):
     r = run()
     assert (r["verdict"], r["verify_detail"]) == ("fail", "이 요청에서 바뀌거나 실행된 것이 없다.") and run.notes() == ["no_work"]
     assert not run.model.judged           # nobody has to judge that nothing has happened
+
+
+def test_a_question_in_front_of_such_a_claim_is_no_work(ws):
+    asks = calls(("ask_user", {"question": "어디에 저장할까요?", "options": [{"label": "SQLite"}]}))
+    run = Run(ws, [asks, says("저장 기능을 넣고 테스트까지 돌렸습니다.")], own_tools=make_ask_tool(lambda question, options: None))
+    r = run()
+    assert (r["verdict"], r["verify_detail"]) == ("fail", "이 요청에서 바뀌거나 실행된 것이 없다.") and run.notes() == ["no_work"] and not run.model.judged
 
 
 def test_a_question_behind_such_a_claim_is_no_failure(ws):
@@ -225,10 +235,26 @@ def test_cut_answer_is_joined_across_a_reply_that_was_all_thinking(ws):
 
 def test_a_no_is_asked_for_once(ws):
     asked = []
-    run = Run(ws, [calls(("run_command", {"command": "python3 -c 'print(1)'"})), says("거부되어 실행하지 않았다")], approver=lambda n, a: asked.append(n), verdicts=["fail"])
+    run = Run(ws, [calls(("run_command", {"command": "python3 -c 'print(1)'"})), says("거부되어 실행하지 않았다")], approver=lambda n, a: bool(asked.append(n)), verdicts=["fail"])
     r = run()
     assert asked == ["run_command"] and r["retries"] == 0 and r["verdict"] == "unverified"
     assert run.log.declined and not run.log.calls and run.log.digest() == ""
+
+
+def test_words_instead_of_a_yes_reach_the_agent_before_anything_else_runs(ws):
+    said, asked = [], []
+
+    def approver(name, args, why=""):
+        asked.append(args["command"])
+        return True if len(asked) > 1 else said.append("npm 말고 pnpm 으로 해")
+
+    commands = lambda *names: calls(*(("run_command", {"command": f"touch {name}"}) for name in names))
+    run = Run(ws, [commands("npm-1", "npm-2"), commands("pnpm"), says("끝")], approver=approver, inbox=lambda: [said.pop()] if said else [])
+    run()
+    assert asked == ["touch npm-1", "touch pnpm"] and [p.name for p in ws.glob("*npm*")] == ["pnpm"]
+    *_, first, second, words = run.model.requests[1]
+    assert "실행하지 않았다" in first.text and "실행하지 않았다" in second.text and words.text == "npm 말고 pnpm 으로 해"
+    assert not run.log.declined and "사용자가 승인 대신 다른 말을 함" in run.log.evidence()
 
 
 def test_waiting_for_an_approval_does_not_block_cancelling(ws):
@@ -240,10 +266,11 @@ def test_waiting_for_an_approval_does_not_block_cancelling(ws):
         t0 = time.monotonic()
         with pytest.raises(asyncio.CancelledError):
             await task
-        return time.monotonic() - t0
+        return time.monotonic() - t0, run.transcript.entries[-1].data
 
-    assert asyncio.run(main()) < 0.5
-    assert (ws / "a.py").read_text() == "x = 1\n"
+    took, result = asyncio.run(main())
+    assert took < 0.5 and (ws / "a.py").read_text() == "x = 1\n"
+    assert result["fate"] == "never" and "실행되지 않았다" in result["content"]
 
 
 # --- tools ---
@@ -554,7 +581,7 @@ def test_cancel_stops_the_command_and_leaves_a_record(ws):
     running = lambda: os.popen(f"pgrep -f '[s]{command[1:]}'").read().strip()
 
     async def main():
-        run = Run(ws, [calls(EDIT), calls(("run_command", {"command": command})), says("끝")])
+        run = Run(ws, [calls(EDIT), calls(("run_command", {"command": command}), ("run_command", {"command": "touch late"})), says("끝")])
         task = asyncio.create_task(run.go())
         while not running():
             await asyncio.sleep(0.05)
@@ -566,6 +593,7 @@ def test_cancel_stops_the_command_and_leaves_a_record(ws):
     run = asyncio.run(main())
     assert not running()
     assert "수정한 파일: a.py" in run.log.digest() and "도중에 멈춘 호출" in run.log.digest() and command in run.log.digest()
+    assert [e.data.get("fate") for e in run.transcript.entries if e.kind == "tool"] == [None, "cut", "never"]
 
 
 # --- what the model is told ---
@@ -1323,3 +1351,20 @@ def test_a_refusal_is_an_answer(ws):
     run = Run(ws, [says([{"type": "refusal", "refusal": "도와드릴 수 없습니다."}])], work=False)
     assert run()["answer"] == "도와드릴 수 없습니다." and len(run.model.requests) == 1
     assert run.transcript.last("ai").data["content"] == "도와드릴 수 없습니다."         # its block has no id, and OpenAI wants one back
+
+
+def test_the_screen_is_told_of_a_picture_and_the_log_keeps_its_place(ws):
+    from langchain_core.tools import tool
+    from koda.artifacts import Drawn
+
+    @tool(response_format="content_and_artifact")
+    async def draw() -> tuple:
+        """Draws."""
+        return "그렸다", Drawn(PNG, "home")
+
+    run = Run(ws, [calls(("draw", {})), says("끝")], extra_tools=[draw])
+    run.agent.loop.calls.output._store = ArtifactStore(ws.root, "s")
+    run()
+    told, = [e.partition(":")[2] for e in run.phases if e.startswith("picture:")]
+    entry, = [e for e in run.agent.loop.transcript.entries if e.kind == "tool"]
+    assert Path(told).read_bytes() == PNG and entry.data["pictures"] == ["/".join(Path(told).parts[-2:])] and Path(told).name == "home.png"

@@ -6,7 +6,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 
 from ..artifacts import redact
 from ..notes import ASIDE, AT_WORK, SUB_AGENTS, agent_key
-from ..tools import todo
+from ..tools import ask, todo
 from ..transcript import text_of
 from .model import ReasoningEnd, ReplyStart, TodoList, ToolEnd, ToolStart
 
@@ -37,6 +37,7 @@ _TOOLS = {
     "remember": ("기억해 두기", "text"),
     "skill": ("스킬 읽기", "name"),
     todo.NAME: ("할 일 목록",),
+    ask.NAME: ("질문", "question"),
 }
 LOOKS = frozenset({"read_file", "list_files", "search_text", "run_readonly_command"})       # one after the other they share a line
 
@@ -49,14 +50,14 @@ def about(tool: str, args: dict) -> str:
     """What a call is about, in one line. A tool koda does not know, such as one of an MCP server, is told by its first text."""
     keys = _TOOLS[tool][1:] if tool in _TOOLS else args
     text = next((v for k in keys if isinstance(v := args.get(k), str) and v.strip()), "")
-    return _shown(" ".join(text.split()))
+    return shown(" ".join(text.split()))
 
 
 def title_of(tool: str, what: str = "") -> str:
     return f"{label_of(tool)} · {what}" if what else label_of(tool)
 
 
-def _shown(text: str) -> str:
+def shown(text: str) -> str:
     """What the screen gets of a text. Cut before it is masked: an output can be megabytes long, and koda stands still while a pattern runs over it."""
     return redact(text[:_SHOWN])[0] + (" …(생략)" if len(text) > _SHOWN else "")
 
@@ -75,8 +76,10 @@ class ToolActivityHandler(BaseCallbackHandler):
         if name == todo.NAME:           # the list itself stands on the screen, so there is no step to show
             self._post(TodoList([t if isinstance(t, dict) else t.model_dump() for t in args.get("todos") or []]))
             return
+        if name == ask.NAME:            # nor for a question, which stands there itself
+            return
         starts = agent_key(args.get("title", ""), args.get(SUB_AGENTS[name])) if name in SUB_AGENTS else ""
-        self._post(ToolStart(str(run_id), name, about(name, args), _shown(str(args.get("command") or "")), AT_WORK.get(), starts))
+        self._post(ToolStart(str(run_id), name, about(name, args), shown(str(args.get("command") or "")), AT_WORK.get(), starts))
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         self._ended(str(run_id), _to_text(output), getattr(output, "status", "") != "error")
@@ -87,9 +90,9 @@ class ToolActivityHandler(BaseCallbackHandler):
 
     def _ended(self, run_id: str, text: str, ok: bool) -> None:
         name = self._names.pop(run_id, "")
-        if name == todo.NAME:
+        if name in (todo.NAME, ask.NAME):
             return
-        self._post(ToolEnd(run_id, _shown(text if ok else f"오류: {text}"), ok=ok, name=name, agent=AT_WORK.get()))
+        self._post(ToolEnd(run_id, shown(text if ok else f"오류: {text}"), ok=ok, name=name, agent=AT_WORK.get()))
 
     @staticmethod
     def _of_the_agent(tags) -> bool:
@@ -106,7 +109,7 @@ class ToolActivityHandler(BaseCallbackHandler):
         for generations in response.generations:
             for g in generations:
                 if thought := (g.message.additional_kwargs.get("reasoning_content") or "").strip():
-                    self._post(ReasoningEnd(_shown(thought)))
+                    self._post(ReasoningEnd(shown(thought)))
 
 
 def _to_text(output) -> str:

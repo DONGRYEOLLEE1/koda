@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 import pytest
-from harness import Run, calls, says
+from harness import PNG, Run, calls, says
+from langchain_core.tools import tool
+
+from koda.artifacts import ArtifactStore, Drawn
 from koda.says import says as in_words
 
 
@@ -186,6 +190,22 @@ def test_a_report_that_begins_with_a_failure_is_none(ws):
     run = Run(ws, [give("a"), edit("a"), says("실패: 하던 테스트 3건을 고쳤다"), says("다 고쳤다")])
     run()
     assert [(name, ok) for name, _, ok, _ in run.log.calls] == [("edit_file", True), ("delegate", True)] and run.texts(3)[-1].startswith("실패: 하던")
+
+
+def test_the_pictures_of_a_sub_agent_come_with_its_report(ws):
+    # Every screenshot of a server's tool has the same name, and they are different pictures all the same.
+    looks = [PNG + b"1", PNG + b"2", PNG + b"1"]
+
+    @tool(response_format="content_and_artifact")
+    async def draw() -> tuple:
+        """Draws."""
+        return "그렸다", Drawn(looks.pop(0), "home")
+
+    run = Run(ws, [give("a"), calls(("draw", {})), calls(("draw", {})), calls(("draw", {})), says("그렸고 확인했다"), says("끝")], extra_tools=[draw], store=ArtifactStore(ws, "s"))
+    run()
+    told = [Path(p.partition(":")[2]).read_bytes()[-1:] for p in run.phases if p.startswith("picture:")]
+    report, = [e for e in run.transcript.entries if e.kind == "tool"]
+    assert told == [b"2", b"1"] and len(report.data["pictures"]) == 2 and run.phases.index(next(p for p in run.phases if p.startswith("picture:"))) > run.phases.index(next(p for p in run.phases if ":ends:" in p))
 
 
 def test_the_screen_can_tell_whose_call_it_is(ws):

@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from pathlib import Path
 
 import pytest
+from harness import PNG
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool, ToolException, tool
 
 from koda.agent.calls import Calls, Gate, Limits, Output, Ways
 from koda.agent.run import _opted_in
 from koda.agent.toollog import ToolLog
-from koda.artifacts import ArtifactStore
+from koda.artifacts import ArtifactStore, Drawn
 from koda.tools.artifact import make_artifact_tools
 from koda.workspace import Workspace
 
@@ -389,3 +392,48 @@ def test_result_that_is_not_text():
     calls, _ = runner(odd, silent)
     a, b = play(calls, call("odd", "1"), call("silent", "2"))
     assert "1" in str(a.content) and b.content == "(출력 없음)"
+
+
+# --- pictures ---
+
+def test_a_picture_is_kept_as_it_was_and_only_named_for_the_model(tmp_path):
+    # The next render of the same name writes over the file, and a tool of a server has no file at all.
+    output, kept = Output(ArtifactStore(tmp_path, "s")), []
+    light, dark = PNG + b"light", PNG + b"dark"
+    for data in (light, dark, light):
+        result = output.fit(ToolMessage("렌더 완료", tool_call_id="1", name="render_page", artifact=Drawn(data, "home")))
+        assert result.content == "렌더 완료"
+        kept += result.additional_kwargs["pictures"]
+    assert [Path(p).read_bytes() for p in kept] == [light, dark, light] and kept[0] == kept[2] and {Path(p).name for p in kept} == {"home.png"}
+
+    shot = {"type": "image", "base64": base64.b64encode(PNG + b"shot").decode(), "mime_type": "image/png"}
+    result = output.fit(ToolMessage([{"type": "text", "text": "찍었다"}, shot, {"type": "image", "url": "x"}], tool_call_id="1", name="mcp__web__shot"))
+    picture, = map(Path, result.additional_kwargs["pictures"])
+    assert picture.read_bytes() == PNG + b"shot" and picture.name == "mcp__web__shot.png" and isinstance(result.content, str) and shot["base64"] not in result.content
+
+
+@pytest.mark.parametrize("name", ["하루 지출", "हिन्दी", "สวัสดี", "نَص", "Übersicht é", "🎨 design", "v1.2 home", "x" * 60])
+def test_a_picture_keeps_the_name_a_person_has_given_it(tmp_path, name):
+    assert ArtifactStore(tmp_path, "s").picture(PNG, name).stem == name
+
+
+@pytest.mark.parametrize("data, mime, name, ending", [
+    (b"#!/bin/sh\nopen -a Calculator\n", "image/command", "shot", None),        # a click would run it in the Terminal of a Mac
+    (b"#!/bin/sh\n", "image/png", "shot", None), (b"", "image/png", "shot", None), (b"<svg onload='x'/>", "image/svg+xml", "shot", None),
+    (PNG + b"x", "image/command", "a/../../b.command", "png"), (b"\xff\xd8\xff\xe0x", "image/png", "photo", "jpg"), (b"RIFF\x04\0\0\0WEBPx", "", "", "webp"), (b"GIF89ax", "x/y", "-rf", "gif"),
+])
+def test_what_a_server_calls_a_picture_decides_nothing(tmp_path, data, mime, name, ending):
+    store = ArtifactStore(tmp_path, "s")
+    result = Output(store).fit(ToolMessage([{"type": "image", "base64": base64.b64encode(data).decode(), "mime_type": mime}], tool_call_id="1", name=name))
+    kept = [Path(p) for p in result.additional_kwargs.get("pictures", [])]
+    assert [p.suffix for p in kept] == ([f".{ending}"] if ending else []) and all(p.resolve().parent.parent == store.dir.resolve() and p.is_file() for p in kept)
+    assert ending or not list(store.dir.rglob("*.*"))
+
+
+def test_a_picture_that_cannot_be_kept_keeps_no_result_from_the_model(tmp_path, monkeypatch):
+    (tmp_path / "full").write_text("a file where its folder should be")
+    full = ArtifactStore(tmp_path, "s")
+    full.dir = tmp_path / "full"
+    for output, artifact in ((Output(), Drawn(PNG, "a")), (Output(full), Drawn(PNG, "a")), (Output(ArtifactStore(tmp_path, "s")), "@@ -1 +1 @@")):
+        result = output.fit(ToolMessage("됐다", tool_call_id="1", name="render_page", artifact=artifact))
+        assert result.content == "됐다" and not result.additional_kwargs.get("pictures")

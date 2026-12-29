@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from itertools import groupby
 
 from langchain_core.messages import ToolMessage
 from pydantic import ValidationError
 
 from ..approvals import acts_on_a_server, command_text, is_read_only, looks_into_home
-from ..artifacts import ROOM
+from ..artifacts import ROOM, Drawn, Kept
 from ..config import DEFAULT_CONTEXT_BUDGET, MAX_TOOL_OUTPUT
 from ..credentials import MASK, redact
 from ..denygate import check_command
@@ -25,8 +26,9 @@ from ..tools.sandbox import can_seal
 from ..transcript import _sendable
 
 
-def tool_error(call: dict, text: str) -> ToolMessage:
-    return ToolMessage(content=text, tool_call_id=call.get("id") or "", name=call.get("name"), status="error")
+def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
+    """fate: that of the call. Most errors stand in place of one that never ran, see Transcript.tool."""
+    return ToolMessage(content=text, tool_call_id=call.get("id") or "", name=call.get("name"), status="error", additional_kwargs={"fate": fate} if fate else {})
 
 
 # --- permission ---
@@ -35,7 +37,7 @@ class Gate:
     """Which calls may run. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at a shell command before anybody is asked."""
 
     def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None):
-        """approver: (tool name, args, what koda has to say about the call, where it has something) -> bool.
+        """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, or None for other words: see SessionApprover.
         about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing.
         takes_away(call): the files whose uncommitted content a call would throw away along with its own changes."""
         self._approver, self._about, self._takes_away = approver, about or {}, takes_away
@@ -43,10 +45,11 @@ class Gate:
         self._auto = getattr(approver, "auto", False)                   # --yolo: nobody is there to be asked
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
         self._told: set[str] = set()                                    # files the agent has been warned about
+        self._in_words = False      # the user has answered to a call of this reply with something else than yes or no
 
-    def _refuse(self, call: dict, text: str, by_user: bool = False) -> ToolMessage:
+    def _refuse(self, call: dict, text: str, why: str = "koda") -> ToolMessage:
         if self._log is not None:
-            self._log.refuse(call, by_user)
+            self._log.refuse(call, why)
         return tool_error(call, text)
 
     def _blocked(self, call: dict) -> ToolMessage | None:
@@ -69,6 +72,9 @@ class Gate:
             return False
         return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self.root)
 
+    def new_reply(self) -> None:
+        self._in_words = False
+
     async def refusal(self, call: dict) -> ToolMessage | None:
         """The answer to a call that may not run, or None."""
         if blocked := self._blocked(call):
@@ -82,10 +88,14 @@ class Gate:
                 return None
             self._told.update(lost)
             return self._refuse(call, note_text("would_discard", what=gone))
-        return None if await self._agreed(call, gone) else self._refuse(call, note_text("declined", tool=call["name"]), by_user=True)
+        agreed = None if self._in_words else await self._agreed(call, gone)
+        if agreed is None:      # what the user has written can be about all that comes after, so the agent reads it first
+            self._in_words = True
+            return self._refuse(call, note_text("in_words", tool=call["name"]), "in_words")
+        return None if agreed else self._refuse(call, note_text("declined", tool=call["name"]), "declined")
 
-    async def _agreed(self, call: dict, gone: str) -> bool:
-        """Whether a person says yes. That may take minutes, and on the event loop the question would also hold up cancelling the turn."""
+    async def _agreed(self, call: dict, gone: str) -> bool | None:
+        """Whether a person says yes, None when they say something else. That may take minutes, and on the event loop the question would also hold up cancelling the turn."""
         try:
             tell = self._about.get(call["name"])
             if (shown := await in_thread(tell, call["args"]) if tell else call["args"]) is None:
@@ -170,9 +180,25 @@ class Output:
             ref = None
         return "\n" + note_text("output_cut", id=ref["id"], lines=ref["lines"]) if ref else ""
 
+    def _pictures(self, result: ToolMessage) -> list[str]:
+        """Files with what a call has drawn or looked at, for the person. A tool of koda's own hands it over, a server puts it among its words, and a sub-agent
+        has kept its own."""
+        if isinstance(result.artifact, Kept):
+            return list(result.artifact)
+        found = [result.artifact] if isinstance(result.artifact, Drawn) else [
+            (base64.b64decode(b["base64"]), result.name) for b in result.content if isinstance(b, dict) and b.get("type") == "image" and b.get("base64")]
+        kept = []
+        for data, name in found:
+            with suppress(OSError, ValueError):         # a full disk, or no picture after all
+                kept.append(str(self._store.picture(data, name)))
+        return kept
+
     def fit(self, result: ToolMessage) -> ToolMessage:
         """MCP tools return a list of blocks. Most models take text only and refuse a request with a picture in it, so a picture is only named."""
         content = result.content
+        if self._store:
+            with suppress(OSError, ValueError):
+                result.additional_kwargs["pictures"] = self._pictures(result)
         if not isinstance(content, str):
             content = "\n".join(b if isinstance(b, str) else b.get("text") or note_text("no_picture", kind=b.get("type")) for b in content)
         content = redact(printable(content))[0] or "(출력 없음)"
@@ -253,10 +279,13 @@ class Calls:
         self._ways = Ways(gate.root) if "remember" in self.tools else None
         self._config = {"callbacks": list(callbacks)}
         self._before_change, self._edits = before_change, edits or nullcontext()
+        self.begun: set[str] = set()        # calls of the last reply that a tool has got, however that has ended
 
     async def run(self, calls: list[dict], done) -> None:
         """Runs the calls in the order the model wrote them: neighbouring reads side by side, any other call after all earlier ones and before all later ones,
         so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
+        self.gate.new_reply()
+        self.begun.clear()
         for company, group in groupby(map(self._normal, calls), lambda call: _company(call["name"])):
             if company:
                 await self._side_by_side([*group], done)
@@ -303,9 +332,10 @@ class Calls:
         ROOM.set(self.output.most)
         try:
             async with self._edits if call["name"] in EDIT_TOOLS else nullcontext():
+                self.begun.add(call["id"])
                 result = await tool.ainvoke({"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}, self._config)
         except Exception as e:      # the model can react to an error; without this one missing permission ends the whole turn
-            result = tool_error(call, f"{type(e).__name__}: {e}")
+            result = tool_error(call, f"{type(e).__name__}: {e}", "")
         if not isinstance(result, ToolMessage):
             result = ToolMessage(result if isinstance(result, (str, list)) else str(result), tool_call_id=call["id"], name=call["name"])
         result = self.output.fit(result)

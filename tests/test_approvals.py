@@ -253,7 +253,7 @@ def test_what_koda_has_to_say_about_a_call_is_said_whatever_was_allowed(tmp_path
 
 
 def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):
-    answers, asked = [False, True, "scope", None], []
+    answers, asked = [False, True, "scope", None, "yes"], []
 
     def ask(name, args, offers, stop, why):
         asked.append(args["command"])
@@ -263,7 +263,14 @@ def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):
     approver = SessionApprover(ask, tmp_path)
     assert [approver(*run("pytest")) for _ in range(5)] == [False, True, True, True, True]
     assert len(asked) == 3
-    assert approver(*run("touch x")) is False       # anything but a clear yes is a no
+    assert approver(*run("touch x")) is None         # the person has written something else, for the agent
+    assert approver(*run("touch x")) is False       # and anything but a clear yes is a no
+
+
+def test_what_a_yes_covers_is_said_in_one_line(tmp_path):
+    message = "feat: 긴 커밋 메시지\n\n" + "본문이 여러 줄이다.\n" * 30
+    label = Grants(tmp_path).offers(*run(f"git commit -m '{message}'"))[0].label
+    assert len(label) < 110 and "\n" not in label and label.startswith("`git commit -m") and "…`" in label
 
 
 def test_questions_come_one_at_a_time_and_an_answer_covers_the_next(tmp_path):

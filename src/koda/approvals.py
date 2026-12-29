@@ -328,22 +328,29 @@ class Grants:
             return []
         narrow = Scope("same", "글자까지 똑같은 이 명령", (command,))
         kinds = [_kinds(words, self._root) for words in _more_than_reads(command, self._root) or []]
-        said = dict.fromkeys(f"`{shlex.join(both[0])} …`" for both in kinds if both)
+        said = dict.fromkeys(f"`{_begins(shlex.join(both[0]))} …`" for both in kinds if both)
         if kinds and all(kinds) and len(said) <= _MOST_IN_A_QUESTION:
             narrow = Scope("commands", f"{', '.join(said)} 명령 (프로젝트의 어느 파일에나)", tuple(k for both in kinds for k in both))
         return [narrow, Scope("shell", "모든 셸 명령")]
 
 
+def _begins(command: str, most: int = 60) -> str:
+    """The words a kind of command begins with. The whole command stands above them, and a commit message among them can be a page."""
+    words = " ".join(command.split())
+    return words if len(words) <= most else words[:most].rstrip()
+
+
 class SessionApprover:
-    """approver(name, args, why) -> bool with a person at the keyboard. why: what koda has to say about a call, which is heard each time, whatever was allowed.
-    ask(name, args, offers, stop, why) returns True for once, a Scope for the session, anything else for no. stop: an event that takes the question back."""
+    """approver(name, args, why) with a person at the keyboard: True for yes, False for no, None when they have written something instead, which reaches the
+    agent like whatever else they say. why: what koda has to say about a call, which is heard each time, whatever was allowed.
+    ask(name, args, offers, stop, why) returns the same, or a Scope for the session. stop: an event that takes the question back."""
 
     def __init__(self, ask, root=None):
         self._ask = ask
         self.grants = Grants(root)
         self._one, self._stop = threading.Lock(), threading.Event()
 
-    def __call__(self, name: str, args: dict, why: str = "") -> bool:
+    def __call__(self, name: str, args: dict, why: str = "") -> bool | None:
         stop = self._stop
         if not why and self.grants.covers(name, args):
             return True
@@ -356,7 +363,7 @@ class SessionApprover:
             if isinstance(answer, Scope):
                 self.grants.add(answer)
                 return True
-            return answer is True
+            return None if answer is None else answer is True
 
     @property
     def asking(self) -> bool:

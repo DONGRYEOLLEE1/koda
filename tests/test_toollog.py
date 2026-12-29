@@ -44,6 +44,8 @@ def test_the_end_of_an_older_command_is_no_work_of_this_turn():
     log = ToolLog()
     log.job_done(1, "make", "exit_code=0\ndone")
     assert log.idle and "- #1 run_command(make)" in log.evidence()
+    _run(log, "ask_user", {"question": "어디에?"}, "답은 뒤에 있다", "r0")       # nor is a question to the person
+    assert log.idle
     _run(log, "read_file", {"path": "a.py"}, "1| x", "r1")
     assert not log.idle
 

@@ -12,7 +12,7 @@ from itertools import chain, repeat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import SystemMessage, ToolMessage
 
 from ..config import RETRY_S
 from ..llm import asked_to_wait, ends_well, is_overflow, is_transient, remember_window
@@ -105,7 +105,7 @@ class Loop:
         try:
             return await self.settle(checks)
         except BaseException:       # stopped by the user, or the server is gone: the conversation has to stay one that can go on
-            self.transcript.close_calls()
+            self.transcript.close_calls(self.calls.begun)
             self.heard()            # what only a sub-agent has heard until now
             raise
 
@@ -169,10 +169,15 @@ class Loop:
             if got.note and not stuck:
                 self.transcript.note("cut", got.note)
             if got.calls:
-                await self.calls.run(got.calls, self.transcript.tool)
+                await self.calls.run(got.calls, self._ended)
             if stuck or not got.calls and not got.bad:
                 finish = (reply.response_metadata or {}).get("finish_reason") or "unknown"
                 return Stop(self.transcript.answer_since(since).strip("\n"), finish)
+
+    def _ended(self, result: ToolMessage) -> None:
+        self.transcript.tool(result)
+        for path in result.additional_kwargs.get("pictures", ()):
+            self.on_phase(f"picture:{path}")
 
     def heard(self) -> bool:
         """Takes what the user has said meanwhile into the conversation. False when there is nothing."""

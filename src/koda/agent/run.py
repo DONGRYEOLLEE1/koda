@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException, tool
 
-from ..artifacts import ArtifactStore
+from ..artifacts import ArtifactStore, Kept
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
 from ..diffscan import fair_share
@@ -33,6 +33,7 @@ from ..threads import in_thread
 from ..toolnames import EDIT_TOOLS
 from ..tools import make_all_tools, make_readonly_tools
 from ..tools.artifact import make_artifact_tools
+from ..tools.ask import make_ask_tool
 from ..tools.memory import make_memory_tool
 from ..tools.recall import make_recall_tool
 from ..tools.sandbox import find_file
@@ -157,7 +158,7 @@ def _words_of_the_user(transcript: Transcript) -> str:
     return "\n".join(e.data["text"] for e in transcript.entries if e.kind == "user")
 
 
-def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Models, log: ToolLog, mcp_tools=(), on_phase=lambda event: None) -> Kit:
+def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Models, log: ToolLog, mcp_tools=(), on_phase=lambda event: None, ask=None) -> Kit:
     memory, project, skills = Memory(ws.root), load_project(ws.root, models.name, settings.project_rules_max_chars), load_skills(ws.root)
     store, undo = ArtifactStore(ws.root, session.id), UndoTool(session, log)
     ports = lambda: session.jobs.ports() | servers_in(ws.root)
@@ -171,18 +172,19 @@ def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Model
         *make_memory_tool(memory, lambda scope, text: on_phase(f"memory:{text}"), lambda: _words_of_the_user(session.transcript)),
         *undo.tools(),
         *make_skill_tools(skills),
+        *make_ask_tool(ask),
     ]
     return Kit(memory, project, skills, store, shared, own, {"undo": undo.about, "delete_path": _what_goes(ws)})
 
 
 def _sub_agent_tools(hand_over) -> list:
-    """hand_over(role, task, title): sets another agent to work and returns its report."""
-    @tool(description=load_prompt("explore_tool"))
-    async def explore(question: str) -> str:
+    """hand_over(role, task, title): sets another agent to work and returns its report, and the pictures it has made."""
+    @tool(description=load_prompt("explore_tool"), response_format="content_and_artifact")
+    async def explore(question: str) -> tuple[str, Kept]:
         return await hand_over("explore", question, "")
 
-    @tool(description=load_prompt("delegate_tool"))
-    async def delegate(title: str, task: str) -> str:
+    @tool(description=load_prompt("delegate_tool"), response_format="content_and_artifact")
+    async def delegate(title: str, task: str) -> tuple[str, Kept]:
         return await hand_over("worker", task, title)
 
     return [explore, delegate]
@@ -197,7 +199,7 @@ def _agent_tools(session: Session, ws: Workspace, kit: Kit, hand_over=None, on_p
 
 def tools_of(session: Session, ws: Workspace) -> list:
     """The tools of koda's own that the agent of a session has, for whoever wants to know what they take of the window. None of them is called."""
-    return _agent_tools(session, ws, _kit(session, ws, ModelSettings(), Models("", None, None, None), ToolLog(ws.root)))
+    return _agent_tools(session, ws, _kit(session, ws, ModelSettings(), Models("", None, None, None), ToolLog(ws.root), ask=print))
 
 
 def _opted_in(listed: frozenset[str], names: list[str]) -> set[str]:
@@ -266,10 +268,11 @@ class Agent:
         return Loop(
             self.models.agent, system, transcript, context, calls, on_token, on_phase, self.callbacks, inbox, unseen=unseen, retry_s=s.koda_retry_s, **more)
 
-    async def _hand_over(self, role: str, task: str, title: str) -> str:
+    async def _hand_over(self, role: str, task: str, title: str) -> tuple[str, Kept]:
         """The report of a sub-agent, which works in a conversation of its own. role: its prompt.
         An explorer only reads, a worker has all tools for files and commands."""
         key, shown, began, own, seen = agent_key(title, task), " ".join((title or task).split())[:60], time.monotonic(), Transcript(), Seen()
+        pictures: dict[str, None] = {}
         explores = role == "explore"
 
         def changed() -> str:
@@ -277,13 +280,22 @@ class Agent:
             paths = (str(c["args"].get("path")) for e in own.entries if e.kind == "ai" for c in e.data["calls"] if c["name"] in EDIT_TOOLS)
             return ", ".join(dict.fromkeys(paths))
 
+        def tell(event: str) -> None:
+            """Its pictures come with its report: several agents at work side by side would mix theirs."""
+            kind, _, what = event.partition(":")
+            if kind == "tool":
+                self.on_phase(event)
+            elif kind == "picture":
+                pictures.pop(what, None)        # one that comes again is as new as its last time
+                pictures[what] = None
+
         async with self._places:
             self.on_phase(f"agent:{key}:begins:0:0:{shown}")
             AT_WORK.set(key)        # for this call alone: a tool runs in a context of its own
             hands = make_readonly_tools(self.ws) if explores else make_all_tools(self.ws, self.jobs, seen)
             system = system_prompt(role, project=self.kit.project, memory_text=self.kit.memory.read())
             loop = self._loop(system, own, [*hands, *self.kit.shared, *make_recall_tool(own)], lambda text: None,
-                              lambda event: self.on_phase(event) if event.startswith("tool:") else None, self._ears.listener(), seen,
+                              tell, self._ears.listener(), seen,
                               did=lambda: {0: f"수정한 파일: {changed() or '없음'}"})
             report = broke = ""
             try:
@@ -294,7 +306,7 @@ class Agent:
         self.on_phase(f"agent:{key}:{'breaks' if broke else 'ends'}:{loop.calls.limits.used}:{time.monotonic() - began:.0f}:{shown}")
         if not report:
             raise ToolException(note_text("no_report", why=broke or "답이 비어 있다", files=changed() or "없음"))
-        return report
+        return report, Kept(pictures)
 
     # --- the state of things ---
 
@@ -361,7 +373,7 @@ class Agent:
         return note_text("job", results=self._results(unread)) if unread else ""
 
     async def _grounded(self, stop: Stop) -> str:
-        """An answer without a single tool call, which is right for a question of general knowledge. A small model invents finished work that way."""
+        """An answer without any work before it, which is right for a question of general knowledge. A small model invents finished work that way."""
         if stop.empty or not self.log.idle:
             return ""
         before = self.loop.transcript.entries[:self.loop.turn.start]
@@ -376,7 +388,7 @@ class Agent:
         turn, log = self.loop.turn, self.log
         if log.checkpoint is None and not (log.refused or self._work_wanted):
             return ""
-        if log.checkpoint is None and not log.calls:        # a script that only sees the exit code must not take this for done
+        if log.checkpoint is None and log.only_talked:      # a script that only sees the exit code must not take this for done
             turn.verdict, turn.verify_detail = "fail" if log.idle else "unverified", "이 요청에서 바뀌거나 실행된 것이 없다."
             return ""
         if not self.settings.koda_verify:
@@ -487,7 +499,7 @@ async def _models(session: Session, settings: ModelSettings, on_phase) -> tuple[
     return settings, Models(name, agent, quick, build_judge(settings, tell), build_vision_model(settings, tell))
 
 
-async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list) -> Agent:
+async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list, ask=None) -> Agent:
     """The agent of a session as the settings want it."""
     settings, models = await _models(session, settings, on_phase)
     if mcp_tools is None:
@@ -497,15 +509,15 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
                 mcp_tools = await load_mcp_tools(mcps_dir, on_log=lambda m: on_phase(f"mcp:{m}"), cwd=ws.root)
             except Exception as e:
                 on_phase(f"mcp:로드 실패 {type(e).__name__}")
-    kit = _kit(session, ws, settings, models, log, mcp_tools, on_phase)
+    kit = _kit(session, ws, settings, models, log, mcp_tools, on_phase, ask)
     return Agent(session, ws, settings, models, kit, approver, on_token, on_phase, log, inbox, callbacks)
 
 
 async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, *, session: Session | None = None, settings=None, mcps_dir=None,
-                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list) -> dict:
+                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list, ask=None) -> dict:
     """One request in a session. mcp_tools: loaded once per session, so that the tool list, which stands at the front of every prompt, stays the same.
     mcps_dir: folders to load them from when they are not given. tool_log: the caller's own, so that what a cancelled or failed turn did is still known.
-    inbox: what the user has sent since the last look."""
+    inbox: what the user has sent since the last look. ask: shows the user a question of the agent, see tools/ask.py."""
     on_phase = on_phase or (lambda p: None)
     settings = settings or load_model_settings()
     session = session or Session(ws.root)
@@ -517,7 +529,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
     callbacks = [*tracer.callbacks, log, *(extra_callbacks or [])]
     try:
         with session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
-            agent = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox)
+            agent = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox, ask)
             title = session.title
             turn, stop = await agent.run(task)
             try:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from functools import partial
 
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
@@ -22,6 +23,7 @@ from .model import (
     TurnDone,
     TurnFailed,
     UndoDone,
+    UserQuestion,
 )
 from .tool_handler import ToolActivityHandler
 
@@ -37,14 +39,14 @@ def _cancel(work: tuple | None) -> bool:
     return True
 
 
-class ApprovalBridge:
+class _Bridge:
     """Asks in the TUI. Called in a thread of the turn, where it waits for the answer from the UI."""
 
     def __init__(self, post):
         self._post = post
         self._resolve = None
 
-    def __call__(self, name, args, offers, stop, why=""):
+    def _ask(self, message, *what):
         answered, box = threading.Event(), []
 
         def resolve(answer) -> None:
@@ -52,13 +54,25 @@ class ApprovalBridge:
             answered.set()
 
         self._resolve = resolve
-        self._post(ApprovalRequest(name, args, resolve, offers, why))
+        self._post(message(*what, resolve))
         answered.wait()         # somebody who is away has not said no, so the work waits for them
         return box[0]
 
     def cancel(self) -> None:
         if self._resolve:
             self._resolve(False)
+
+
+class ApprovalBridge(_Bridge):
+    def __call__(self, name, args, offers, stop, why=""):
+        return self._ask(lambda resolve: ApprovalRequest(name, args, resolve, offers, why))
+
+
+class QuestionBridge(_Bridge):
+    """See tools/ask.py."""
+
+    def __call__(self, question, options):
+        return self._ask(partial(UserQuestion, question, options))
 
 
 class TuiTurnRunner:
@@ -76,6 +90,7 @@ class TuiTurnRunner:
         self._taking = threading.Lock()
         self.unsaved = False            # whether a turn could not be written when it ended
         self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post), ws.root)
+        self.ask = QuestionBridge(self.post)
         self.leaving = False
 
     # These belong to the app: /model and /mcp hold for all sessions.
@@ -108,6 +123,8 @@ class TuiTurnRunner:
     async def _within_reach(self, coroutine):
         """Runs a coroutine so that cancel_turn can end it."""
         self._turn = asyncio.get_running_loop(), asyncio.current_task()
+        if self.leaving:        # between the request and this line
+            asyncio.current_task().cancel()
         try:
             return await coroutine
         finally:
@@ -135,6 +152,7 @@ class TuiTurnRunner:
                 lambda p: post(PhaseEvent(p)),
                 mcp_tools=self.mcp_tools,       # loaded once for all sessions
                 inbox=self._taken,
+                ask=self.ask,
                 extra_callbacks=[ToolActivityHandler(post)],
                 settings=self.settings,
                 **turn.begin(),

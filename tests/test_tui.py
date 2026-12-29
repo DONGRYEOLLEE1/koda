@@ -7,6 +7,8 @@ import threading
 import time
 
 import pytest
+from harness import PNG
+from langchain_core.messages import AIMessage, ToolMessage
 
 pytest.importorskip("textual")
 
@@ -19,19 +21,19 @@ from koda.memory import Memory
 from koda.config import store_of
 from koda.session import Session
 from koda.tui.app import KodaTui
-from koda.tui.model import ApprovalRequest, PhaseEvent, ReasoningEnd, TokenChunk, ToolEnd, ToolStart
+from koda.tui.model import PhaseEvent, ReasoningEnd, TokenChunk, ToolEnd, ToolStart
+from koda.approvals import preview
+from koda.tui.question import Question
 from koda.tui.tool_handler import ToolActivityHandler, about, title_of
 from koda.tui.widgets import (
-    ApprovalModal,
     DiffBlock,
     McpAddScreen,
-    ConfirmScreen,
     ExploreStep,
     ProcessGroup,
     PromptArea,
     ReasoningStep,
     StepLine,
-    _args_preview,
+    WorkLine,
     first_line,
 )
 from koda.workspace import Workspace
@@ -73,15 +75,15 @@ async def _submit(pilot, text):
     await pilot.press("enter")
 
 
-async def _asked(pilot, part="#question_answers"):
-    """Waits for a dialog. It is on the screen stack before its parts are there and have their place."""
+async def _asked(pilot, part=".choice"):
+    """Waits for a question, or for a dialog. It is there before its parts are and have their place."""
     assert await _wait(pilot, lambda: any(w.region for w in pilot.app.screen.query(part)))
     await pilot.pause()
 
 
 async def _click(pilot, button):
     await _asked(pilot, button)
-    assert await pilot.click(button)
+    assert await pilot.click(f"{button} .choice-title")
 
 
 def _static_text(widget) -> str:
@@ -104,6 +106,12 @@ def _turn_done(app):
 
 def _footers(app) -> list[str]:
     return [_static_text(w) for w in app._active.conv.query(".turn-footer")]
+
+
+@pytest.fixture(autouse=True)
+def _no_pause_for_a_person(monkeypatch):
+    """See test_question.py for the tests that are about it."""
+    monkeypatch.setattr("koda.tui.question._A_MOMENT_S", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -229,39 +237,6 @@ def _approval_fake(record):
         record.append(ok)
         return _result(final=f"approved={ok}")
     return fake
-
-
-def test_approval_approve(tmp_path):
-    record = []
-
-    async def go():
-        app = _make_app(tmp_path, _approval_fake(record))
-        async with app.run_test() as pilot:
-            await _submit(pilot, "테스트 실행해줘")
-            await _asked(pilot)
-            assert isinstance(app.screen, ApprovalModal)
-            assert "run_command" in _static_text(app.screen.query_one("#question_title"))
-            assert "$ pytest -q" in _static_text(app.screen.query_one("#question_body"))
-            # 승인 대기는 활동바 라벨로 노출된다(롤업에 가려지지 않게)
-            assert await _wait(pilot, lambda: "승인 대기" in _static_text(app.query_one("#activity")))
-            await _click(pilot, "#approve")
-            assert await _wait(pilot, _turn_done(app))
-            assert record == [True]
-    asyncio.run(go())
-
-
-def test_approval_deny_by_escape(tmp_path):
-    record = []
-
-    async def go():
-        app = _make_app(tmp_path, _approval_fake(record))
-        async with app.run_test() as pilot:
-            await _submit(pilot, "테스트 실행해줘")
-            await _asked(pilot)
-            await pilot.press("escape")   # modal 닫기 = deny
-            assert await _wait(pilot, _turn_done(app))
-            assert record == [False]
-    asyncio.run(go())
 
 
 # --- AC 8: --yolo 는 auto 승인(.auto=True) — confirm 등급 차단은 middleware 계약이 담당 ---
@@ -461,11 +436,11 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
 
 # --- 승인 args 미리보기 — 길이 제한 + run_command 명령 표시 + secret redaction ---
 
-def test_args_preview():
-    assert _args_preview("run_command", {"command": "make build"}) == "$ make build"
-    assert _args_preview("write_file", {"path": "a", "content": "x" * 30_000}) == "a\n+ " + "x" * 30_000        # nobody can agree to what is left out
+def testpreview():
+    assert preview("run_command", {"command": "make build"}) == "$ make build"
+    assert preview("write_file", {"path": "a", "content": "x" * 30_000}) == "a\n+ " + "x" * 30_000        # nobody can agree to what is left out
     # A token goes by its shape, and what only is called a key has to be seen by whoever is asked.
-    shown = _args_preview("some_mcp_tool", {"api_key": "sk-live-a1b2c3d4e5f6g7h8", "issueKey": "PROJ-1234", "max_tokens": 4096})
+    shown = preview("some_mcp_tool", {"api_key": "sk-live-a1b2c3d4e5f6g7h8", "issueKey": "PROJ-1234", "max_tokens": 4096})
     assert "a1b2c3" not in shown and "[REDACTED]" in shown and "PROJ-1234" in shown and "4096" in shown
 
 
@@ -1518,7 +1493,7 @@ def test_a_line_is_cut_where_the_window_ends(tmp_path):
     asyncio.run(go())
 
 
-def test_a_turn_is_summed_up_and_folds_when_the_next_one_begins(tmp_path):
+def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
     from koda.tui.model import ToolEnd, ToolStart
     from koda.tui.widgets import AgentStep, DiffBlock, WorkLine
 
@@ -1542,22 +1517,57 @@ def test_a_turn_is_summed_up_and_folds_when_the_next_one_begins(tmp_path):
             await _submit(pilot, "고쳐줘")
             assert await _wait(pilot, _turn_done(app))
             line = app.query_one(WorkLine)
-            assert "작업함 · 읽기 1 · 수정 1 · 일 맡기기 1" in _static_text(line) and _conv_types(app)[1] == "WorkLine"
+            assert "작업함 · 읽기 1 · 수정 1 · 일 맡기기 1" in _static_text(line)
+            assert _conv_types(app) == ["Static", "ProcessGroup", "Markdown", "ProcessGroup", "DiffBlock", "AgentStep", "WorkLine", "Markdown", "Static"]       # in front of the answer
             hidden = lambda: [type(w).__name__ for w in app._active.conv.children if not w.display]
             assert not hidden()
             await _submit(pilot, "짧은 질문")
             assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
+            assert not hidden() and len(app.query(WorkLine)) == 1       # the short one needs none
+            line.on_click()
             assert hidden() == ["ProcessGroup", "Markdown", "ProcessGroup", "AgentStep"]          # what it has changed and its answer stay
-            assert app.query_one(DiffBlock).display and _static_text(line).startswith("▸ ") and len(app.query(WorkLine)) == 1      # the short one needs none
+            assert app.query_one(DiffBlock).display and _static_text(line).startswith("▸ ")
             line.on_click()
             assert not hidden() and app.query_one(AgentStep).display
-            await _submit(pilot, "짧은 질문")
-            assert await _wait(pilot, lambda: len(_footers(app)) == 3 and not app._active.busy)
-            assert not hidden()             # somebody has opened it to read
     asyncio.run(go())
 
 
-def test_the_sum_of_a_turn_stands_in_front_of_its_first_thought(tmp_path):
+def test_a_long_change_folds_when_its_answer_has_been_read(tmp_path):
+    from koda.tui.model import ToolEnd, ToolStart
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        for n, lines in enumerate([3, 40]) if task == "고쳐줘" else ():
+            post(ToolStart(str(n), "edit_file", "a.py"))
+            post(ToolEnd(str(n), "수정함: a.py\n@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(lines)), name="edit_file"))
+        return _result(final="답")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 60)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, _turn_done(app))
+            short, long = app.query(DiffBlock)
+            assert [w.size.height for w in (short, long)] == [5, 42] and not short.can_focus
+            await _submit(pilot, "다음")
+            assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
+            assert await _wait(pilot, lambda: [w.size.height for w in (short, long)] == [5, 1])
+            app._active.conv.scroll_to_widget(long, animate=False)
+            await pilot.pause()
+            await pilot.click(long, offset=(4, 0))
+            assert await _wait(pilot, lambda: long.size.height == 42)
+            app._active.conv.scroll_to_widget(long, animate=False, top=True)
+            await pilot.pause()
+            await pilot.click(long, offset=(4, 3))          # a line of it, to select it
+            await pilot.pause()
+            assert long.size.height == 42
+            long.focus()
+            await pilot.press("enter")
+            assert await _wait(pilot, lambda: long.size.height == 1)
+    asyncio.run(go())
+
+
+def test_a_thought_that_comes_late_stands_in_front_of_its_words(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         post = kw["extra_callbacks"][0]._post
         on_token("a.py 를 봅니다.")
@@ -1573,7 +1583,104 @@ def test_the_sum_of_a_turn_stands_in_front_of_its_first_thought(tmp_path):
         async with app.run_test(size=(140, 40)) as pilot:
             await _submit(pilot, "봐줘")
             assert await _wait(pilot, _turn_done(app))
-            assert _conv_types(app)[1:4] == ["WorkLine", "ProcessGroup", "Markdown"]
+            assert _conv_types(app)[1:6] == ["ProcessGroup", "Markdown", "ProcessGroup", "WorkLine", "Markdown"]
+    asyncio.run(go())
+
+
+def test_pictures_stand_below_the_steps_that_made_them(tmp_path):
+    from koda.tui.model import ToolEnd, ToolStart
+    from koda.tui.pictures import Pictures
+    drawn = [tmp_path / f"{name}.png" for name in ("home", "phone", "dark")]
+    for path in drawn:
+        path.write_bytes(b"")
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        post = kw["extra_callbacks"][0]._post
+        for words, made in (("그려 봅니다.", [0, 1, 0]), ("어두운 화면도 봅니다.", [2, 0])):       # one of them has been shown
+            on_token(words)
+            for n in made:
+                post(ToolStart(f"{words}{n}", "render_page", "a.html"))
+                post(ToolEnd(f"{words}{n}", "렌더 완료", name="render_page"))
+                on_phase(f"picture:{drawn[n]}")
+        on_token("좋습니다.")
+        return _result(final="좋습니다.")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, "화면 봐줘")
+            assert await _wait(pilot, _turn_done(app))
+            assert _conv_types(app) == ["Static", *["Markdown", "ProcessGroup", "Pictures"] * 2, "WorkLine", "Markdown", "Static"]
+            assert [[s.path.stem for s in p.shown] for p in app.query(Pictures)] == [["home", "phone"], ["dark"]]
+            app.query_one(WorkLine).action_turn()
+            assert not any(p.display for p in app.query(Pictures))
+    asyncio.run(go())
+
+
+def test_the_terminal_may_let_go_of_all_pictures_before_koda_leaves_the_screen(tmp_path, monkeypatch):
+    from koda.tui import pictures
+    told = []
+    monkeypatch.setattr(pictures, "drawn_by", lambda app: True)
+    monkeypatch.setattr(pictures, "_tell", lambda app, sequence: told.append((sequence[3:6], app._exit)))
+    drawn = tmp_path / "home.png"
+    drawn.write_bytes(PNG + bytes([0, 0, 0, 13]) + b"IHDR" + bytes([0, 0, 2, 0, 0, 0, 1, 0]) + b"IEND\xaeB`\x82")
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        on_phase(f"picture:{drawn}")
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            for _ in range(2):          # one of them in a session that is not on the screen any more
+                await _submit(pilot, "그려줘")
+                assert await _wait(pilot, _turn_done(app))
+                await _submit(pilot, "/clear")
+                assert await _wait(pilot, lambda: not app._active.session.turns)
+            await _submit(pilot, "/status")
+            await _asked(pilot, "#info_dialog")
+            await pilot.press("ctrl+q")
+            assert await _wait(pilot, lambda: app.return_value is not None)
+    asyncio.run(go())
+    assert [t for t in told if t[0]] == [("a=T", False)] * 2 + [("a=d", False)] * 2
+
+
+def test_a_session_is_opened_again_with_what_was_said_and_done_on_the_way(tmp_path):
+    from koda.artifacts import ArtifactStore
+    from koda.tui.pictures import Pictures
+
+    session = Session(tmp_path)
+    kept = ArtifactStore(tmp_path, session.id).picture(PNG, "home")
+    log = session.transcript
+
+    def turn(task, *entries, answer):
+        session.begin(task)
+        log.user(task)
+        for words, name, args, result, more in entries:
+            log.ai(AIMessage(words, tool_calls=[{"name": name, "args": args, "id": f"c{len(log.entries)}"}]))
+            log.tool(ToolMessage(result, tool_call_id=f"c{len(log.entries) - 1}", name=name, additional_kwargs=more))
+        log.ai(AIMessage(answer))
+        session.add_turn(task, answer)
+        log.end()
+
+    turn("화면 고쳐줘", ("먼저 읽겠습니다.", "read_file", {"path": "a.py"}, "1| x", {}), ("", "read_file", {"path": "b.py"}, "1| y", {}),
+         ("", "todo_write", {"todos": []}, "적었다", {}), ("고쳤고, 그려 봅니다.", "render_page", {"target": "a.html"}, "렌더 완료", {"pictures": [str(kept)]}), answer="고쳤습니다.")
+    turn("고마워", answer="네.")
+    session.turns.append({"task": "옛 koda 의 요청", "answer": "옛 답"})        # it kept no log
+    session.save()
+
+    async def go():
+        app = _make_app(tmp_path, None, session=Session.load(tmp_path, session.id))
+        async with app.run_test(size=(120, 40)) as pilot:
+            assert await _wait(pilot, lambda: len(app.query(".user-turn")) == 3)
+            assert _conv_types(app) == ["Static", "Markdown", "ProcessGroup", "Markdown", "ProcessGroup", "Pictures", "WorkLine", "Markdown", *["Static", "Markdown"] * 2]
+            assert "작업함 · 읽기 2 · 렌더 1" in _static_text(app.query_one(WorkLine))
+            assert [w.source for w in app.query(".answer")] == ["먼저 읽겠습니다.", "고쳤고, 그려 봅니다.", "고쳤습니다.", "네.", "옛 답"]
+            groups = app.query(ProcessGroup)
+            assert [str(g.title) for g in groups] == ["읽기 2 · 0s", "⏺ 렌더 · a.html  ⎿ 렌더 완료 · 0s"] and not app.query(StepLine)
+            assert app.query_one(Pictures).shown[0].path == kept
+            groups[0].collapsed = False         # what is folded is drawn when somebody opens it
+            assert await _wait(pilot, lambda: "읽기 a.py, b.py" in "".join(str(s.title) for s in app.query(StepLine)))
     asyncio.run(go())
 
 
@@ -1599,6 +1706,7 @@ def test_no_part_of_the_answer_folds_away(tmp_path):
         async with app.run_test(size=(120, 40)) as pilot:
             await _submit(pilot, "찾아줘")
             assert await _wait(pilot, _turn_done(app))
+            app.query_one(WorkLine).action_turn()
             await _submit(pilot, "다음")
             assert await _wait(pilot, lambda: len(_footers(app)) == 2 and not app._active.busy)
             assert [w.source for w in app.query("Markdown.answer") if w.display] == ["원인은 a.py 의 첫 줄입니다.", "## 보고\n\n파일은 하나입니다.", "답"]
@@ -1891,7 +1999,6 @@ def test_panel_resume_and_delete_with_confirm(tmp_path):
             assert (store_of(tmp_path) / "sessions" / "old1.json").exists()
             lst.highlighted = _panel_ids(app).index("old2")
             await pilot.press("d")                                       # 다른 세션은 확인 모달 뒤 삭제
-            assert await _wait(pilot, lambda: type(app.screen).__name__ == "ConfirmScreen")
             await _click(pilot, "#confirm_yes")
             assert await _wait(pilot, lambda: not (store_of(tmp_path) / "sessions" / "old2.json").exists())
             assert "old2" not in _panel_ids(app)
@@ -2149,18 +2256,12 @@ def test_panel_approval_glyph_is_yellow_not_error(tmp_path):
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "테스트 실행해줘")
             assert await _wait(pilot, lambda: app._active.state == "approval")
-            # 패널은 모달 아래 기본 화면에 있다. 모달이 먼저 뜨면 app.query_one 은 모달을 뒤지므로
-            # 기본 화면에서 찾고, 상태 전환과 패널 갱신 시점이 달라 행이 바뀔 때까지 기다린다.
-            base = app.screen_stack[0]
-            def _row():
-                return base.query_one("#sp_list").get_option_at_index(0).prompt
+            def _row():         # 상태 전환과 패널 갱신 시점이 다르다
+                return app.query_one("#sp_list").get_option_at_index(0).prompt
             assert await _wait(pilot, lambda: _row().plain.startswith("◐ "))
             row = _row()
-            assert "승인 대기" in row.plain
+            assert "답을 기다림" in row.plain
             assert any("yellow" in str(sp.style) for sp in row.spans) and not any("red" in str(sp.style) for sp in row.spans)
-            # 승인 버튼은 모달 안에 있다 — 모달이 실제로 떠야 클릭이 닿는다. 기다리지 않으면 클릭이
-            # 빗나가 턴이 끝나지 않는다.
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
             await _click(pilot, "#approve")
             assert await _wait(pilot, _turn_done(app))
     asyncio.run(go())
@@ -2197,41 +2298,6 @@ def test_panel_time_is_last_answer_and_order_stable_on_switch(tmp_path):
             assert await _wait(pilot, _turn_done(app))
             assert _panel_ids(app) == ["old1", new_id]
             assert "방금" in _panel_row(app, 0)
-    asyncio.run(go())
-
-
-def test_background_approval_waits_until_session_is_opened(tmp_path):
-    """배경 세션의 승인 요청은 보고 있는 화면을 가로채지 않고, 그 세션을 열 때 모달로 묻는다."""
-    go_on = {"go": False}
-    record = []
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        on_token("시작")
-        while not go_on["go"]:
-            await asyncio.sleep(0.02)
-        ok = await in_thread(approver, "run_command", {"command": "pytest -q"})
-        record.append(ok)
-        return _result(final=f"approved={ok}")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 30)) as pilot:
-            a = app.runner.session.id
-            await _submit(pilot, "테스트 실행해줘")
-            assert await _wait(pilot, lambda: app._runs[a].busy)
-            await _panel_key(pilot, "n")
-            assert await _wait(pilot, lambda: app._active_id != a)
-            go_on["go"] = True                                       # 배경 세션에서 승인 요청 발생
-            assert await _wait(pilot, lambda: app._runs[a].approval is not None)
-            assert not isinstance(app.screen, ApprovalModal)          # 보고 있던 화면을 가로채지 않는다
-            assert app._runs[a].state == "approval"                   # 패널은 승인 대기로 보인다
-            assert await _wait(pilot, lambda: _static_text(app.query_one("#statusline")).startswith("◐ 다른 세션 승인 대기"))       # a narrow window has no panel, and the question waits for ever
-            await _panel_open(pilot, a)
-            assert "다른 세션" not in _static_text(app.query_one("#statusline"))
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await _click(pilot, "#approve")
-            assert await _wait(pilot, _turn_done(app))
-            assert record == [True] and app._runs[a].approval is None
     asyncio.run(go())
 
 
@@ -2359,7 +2425,6 @@ def test_mcp_screen_add_delete_and_persist(tmp_path, monkeypatch):
 
             app.screen._selected = "playwright"                       # 삭제
             await pilot.press("x")
-            assert await _wait(pilot, lambda: type(app.screen).__name__ == "ConfirmScreen")
             await _click(pilot, "#confirm_yes")
             assert await _wait(pilot, lambda: not (g / "playwright.json").exists())
             assert reloaded                                            # 변경마다 다시 붙는다
@@ -2780,11 +2845,11 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path, second):
             await _submit(pilot, "고쳐줘")
             assert await _wait(pilot, _turn_done(app))
             await _submit(pilot, "/undo")
-            assert await _wait(pilot, lambda: bool(app.screen.query("#question_body")))
-            body = _static_text(app.screen.query_one("#question_body", Static))
+            await _asked(pilot)
+            body = _static_text(app.query_one(".question-body", Static))
             assert "a.py (이전 상태로)" in body and "b.py" not in body
             await _click(pilot, "#confirm_yes")         # what a command has made, or the user, is a question of its own
-            assert await _wait(pilot, lambda: "b.py (없앰)" in _static_text(app.screen.query_one("#question_body", Static)))
+            assert await _wait(pilot, lambda: "b.py (없앰)" in "".join(map(_static_text, app.query(".question-body"))))
             assert (tmp_path / "a.py").read_text() == "x = 2\n"          # nothing happens before the answer
             await _click(pilot, second)
             assert await _wait(pilot, lambda: (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "b.py").exists() == (second == "#confirm_no"))
@@ -3095,6 +3160,42 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
     asyncio.run(go())
 
 
+def test_nothing_is_put_back_while_another_session_works(tmp_path):
+    """It can have begun after the question had come up."""
+    from koda.checkpoint import Checkpoints
+    (tmp_path / "a.py").write_text("x = 1\n")
+    go_on = []
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        if task == "고쳐줘":
+            kw["tool_log"].checkpoint = Checkpoints(tmp_path).take()
+            kw["tool_log"].on_tool_start({"name": "edit_file"}, "", run_id="1", inputs={"path": "a.py"})
+            (tmp_path / "a.py").write_text("x = 2\n")
+            kw["tool_log"].on_tool_end("ok", run_id="1")
+        while task != "고쳐줘" and not go_on:
+            await asyncio.sleep(0.02)
+        return _result(final="끝")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 34)) as pilot:
+            await _submit(pilot, "고쳐줘")
+            assert await _wait(pilot, _turn_done(app))
+            a = app._active_id
+            await _submit(pilot, "/undo")
+            await _asked(pilot)
+            await _panel_key(pilot, "n")
+            assert await _wait(pilot, lambda: app._active_id != a)
+            await _submit(pilot, "오래 걸리는 일")
+            assert await _wait(pilot, lambda: app._active.busy)
+            await _panel_open(pilot, a)
+            await _asked(pilot)
+            await pilot.press("y", "enter")
+            assert await _wait(pilot, lambda: _said(app, "끝난 뒤에 되돌리세요")) and not app._runs[a].busy and (tmp_path / "a.py").read_text() == "x = 2\n"
+            go_on.append(True)
+    asyncio.run(go())
+
+
 def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
     async def go():
         app = _make_app(tmp_path, None)
@@ -3102,72 +3203,11 @@ def test_undo_of_a_turn_without_a_way_back_says_so(tmp_path):
             app._active.session.add_turn("하나", "답", "pass", undo={"why": "스냅샷 저장소를 읽을 수 없다"})
             await _submit(pilot, "/undo")
             assert await _wait(pilot, lambda: any("읽을 수 없다" in n.message and "/undo skip" in n.message for n in app._notifications))
-            assert not app.screen.query("#question_body")
+            assert not app.query(Question)
             await _submit(pilot, "/undo skip")
             assert await _wait(pilot, lambda: app._active.session.turns[0].get("skipped"))
             await _submit(pilot, "/undo")
             assert await _wait(pilot, lambda: any("되돌릴 수정이 없습니다" in n.message for n in app._notifications))
-    asyncio.run(go())
-
-
-# --- 승인: 세션 동안 허용, 타이핑 보호 ---
-
-def test_allowing_for_the_session_asks_once(tmp_path):
-    record = []
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests/a.py").touch()
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        for command in ("pytest -q", "pytest -q tests/a.py", "touch x"):
-            record.append(approver("run_command", {"command": command}))
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 34)) as pilot:
-            await _submit(pilot, "테스트")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            assert "`pytest -q …` 명령" in _static_text(app.screen.query_one("#question_note"))
-            await pilot.press("a", "enter")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal) and "touch x" in _static_text(app.screen.query_one("#question_body")))
-            assert record == [True, True]
-            await pilot.press("N", "enter")         # Caps Lock is no reason to ask again
-            assert await _wait(pilot, _turn_done(app))
-            assert record == [True, True, False] and "pytest" in app._granted_text()
-    asyncio.run(go())
-
-
-def test_typing_does_not_answer_an_approval(tmp_path, monkeypatch):
-    # The prompt stays open during a turn, so the question can come up between two keystrokes.
-    import koda.tui.app as A
-    monkeypatch.setattr(A, "_TYPING_PAUSE_S", 0.6)
-    record, go_on = [], {}
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        while not go_on.get("go"):
-            await asyncio.sleep(0.02)
-        record.append(approver("run_command", {"command": "touch x"}))
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 34)) as pilot:
-            await _submit(pilot, "해줘")
-            assert await _wait(pilot, lambda: app._active.busy)
-            await pilot.press("s", "a")
-            go_on["go"] = True
-            assert await _wait(pilot, lambda: app._active.approval is not None)
-            await pilot.press("y")
-            assert not isinstance(app.screen, ApprovalModal) and app.query_one("#prompt").text == "say"
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await _asked(pilot)
-            await pilot.press(*"yasn", "enter")                     # typed on without looking: still meant for the prompt
-            await pilot.press(*"gsay", "enter")
-            assert isinstance(app.screen, ApprovalModal) and record == []
-            await pilot.press("y", "enter")
-            assert await _wait(pilot, _turn_done(app))
-            assert record == [True] and not app.runner.approver.grants.scopes
-            assert app.query_one("#prompt").text == "sayyasn\ngsay\n"          # nothing that was typed gets lost
     asyncio.run(go())
 
 
@@ -3256,45 +3296,6 @@ def test_every_session_keeps_its_own_half_written_request(tmp_path):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("ending", ["say when done", "add a test", "yes"])
-def test_the_next_word_of_a_half_written_request_does_not_answer_an_approval(tmp_path, ending):
-    # The question comes up while the user thinks about how to go on.
-    record = []
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        record.append(await in_thread(approver, "run_command", {"command": "touch x"}))
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 34)) as pilot:
-            await _submit(pilot, "해줘")
-            await pilot.press(*"then", "space")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await _asked(pilot)
-            await pilot.press(*(ch if ch != " " else "space" for ch in ending), "enter")
-            assert isinstance(app.screen, ApprovalModal) and record == [] and "y·a·s·n" in _static_text(app.screen.query_one("#question_keys"))
-            await pilot.press("y", "enter")
-            assert await _wait(pilot, _turn_done(app))
-            assert record == [True] and not app.runner.approver.grants.scopes and app.query_one("#prompt").text == f"then {ending}\n"
-    asyncio.run(go())
-
-
-def test_what_is_typed_past_a_question_over_another_dialog_does_not_come_to_the_prompt(tmp_path):
-    # It can be a key for /model.
-    async def go():
-        app = _make_app(tmp_path, None)
-        async with app.run_test(size=(120, 34)) as pilot:
-            app.push_screen(McpAddScreen())
-            await _asked(pilot, "#mcp_add_input")
-            app.push_screen(ApprovalModal(ApprovalRequest("run_command", {"command": "touch x"}, lambda answer: None)))
-            await _asked(pilot)
-            await pilot.press(*"sk-1", "enter", *"sk-2", "escape")
-            await pilot.pause()
-            assert isinstance(app.screen, McpAddScreen) and app.query_one("#prompt").text == ""
-    asyncio.run(go())
-
-
 def test_what_is_pasted_is_not_lost(tmp_path):
     from textual.events import Paste
 
@@ -3307,147 +3308,6 @@ def test_what_is_pasted_is_not_lost(tmp_path):
             await pilot.pause()
             await pilot.press("enter")
             assert await _wait(pilot, lambda: given) and json.loads(given[0][0]) == {"mcpServers": {"docs": {"command": "x"}}}
-            app.push_screen(ApprovalModal(ApprovalRequest("run_command", {"command": "touch x"}, lambda answer: None)))
-            await _asked(pilot)
-            app.screen.post_message(Paste("다음 요청"))
-            await pilot.pause()
-            await pilot.press("escape")
-            assert await _wait(pilot, lambda: app.query_one("#prompt").text == "다음 요청")
-    asyncio.run(go())
-
-
-def test_question_waits_for_a_pause_after_enter_too(tmp_path):
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        await in_thread(approver, "run_command", {"command": "touch x"})
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 34)) as pilot:
-            await _submit(pilot, "하나")
-            assert await _wait(pilot, lambda: app._active.approval is not None)
-            await pilot.press(*"next")                      # the question is there, but these letters belong to the prompt
-            assert not isinstance(app.screen, ApprovalModal) and app.query_one("#prompt").text == "next"
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await pilot.press("escape")
-            assert await _wait(pilot, _turn_done(app))
-    asyncio.run(go())
-
-
-def test_two_questions_at_once_come_one_after_the_other(tmp_path):
-    record = {}
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        async def ask(name):        # explorers that work side by side, each with a tool of an MCP server
-            record[name] = await in_thread(approver, name, {})
-        await asyncio.gather(ask("first"), ask("second"))
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 34)) as pilot:
-            await _submit(pilot, "해줘")
-            for key in ("y", "n"):
-                assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-                asked = app.screen.request.tool
-                await pilot.press(key, "enter")
-                assert await _wait(pilot, lambda: asked in record) and record[asked] is (key == "y")
-            assert await _wait(pilot, _turn_done(app)) and set(record) == {"first", "second"}
-    asyncio.run(go())
-
-
-@pytest.mark.parametrize("keys", [["enter"], ["tab", "enter"], ["tab", "tab", "enter"], ["a", "g", "a", "i", "n", "enter"]])
-def test_keys_typed_ahead_do_not_press_a_button(tmp_path, keys):
-    record = []
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        record.append(await in_thread(approver, "run_command", {"command": "touch x"}))
-        return _result(final="끝")
-
-    async def go():
-        session = Session(tmp_path)
-        session.add_turn("고쳐줘", "고쳤다", undo={"why": "x"})
-        app = _make_app(tmp_path, fake, session=session)
-        async with app.run_test(size=(120, 34)) as pilot:
-            answers = []
-            app.push_screen(ConfirmScreen("수정 되돌리기", "a.py (이전 상태로)", yes="되돌리기"), answers.append)
-            await pilot.press(*keys)
-            assert isinstance(app.screen, ConfirmScreen) and answers == []
-            await pilot.press("y", "enter")
-            assert await _wait(pilot, lambda: answers == [True])
-            await _submit(pilot, "해줘")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await pilot.press(*keys)
-            assert isinstance(app.screen, ApprovalModal) and record == []
-            await pilot.press("escape")
-            assert await _wait(pilot, _turn_done(app)) and record == [False]
-    asyncio.run(go())
-
-
-def _cut_off(app) -> list:
-    """Parts of the open question that cannot be seen completely."""
-    from textual.widgets import Button, Static
-    seen = app.screen._compositor.visible_widgets
-    parts = [*app.screen.query(Button), *(w for w in app.screen.query(Static) if w.id != "question_body" and not isinstance(w, Button))]
-    return [w.id for w in parts if w not in seen or seen[w][0].intersection(seen[w][1]).size != w.region.size or not w.region]
-
-
-@pytest.mark.parametrize("size", [(80, 24), (80, 11), (60, 14), (120, 34)])
-@pytest.mark.parametrize("tool, args", [("run_command", {"command": "npm install left-pad"}), ("run_command", {"command": "\n".join(f"touch {i}.txt" for i in range(60))}),
-                                        ("write_file", {"path": "deploy/settings.py", "content": "line\n" * 90})])
-def test_every_part_of_a_question_can_be_seen(tmp_path, size, tool, args):
-    from textual.containers import VerticalScroll
-
-    async def go():
-        app = _make_app(tmp_path, None)
-        async with app.run_test(size=size) as pilot:
-            offers = app.runner.approver.grants.offers(tool, args)
-            app.push_screen(ApprovalModal(ApprovalRequest(tool, args, lambda answer: None, offers)))
-            await _asked(pilot)
-            await pilot.press(*"hello", "enter")            # typed on without looking: the hint that this was no answer takes no more room
-            await pilot.pause()
-            area = app.screen.query_one(VerticalScroll)
-            assert _cut_off(app) == [] and len(app.screen.query("Button")) == 2 + len(offers) and area.region.height
-            assert area.region.y < app.screen.query_one("#question_answers").region.y           # something of what is asked about can be seen
-            await pilot.press("end")                        # the preview gets the rest of the window, and all of it can be read
-            assert await _wait(pilot, lambda: area.scroll_offset.y == area.max_scroll_y) and area.region.bottom <= app.screen.query_one("#question_answers").region.y
-    asyncio.run(go())
-
-
-@pytest.mark.parametrize("typed, answer", [("y", True), ("1", True), ("١", True), ("n", False), ("4", False), ("ㅛ", None), ("5", None), ("11", None)])
-def test_a_question_takes_a_letter_or_its_number(tmp_path, monkeypatch, typed, answer):
-    # With a Korean keyboard y is ㅛ, and the number is the same with every one. An Arabic one has digits of its own.
-    monkeypatch.setattr("koda.tui.widgets._A_MOMENT_S", 0)
-
-    async def go():
-        app, said = _make_app(tmp_path, None), []
-        async with app.run_test(size=(100, 30)) as pilot:
-            args = {"command": "npm install left-pad"}
-            app.push_screen(ApprovalModal(ApprovalRequest("run_command", args, lambda a: None, app.runner.approver.grants.offers("run_command", args))), said.append)
-            await _asked(pilot)
-            assert [str(b.label) for b in app.screen.query("Button")] == ["1·y 승인", "2·a 세션 허용", "3·s 세션 허용", "4·n 거부"]
-            await pilot.press(*typed, "enter")
-            await pilot.pause()
-            if answer is None:
-                assert not said and "답이 아닙니다" in _static_text(app.screen.query_one("#question_keys"))
-                await pilot.press("2", "enter")
-                await pilot.pause()
-                assert [scope.label for scope in said] == [app.runner.approver.grants.offers("run_command", args)[0].label]
-            else:
-                assert said == [answer]
-    asyncio.run(go())
-
-
-def test_a_number_that_was_on_its_way_to_the_prompt_answers_no_question(tmp_path):
-    # The agent has named three ways, and the person chooses the third as the question comes up. It would allow every command of the session.
-    async def go():
-        app, said = _make_app(tmp_path, None), []
-        async with app.run_test(size=(100, 30)) as pilot:
-            args = {"command": "npm install left-pad"}
-            app.push_screen(ApprovalModal(ApprovalRequest("run_command", args, lambda a: None, app.runner.approver.grants.offers("run_command", args))), said.append)
-            await _asked(pilot)
-            await pilot.press("3", "enter")
-            assert said == [] and "답이 아닙니다" in _static_text(app.screen.query_one("#question_keys"))
     asyncio.run(go())
 
 
@@ -3463,12 +3323,26 @@ def test_ctrl_q_leaves_in_the_middle_of_work_when_pressed_twice(tmp_path, asks):
         app = _make_app(tmp_path, fake, session=session)
         async with app.run_test(size=(100, 30)) as pilot:
             await _submit(pilot, "오래 걸리는 일")
-            assert await _wait(pilot, lambda: app._active.busy and app.runner._turn is not None and (not asks or len(app.screen_stack) == 2))
+            assert await _wait(pilot, lambda: app._active.busy and app.runner._turn is not None and (not asks or app._active.question is not None))
             await pilot.press("ctrl+q")
             assert await _wait(pilot, lambda: _said(app, "한 번 더 누르면")) and not app._exit and app._active.busy
             await pilot.press("ctrl+q")
             assert await _wait(pilot, lambda: app.return_value is not None)
         assert session.path.exists()        # to go on with
+    asyncio.run(go())
+
+
+def test_quit_in_the_palette_asks_as_the_key_does(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test() as pilot:
+            app._begin(app._active)
+            quit, = [c.callback for c in app.get_system_commands(app.screen) if c.title == "Quit"]
+            await quit()
+            await pilot.pause()
+            assert app.return_value is None and _said(app, "한 번 더 누르면")
+            await quit()
+            assert await _wait(pilot, lambda: app.return_value is not None)
     asyncio.run(go())
 
 
@@ -3487,19 +3361,9 @@ def test_a_shortcut_in_other_letters_is_not_passed_over_in_silence(tmp_path):
             app.query_one("#sp_list").focus()           # n and d are shortcuts here
             await pilot.press("ㅜ")
             assert len(told()) == 2 and " ㅜ " in told()[1]
-            app._active.conv.focus()                    # and here no letter is one
-            await pilot.press("ㅜ")
-            assert len(told()) == 2
-    asyncio.run(go())
-
-
-def test_long_undo_question_keeps_its_buttons(tmp_path):
-    async def go():
-        app = _make_app(tmp_path, None)
-        async with app.run_test(size=(80, 24)) as pilot:
-            app.push_screen(ConfirmScreen("수정 되돌리기", "\n".join(f"src/file_{i}.py (이전 상태로)" for i in range(24)), yes="되돌리기"))
-            await _asked(pilot)
-            assert _cut_off(app) == []
+            app._active.conv.focus()                    # and here no letter is one, so it was meant for the prompt
+            await pilot.press("ㅜ", "a")
+            assert len(told()) == 2 and app.query_one("#prompt", PromptArea).text == "ㅊㅜa" and app.query_one("#prompt").has_focus
     asyncio.run(go())
 
 
@@ -3527,7 +3391,6 @@ def test_request_sent_while_files_are_put_back_waits(tmp_path, monkeypatch):
         app = _make_app(tmp_path, fake, session=session)
         async with app.run_test(size=(120, 30)) as pilot:
             await _submit(pilot, "/undo")
-            assert await _wait(pilot, lambda: bool(app.screen.query("#confirm_yes")))
             await _click(pilot, "#confirm_yes")
             assert await _wait(pilot, lambda: app._active.busy)
             await _submit(pilot, "이어서")
@@ -3604,28 +3467,6 @@ def test_a_judge_shows_nothing():
         handler.on_chat_model_start({}, [[]], run_id="r", tags=tags)
         handler.on_llm_end(reply, run_id="r", tags=tags)
     assert [type(m).__name__ for m in posted] == ["ReplyStart", "ReasoningEnd"]
-
-
-def test_ctrl_c_at_a_question_is_no_refusal(tmp_path):
-    from harness import Run, calls, says
-    logs = []
-
-    async def fake(task, ws, approver, on_token, on_phase, **kw):
-        logs.append(kw["tool_log"])
-        run = Run(ws.root, [calls(("delete_path", {"path": "a"})), says("끝")], approver=approver, log=kw["tool_log"])
-        await run.go()
-        return _result(final="끝")
-
-    async def go():
-        app = _make_app(tmp_path, fake)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await _submit(pilot, "지워줘")
-            assert await _wait(pilot, lambda: isinstance(app.screen, ApprovalModal))
-            await pilot.press("ctrl+c")
-            assert await _wait(pilot, lambda: not app._active.busy, 5)
-            assert not logs[0].declined and logs[0].digest() == ""
-            assert not isinstance(app.screen, ApprovalModal) and app.query_one("#prompt").text == "지워줘"
-    asyncio.run(go())
 
 
 @pytest.mark.parametrize("step", ["title", "storing"])

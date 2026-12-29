@@ -24,6 +24,9 @@ from koda.transcript import Transcript
 from koda.workspace import Workspace
 
 
+PNG = b"\x89PNG\r\n\x1a\n"        # how a picture begins
+
+
 def invoke(tool, **args) -> str:
     """What a tool says, called as the agent calls it."""
     return asyncio.run(tool.ainvoke(args))

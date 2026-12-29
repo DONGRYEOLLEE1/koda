@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from langchain_core.tools import ToolException, tool
 from langchain_core.messages import HumanMessage
 
+from ..artifacts import Drawn
 from ..prompts import load_prompt
 from ..screen import store
 from ..screen.diff import (
@@ -105,7 +106,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         if focus.strip():
             instruction += f"\n이 영역 또는 주제를 우선해 빠짐없이: {focus.strip()}"
         try:
-            content = [{"type": "text", "text": instruction}, picture(image)]
+            content = [{"type": "text", "text": instruction}, picture(image, image.read_bytes())]
         except OSError as e:
             raise ToolException(f"이미지 파일을 읽을 수 없다({type(e).__name__}).") from e
         try:
@@ -179,8 +180,8 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
             return _parse_text(cached, cached=True, stale=stale)
         return _parse_text(await _parse_image(image, focus), cached=False)
 
-    @tool
-    async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> str:
+    @tool(response_format="content_and_artifact")
+    async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> tuple[str, Drawn]:
         """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
         렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
         쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 띄웠거나 작업 폴더 안에서 도는 것만 통한다(파일로 연 페이지에 script 를 주면 그것도 막힌다. 그때는 페이지도 서버로 띄운다). 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
@@ -220,7 +221,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         lines += [f"콘솔: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")
-        return "\n".join(lines)
+        return "\n".join(lines), Drawn(r.png.read_bytes(), r.png.stem)
 
     def _classify(rel: str) -> _Input:
         rel = (rel or "").strip()
