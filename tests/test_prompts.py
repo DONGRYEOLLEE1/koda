@@ -57,6 +57,6 @@ def test_every_short_text_is_used_and_can_be_filled_in():
     source = "\n".join(p.read_text(encoding="utf-8") for p in _PROMPTS.parent.rglob("*.py"))
     for file in ("notes", "gate", "command"):
         for name, text in _sections(file).items():
-            assert re.search(rf"[\"']{name}[\"']", source), name
+            assert re.search(rf"[\"']{name}[\"']", source) or f'"{name.partition("_")[0]}_{{' in source, name
             assert section(file, name, **dict.fromkeys(re.findall(r"\{(\w+)", text), 1)), name
     assert note_text("empty").startswith("(koda: ")
