@@ -6,8 +6,10 @@ import os
 import shutil
 import signal
 import sys
+from contextlib import suppress
 from typing import Annotated, Literal
 
+from langchain_core.callbacks import adispatch_custom_event
 from langchain_core.tools import ToolException, tool
 from pydantic import Field
 
@@ -15,6 +17,7 @@ from .. import proc
 from ..approvals import is_read_only
 from ..config import load_model_settings
 from ..denygate import check_command
+from ..notes import OUTPUT
 from ..prompts import load_prompt, note_text, section
 from ..workspace import Workspace
 from .sandbox import _bwrap_prefix, readonly_prefix, sealed_prefix
@@ -62,6 +65,12 @@ def unasked_env(ws: Workspace, sealed: bool = False) -> dict[str, str]:
     return env
 
 
+async def _told(output: str) -> None:
+    """To whoever shows the call. Outside of an agent there is nobody."""
+    with suppress(RuntimeError):
+        await adispatch_custom_event(OUTPUT, output)
+
+
 async def _run(jobs: proc.Jobs, ws: Workspace, command: str, seconds: int, sealed: bool = False) -> tuple[str, int]:
     """(what the agent reads of a command, the number of its job when it goes on). sealed: nobody was asked about it, and nobody could ask for it later."""
     if not command.strip():         # it would end with exit code 0 and look like a check that passed
@@ -69,7 +78,7 @@ async def _run(jobs: proc.Jobs, ws: Workspace, command: str, seconds: int, seale
     reads = is_read_only(command, ws.root)
     prefix = readonly_prefix(ws) if reads else sealed_prefix(ws) if sealed else _bwrap_prefix(ws)
     try:
-        r = await jobs.run(command, [*prefix, *_shell(reads), command], ws.root, unasked_env(ws, sealed and not reads) if reads or sealed else command_env(), seconds, stop=sealed)
+        r = await jobs.run(command, [*prefix, *_shell(reads), command], ws.root, unasked_env(ws, sealed and not reads) if reads or sealed else command_env(), seconds, stop=sealed, watch=_told)
     except (OSError, ValueError) as e:
         raise ToolException(section("command", "not_started", error=f"{type(e).__name__}: {e}")) from e
     output = r.output or section("command", "no_output")
@@ -115,7 +124,7 @@ def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
         if found is None:
             raise ToolException(section("command", "no_such_job", job=id, jobs=listed))
         if action == "wait":
-            await found.command.wait(max(1, min(seconds, _LONGEST_S)))
+            await found.command.wait(max(1, min(seconds, _LONGEST_S)), watch=_told)
         elif action == "stop":
             await jobs.stop(found)
             said = section("command", "job_stopped", job=found, output=found.command.output() or section("command", "no_output"))

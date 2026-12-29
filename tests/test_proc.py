@@ -289,3 +289,33 @@ def test_there_is_a_limit_of_jobs(shell, monkeypatch):
     monkeypatch.setattr(proc, "MAX_JOBS", 1)
     assert "이미 1개다" in use(("run_command", {"command": "sleep 40.34", "background": True}), ("run_command", {"command": "sleep 40.34", "background": True}))[1]
     assert use(("run_command", {"command": "sleep 41.35", "timeout": 1}))[0].startswith("시간 초과") and not _alive("41.35")
+
+
+def test_somebody_who_watches_sees_the_end_of_what_a_command_prints(tmp_path, monkeypatch):
+    monkeypatch.setattr(proc, "_BRIEF_S", 0.3)
+    monkeypatch.setattr(proc, "_WATCH_S", 0.05)
+    seen = []
+
+    async def watch(text):
+        seen.append(text)
+
+    async def run(command):
+        seen.clear()
+        return await proc.Jobs().run(command, ["bash", "-c", command], tmp_path, dict(os.environ), 20, watch=watch)
+    asyncio.run(run("echo brief"))
+    assert seen == []           # it was over before anybody could have looked
+    asyncio.run(run(r"for i in 1 2 3; do echo line $i; sleep 0.2; done; printf '10%%\r50%%\r'; sleep 0.3; printf '99%%'; sleep 0.3"))
+    assert seen[0].startswith("line 1") and seen[-1] == "line 1\nline 2\nline 3\n99%" and len(seen) == len(set(seen)) >= 3
+    asyncio.run(run("python3 -c \"print('x' * 3000 + chr(10) + 'the end ' * 400)\"; sleep 0.6; echo"))
+    assert "x" not in seen[0].partition("the end")[0] and seen[0].rstrip().endswith("the end")           # no half line in front
+
+
+def test_an_output_without_a_line_break_begins_behind_what_could_be_half_a_secret(tmp_path, monkeypatch):
+    monkeypatch.setattr(proc, "_BRIEF_S", 0.2)
+    seen = []
+
+    async def watch(text):
+        seen.append(text)
+    key = "sk-" + "a1B2" * 12
+    asyncio.run(proc.Jobs().run("x", ["bash", "-c", f"printf '%s' '{key}'; head -c 4070 /dev/zero | tr '\\0' .; sleep 0.6"], tmp_path, dict(os.environ), 20, watch=watch))
+    assert seen and "a1B2" not in seen[0] and set(seen[0]) == {"."}

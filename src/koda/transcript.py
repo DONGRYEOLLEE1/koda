@@ -198,11 +198,12 @@ class Transcript:
                         usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta)
 
     def tool(self, m: ToolMessage) -> Entry:
-        """For whoever opens the session again: pictures, their files among its artifacts, and fate, "never" for a call that has not run, "cut" for one whose end
-        nobody has seen."""
-        ok, pictures, fate = m.status != "error", m.additional_kwargs.get("pictures"), m.additional_kwargs.get("fate")
-        return self.add("tool", call=m.tool_call_id, name=m.name, content=m.content if ok else f"{FAILED}{m.content}", ok=ok,
-                        **({"pictures": ["/".join(Path(p).parts[-2:]) for p in pictures]} if pictures else {}), **({"fate": fate} if fate else {}))
+        """For whoever opens the session again: pictures, their files among its artifacts, fate, "never" for a call that has not run, "cut" for one whose end
+        nobody has seen, and args, where the person has changed them."""
+        ok, more = m.status != "error", {name: value for name in ("fate", "args") if (value := m.additional_kwargs.get(name))}
+        if pictures := m.additional_kwargs.get("pictures"):
+            more["pictures"] = ["/".join(Path(p).parts[-2:]) for p in pictures]
+        return self.add("tool", call=m.tool_call_id, name=m.name, content=m.content if ok else f"{FAILED}{m.content}", ok=ok, **more)
 
     # --- reading ---
 

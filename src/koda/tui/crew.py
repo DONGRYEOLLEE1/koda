@@ -16,7 +16,7 @@ from textual.widget import Widget
 from textual.widgets import Collapsible, Markdown, Static
 
 from ..words import phrase
-from .model import ToolEnd, ToolStart
+from .model import ToolEnd, ToolOutput, ToolStart
 from .past import Call, drawn
 from .tool_handler import label_of, title_of
 from .widgets import ProcessGroup, elapsed_text
@@ -29,6 +29,7 @@ _NAME, _TIME, _CALLS = 14, 7, 9             # cells a name has at least, and the
 _WIDE = 100         # cells of a line that has room for the number of calls
 _MANY = 9           # lines, from which on those that are done are only counted
 _STEPS = 40         # calls that are kept with their output
+_NEWEST = 2         # lines of an output that are seen while it grows
 
 
 def fitted(text: str, width: int) -> str:
@@ -185,6 +186,11 @@ class AgentRow(Vertical):
             self._steps.goes_on(call)
         elif self._opened:
             self._show_steps()
+
+    def prints(self, msg: ToolOutput) -> None:
+        """Only where somebody has opened the steps. The line itself stays quiet."""
+        if self._steps and (call := self._at_work.get(msg.run_id)) and call.line and call.line.is_attached:
+            call.line.prints(msg.text, _NEWEST)
 
     def finishes(self, msg: ToolEnd) -> None:
         if call := self._at_work.pop(msg.run_id, None):

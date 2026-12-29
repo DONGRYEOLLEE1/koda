@@ -342,9 +342,16 @@ def _begins(command: str, most: int = 60) -> str:
     return words if len(words) <= most else words[:most].rstrip()
 
 
+@dataclass(frozen=True)
+class Changed:
+    """A yes to another command than the agent has asked for: the one the person has made of it."""
+
+    command: str
+
+
 class SessionApprover:
-    """approver(name, args, why) with a person at the keyboard: True for yes, False for no, None when they have written something instead, which reaches the
-    agent like whatever else they say. why: what koda has to say about a call, which is heard each time, whatever was allowed.
+    """approver(name, args, why) with a person at the keyboard: True or a Changed for yes, False for no, None when they have written something instead, which
+    reaches the agent like whatever else they say. why: what koda has to say about a call, which is heard each time, whatever was allowed.
     ask(name, args, offers, stop, why) returns the same, or a Scope for the session. stop: an event that takes the question back."""
 
     def __init__(self, ask, root=None):
@@ -352,7 +359,7 @@ class SessionApprover:
         self.grants = Grants(root)
         self._one, self._stop = threading.Lock(), threading.Event()
 
-    def __call__(self, name: str, args: dict, why: str = "") -> bool | None:
+    def __call__(self, name: str, args: dict, why: str = "") -> bool | Changed | None:
         stop = self._stop
         if not why and self.grants.covers(name, args):
             return True
@@ -365,7 +372,7 @@ class SessionApprover:
             if isinstance(answer, Scope):
                 self.grants.add(answer)
                 return True
-            return None if answer is None else answer is True
+            return answer if answer is None or isinstance(answer, Changed) else answer is True
 
     @property
     def asking(self) -> bool:

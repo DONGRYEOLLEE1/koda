@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +24,9 @@ from .textfile import decode_lines, printable
 MAX_JOBS = 16
 _READ_BYTES = 2 * 1024 * 1024       # of an output, as much as anybody reads: the newest part
 _POLL_S = 0.1
+_WATCHED_BYTES, _WATCH_S = 4096, 0.25          # of an output that somebody watches, and how often they get it
+_BRIEF_S = 1.0      # a command that is over by then is not worth a look
+Watch = Callable[[str], Awaitable[None]]
 _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -277,6 +280,12 @@ class Command:
         text = _decode(os.pread(self._out.fileno(), _READ_BYTES, start))
         return f"{note_text('newest_output', megabytes=_READ_BYTES // 1024 // 1024)}\n{text}" if start or self.trimmed else text
 
+    def newest(self) -> str:
+        """The end of what it has printed, for somebody who watches it."""
+        start = max(0, self._size() - _WATCHED_BYTES)
+        text = _decode(os.pread(self._out.fileno(), _WATCHED_BYTES, start))
+        return text.partition("\n")[2] or text[_WATCHED_BYTES // 8:] if start else text         # not half a line at its beginning, or at least not half a secret, which nobody would know
+
     def trim(self) -> None:
         """Keeps the output of a program that prints without end from filling the disk."""
         with self._trimming:
@@ -286,11 +295,14 @@ class Command:
                 os.write(self._out.fileno(), newest)
                 self.trimmed = True
 
-    async def wait(self, seconds: float, much: bool = True) -> bool:
-        """Whether it has ended within this time. much: whether it may print more than LOG_BYTES meanwhile."""
-        end, pause = time.monotonic() + seconds, 0.005
+    async def wait(self, seconds: float, much: bool = True, watch: Watch | None = None) -> bool:
+        """Whether it has ended within this time. much: whether it may print more than LOG_BYTES meanwhile. watch: gets the end of its output as that grows."""
+        end, pause, seen, look = time.monotonic() + seconds, 0.005, 0, time.monotonic() + _BRIEF_S
         while self.running:
             self.trim()
+            if watch and time.monotonic() >= look and (size := self._size()) != seen:
+                seen, look = size, time.monotonic() + _WATCH_S
+                await watch(self.newest())
             if time.monotonic() >= end or self.trimmed and not much:
                 return False
             await asyncio.sleep(pause)
@@ -430,12 +442,12 @@ class Jobs:
             raise ValueError(section("command", "too_many", most=MAX_JOBS))
         return self._keep(Command(text, argv, cwd, env), background=True)
 
-    async def run(self, text: str, argv: list[str], cwd: Path, env: dict, seconds: float, stop: bool = False) -> Result:
+    async def run(self, text: str, argv: list[str], cwd: Path, env: dict, seconds: float, stop: bool = False, watch: Watch | None = None) -> Result:
         """A command that should end. One that takes longer goes on as a job, or is stopped where there are too many. One that prints without end is stopped.
-        stop: nobody could ask for it later."""
+        stop: nobody could ask for it later. watch: see Command.wait."""
         command = Command(text, argv, cwd, env)
         try:
-            ended = await command.wait(seconds, much=False)
+            ended = await command.wait(seconds, much=False, watch=watch)
             if not ended and not stop and not command.trimmed and not self._full():
                 return Result(None, command.output(), job=self._keep(command, background=False).id)
             if not ended:

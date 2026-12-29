@@ -45,7 +45,7 @@ from ..workspace import Workspace
 from .keys import driver
 from .past import cut_step, finish_step, question, way_of
 from .paths import index_paths, match_paths
-from .pictures import Picture, Pictures, drawn_by, is_new
+from .pictures import Picture, Pictures, Previews, drawn_by, is_new
 from .question import Question, approval, confirmation, enquiry
 from .model import (
     DIFF_TOOLS,
@@ -62,6 +62,7 @@ from .model import (
     TurnCancelled,
     TodoList,
     ToolEnd,
+    ToolOutput,
     ToolStart,
     TurnDone,
     TurnFailed,
@@ -271,6 +272,10 @@ class KodaTui(App):
     .choice.-chosen .choice-title { text-style: bold; }
     .choice:hover { background: $foreground 8%; }
     .question-keys { color: $text-muted; margin: 1 0 0 0; }
+    .question .command { height: auto; max-height: 8; margin: 0 0 1 0; padding: 0 1; background: $foreground 8%; }
+    .question .command:focus { background: $foreground 8%; }
+    .-low .question .command { max-height: 3; margin: 0; }
+    .question .pictures { margin: 0 0 1 0; padding: 0; }
     .-low .question { border: none; border-top: solid $foreground 30%; }
     .-low .question VerticalScroll { margin: 0; }
     .-low .question-keys { display: none; margin: 0; }
@@ -1021,7 +1026,7 @@ class KodaTui(App):
         self._sync_activity()
         self.refresh_panel()
         self.refresh_bindings()
-        prompt.focus()
+        (run.question and run.question.field or prompt).focus()
         self._show_asked(run)
 
     # --- the activity bar: what goes on, and for how long ---
@@ -1062,6 +1067,8 @@ class KodaTui(App):
             self.query_one("#activity", Static).update(self._activity_text(run))
             for row in run.turn.agents.values():
                 row.tick(self._spin())
+            for step in run.turn.steps.values():
+                step.tick()
         if run.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
             self._refresh_statusline()
         self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._states(), self._spin())
@@ -1560,6 +1567,8 @@ class KodaTui(App):
             await self._show_picture(run, which)
         elif kind == "model":
             self.notify(which, severity="warning")
+        elif kind == "refused":
+            self.notify(says(msg.phase), severity="warning")
         elif kind == "memory":
             self.notify(which, title=phrase("memory.noted"))
         elif kind in ("mcp", "note"):
@@ -1604,11 +1613,11 @@ class KodaTui(App):
             self._view(msg.path, msg.pictures)
 
     def _view(self, path: Path | None = None, small: Pictures | None = None) -> None:
-        """This picture, or the newest. small: where it stands in the conversation."""
-        viewer = self.query_one(Viewer)
+        """This picture, or the newest. small: where it stands."""
+        viewer, answers = self.query_one(Viewer), isinstance(small, Previews)
         if not viewer.display:
-            self._stay(small)
-        viewer.show(self._pictures(), path)
+            self._stay(None if answers else small)
+        viewer.show([picture.path for picture in small.shown] if answers else self._pictures(), path)
         self._make_room()
         viewer.focus()
 
@@ -1886,6 +1895,16 @@ class KodaTui(App):
         await turn.prose_group.add(ReasoningStep(msg.text))
         turn.prose_group.summarize()
 
+    @on(ToolOutput)
+    def _on_tool_output(self, msg: ToolOutput) -> None:
+        run = self._run_of(msg)
+        if msg.agent:
+            if row := run.turn.agents.get(msg.agent):
+                row.prints(msg)
+        elif step := run.turn.steps.get(msg.run_id):
+            self._keep_up(run)
+            step.prints(msg.text, 2 if self.size.height < _LOW else 5)
+
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:
         run = self._run_of(msg)
@@ -1986,6 +2005,10 @@ class KodaTui(App):
         if own:
             prompt.focus()
 
+    @on(Question.Back)
+    def _on_back(self) -> None:
+        self.query_one("#prompt", PromptArea).focus()
+
     def _show_question(self) -> None:
         """The one of the session on the screen, and the prompt that answers it."""
         prompt, asked = self.query_one("#prompt", PromptArea), self._active.question
@@ -2012,6 +2035,8 @@ class KodaTui(App):
 
     def _give_way(self, run: SessionRun) -> None:
         if run.question is not None:
+            if self.focused is not None and self.focused is run.question.field:
+                self.query_one("#prompt", PromptArea).focus()
             run.question.gives_way()
             run.question = None
 
@@ -2108,7 +2133,7 @@ class KodaTui(App):
     def on_paste(self, event: Paste) -> None:
         """What is pasted, or a file that is dropped on the terminal, while something without a text has the keys."""
         prompt = self.query_one("#prompt", PromptArea)
-        if len(self.screen_stack) == 1 and self.focused is not prompt:
+        if len(self.screen_stack) == 1 and not isinstance(self.focused, TextArea):
             if not self.query_one("#main").display:
                 self._close_viewer()
             prompt.focus()

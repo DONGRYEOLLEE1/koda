@@ -1488,6 +1488,45 @@ def test_steps_fold_into_a_sentence_when_the_agent_speaks(tmp_path):
     asyncio.run(go())
 
 
+def test_the_end_of_what_a_running_command_prints_stands_below_its_line(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from koda.tui.model import ToolOutput
+    clock = [100.0]
+    monkeypatch.setattr("koda.tui.widgets.time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(100, 34)) as pilot:
+            row = lambda: [line.strip() for line in _drawn(app).splitlines()]
+            app._begin(app._active)
+            app.post_message(ToolStart("1", "run_command", "전체 테스트", "pytest"))
+            assert await _wait(pilot, lambda: row() and row()[-1] == "⏺ 명령 · 전체 테스트")          # one that is over in a moment shows nothing else
+            clock[0] += 3
+            assert await _wait(pilot, lambda: row()[-1] == "⏺ 명령 · 전체 테스트 · 3s")
+            text = "\n".join(f"tests/test_{i}.py .... [ {i}0%]" for i in range(8)) + "\n\n"
+            app.post_message(ToolOutput("1", text))
+            assert await _wait(pilot, lambda: len(row()) >= 6 and row()[-6] == "⏺ 명령 · 전체 테스트 · 3s")
+            assert row()[-5:] == ["⎿ tests/test_3.py .... [ 30%]", *(f"tests/test_{i}.py .... [ {i}0%]" for i in range(4, 8))]
+            step = app.query_one(StepLine)
+            step.collapsed = False              # whoever opens it sees all there is, once
+            assert await _wait(pilot, lambda: _static_text(step._body) == f"$ pytest\n{text}" and "\n" not in str(step.title))
+            app.post_message(ToolOutput("1", text + "more [bold]x[/]"))
+            assert await _wait(pilot, lambda: _static_text(step._body).endswith("more [bold]x[/]"))
+            step.collapsed = True
+            assert await _wait(pilot, lambda: row()[-1] == "more [bold]x[/]")
+            app.post_message(ToolEnd("1", "exit_code=1\n2 failed", name="run_command"))
+            assert await _wait(pilot, lambda: row()[-1] == "⏺ 명령 · 전체 테스트  ⎿ exit_code=1 · 2 failed") and step.size.height == 1
+            app.post_message(ToolOutput("1", "late"))
+            await pilot.pause()
+            assert "late" not in _drawn(app)
+            await pilot.resize_terminal(100, 16)            # where not everything can stand at once
+            app.post_message(ToolStart("2", "job", ""))
+            app.post_message(ToolOutput("2", text))
+            assert await _wait(pilot, lambda: row()[-1].startswith("tests/test_7.py")) and row()[-3].startswith("⏺ 뒤에서 도는 명령 확인")
+    asyncio.run(go())
+
+
 def test_a_line_is_cut_where_the_window_ends(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         kw["extra_callbacks"][0]._post(ToolStart("1", "run_command", "주소와 적립금 문의를 고친 뒤에 회귀 테스트까지 모두 다시 실행하기"))

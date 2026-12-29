@@ -11,13 +11,19 @@ import koda.tui.app as A
 import koda.tui.question as Q
 from test_tui import _asked, _click, _make_app, _no_memory_llm, _panel_key, _panel_open, _result, _said, _static_text, _submit, _turn_done, _wait  # noqa: F401
 from textual.containers import VerticalScroll
-from textual.events import Click, Key
+from textual.events import Click, Key, Paste
+
+from harness import Run, calls, says
 
 from koda.agent.calls import in_thread
+from koda.approvals import Changed
 from koda.session import Session
 from koda.tui.model import ApprovalRequest, ToolEnd, ToolStart, UserQuestion
+from koda.tools.ask import make_ask_tool
+from koda.tui.pictures import Previews
 from koda.tui.question import Choice, Question, approval, confirmation, enquiry
 from koda.tui.widgets import McpScreen, PromptArea, SessionPanel
+from koda.workspace import Workspace
 
 
 @pytest.fixture(autouse=True)
@@ -70,7 +76,7 @@ def test_a_question_stands_in_the_conversation_and_not_in_a_window(tmp_path):
         assert conv.region.bottom <= question.region.y and question.region.bottom <= prompt.region.y and prompt.has_focus
         assert str(question.border_title) == "승인 필요 · 명령" and "$ pytest -q" in _static_text(question.query_one(".question-body"))
         assert [" ".join(" ".join(_static_text(part) for part in c.query("Static")).split()) for c in question.query(Choice)] == [
-            "❯ 1 승인 이번 한 번만", "2 이번 세션 동안 승인 `pytest -q …` 명령 (프로젝트의 어느 파일에나)", "3 이번 세션 동안 승인 모든 셸 명령", "4 거부 실행하지 않습니다"]
+            "❯ 1 승인 이번 한 번만", "2 이번 세션 동안 승인 `pytest -q …` 명령 (프로젝트의 어느 파일에나)", "3 이번 세션 동안 승인 모든 셸 명령", "4 고쳐서 실행 명령을 직접 고친 뒤에 실행합니다", "5 거부 실행하지 않습니다"]
         assert "직접 답장" in prompt.placeholder and await _wait(pilot, lambda: "답을 기다리는 중" in _static_text(app.query_one("#activity")))
         await _click(pilot, "#approve")
     (tmp_path / "tests").mkdir()
@@ -96,7 +102,7 @@ def test_every_part_of_a_question_can_be_seen(tmp_path, size, tool, args):
             app._ask(app._active, lambda then: approval(request, then), lambda answer: None)
             await _asked(pilot)
             await pilot.pause()
-            assert _cut_off(app) == [] and len(app.query(Choice)) == 2 + len(request.offers)
+            assert _cut_off(app) == [] and len(app.query(Choice)) == 2 + len(request.offers) + (tool == "run_command")
             body = app._active.question.query_one(VerticalScroll)
             for _ in range(60):         # all of it can be read without the mouse
                 if body.scroll_offset.y == body.max_scroll_y:
@@ -121,8 +127,8 @@ def test_a_window_that_gets_low_keeps_the_question_and_the_prompt(tmp_path):
 # --- answers ---
 
 @pytest.mark.parametrize("keys, answer", [
-    (["y"], True), (["1"], True), (["N"], False), (["4"], False), (["４"], False), (["٤"], False),          # Caps Lock, and digits of other keyboards
-    ([], True), (["down", "down", "down"], False), (["up"], False), (["down", "up"], True), (["down", "down", "down", "down"], True),
+    (["y"], True), (["1"], True), (["N"], False), (["5"], False), (["５"], False), (["٥"], False),          # Caps Lock, and digits of other keyboards
+    ([], True), (["down", "down", "down", "down"], False), (["up"], False), (["down", "up"], True), (["down", "down", "down", "down", "down"], True),
 ])
 def test_an_answer_is_chosen_or_written(tmp_path, keys, answer):
     record = []
@@ -276,7 +282,7 @@ def test_what_is_typed_before_anybody_can_have_read_the_question_is_no_answer(tm
         await pilot.pause()
         assert record == [] and app._active.queue == [typed]
         await asyncio.sleep(0.4)
-        await pilot.press("4", "enter")
+        await pilot.press("5", "enter")
     played(tmp_path, record, act)
     assert record == [False, typed]
 
@@ -339,7 +345,7 @@ def test_a_card_takes_no_keys_away_from_where_somebody_is(tmp_path, where):
                 await pilot.press("escape")         # back to the prompt first. It says no only where it is said to
             await pilot.pause()
             assert record == [] and app.query_one("#prompt").has_focus and marked(app) == "approve"
-            await pilot.press("4")
+            await pilot.press("5")
             assert marked(app) == "deny"
             app.query(where).first().focus()
             await pilot.pause()
@@ -379,12 +385,12 @@ def test_a_command_of_koda_is_no_answer(tmp_path):
 
 def test_a_click_that_was_on_its_way_and_the_second_of_two_answer_nothing(tmp_path, monkeypatch):
     # The card comes up in the place of what somebody is just clicking on, a picture for example.
-    monkeypatch.setattr(Q, "_A_MOMENT_S", 0.5)
+    monkeypatch.setattr(Q, "_A_MOMENT_S", 60)
     record = []
 
     async def act(app, pilot):
         assert await pilot.click("#approve .choice-title")
-        await asyncio.sleep(0.6)
+        app._active.question._since -= 60           # and a minute later
         choice = app._active.question.query_one("#approve")
         choice.post_message(Click(choice, 1, 0, 0, 0, 1, False, False, False, chain=2))
         await pilot.pause()
@@ -435,9 +441,9 @@ def test_typing_goes_to_the_prompt_from_wherever_the_focus_is(tmp_path):
 
     async def act(app, pilot):
         app._active.conv.focus()
-        await pilot.press("4")
+        await pilot.press("5")
         await pilot.pause()
-        assert app.query_one("#prompt").text == "4" and marked(app) == "deny"
+        assert app.query_one("#prompt").text == "5" and marked(app) == "deny"
         await pilot.press("enter")
     played(tmp_path, record, act)
     assert record == [False]
@@ -716,7 +722,7 @@ def test_the_question_about_a_server_is_seen_beside_all_its_tools(tmp_path):
 
 def wondering(record):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        answered = await in_thread(kw["ask"], "저장은 어디에 할까요?", [("SQLite", "파일 하나, 설치 없음"), ("PostgreSQL", "여럿이 쓸 때")])
+        answered = await in_thread(kw["ask"], "저장은 어디에 할까요?", [("SQLite", "파일 하나, 설치 없음", ""), ("PostgreSQL", "여럿이 쓸 때", "")])
         record.append((answered, kw["inbox"]()))
         return _result(final="끝")
     return fake
@@ -747,7 +753,7 @@ def test_a_question_of_the_agent_is_answered_with_words_of_the_user(tmp_path, ke
 ])
 def test_the_name_of_an_answer_goes_before_its_number(labels, typed, answer):
     # "2" to "how many people?" can be the second line or two people. What it means is for the agent to judge.
-    card = enquiry(UserQuestion("몇 개?", [(label, "") for label in labels.split()], print), print)
+    card = enquiry(UserQuestion("몇 개?", [(label, "", "") for label in labels.split()], print), print)
     at = card._meant(typed)
     assert (None if at is None else card._answers[at].value) == answer
 
@@ -793,7 +799,7 @@ def test_a_low_window_says_what_is_not_usual(tmp_path):
         assert not keys.region
         await pilot.press("ㅛ", "enter")
         assert await _wait(pilot, lambda: bool(keys.region)) and "답이 아닙니다" in hint(app) and "prompt" not in _cut_off(app)
-        await pilot.press("4", "enter")
+        await pilot.press("5", "enter")
     played(tmp_path, [], act, size=(100, 15))
 
 
@@ -833,7 +839,7 @@ def test_a_card_takes_whatever_is_pasted_or_offered(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(80, 24)) as pilot:
             given = []
-            for options in ([], [("[bold]x[/]\n둘째 줄", "[@click=app.quit]눌러[/] " * 40)] * 12):
+            for options in ([], [("[bold]x[/]\n둘째 줄", "[@click=app.quit]눌러[/] " * 40, "")] * 12):
                 app._ask(app._active, lambda then: enquiry(UserQuestion("[red]어느 것?[/]", options, print), then), given.append)
                 await _asked(pilot)
                 app.query_one("#prompt").text = "9" * 5000
@@ -854,7 +860,7 @@ def test_a_stop_takes_a_question_of_the_agent_back(tmp_path):
     seen = []
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        run = Run(ws.root, [calls(("ask_user", {"question": "어디에?", "options": [{"label": "여기"}]})), says("끝")], own_tools=make_ask_tool(kw["ask"]))
+        run = Run(ws.root, [calls(("ask_user", {"question": "어디에?", "options": [{"label": "여기"}]})), says("끝")], own_tools=make_ask_tool(kw["ask"], ws))
         try:
             await run.go()
         finally:
@@ -869,6 +875,153 @@ def test_a_stop_takes_a_question_of_the_agent_back(tmp_path):
 
 def test_cards_for_everything_that_is_asked_say_what_other_words_do():
     asked = ApprovalRequest("delete_path", {"path": "a"}, lambda answer: None)
-    cards = [approval(asked, print), enquiry(UserQuestion("어디에?", [("여기", "")], print), print), confirmation("지우기", "a", "삭제", print)]
+    cards = [approval(asked, print), enquiry(UserQuestion("어디에?", [("여기", "", "")], print), print), confirmation("지우기", "a", "삭제", print)]
     assert [bool(card._in_words) for card in cards] == [True, True, False] and [card._answers[-1].id for card in cards] == ["deny", "skip", "confirm_no"]
     assert "매번 묻습니다" in cards[0]._answers[0].about         # nothing can be allowed for the session
+
+
+# --- a command that the person changes before it runs ---
+
+def card(app):
+    return app._active.question
+
+
+@pytest.mark.parametrize("keys, ran", [
+    (["left", "left", *["backspace"] * 3, *"pnpm"], "npm install"), ([], True), (["ctrl+u", "ctrl+u"], None), (["alt+enter", *"ls"], "touch x\nls")])
+def test_a_command_is_changed_in_its_card_and_run_with_enter(tmp_path, keys, ran):
+    record = []
+
+    async def act(app, pilot):
+        prompt = app.query_one("#prompt")
+        await pilot.press("e", "enter")
+        assert await _wait(pilot, lambda: card(app).field is not None and card(app).field.has_focus)
+        await pilot.pause()
+        assert card(app).field.text == "touch x" and str(card(app).border_title) == "명령 고치기" and not any(c.display for c in card(app).query(Choice)) and "Enter 이대로 실행" in hint(app)
+        await pilot.press(*keys)
+        text = card(app).field.text
+        await pilot.press("enter")
+        if ran is None:
+            assert text == "" and "비어 있는 명령" in hint(app) and card(app).field is not None and not record
+            await pilot.press("escape", "escape")
+        elif ran is not True:
+            await _wait(pilot, lambda: record)
+            assert record == [Changed(text)] and (text == ran or "pnpm" in text)
+        assert await _wait(pilot, lambda: prompt.has_focus and prompt.text == "")
+    played(tmp_path, record, act)
+    assert record == ([False] if ran is None else [True] if ran is True else record)
+
+
+def test_whoever_thinks_better_of_a_change_is_asked_as_before(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        prompt = app.query_one("#prompt")
+        before = [_static_text(part) for part in card(app).query("Static")]
+        await _click(pilot, "#change")
+        assert await _wait(pilot, lambda: card(app).field is not None)
+        await pilot.press(*"zz")
+        await pilot.press("escape")
+        assert await _wait(pilot, lambda: card(app).field is None and prompt.has_focus) and not record and marked(app) == "approve"
+        assert [_static_text(part) for part in card(app).query("Static")] == before and str(card(app).border_title) == "승인 필요 · 명령"
+        await pilot.press("5", "enter")
+    played(tmp_path, record, act)
+    assert record == [False]
+
+
+def test_the_second_half_of_a_double_enter_runs_nothing(tmp_path, monkeypatch):
+    record = []
+
+    async def act(app, pilot):
+        monkeypatch.setattr(Q, "_A_MOMENT_S", 30)
+        card(app)._since -= 60
+        await pilot.press("e", "enter", "enter", "enter")
+        await pilot.pause()
+        assert card(app).field is not None and not record           # as it stood, nobody has changed it
+        await pilot.press("escape")
+        monkeypatch.setattr(Q, "_A_MOMENT_S", 0)
+        await pilot.press("escape")
+    played(tmp_path, record, act)
+    assert record == [False]
+
+
+def test_what_stands_in_the_prompt_has_nothing_to_do_with_a_change(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        prompt = app.query_one("#prompt")
+        prompt.text = "아직 쓰는 중"
+        await _click(pilot, "#change")
+        assert await _wait(pilot, lambda: card(app).field is not None and card(app).field.has_focus)
+        app.post_message(Paste(" && ls"))
+        assert await _wait(pilot, lambda: card(app).field.text == "touch x && ls") and prompt.text == "아직 쓰는 중"
+        await pilot.press("ctrl+b", "ctrl+b")           # the list of sessions comes and goes
+        card(app).field.focus()
+        await pilot.press("enter")
+        assert await _wait(pilot, lambda: record == [Changed("touch x && ls")]) and prompt.text == "아직 쓰는 중"
+        prompt.clear()
+    played(tmp_path, record, act)
+
+
+def test_a_stop_takes_the_field_with_it(tmp_path):
+    record = []
+
+    async def act(app, pilot):
+        await pilot.press("e", "enter")
+        assert await _wait(pilot, lambda: card(app).field is not None)
+        await pilot.press("ctrl+c")
+        assert await _wait(pilot, lambda: not app._active.busy)
+        app.query_one("#prompt").clear()            # the request has come back
+    played(tmp_path, record, act)
+    assert record in ([], [False])
+
+
+@pytest.mark.parametrize("tool, args, change", [("run_command", {"command": "npm i"}, True), ("run_readonly_command", {"command": "cat ~/.zshrc"}, True), ("write_file", {"path": "a", "content": "b"}, False),
+                                                ("run_command", {"command": "printf '\\x1b[2K'"}, True), ("run_command", {"command": "echo a\rb"}, False)])
+def test_only_a_command_that_can_be_seen_as_it_is_can_be_changed(tool, args, change):
+    asked = approval(ApprovalRequest(tool, args, print), print)
+    assert [answer.id for answer in asked._answers] == ["approve", *["change"] * change, "deny"]
+
+
+def test_the_card_of_a_sub_agent_says_whose_command_is_changed(tmp_path):
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 34)) as pilot:
+            request = ApprovalRequest("run_command", {"command": "git push", "description": "올리기"}, print, why="원격에 올린다", who="서버 고치기")
+            app._ask(app._active, lambda then: approval(request, then), lambda answer: None)
+            await _asked(pilot)
+            card(app).give(Q.CHANGE)
+            await pilot.pause()
+            assert _static_text(card(app).query_one(".question-body")) == "하위 에이전트: 서버 고치기\n주의: 원격에 올린다" and card(app).field.text == "git push"
+    asyncio.run(go())
+
+
+# --- answers that show what they look like ---
+
+def test_where_no_picture_can_be_drawn_each_answer_has_a_line_that_opens_it(tmp_path, monkeypatch):
+    from test_pictures import png
+    files, opened = [png(tmp_path / f"{name}.png", 200, 120) for name in ("left", "right")], []
+    monkeypatch.setattr("koda.tui.pictures.open_outside", lambda paths: opened.extend(paths) or True)
+    record = []
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        record.append((await in_thread(kw["ask"], "어느 쪽이 좋아요?", [("왼쪽 정렬", "", str(files[0])), ("가운데", "", str(files[1])), ("그대로", "", "")]), kw["inbox"]()))
+        return _result(final="끝")
+
+    async def act(app, pilot):
+        shown = card(app).query_one(Previews)
+        lines = ["".join(s.text for s in shown.render_line(y)).rstrip() for y in range(shown.size.height)]
+        assert lines == ["▣ 1 왼쪽 정렬 · 200×120 · 눌러서 열기", "▣ 2 가운데 · 200×120 · 눌러서 열기"] and shown.region.y < card(app).query(Choice).first().region.y and not _cut_off(app)
+        await pilot.click(shown, offset=(3, 1))
+        assert await _wait(pilot, lambda: opened == [files[1]]) and not record
+        await pilot.press("2", "enter")
+    played(tmp_path, [], act, agent=fake)
+    assert record == [(None, ["어느 쪽이 좋아요?\n→ 가운데"])]
+
+
+def test_a_picture_that_is_none_goes_back_to_the_agent(tmp_path):
+    (tmp_path / "a.png").write_text("no picture")
+    asked = []
+    pick = lambda path: calls(("ask_user", {"question": "어느 것?", "options": [{"label": "하나", "picture": path}, {"label": "둘"}]}))
+    run = Run(tmp_path, [pick("a.png"), pick("gone.png"), pick("a.txt"), says("끝")], own_tools=make_ask_tool(lambda *a: asked.append(a), Workspace(tmp_path)))
+    run()
+    assert not asked and "이미지 파일이 아니다" in run.texts(1)[-1] and "없음: gone.png" in run.texts(2)[-1] and "확장자" in run.texts(3)[-1]

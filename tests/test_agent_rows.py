@@ -14,7 +14,7 @@ from test_tui import _drawn, _make_app, _no_memory_llm, _no_pause_for_a_person, 
 
 from koda.notes import agent_event
 from koda.tui.crew import AgentRow, CrewGroup
-from koda.tui.model import ReplyStart, ToolEnd, ToolStart
+from koda.tui.model import ReplyStart, ToolEnd, ToolOutput, ToolStart
 from koda.tui.question import Question
 from koda.tui.widgets import ProcessGroup, StepLine, WorkLine
 
@@ -243,6 +243,8 @@ def test_an_opened_line_goes_on_with_the_work(tmp_path):
         steps = row.query_one(ProcessGroup)
         steps.collapsed = False
         assert await _wait(pilot, lambda: [str(s.title) for s in steps.query(StepLine)] == ["⏺ 탐색 · 읽기 a.py, b.py", "⏺ 명령 · 빌드"])
+        app.post_message(ToolOutput("a-3", "compiling a\ncompiling b\ncompiling c", agent="a"))
+        assert await _wait(pilot, lambda: str(list(steps.query(StepLine))[-1].title).endswith("  ⎿ compiling b\n    compiling c")) and "compiling" not in rows(app)[0]
         go_on()
         assert await _wait(pilot, lambda: len(row.gone) == 6 and str(list(steps.query(StepLine))[-1].title) == "⏺ 명령 · 마지막")
         await pilot.pause(0.1)

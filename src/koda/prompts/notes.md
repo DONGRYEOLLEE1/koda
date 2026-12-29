@@ -140,6 +140,12 @@ note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: 
 ## in_words
 사용자가 '{tool}' 을 승인하거나 거부하는 대신 할 말을 적었다. 이 호출은 실행하지 않았다. 바로 뒤에 오는 사용자의 말을 읽고 거기에 맞게 하라. 이 호출을 하지 말라는 말이 아니고 아직 필요하면 다시 하라. 그때 다시 묻는다.
 
+## rewritten
+사용자가 네가 낸 명령을 고쳐서 실행하게 했다. 위의 결과는 고친 명령 `{command}` 의 것이다. 네 명령은 실행되지 않았다.
+
+## no_image
+'{path}' 은(는) 이미지 파일이 아니다. PNG, JPEG, WebP 를 준다.
+
 ## answered
 사용자가 답했다. 답은 바로 뒤에 오는 사용자의 말이다.
 
