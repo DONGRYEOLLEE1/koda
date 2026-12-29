@@ -125,7 +125,7 @@ def test_a_line_says_what_goes_on_now_and_not_what_is_over(tmp_path):
     async def look(app, pilot, go_on):
         says = lambda text: lambda: app.query(AgentRow) and text in app.query_one(AgentRow).says
         assert await _wait(pilot, lambda: app.query(AgentRow) and app.query_one(AgentRow).used == 2) and says("명령 · 하나")()
-        assert not app.query_one(".crew-line").display and len(rows(app)) == 1          # a single one needs nobody to count it
+        assert await _wait(pilot, lambda: len(rows(app)) == 1) and not app.query_one(".crew-line").display          # a single one needs nobody to count it
         assert await _wait(pilot, lambda: "하위 에이전트 1개 진행" in _static_text(app.query_one("#activity")))
         go_on()
         assert await _wait(pilot, says("생각하는 중"))

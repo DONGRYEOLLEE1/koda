@@ -40,7 +40,7 @@ from ..textfile import tame
 from ..tools.ask import reply
 from ..tools.sandbox import guard
 from ..tools.undo import Undo, few, listed, places
-from ..words import phrase, said
+from ..words import LANGUAGES, SETTING, asked_for, language, one_of_ours, phrase, said
 from ..workspace import Workspace
 from .keys import driver
 from .past import cut_step, finish_step, question, way_of
@@ -88,6 +88,7 @@ from .widgets import (
     StepLine,
     Steps,
     WorkLine,
+    came_of,
     elapsed_text,
     in_short,
     line_for,
@@ -398,6 +399,7 @@ class KodaTui(App):
             "/memory": (phrase("command.does.memory"), self._cmd_memory),
             "/remember": (phrase("command.does.remember"), self._cmd_remember),
             "/theme": (phrase("command.does.theme"), self._cmd_theme),
+            "/lang": (phrase("command.does.lang"), self._cmd_lang),
             "/thinking": (phrase("command.does.thinking"), self._cmd_thinking),
             "/exit": (phrase("command.does.exit"), self._cmd_exit),
             "/quit": (phrase("command.does.exit"), self._cmd_exit),
@@ -483,6 +485,7 @@ class KodaTui(App):
 
     def on_resize(self) -> None:
         self.call_after_refresh(self._sync_activity)
+        self.call_after_refresh(self._refresh_statusline)
         self.call_after_refresh(self._make_room, True)
 
     def get_system_commands(self, screen):
@@ -555,27 +558,32 @@ class KodaTui(App):
         return transcript.counted or sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())
 
     def _statusline_text(self) -> Text:
+        """In a narrow window the branch goes first, then the servers, then the drawing of the gauge."""
         run = self._active
         waiting = sum(bool(r.asked) for r in self._runs.values() if r is not run)
-        t = Text()
-        if waiting:     # a narrow window has no panel to say so. The branch and the servers make room for it
-            text = phrase("statusline.others_wait", n=waiting) if waiting > 1 else phrase("statusline.another_waits")
-            t.append(text, style=f"bold {self._theme_color('warning')}")
-            t.append(" · ", style="dim")
-        t.append(self._model_name or phrase("model.none"), style="bold")
-        t.append(f" · {self._mode}", style="dim")
-        if (branch := run.session.branch) and not waiting:
-            t.append(f" · ⎇ {branch}", style="dim")
-        if self._mcp_dirs and not waiting:
-            t.append(f" · {self._mcp_text()}", style="dim")
         self._gauged = run.session.transcript.counted
         used, budget = self._ctx_tokens(run), self._ctx_budget
         ratio = min(1.0, used / budget) if budget else 0.0
         color = self._theme_color("success" if ratio < 0.5 else "warning" if ratio < 0.8 else "error")
         filled = round(ratio * _GAUGE_CELLS)
-        t.append(f"  {phrase('statusline.context')} ", style="dim")
-        t.append("█" * filled + "░" * (_GAUGE_CELLS - filled), style=color)
-        t.append(f" {ratio:.0%}", style=f"bold {color}")
+        parts: dict[str, tuple[str, str]] = {}
+        if waiting:     # a narrow window has no panel to say so. The branch and the servers make room for it
+            parts["waiting"] = phrase("statusline.others_wait", n=waiting) if waiting > 1 else phrase("statusline.another_waits"), f"bold {self._theme_color('warning')}"
+        parts |= {"model": (self._model_name or phrase("model.none"), "bold"), "mode": (self._mode, "dim")}
+        if (branch := run.session.branch) and not waiting:
+            parts["branch"] = f"⎇ {branch}", "dim"
+        if self._mcp_dirs and not waiting:
+            parts["mcp"] = self._mcp_text(), "dim"
+        parts |= {"context": (f"  {phrase('statusline.context')} ", "dim"), "gauge": ("█" * filled + "░" * (_GAUGE_CELLS - filled) + " ", color), "used": (f"{ratio:.0%}", f"bold {color}")}
+        width = next((line.content_size.width for line in self.query("#statusline")), 0) or 1_000         # it is drawn once before it has a place
+        for leaves in ("", "branch", "mcp", "gauge", "waiting"):
+            parts.pop(leaves, None)
+            t = Text()
+            for name, (text, style) in parts.items():
+                t.append(" · " if t and name not in ("context", "gauge", "used") else "", style="dim")
+                t.append(text, style=style)
+            if t.cell_len <= width:
+                break
         return t
 
     def _mcp_text(self) -> str:
@@ -1344,6 +1352,23 @@ class KodaTui(App):
             keep_setting("KODA_THEME", arg)
             self.notify(phrase("theme.chosen", theme=arg))
 
+    async def _cmd_lang(self, arg: str) -> None:
+        """The next koda begins with the one that was chosen: this one has said much in its language already."""
+        chosen = arg.lower()
+        if not arg:
+            self.notify(phrase("lang.now", language=phrase(f"lang.{language()}"), others="|".join(name for name in LANGUAGES if name != language())))
+        elif chosen not in LANGUAGES:
+            self.notify(phrase("lang.unknown", language=arg, all=", ".join(LANGUAGES)), severity="warning")
+        else:
+            try:
+                keep_setting(SETTING, chosen)
+            except OSError as e:
+                self.notify(phrase("lang.not_saved", error=e), severity="error")
+                return
+            value, where = asked_for()
+            overruled = where == SETTING and one_of_ours(value) != chosen
+            self.notify(phrase("lang.overruled", value=value) if overruled else phrase("lang.chosen", language=phrase(f"lang.{chosen}")), severity="warning" if overruled else "information")
+
     async def _cmd_thinking(self, arg: str) -> None:
         self._thinking_visible = (arg == "show") if arg else not self._thinking_visible
         for step in self.query(ReasoningStep):
@@ -1927,7 +1952,7 @@ class KodaTui(App):
             return
         summary, _, body = msg.output.partition("\n")
         if msg.name in DIFF_TOOLS and body.startswith("@@"):        # what was changed is a result, so it stays when the steps fold
-            await self._put(run, DiffBlock(summary, body))
+            await self._put(run, DiffBlock(came_of(msg.name, summary, msg.ok, step.about), body))
             turn.answer_starts()
             self._group_ends(run)
 

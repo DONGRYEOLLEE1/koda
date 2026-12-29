@@ -19,7 +19,7 @@ from ..words import phrase
 from .model import ToolEnd, ToolOutput, ToolStart
 from .past import Call, drawn
 from .tool_handler import label_of, title_of
-from .widgets import ProcessGroup, elapsed_text
+from .widgets import ProcessGroup, came_of, elapsed_text
 
 _GLYPHS = {"works": "●", "asks": "?", "waits": "○", "done": "✓", "failed": "✗", "stopped": "■"}      # each differs without its colour as well
 _LOUD = ("asks", "failed", "stopped")       # these are seen whatever is folded
@@ -203,7 +203,7 @@ class AgentRow(Vertical):
         """The call is over. When nobody has begun to work for it, all there is to say is what came of the call."""
         if not self.ended:
             self._took, self._report = 0, output
-            self._tell("done" if ok else "failed", phrase("sub_agent.done") if ok else output.partition("\n")[0])
+            self._tell("done" if ok else "failed", phrase("sub_agent.done") if ok else came_of("", output, ok))
             self._is_over()
 
     def stops(self) -> None:

@@ -260,7 +260,7 @@ def test_words_instead_of_a_yes_reach_the_agent_before_anything_else_runs(ws):
 
 def test_the_person_can_change_a_command_before_it_runs(ws):
     asked = []
-    to = {"touch npm": Changed("touch pnpm"), "rm x": Changed("sudo rm x"), "git push": Changed("git push --force")}
+    to = {"touch npm": Changed("touch pnpm"), "touch x": Changed("sudo true"), "git push": Changed("git push --force")}
 
     def approver(name, args, why=""):
         asked.append((args["command"], args.get("description"), bool(why)))
@@ -269,7 +269,7 @@ def test_the_person_can_change_a_command_before_it_runs(ws):
     commands = [calls(("run_command", {"command": command, "description": "설치"})) for command in to]
     run = Run(ws, [*commands, says("끝")], approver=approver)
     run()
-    assert asked == [("touch npm", "설치", False), ("rm x", "설치", False), ("git push", "설치", False), ("git push --force", None, True)]          # koda is heard about the new one as about any other
+    assert asked == [("touch npm", "설치", False), ("touch x", "설치", False), ("git push", "설치", False), ("git push --force", None, True)]          # koda is heard about the new one as about any other
     first, second, third = [e for e in run.transcript.entries if e.kind == "tool"]
     assert (ws / "pnpm").exists() and not (ws / "npm").exists() and "`touch pnpm`" in first.data["content"] and first.data["args"] == {"command": "touch pnpm"}
     assert "sudo" in second.data["content"] and second.data["fate"] == third.data["fate"] == "never" and [args for _, args, *_ in run.log.calls] == ["touch pnpm"]

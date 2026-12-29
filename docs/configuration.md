@@ -19,7 +19,7 @@ Any other OpenAI-compatible server (vLLM, a proxy) works with `MODEL`, `OPENAI_B
 
 ## Tuning
 
-`REASONING_EFFORT`, `THINKING_BUDGET`, `THINKING_OFF`, `EXTRA_BODY`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `MODEL_SILENCE_S`, `KODA_RETRY_S`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `KODA_VERIFY`, `KODA_MAX_CALLS`, `KODA_AGENTS_AT_ONCE`, `KODA_MAX_TOOL_OUTPUT`, `KODA_MCP_AUTO_APPROVE`, `KODA_COMMAND_TIMEOUT`, `KODA_SANDBOX`, `KODA_WRITABLE`, `KODA_THEME`, `PROJECT_RULES_MAX_CHARS`, `KODA_MEMORY_MAX_CHARS`, `LANGFUSE_*`. Leave out or leave empty what you don't need.
+`REASONING_EFFORT`, `THINKING_BUDGET`, `THINKING_OFF`, `EXTRA_BODY`, `KODA_TEMPERATURE`, `KODA_MAX_OUTPUT_TOKENS`, `MODEL_SILENCE_S`, `KODA_RETRY_S`, `STRUCTURED_METHOD`, `CONTEXT_BUDGET_TOKENS`, `KODA_VERIFY`, `KODA_MAX_CALLS`, `KODA_AGENTS_AT_ONCE`, `KODA_MAX_TOOL_OUTPUT`, `KODA_MCP_AUTO_APPROVE`, `KODA_COMMAND_TIMEOUT`, `KODA_SANDBOX`, `KODA_WRITABLE`, `KODA_THEME`, `KODA_LANG`, `PROJECT_RULES_MAX_CHARS`, `KODA_MEMORY_MAX_CHARS`, `LANGFUSE_*`. Leave out or leave empty what you don't need.
 
 When a server refuses a request (400 or 422), koda sends it again with less in it: first the optional fields go, one after the other and the one that the refusal names before the rest, and then everything but what a server has to take. What has helped holds for such requests until koda ends, and koda shows you what is left out and what the server had said.
 
@@ -45,6 +45,7 @@ When a server refuses a request (400 or 422), koda sends it again with less in i
 - `PROJECT_RULES_MAX_CHARS` (16000): characters of the rule files (`AGENTS.md`, `CLAUDE.md`), all of them together. In a window of 32,000 tokens long rules can take a third of the room; lower it there.
 - `KODA_MEMORY_MAX_CHARS` (2500): characters that what koda remembers of you, and what it remembers of the project, may have each. All of it stands in every prompt.
 - `KODA_THEME` (`koda-dark`): the colors of the TUI. `/theme <name>` writes it into `~/.koda/.env`, so the choice lasts.
+- `KODA_LANG` (the language of the system): the language of koda's own words on the screen and in `--help`, `en` or `ko`. koda takes the first of these that is set: `KODA_LANG` in the environment, `KODA_LANG` in `~/.koda/.env`, `LC_ALL`, `LC_MESSAGES`, `LANG`. Any other language gives English. `/lang <name>` writes it into `~/.koda/.env`, and it counts from the next start. The `.env` of a project does not set it. The answers of the agent follow the language of your request, whatever stands here.
 - `LANGFUSE_*`: [features.md → Tracing](features.md#tracing-langfuse).
 
 ## Vision model
