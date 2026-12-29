@@ -13,14 +13,14 @@ from langchain_core.messages import AIMessage
 
 from .checkpoint import Edit, way_back
 from .config import mark, store_of
-from .facts import Fact, again, fact, said, stored
+from .facts import Fact, fact, names, stored
 from .files import locked
 from .proc import Jobs
 from .seen import Seen
 from .subagents import SubAgents
 from .textfile import tame
 from .transcript import Transcript
-from .words import known, phrase
+from .words import phrase
 
 _DAMAGED = (OSError, ValueError, AttributeError, TypeError, KeyError)       # what reading a session file can raise that is not one: [], null, half a file
 _LOCK_S = 0.1           # who only asks whether somebody is at work holds the lock for a moment, too
@@ -105,9 +105,16 @@ class Session:
         """The turn that has no end yet."""
         return self.turns[-1] if self.turns and "answer" not in self.turns[-1] else None
 
+    def _moment(self) -> float:
+        """Now, and a moment of its own, because it tells a turn from the others."""
+        now, taken = time.time(), {turn.get("at") for turn in self.turns[-50:]}
+        while now in taken:
+            now += 1e-6
+        return now
+
     def begin(self, task: str) -> None:
         with self.working():
-            self.turns.append({"at": time.time(), "task": task})
+            self.turns.append({"at": self._moment(), "task": task})
             self.save()
 
     def forget(self) -> None:
@@ -119,11 +126,14 @@ class Session:
             else:
                 self.path.unlink(missing_ok=True)
 
-    def add_turn(self, task: str, answer: str, verdict: str | None = None, record: str = "", undo: dict | None = None, ended: Fact | None = None) -> None:
-        """The end of the turn that has begun. record: what koda saw it do. undo: see checkpoint.way_back(). ended: why, when it is not by its answer."""
+    def add_turn(self, task: str, answer: str, verdict: str | None = None, record: Fact | str = "", undo: dict | None = None, ended: Fact | None = None, why: Fact | str = "", left: bool = False) -> None:
+        """The end of the turn that has begun. record: what koda saw it do. undo: see checkpoint.way_back(). ended: why, when it is not by its answer.
+        why: what the person is told of the verdict, or of the error that has ended it. left: koda was closed in the middle of it."""
         self.updated_at = time.time()
+        began = self.begun and self.begun.get("at")          # a turn of the oldest koda does not say
+        took = int(self.updated_at - began) if began else None
         if not self.begun:
-            self.turns.append({"at": self.updated_at})
+            self.turns.append({"at": self._moment()})
         self.turns[-1] |= {
             "task": task,
             "answer": answer,
@@ -131,7 +141,7 @@ class Session:
             "record": record,
             "undo": undo,
             "request": self.transcript.unfinished,          # its entry in the log
-            **({"ended": stored(ended)} if ended else {}),
+            **{name: value for name, value in (("ended", ended and stored(ended)), ("why", why and stored(why)), ("did", record and stored(record)), ("took", took), ("left", left)) if value},
         }
 
     def _end_cut_off(self) -> None:
@@ -146,6 +156,7 @@ class Session:
             before = next((e.data["checkpoint"] for e in entries if e.kind == "snapshot"), "")
             undo = way_back(self.root, before, edits) if before or edits else None
             self.add_turn(log.asked or self.begun["task"], answer, "unverified" if answer and before else None, undo=undo, ended=fact("end_killed"))
+            self.turns[-1].pop("took", None)            # it would last until somebody goes on, tomorrow for example
             self._write()
             if start >= 0:
                 log.mend()
@@ -158,18 +169,51 @@ class Session:
         if start >= 0 and not self.begun and all(start not in (t.get("request"), t.get("cut_off")) for t in self.turns):
             self.turns.append({"at": self.transcript.entries[start].at, "task": self.transcript.asked})
 
+    def so_far(self) -> list[dict]:
+        """The turns for the screen. One that has no end yet gets what can be said of it now: another koda is at it, or the log has its answer, or nobody has seen one."""
+        if not self.begun:
+            return self.turns
+        log = self.transcript
+        now = {"answer": log.answer, "request": log.unfinished}
+        if _in_use(self._lock):
+            now |= {"answer": "", "elsewhere": True}
+        elif not log.answer:
+            now["ended"] = stored(fact("end_killed"))
+        elif any(e.kind == "snapshot" for e in log.entries[max(0, log.unfinished):]):          # koda was killed while it checked the answer
+            now["verdict"] = "unverified"
+        return [*self.turns[:-1], self.turns[-1] | now]
+
+    @staticmethod
+    def key_of(turn: dict) -> object:
+        """What tells a turn from the others. The oldest koda did not say when one began."""
+        return turn.get("at") or (turn.get("task"), turn.get("answer"))
+
+    @staticmethod
+    def _left(turns: list[dict]) -> bool:
+        """Whether koda was closed or killed in the last one, and nobody has gone on with it."""
+        return not turns[-1].get("answer") and bool(turns[-1].get("left") or "end_killed" in names(turns[-1].get("ended")))
+
     @property
-    def history(self) -> list[dict]:
-        """What was said, for the screen: [{"role": "user"|"assistant", "content": str}]."""
-        out = []
-        for t in self.turns:
-            answer, ended = t.get("answer"), again(t.get("ended"))
-            if answer is None:
-                at_work = _in_use(self._lock)
-                answer, ended = "" if at_work else self.transcript.answer, phrase("session.at_work") if at_work else fact("end_killed")
-            notes = [answer, ended and f"({said(ended)})", known(f"session.doubt.{t.get('verdict')}") and phrase(f"session.doubt.{t['verdict']}")]
-            out += [{"role": "user", "content": t["task"]}, {"role": "assistant", "content": "\n\n".join(filter(None, notes))}]
-        return out
+    def left(self) -> bool:
+        """See _left()."""
+        return bool(self.turns) and self._left(self.so_far())
+
+    def summary(self) -> dict:
+        """As summaries() has it, but without a look at the disk."""
+        since = self.begun.get("at") if self.begun and not self._inside else None          # nobody is at it, so there it stands since then
+        return self._summary(self.id, vars(self) | ({"updated_at": since} if since else {}))
+
+    @staticmethod
+    def _summary(id: str, data: dict) -> dict:
+        turns = data["turns"]
+        return {
+            "id": id,
+            "title": data["title"],
+            "turns": len(turns),
+            "first_task": turns[0]["task"] if turns else "",
+            "branch": data["branch"],
+            "updated": data["updated_at"] or data["created_at"],
+        }
 
     # --- on disk ---
 
@@ -314,24 +358,21 @@ class Session:
 
     @classmethod
     def summaries(cls, ws_root: str | Path) -> list[dict]:
-        """세션 목록용 요약, 마지막 답변순. answered 는 마지막 답변 시각(없으면 0), updated 는 정렬 기준이다. 깨진 파일은 건너뛴다."""
+        """What a list shows of each session, the newest first. updated: when something was last said in it. left: koda was closed in the middle of its last turn. A damaged file is passed over."""
         out, folder = [], store_of(Path(ws_root).resolve()) / "sessions"
         for id in cls.list_ids(ws_root):
             try:
                 try:
                     data = json.loads((folder / f"{id}.json").read_text(encoding="utf-8"))
-                except (FileNotFoundError, ValueError):         # the log says less, and takes longer to read
-                    data = vars(cls.load(ws_root, id))
-                if turns := data["turns"]:
-                    out.append({
-                        "id": id,
-                        "title": data["title"],
-                        "turns": len(turns),
-                        "first_task": turns[0]["task"],
-                        "branch": data["branch"],
-                        "answered": data["updated_at"],
-                        "updated": data["updated_at"] or data["created_at"],
-                    })
+                    ended = data["turns"] and "answer" in data["turns"][-1]
+                except (FileNotFoundError, ValueError):
+                    ended = False
+                if ended:
+                    row, left = cls._summary(id, data), cls._left(data["turns"])
+                else:           # only the log says what has become of it. It takes longer to read
+                    row, left = (s := cls.load(ws_root, id)).summary(), s.left
+                if row["turns"]:
+                    out.append({**row, "left": left})
             except _DAMAGED:
                 continue
         return sorted(out, key=lambda s: s["updated"], reverse=True)

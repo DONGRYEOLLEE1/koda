@@ -15,7 +15,7 @@ from langchain_core.tools import ToolException
 from ..artifacts import ArtifactStore
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
-from ..diffscan import fair_share
+from ..diffs import fair_share
 from ..facts import fact
 from ..letters import strange
 from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, window_of
@@ -33,6 +33,7 @@ from ..threads import in_thread
 from ..tools import make_all_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.ask import make_ask_tool
+from ..tools.edit import Editor
 from ..tools.memory import make_memory_tool
 from ..tools.recall import make_recall_tool
 from ..tools.sandbox import find_file
@@ -43,7 +44,7 @@ from ..tools.todo import as_list, in_words, last_list, make_todo_tool
 from ..tools.undo import UndoTool
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
-from ..transcript import Decided, Transcript, text_of
+from ..transcript import Decided, Entry, Transcript, text_of
 from ..words import phrase
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output
@@ -113,11 +114,22 @@ class Head:
         if last is None:
             return self.write()
         now = self._facts()
-        changed = [f"[{_PARTS[name]}]\n{text or '(없음)'}" for name, text in now.items() if text != last.data.get(name)]
+        changed = {name: text for name, text in now.items() if text != last.data.get(name)}
         if changed:
             self._transcript.add("facts", **now)
-            self._transcript.note("changed", note_text("changed", parts="\n\n".join(changed)))
+        if "memory" in changed and self._its_own(last):
+            del changed["memory"]
+        if changed:
+            self._transcript.note("changed", note_text("changed", parts="\n\n".join(f"[{_PARTS[name]}]\n{text or '(없음)'}" for name, text in changed.items())))
         return self._transcript.last("head").data["system"]
+
+    def _its_own(self, since: Entry) -> bool:
+        """Whether the agent has made all changes of the memory since then itself. Told of them it answers to that, in front of what the user has asked."""
+        did = [c["args"] for e in self._transcript.entries[since.n:] if e.kind == "ai" for c in e.data["calls"] if c["name"] == "remember"]
+        texts, before = [" ".join(str(args.get("text") or "").split()) for args in did], (since.data.get("memory") or "").split("\n")
+        now = [f"- {text}" for scope in SCOPES for text in self._memory.items(scope)]
+        came, gone = [line for line in now if line not in before], [line for line in before if line and line not in now]
+        return all(line[2:] in texts for line in came) and all(any(part and part in line for args in did if (part := str(args.get("replaces") or ""))) for line in gone)
 
 
 # --- what an agent is made of ---
@@ -265,7 +277,7 @@ class Agent:
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, self.kit.about, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided)
+        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided)
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens)

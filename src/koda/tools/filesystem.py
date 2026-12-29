@@ -4,6 +4,7 @@ from langchain_core.tools import ToolException, tool
 
 from ..artifacts import fitting
 from ..files import content_id
+from ..prompts import section
 from ..textfile import NotTextError, decode, printable
 from ..workspace import Workspace
 from .sandbox import find_file
@@ -26,7 +27,7 @@ def _page(text: str, path: str, offset: int, limit: int) -> tuple[str, range, in
     if total == 0:
         return f"(빈 파일: {path}, 0줄)", range(0), 0
     if start > total:
-        raise ToolException(f"offset {offset} 이 파일 총 {total}줄을 넘는다.")
+        raise ToolException(section("files", "behind_the_end", offset=offset, total=total))
     wanted = lines[start - 1:][:max(1, limit)]
     width = len(str(start + len(wanted) - 1))
     shown = fitting([f"{number:>{width}}| {as_shown(line)}" for number, line in enumerate(wanted, start)])
@@ -37,7 +38,7 @@ def _page(text: str, path: str, offset: int, limit: int) -> tuple[str, range, in
 
 def not_found(ws: Workspace, path: str) -> ToolException:
     similar = ws.suggest_similar(path)
-    return ToolException(f"파일이 없음: {path}." + (f" 이름이 비슷한 파일: {', '.join(similar)}" if similar else ""))
+    return ToolException(section("files", "none", path=path, similar=" " + section("files", "similar", files=", ".join(similar)) if similar else ""))
 
 
 def make_filesystem_tools(ws: Workspace, seen=None) -> list:
@@ -54,17 +55,17 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
         try:
             file = find_file(ws, path)
             if file.exists() and not file.is_file() and not file.is_dir():      # nothing may ever come out of it
-                raise ToolException(f"'{path}' 은(는) 파일이 아니라 파이프나 장치라 읽지 않는다.")
+                raise ToolException(section("files", "device", path=path))
             content = content_id(file) if seen else ""
             data = file.read_bytes()
         except IsADirectoryError as e:
-            raise ToolException(f"'{path}' 은(는) 폴더다. list_files 로 보라.") from e
+            raise ToolException(section("files", "folder", path=path)) from e
         except (FileNotFoundError, NotADirectoryError) as e:
             raise not_found(ws, path) from e
         try:
             text, fmt = decode(data, encoding or ws.encodings.get(file, ""))
         except NotTextError as e:
-            raise ToolException(f"{e}. 이 도구로 읽지 마라(텍스트 파일만).") from e
+            raise ToolException(section("files", "no_text", why=e)) from e
         if encoding:
             ws.encodings[file] = encoding
         shown, lines, total = _page(text, path, offset, limit)

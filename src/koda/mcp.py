@@ -491,6 +491,8 @@ def _describe(e: BaseException) -> str:
         return e.args[0]
     if isinstance(e, ValidationError):          # its own text repeats the values
         return "; ".join(f"{'.'.join(map(str, p['loc']))}: {p['msg']}" for p in e.errors())
+    if isinstance(e, FileNotFoundError) and e.filename:         # its command, or the folder it shall run in
+        return fact("server_not_found", path=e.filename)
     response = getattr(e, "response", None)     # of httpx
     if hasattr(response, "status_code"):
         return f"{response.status_code} {response.reason_phrase}".strip()

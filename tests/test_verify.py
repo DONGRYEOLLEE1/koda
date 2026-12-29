@@ -10,6 +10,7 @@ import koda.agent.verify as V
 import koda.llm as L
 from koda.agent.context import text_tokens
 from koda.textfile import both_ends
+from koda.words import said
 
 
 def _judged(answer) -> tuple[tuple[str, str], str]:
@@ -33,11 +34,19 @@ def _judged(answer) -> tuple[tuple[str, str], str]:
 @pytest.mark.parametrize("answer, verdict", [
     ({"reasoning": "됐다", "verdict": "pass"}, "pass"), ({"reasoning": "빠졌다", "missing": "b.py", "verdict": "fail"}, "fail"),
     ({"reasoning": "이상하다", "verdict": "fail"}, "unverified"),       # a fail that names nothing leaves the agent nothing to mend
+    ({"reasoning": "돌리지 않았다", "missing": "테스트 결과", "verdict": "unverified"}, "unverified"),
     (None, "unverified"), (RuntimeError("tool_choice is not supported"), "unverified"),
 ])
 def test_a_judge_that_cannot_say_what_is_wrong_has_found_no_fault(answer, verdict):
     (given, why), _ = _judged(answer)
     assert given == verdict and ("tool_choice is not supported" in why) is isinstance(answer, Exception)          # what the user needs to set it right
+
+
+@pytest.mark.parametrize("verdict, first", [("fail", "빠진 것: 테스트"), ("unverified", "확인하지 못한 것: 테스트"), ("pass", "요청은 …")])
+def test_a_person_reads_first_what_is_missing(verdict, first):
+    # The reasons begin with what was asked, and the two lines that are seen said nothing.
+    (_, why), _ = _judged({"reasoning": "요청은 …", "missing": "테스트", "verdict": verdict})
+    assert said(why).splitlines()[0] == first and why.splitlines()[0] == "요청은 …"
 
 
 @pytest.mark.parametrize("breaks, verdict, tries", [([True, True], "pass", 3), ([True] * 9, "unverified", 5), ([False], "unverified", 1)])

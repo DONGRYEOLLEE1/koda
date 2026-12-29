@@ -15,6 +15,7 @@ from ..words import phrase
 
 _BACK = {"A": "undo_goes", "M": "undo_changes", "D": "undo_comes_back"}         # what becomes of a file, by what the turn has done to it
 _NAMED = 20         # files that a question or a report names
+_WORDS = 80             # characters of a request that say which one it was
 
 
 def few(names: Iterable[str]) -> Fact:
@@ -58,7 +59,8 @@ class Undo:
     @property
     def words(self) -> str:
         """How the request began that would be taken back."""
-        return " ".join(self.turn["task"].split())[:80]
+        words = " ".join(self.turn["task"].split())
+        return words if len(words) <= _WORDS else words[:_WORDS].rstrip() + "…"
 
     def _newest(self) -> dict | None:
         for t in reversed(self.session.turns):
@@ -119,7 +121,7 @@ class Undo:
                 files = few(readable(c.path) for c in restored)
                 note = note_text("undone", task=self.words, files=files, aside=self.aside or "(없음)")
                 with suppress(OSError):         # the files are back, whatever a full disk says. This goes with the next save
-                    self.session.transcript.note("undone", note)
+                    self.session.transcript.note("undone", note, files=[readable(c.path) for c in restored], aside=str(self.aside))         # for the screen, also when the session is opened again
                     self.session.save()
             return restored, left
 

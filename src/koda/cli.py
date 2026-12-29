@@ -24,6 +24,7 @@ from .approvals import SessionApprover, preview
 from . import claude
 from .commands import unusable
 from .config import ModelSettings, clear_out, gone_settings, known_as, load_model_settings, move_old_home, origin, take_store
+from .credentials import redact
 from .facts import fact
 from .files import readable
 from .llm import explain
@@ -480,7 +481,7 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
             if stopped and log.unfinished >= 0:
                 asyncio.run(turn.session.jobs.stop_slow())
             try:
-                did = turn.interrupted(fact("end_stopped") if stopped else fact("end_failed", error=type(e).__name__))
+                did = turn.interrupted(fact("end_stopped") if stopped else fact("end_failed", error=type(e).__name__), error="" if stopped else redact(explain(e, mcp["settings"]))[0])
                 saved = True if did else None
             except OSError as full:         # the disk may be why the turn broke off
                 did, saved = turn.log.digest(), False

@@ -249,6 +249,16 @@ def is_transient(exc: BaseException) -> bool:
     return broke or bool(_codes(exc) & {"rate_limit_exceeded", "server_is_overloaded", "slow_down"})
 
 
+def how_lost(exc: BaseException) -> str:
+    """What has become of a call that is tried again, for the event `lost`: silent, unreached, cut, or the status the server has answered with."""
+    kinds = _kinds(exc)
+    if kinds & {"APITimeoutError", "StreamChunkTimeoutError", "TimeoutError"}:
+        return "silent"
+    if kinds & {"APIConnectionError", "ConnectError"}:
+        return "unreached"
+    return str(_status(exc) or "cut")
+
+
 def asked_to_wait(exc: BaseException) -> float:
     """Seconds after which the server wants to be asked again, as its headers say. 0 when they do not."""
     headers = getattr(getattr(exc, "response", None), "headers", None) or {}

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .credentials import names_secret, redact
 from .denygate import INTERPRETER, WRITERS, check_command
+from .diffs import in_plain_text
 from .files import _ask_git
 from .shellwords import ASSIGNMENT, SHELLS, WRAPPERS, Command, Walk, Word, program, read_line
 from .textfile import visible
@@ -35,18 +36,6 @@ def acts_on_a_server(name: str, args: dict) -> bool:
     return name == "render_page" and bool(args.get("script")) and "://" in str(args.get("target") or "")
 
 
-def _changes(args: dict) -> str:
-    """The path of an edit, then the lines that go and come."""
-    lines = [str(args.get("path"))]
-    if "start_line" in args:
-        lines[0] += phrase("approval.lines", first=args["start_line"], last=args.get("end_line"))
-    for edit in args["edits"] if isinstance(args.get("edits"), list) else [args]:
-        if isinstance(edit, dict):
-            lines += [f"- {line}" for line in str(edit.get("old") or "").splitlines()]
-            lines += [f"+ {line}" for line in str(edit.get("new") or edit.get("content") or edit.get("replacement") or "").splitlines()]
-    return "\n".join(lines)
-
-
 def preview(name: str, args: dict, why: str = "", who: str = "") -> str:
     """What a person is asked to allow. All of it: nobody can agree to what is left out. why: what koda knows about the call and its words do not say.
     who: the title of the sub-agent that makes it, "" for the agent itself."""
@@ -55,7 +44,7 @@ def preview(name: str, args: dict, why: str = "", who: str = "") -> str:
         if said := " ".join(str(args.get("description") or "").split()):        # below the command, because it only is what the agent says of it
             text += "\n" + phrase("approval.described", text=said[:200])
     elif name in EDIT_TOOLS:
-        text = _changes(args)
+        text = "\n".join([str(args.get("path")), *(in_plain_text(args.get("diff") or "") or [phrase("approval.no_lines")])])
     elif name in DELETE_TOOLS or name == "undo":
         text = "\n".join(str(args[key]) for key in ("about", "path") if args.get(key))
     elif acts_on_a_server(name, args):
@@ -332,7 +321,8 @@ class Grants:
         kinds = [_kinds(words, self._root) for words in _more_than_reads(command, self._root) or []]
         said = dict.fromkeys(f"`{_begins(shlex.join(both[0]))} …`" for both in kinds if both)
         if kinds and all(kinds) and len(said) <= _MOST_IN_A_QUESTION:
-            narrow = Scope("commands", phrase("approval.commands", commands=visible(", ".join(said))), tuple(k for both in kinds for k in both))
+            with_files = any(without != whole for without, whole in kinds)
+            narrow = Scope("commands", phrase("approval.commands_and_files" if with_files else "approval.commands", commands=visible(", ".join(said))), tuple(k for both in kinds for k in both))
         return [narrow, Scope("shell", phrase("approval.all_commands"))]
 
 

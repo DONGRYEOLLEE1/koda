@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from langchain_core.callbacks import BaseCallbackHandler
+from rich.cells import cell_len
 
 from ..artifacts import redact
+from ..diffs import counts, shortened
 from ..notes import ASIDE, AT_WORK, OUTPUT, SUB_AGENTS
+from ..toolnames import EDIT_TOOLS
 from ..tools import ask, todo
 from ..transcript import text_of
 from ..words import phrase
@@ -54,8 +58,34 @@ def about(tool: str, args: dict) -> str:
     return shown(" ".join(text.split()))
 
 
+def edit_label(tool: str, diff: str) -> str:
+    """Of an edit that is known. A diff from nothing makes a file, or fills one that was empty."""
+    return phrase("tool.new_file") if tool == "write_file" and diff.startswith("@@ -0,0 ") else label_of(tool)
+
+
 def title_of(tool: str, what: str = "") -> str:
     return f"{label_of(tool)} · {what}" if what else label_of(tool)
+
+
+def from_home(path: str) -> str:
+    """As a shell writes it."""
+    home = os.path.expanduser("~")
+    return f"~{path[len(home):]}" if home != "~" and (path == home or path.startswith(home + os.sep)) else path
+
+
+def end_of(line: str, width: int) -> str:
+    """As much of the end of a line as there are cells for it. width: 0 and less where nobody knows it yet."""
+    if width < 2 or cell_len(line) <= width:
+        return line
+    start, room = len(line), width - 1
+    while start and room >= (cells := cell_len(line[start - 1])):
+        start, room = start - 1, room - cells
+    return f"…{line[start:]}"
+
+
+def changed(diff: str) -> str:
+    """`+3 -1`, "" when no line is another one."""
+    return " ".join(f"{sign}{n}" for sign, n in zip("+-", counts(diff)) if n)
 
 
 def shown(text: str) -> str:
@@ -91,17 +121,18 @@ class ToolActivityHandler(BaseCallbackHandler):
             self._post(ToolOutput(str(run_id), shown(data), AT_WORK.get()))
 
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
-        self._ended(str(run_id), _to_text(output), getattr(output, "status", "") != "error")
+        self._ended(str(run_id), _to_text(output), getattr(output, "status", "") != "error", getattr(output, "artifact", None))
 
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
         if not isinstance(error, asyncio.CancelledError):       # the user stopped the turn, and the screen says so itself
             self._ended(str(run_id), f"{type(error).__name__}: {error}", False)
 
-    def _ended(self, run_id: str, text: str, ok: bool) -> None:
+    def _ended(self, run_id: str, text: str, ok: bool, beside=None) -> None:
         name = self._names.pop(run_id, "")
         if name in (todo.NAME, ask.NAME):
             return
-        self._post(ToolEnd(run_id, shown(text if ok else phrase("tool.error", text=text)), ok=ok, name=name, agent=AT_WORK.get()))
+        self._post(ToolEnd(run_id, shown(text if ok else phrase("tool.error", text=text)), ok=ok, name=name, agent=AT_WORK.get(),
+                           diff=shortened(redact(beside)[0], _SHOWN) if name in EDIT_TOOLS and beside else ""))
 
     @staticmethod
     def _of_the_agent(tags) -> bool:
@@ -122,7 +153,5 @@ class ToolActivityHandler(BaseCallbackHandler):
 
 
 def _to_text(output) -> str:
-    """What the screen shows of a result: its text, and the diff an edit hands over beside it."""
-    content, beside = getattr(output, "content", output), getattr(output, "artifact", None)
-    text = content if isinstance(content, str) else text_of(content) or str(content)       # tools of servers give a list of blocks
-    return f"{text}\n{beside}" if beside and isinstance(beside, str) else text
+    content = getattr(output, "content", output)
+    return content if isinstance(content, str) else text_of(content) or str(content)       # tools of servers give a list of blocks

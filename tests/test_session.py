@@ -8,8 +8,32 @@ from langchain_core.messages import AIMessage
 
 from koda.artifacts import ArtifactStore
 from koda.config import known_as, store_of, take_store
+from koda.facts import again, fact, names
 from koda.memory import Memory
 from koda.session import Session, SessionBusy
+from koda.words import said
+
+
+
+def test_no_two_requests_have_the_same_moment(tmp_path, monkeypatch):
+    # The clock of a computer can stand still for some of them, and the moment tells them apart.
+    monkeypatch.setattr("koda.session.time.time", lambda: 1_800_000_000.0)
+    session = Session(tmp_path, "s")
+    for n in range(40):
+        session.add_turn(f"q{n}", "a")
+    assert len({Session.key_of(turn) for turn in session.turns}) == 40
+
+
+def test_a_request_that_was_cut_off_says_where_its_words_stand(tmp_path):
+    # Its steps were not drawn when the session was opened again.
+    session = Session(tmp_path, "s")
+    session.begin("나눠줘")
+    session.transcript.user("나눠줘")
+    session.transcript.ai(AIMessage("다 했습니다."))
+    turn = session.so_far()[-1]
+    assert (turn["request"], turn["answer"], turn.get("verdict"), turn.get("ended")) == (0, "다 했습니다.", None, None) and not session.left
+    session.transcript.entries.insert(1, session.transcript.entries[0].__class__(1, "snapshot", {"checkpoint": "x"}, 0.0))
+    assert session.so_far()[-1]["verdict"] == "unverified"          # nobody has checked it
 
 
 def test_save_load_roundtrip(tmp_path):
@@ -19,7 +43,7 @@ def test_save_load_roundtrip(tmp_path):
     assert p.name == "abc123.json" and p.parent == store_of(tmp_path) / "sessions" and not (tmp_path / ".koda").exists()
 
     loaded = Session.load(tmp_path, "abc123")
-    assert loaded.history == s.history and loaded.turns == s.turns
+    assert loaded.so_far() == s.so_far() == s.turns == loaded.turns
 
 
 def test_save_is_idempotent(tmp_path):
@@ -59,7 +83,7 @@ def test_summaries_orders_by_last_answer_not_mtime(tmp_path):
     out = Session.summaries(tmp_path)
     assert [s["id"] for s in out] == ["aaa", "bbb"]             # mtime 이 아니라 답변 시각 순, 깨진 파일 제외
     assert out[0]["turns"] == 1 and out[0]["first_task"] == "첫 질문 A"
-    assert out[0]["answered"] == a.updated_at
+    assert out[0]["updated"] == a.updated_at
 
 
 def test_updated_at_tracks_answers(tmp_path):
@@ -95,11 +119,16 @@ def test_title_roundtrip_and_summaries(tmp_path):
     assert Session.summaries(tmp_path)[0]["title"] == "calc 뺄셈 추가"
 
 
-def test_history_is_what_was_said_with_a_mark_of_doubt(tmp_path):
+def test_a_turn_keeps_how_it_has_ended_for_whoever_opens_it_again(tmp_path):
     s = Session(tmp_path)
-    s.add_turn("파일 만들어줘", "만들었습니다.", verdict="pass")
-    s.add_turn("또", "했습니다.", verdict="fail")
-    assert [m["content"] for m in s.history] == ["파일 만들어줘", "만들었습니다.", "또", "했습니다.\n\n(koda 검증: 실패, 위 내용은 확인되지 않았다)"]
+    s.add_turn("파일 만들어줘", "만들었습니다.", verdict="pass", why="파일이 있다")
+    s.begin("또")
+    s.turns[-1]["at"] -= 80
+    s.add_turn("또", "", record=fact("did_ran", n=1, last="make", came="exit_code=1"), ended=fact("end_failed", error="TimeoutError"), why=fact("verdict_no_judge"))
+    s.save()
+    one, two = Session.load(tmp_path, s.id).turns
+    assert one["why"] == "파일이 있다" and "took" not in one and "ended" not in one
+    assert two["took"] == 80 and names(two["ended"]) == {"end_failed"} and said(again(two["did"])) == "실행한 명령 1개, 마지막은 `make` → exit_code=1" and said(again(two["why"])) == "검증을 실행하지 못했습니다"
 
 
 def test_sessions_an_older_koda_left_in_the_workspace_move_once(tmp_path):
@@ -126,17 +155,20 @@ def test_turn_that_koda_did_not_survive_gets_its_end_from_whoever_goes_on(tmp_pa
         s.begin("긴 일을 해줘")
         s.transcript.user("긴 일을 해줘")
         s.transcript.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "make"}, "id": "a"}]))
+        s.turns[-1]["at"] -= 3600
+        s.save()
     assert Session.list_ids(tmp_path) == ["early"] and Session.newest(tmp_path) == "early" and Session.unfinished(tmp_path) == "긴 일을 해줘"
-    again = Session.load(tmp_path, "early")
-    assert [m["content"] for m in again.history] == ["긴 일을 해줘", "(답이 끝나기 전에 koda 가 꺼졌다. '계속해줘'라고 하면 이어서 한다.)"]
-    with pytest.raises(ConnectionError), again.working():
+    again_ = Session.load(tmp_path, "early")
+    assert [(t["task"], t["answer"], names(t["ended"])) for t in again_.so_far()] == [("긴 일을 해줘", "", {"end_killed"})] and again_.left and Session.summaries(tmp_path)[0]["left"]
+    with pytest.raises(ConnectionError), again_.working():
         raise ConnectionError("the server is not up yet")
     for _ in range(2):
         with Session.load(tmp_path, "early").working():
             pass
     once_more = Session.load(tmp_path, "early")
     [turn] = once_more.turns
-    assert "koda 가 꺼졌다" in once_more.history[-1]["content"] and turn["undo"] is None and "koda 가 꺼졌다" in once_more.transcript.view()[-1].content
+    assert "took" not in turn           # nobody knows it, and until now is a day perhaps
+    assert names(once_more.so_far()[-1]["ended"]) == {"end_killed"} and once_more.left and turn["undo"] is None and "koda 가 꺼졌다" in once_more.transcript.view()[-1].content
     assert Session.unfinished(tmp_path) == ""
 
 
@@ -148,7 +180,8 @@ def test_turn_that_koda_0_2_0_did_not_survive_is_shown(tmp_path):
     s.transcript.user("테스트도")
     [listed] = Session.summaries(tmp_path)
     assert (listed["first_task"], listed["turns"]) == ("긴 일을 해줘\n\n테스트도", 1)
-    assert Session.load(tmp_path, "early").history[-1]["content"].startswith("반쯤 했다\n\n(답이 끝나기 전에")
+    last = Session.load(tmp_path, "early").so_far()[-1]
+    assert last["answer"] == "반쯤 했다" and names(last.get("ended")) <= {"end_killed"} and not Session.load(tmp_path, "early").left           # it has its answer
     s.add_turn("긴 일을 해줘", "했다")
     s.save()
     s.transcript.end()
@@ -166,7 +199,7 @@ def test_opening_a_session_that_is_at_work_changes_nothing(tmp_path):
         one.begin("긴 일을 해줘")
         one.transcript.user("긴 일을 해줘")
         two = Session.load(tmp_path, "s")
-        assert "다른 koda 창에서 작업 중" in two.history[-1]["content"] and not one.transcript.outdated and Session.unfinished(tmp_path) == ""
+        assert two.so_far()[-1]["elsewhere"] and not two.left and not Session.summaries(tmp_path)[0]["left"] and not one.transcript.outdated and Session.unfinished(tmp_path) == ""
         one.transcript.ai(AIMessage("다 했다"))
         one.add_turn("긴 일을 해줘", "다 했다")
         one.save()

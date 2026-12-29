@@ -15,12 +15,13 @@ from dataclasses import dataclass, field
 from langchain_core.messages import SystemMessage, ToolMessage
 
 from ..config import RETRY_S
-from ..facts import fact
-from ..llm import asked_to_wait, ends_well, is_overflow, is_transient, remember_window
+from ..facts import fact, stored
+from ..llm import asked_to_wait, ends_well, how_lost, is_overflow, is_transient, remember_window
 from ..notes import ASIDE, note
 from ..prompts import note_text
 from ..toolnames import EDIT_TOOLS
 from ..transcript import SUMMARY, Entry, Transcript, text_of
+from ..words import said
 from .calls import Calls
 from .context import Context, count_tokens, first_tokens
 from .replies import broken_off, receive, sort_out, was_cut, went_round
@@ -152,10 +153,14 @@ class Loop:
                         best = None
                     if check.name != "empty":       # new instructions, so what the agent was stuck in before does not count against it
                         self.calls.limits.forgive()
-                    stop.taken_back = stop.taken_back or check.name != "verify"
-                    self.on_phase("edit" if check.name == "verify" else f"sent_back:{check.name}")
+                    if check.name == "verify":      # the person has read this answer, so they hear why it goes on
+                        self.on_phase("edit:" + said(turn.verify_detail).partition("\n")[0])
+                        self.transcript.note(check.name, text, why=stored(turn.verify_detail))
+                    else:
+                        stop.taken_back = True
+                        self.on_phase(f"sent_back:{check.name}")
+                        self.transcript.note(check.name, text)
                     turn.objections.append(check.name)
-                    self.transcript.note(check.name, text)
                     break
             else:
                 if silent and turn.verdict is None:
@@ -259,7 +264,7 @@ class Loop:
                 if not is_transient(e) or now + pause - lost_at > self.retry_s:
                     raise
                 if not aside:       # what it has streamed goes from the screen
-                    self.on_phase(f"lost:{type(e).__name__}")
+                    self.on_phase(f"lost:{how_lost(e)}")
                 if first:
                     self.on_phase("wait:server")
                 await asyncio.sleep(pause)
@@ -291,10 +296,10 @@ class Loop:
                 self.unseen(list(filter(None, map(self._file, half))))
                 self.transcript.note("portions", note_text("portions", cut=len(half)))
 
-    async def jot(self, first: int) -> None:
+    async def jot(self, first: int, between: bool = False) -> None:
         """The agent writes down what it still needs of what goes out of sight, which is all in front of entry `first`. What a file has told it, it has
         often only thought, and without a memo it reads the same again. The question stands beside the conversation, which the server has in its cache,
-        and only the memo joins it."""
+        and only the memo joins it. between: no request is running, so there is nothing to go on with."""
         self.on_phase("wait:memo")
         room, again = self.context.memo_room, self._again()
         question = note("memo_wanted", "\n".join(filter(None, [note_text("memo_wanted", tokens=room), self._leaving(first), again])))
@@ -306,7 +311,7 @@ class Loop:
             return                      # a help, not a condition: the cut has to come either way
         if text := text_of(reply.content).strip():
             memo = first_tokens(text, room)
-            self.transcript.note("memo", "\n".join(filter(None, [note_text("memo", memo=memo), again])), cut=was_cut(reply) or memo != text)
+            self.transcript.note("memo", "\n".join(filter(None, [note_text("memo_between" if between else "memo", memo=memo), again])), cut=was_cut(reply) or memo != text)
 
     def _leaving(self, first: int) -> str:
         """The files the agent has in sight in front of entry `first`, by their names. Asked only for what it needs, a small model wrote down how it
@@ -353,7 +358,7 @@ class Loop:
         """A summary in the place of everything in front of entry `first`. The server has to read much of the conversation again now, so this is the
         time for a new system prompt too."""
         text = compose(self.transcript, first, self.turn.start, self.did(), self.facts(), self.context.summary_room)
-        self.transcript.add(SUMMARY, text=text, keep=first)
+        self.transcript.add(SUMMARY, text=text, keep=first, ratio=self.context.ratio)
         if self._new_head:
             self.system = SystemMessage(self._new_head())
 
@@ -362,5 +367,5 @@ class Loop:
         self.turn.start = self.context.request = len(self.transcript.entries)
         last = self.transcript.last("ai")
         if last and self.context.old(last.n) > self.context.memo_room:
-            await self.jot(last.n)
+            await self.jot(last.n, between=True)
             self.start_over(last.n)

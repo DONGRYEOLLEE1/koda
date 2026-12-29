@@ -138,8 +138,7 @@ def test_the_language_is_the_first_that_somebody_has_set(monkeypatch, home, tmp_
 def test_the_agent_knows_in_which_language_the_screen_is(monkeypatch, tmp_path):
     """Else the names it gives to commands and sub-agents are in the language of its prompts."""
     assert "- 사용자의 화면: 한국어 로 나온다." in project.load_project(tmp_path).environment
-    for module in (words, project):
-        monkeypatch.setattr(module, "language", lambda: "en")
+    monkeypatch.setattr(words, "language", lambda: "en")
     assert "요청에 쓴 언어나 English 로 적는다" in project.load_project(tmp_path).environment
 
 
@@ -151,20 +150,24 @@ _ENDED = section("command", "job_result", code=1, job=1, command='"pytest"', sec
     ("run_command", f"exit_code=0\ncollected 24 items\n24 passed in 6.1s\n{note_text('began_earlier')}", True, "24 passed in 6.1s", "24 passed in 6.1s"),
     ("run_command", section("command", "ended", code=2, output=section("command", "no_output")), True, "exit_code=2 · (출력 없음)", "exit_code=2 · (no output)"),
     ("run_command", _RUNS, True, "뒤에서 계속 실행 중", "goes on in the background"),
-    ("run_command", section("command", "stopped", seconds=9, command="x", output="y"), False, "시간 초과(9s)로 중단했다: x", "failed"),
+    ("run_command", section("command", "stopped", seconds=9, command="x", output="y"), False, "제한 시간이 지나 멈춤", "stopped, it took too long"),
+    ("edit_file", section("files", "no_match", path="a.py"), False, "실패 · 바꿀 곳을 찾지 못함", "failed · the place to change was not found"),
+    ("write_file", section("files", "changed_since", path="a.py"), False, "실패 · 그사이 파일이 바뀜", "failed · the file has changed since"),
+    ("edit_file", "PermissionError: [Errno 13] a.py", False, "실패", "failed"),
     ("job", _ENDED, True, "exit_code=1 · 1 failed, 2 passed", "exit_code=1 · 1 failed, 2 passed"),
     ("job", section("command", "job_output", job=section("command", "job_runs", job=1, seconds=9, command="x"), output="y"), True, "뒤에서 계속 실행 중", "goes on in the background"),
     ("job", section("command", "job_stopped", job="작업 1", output="y"), True, "멈춤", "stopped"),
     ("mcp__a__b", "Error: ToolException: no ticket K-7", False, "Error: ToolException: no ticket K-7", "Error: ToolException: no ticket K-7"),
     ("mcp__a__b", "Error: ServerGone: " + load_prompt("server_gone").format(name="a", why="gone"), False, None, "failed"),
-    ("write_file", "생성함: a.py", True, "생성함: a.py", "done")])
+    ("write_file", "생성함: a.py", True, "됨", "done")])
 def test_the_line_of_a_step_says_what_came_of_it_in_the_language_of_its_reader(monkeypatch, tool, output, ok, korean, english):
-    assert korean is None or widgets.came_of(tool, output, ok) == korean
+    on_the_screen = lambda: output if ok or tool.startswith("mcp__") else phrase("tool.error", text=output)         # as ToolActivityHandler and past.py give it on
+    assert korean is None or widgets.came_of(tool, on_the_screen(), ok) == korean
     for module in (words, widgets):
         monkeypatch.setattr(module, "language", lambda: "en")
-    assert widgets.came_of(tool, output, ok) == english and widgets.came_of(tool, phrase("step.cut_off"), False) == "(stopped)"
+    assert widgets.came_of(tool, on_the_screen(), ok) == english and widgets.came_of(tool, phrase("step.cut_off"), False) == "(stopped)"
     opened = widgets._opened(tool, output, ok)          # what koda has told the agent is named as that, and the output of a program stands alone
-    assert opened.startswith("What the agent was told, in Korean:\n") == (tool in ("run_command", "write_file") and "exit_code" not in output and output != _RUNS)
+    assert opened.startswith("What the agent was told, in Korean:\n") == (tool in ("run_command", "write_file", "edit_file") and "exit_code" not in output and output != _RUNS)
 
 
 def test_what_is_remembered_is_shown_under_the_words_of_its_reader(monkeypatch, home, tmp_path):

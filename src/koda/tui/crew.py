@@ -15,13 +15,13 @@ from textual.events import Click
 from textual.geometry import Size
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Collapsible, Markdown, Static
+from textual.widgets import Collapsible, Static
 
 from ..words import phrase
 from .model import ToolEnd, ToolOutput, ToolStart
 from .past import Call, drawn
 from .tool_handler import label_of, title_of
-from .widgets import ProcessGroup, StepLine, came_of, elapsed_text
+from .widgets import Markdown, ProcessGroup, StepLine, came_of, elapsed_text
 
 _GLYPHS = {"works": "●", "asks": "?", "waits": "○", "done": "✓", "failed": "✗", "stopped": "■"}      # each differs without its colour as well
 _LOUD = ("asks", "failed", "stopped")       # these are seen whatever is folded
@@ -236,7 +236,7 @@ class AgentRow(Vertical):
 
     def finishes(self, msg: ToolEnd) -> None:
         if call := self._at_work.pop(msg.run_id, None):
-            call.ends(msg.output, msg.ok)
+            call.ends(msg.output, msg.ok, msg.diff)
             self._does()
             if self._steps:
                 self._steps.goes_on(call)

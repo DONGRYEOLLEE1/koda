@@ -546,7 +546,7 @@ wheels = [
 
 [[package]]
 name = "koda"
-version = "0.4.0"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -593,7 +593,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.7,<3" },
     { name = "pydantic-settings", specifier = ">=2.14.2,<3" },
     { name = "python-dotenv", specifier = ">=1.2.2,<2" },
-    { name = "rich", specifier = ">=13.0.0,<15" },
+    { name = "rich", specifier = ">=14.3.4,<15" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=8.2,<9" },
 ]
 provides-extras = ["tui", "claude", "visual"]

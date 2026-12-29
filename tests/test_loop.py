@@ -19,6 +19,7 @@ from koda.agent.context import count_tokens, text_tokens
 from koda.agent.summary import compose
 from koda.approvals import Changed
 from koda.artifacts import ArtifactStore
+from koda.facts import again
 from koda.config import store_of
 from koda.memory import Memory
 from koda.prompts import note_text
@@ -60,6 +61,38 @@ def test_edit_check_answer(ws):
     assert "M a.py" in run.model.judged[0] and "+x = 2" in run.model.judged[0]
 
 
+_BODY = "def total(items):\n    out = 0\n    for i in items:\n        out += i\n    return out\n\n\nprint(total([1]))\n"
+_PATCH = ("patch_file", {"path": "a.py", "start_line": 1, "end_line": 5, "replacement": "def total(items):\n    return sum(items)", "expected_head": "def total(items):"})
+
+
+@pytest.mark.parametrize("call, meanwhile, made", [
+    (_PATCH, lambda text: text.replace("    for i in items:\n", "    check(items)        # mine\n    for i in items:\n"), False),
+    (("edit_file", {"path": "a.py", "old": "out", "new": "acc", "replace_all": True}), lambda text: text + "\nprint('timeout')\n", False),
+    (("edit_file", {"path": "a.py", "old": "    out = 0", "new": "    out = 1"}), lambda text: text + "\n" * 9 + "print('far below')\n", True),
+    (("edit_file", {"path": "a.py", "old": "    return out", "new": "    return out or 0"}), lambda text: "# one more line on top\n\n\n\n" + text, True), (_PATCH, lambda text: text, True)])
+def test_only_the_change_that_somebody_has_agreed_to_is_made(ws, call, meanwhile, made):
+    # The card can wait for minutes, and the person has the file open in an editor.
+    (ws / "a.py").write_text(_BODY)
+
+    def approver(name, args, why=""):
+        (ws / "a.py").write_text(meanwhile(_BODY))
+        return True
+    run = Run(ws, [calls(("read_file", {"path": "a.py"})), calls(call), says("끝")], approver=approver)
+    run()
+    assert ((ws / "a.py").read_text() != meanwhile(_BODY)) is made and ("보고 있는 동안 바뀌었다" in run.texts(2)[-1]) is not made
+
+
+def test_an_edit_that_the_system_forbids_is_a_call_that_has_failed(ws):
+    # The question about it could not be made, and so nobody heard of the call: the agent was told that it had used no tool.
+    (ws / "a.py").chmod(0)
+    try:
+        run = Run(ws, [calls(EDIT), says("읽을 권한이 없습니다")])
+        run()
+        assert "PermissionError" in run.texts(1)[-1] and "처리하지 못했다" not in run.texts(1)[-1] and len(run.model.requests) == 2 and len(run.log.calls) == 1
+    finally:
+        (ws / "a.py").chmod(0o644)
+
+
 def test_failed_verdict_continues_the_same_conversation(ws):
     run = Run(ws, [calls(EDIT), says("끝"), calls(("write_file", {"path": "b.py", "content": "y"})), says("b.py 도 만들었다")], verdicts=["fail", "pass"])
     r = run()
@@ -67,6 +100,8 @@ def test_failed_verdict_continues_the_same_conversation(ws):
     third = run.texts(2)
     assert "고쳐줘" in third and "끝" in third and any("수정함: a.py" in t for t in third)       # request, first answer and first edit are all still there
     assert "빠진 요구" in third[-1] and run.notes(2) == ["verify"]
+    note, = (e for e in run.transcript.entries if e.kind == "note")
+    assert again(note.data["why"]).said.startswith("빠진 것: ") and "edit:" + again(note.data["why"]).said.splitlines()[0] in run.phases         # the person hears why it goes on
 
 
 def test_the_verifier_knows_what_a_yes_replies_to(ws):
@@ -487,7 +522,7 @@ def test_dropped_connection_repeats_only_that_call(ws, no_wait):
     run = Run(ws, [calls(EDIT), Dropped("peer closed connection"), says("고쳤다")])
     r = run()
     assert (r["answer"], r["verdict"]) == ("고쳤다", "pass")
-    assert len(run.log.calls) == 1 and "lost:Dropped" in run.phases
+    assert len(run.log.calls) == 1 and "lost:cut" in run.phases
     assert run.texts(1) == run.texts(2)
 
 
@@ -516,7 +551,7 @@ def test_a_wrong_address_is_said_at_the_first_failure_and_ends_the_turn_in_time(
     run = Run(ws, [APIConnectionError("no route")], retry_s=0.1)
     with pytest.raises(APIConnectionError):
         run()
-    assert run.phases[:2] == ["lost:APIConnectionError", "wait:server"] and len(run.model.requests) > 3
+    assert run.phases[:2] == ["lost:unreached", "wait:server"] and len(run.model.requests) > 3
 
 
 def test_failed_continuation_keeps_the_first_answer(ws, no_wait):

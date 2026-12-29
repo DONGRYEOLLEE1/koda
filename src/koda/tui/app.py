@@ -7,22 +7,24 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import chain
 from pathlib import Path
 
 from rich.cells import cell_len
 from rich.table import Table
 from rich.text import Text
 from textual import on
-from textual.app import App, ComposeResult, SystemCommand
+from textual.app import App, ComposeResult
 from textual.command import CommandPalette
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.css.query import NoMatches
-from textual.events import Key, MouseDown, Paste, Resize
+from textual.events import Click, Key, MouseDown, MouseUp, Paste, Resize
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widget import MountError, Widget
-from textual.widgets import Collapsible, Footer, Markdown, OptionList, Static, TextArea
+from textual.widgets import Collapsible, Footer, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from textual.widgets.text_area import Selection
 
@@ -30,6 +32,7 @@ from ..cli import _err, farewell, open_session
 from .. import claude
 from ..commands import unusable
 from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, switch_model
+from ..facts import fact, stored
 from ..gitinfo import git_ref
 from ..proc import still_up
 from ..llm import match_local_server, window_of
@@ -39,18 +42,18 @@ from ..memory import SCOPES, Memory, parse_remember
 from ..says import says
 from ..session import Session, SessionBusy
 from ..textfile import tame
+from ..toolnames import EDIT_TOOLS
 from ..tools.ask import reply
 from ..tools.sandbox import guard
 from ..tools.undo import Undo, few, listed, places
-from ..words import LANGUAGES, SETTING, asked_for, known, language, one_of_ours, phrase, said
+from ..words import LANGUAGES, SETTING, asked_for, language, one_of_ours, phrase, said
 from ..workspace import Workspace
 from .keys import driver
-from .past import cut_step, finish_step, question, way_of
+from .past import cut_step, finish_step, question, traces_behind, way_of
 from .paths import index_paths, match_paths
 from .pictures import Picture, Pictures, Previews, drawn_by, is_new
-from .question import Question, approval, confirmation, enquiry
+from .question import LOW, Question, approval, confirmation, enquiry
 from .model import (
-    DIFF_TOOLS,
     ApprovalRequest,
     CompactDone,
     Delivered,
@@ -72,15 +75,20 @@ from .model import (
     UserQuestion,
     tamed,
 )
+from .colors import QUIET, for_texts
 from .crew import AgentRow, CrewGroup
+from .palette import Commands, Themes
 from .runner import TuiTurnRunner
-from .tool_handler import title_of
+from .tool_handler import from_home, label_of, title_of
 from .viewer import Viewer
 from .widgets import (
     DiffBlock,
+    Fitted,
     InfoScreen,
+    Markdown,
     McpAddScreen,
     McpScreen,
+    Older,
     ModelScreen,
     ProcessGroup,
     PromptArea,
@@ -89,27 +97,36 @@ from .widgets import (
     SessionPicker,
     StepLine,
     Steps,
+    TurnEnd,
+    Welcome,
     WorkLine,
-    came_of,
+    ago,
     elapsed_text,
     in_short,
     line_for,
+    named,
     not_run,
+    doubted_line,
+    passed_over,
+    shrunk_line,
     todo_text,
+    undone_line,
 )
 
 _HINT = phrase("prompt.hint")
 _WORKING = phrase("activity.working")
 _IDLE_ONLY = ("/compact", "/undo")      # they touch the history and the files that a running turn is at work on
+_WANT_WORDS = ("/rename", "/remember")
 _TYPING_PAUSE_S = 1.0       # without a key before a question comes up, or letters meant for the prompt would answer it
 _REVIEW_AFTER_S = 20.0      # of quiet before a session is looked through for things to remember. The next request would share a local server with that
 _AGAIN_S = 2.0              # in which a second Ctrl+C or Esc belongs to the first
 _WARNING_S = 8.0            # how long a warning or an error stays. Textual's own time is for a word in passing
 _ON_SCREEN = 50             # requests a conversation shows at most
 _DRAWN = 1_500              # widgets of theirs. Textual arranges every one anew for every piece of an answer, also those above the screen
+_AT_ONCE = 10               # of the older ones, that somebody asks to see
 _WHOLE = 3                  # requests that stay as they are, with their steps, however much that is
 _OPEN = 2                   # answered ones whose way to the answer is not folded into its line
-_NARROW, _LOW = 100, 20     # columns and lines of a window in which not everything can stand at once
+_NARROW = 100               # columns of a window that has no room for the list of sessions
 _ROOMY = 160                # columns for the sessions, the conversation and a picture
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _GAUGE_CELLS = 10
@@ -141,8 +158,18 @@ def _pad(s: str, width: int) -> str:
     return s + " " * max(0, width - cell_len(s))
 
 
+def _in_columns(name: str, width: int, about: str, quiet: str) -> Table:
+    """The second line of an explanation stands below its first."""
+    row = Table.grid(padding=(0, 2, 0, 0))
+    row.add_column(style="bold", width=width)
+    row.add_column(style=quiet, overflow="fold")
+    row.add_row(name, Text(about))
+    return row
+
+
 class KodaScreen(Screen):
-    """An answer that is being written replaces its paragraphs, and Textual 8.2 breaks when somebody clicks on one that has just gone."""
+    """What Textual 8.2 makes of the mouse, but for two things: it breaks when somebody clicks on a paragraph that has just gone, as those of an answer do while it is being
+    written, and takes a click for the choice of a letter when the hand was not quite steady."""
 
     AUTO_FOCUS = "#prompt"          # from the first moment, because who has started koda types already. In the list of sessions letters are shortcuts
 
@@ -152,6 +179,8 @@ class KodaScreen(Screen):
             if widget is not None and not widget.is_attached:
                 self._select_state = None
                 return
+        elif isinstance(event, MouseUp) and (began := self._mouse_down_offset) is not None and event.screen_offset.y == began.y and abs(event.screen_offset.x - began.x) < 2:
+            self._mouse_down_offset = event.screen_offset
         super()._forward_event(event)
 
     def on_screen_resume(self) -> None:
@@ -170,6 +199,7 @@ class TurnView:
     away: bool = False          # the model server is gone, and koda waits for it
     stopping: bool = False      # the user has stopped it
     failed: bool = False
+    noted: list[str] = field(default_factory=list)          # by the agent, for later sessions. The person is told at the end: before, the notice would cover the card that comes next
 
     # what stands in the conversation, without the question
     widgets: list = field(default_factory=list)
@@ -212,7 +242,7 @@ class SessionRun:
 
     def __init__(self, app, ws, session, memory, auto_yes: bool, run_task_fn):
         self.runner = TuiTurnRunner(app, ws, session, memory, auto_yes, run_task_fn=run_task_fn)
-        self.conv = VerticalScroll(classes="conversation")
+        self.conv = VerticalScroll(classes="conversation", can_focus=False)         # the prompt turns its pages, and a click into it takes no keys away
         self.conv.display = False        # until the session is the active one. In the background it is written on all the same
         session.branch = session.branch or git_ref(ws.root)
         self.busy = False
@@ -222,7 +252,10 @@ class SessionRun:
         self.unsent = ""                                # the text of the prompt while another session is on the screen, and requests that come back
         self.draft = ""                                 # a half-written request that has made room for a question of koda's own
         self.review_timer = None
-        self.left_out = 0                               # requests that are not on the screen any more
+        self.unread = False                             # it has an answer that nobody has seen
+        self.away = self.news = False                   # whether the view stands further up, and whether something has come since it went there
+        for moves in ("scroll_y", "virtual_size"):
+            app.watch(self.conv, moves, lambda: app._on_scrolled(self), init=False)
 
     @property
     def session(self):
@@ -235,15 +268,17 @@ class SessionRun:
 
     @property
     def state(self) -> str:
+        """See widgets.STATES."""
         if self.asked:
             return "approval"
         if self.busy:
             return "running"
-        return "failed" if self.turn.failed else "idle"
+        return "failed" if self.turn.failed else "new" if self.unread else "left" if self.session.left else "idle"
 
 
 class KodaTui(App):
     TITLE = "koda"
+    COMMANDS = {Commands}
     BINDINGS = [
         Binding("ctrl+q", "graceful_quit", phrase("keys.quit"), priority=True),      # also while a dialog is open
         ("ctrl+b", "toggle_panel", phrase("keys.sessions")),
@@ -256,49 +291,60 @@ class KodaTui(App):
     #body { height: 1fr; }
     #main, #talk { width: 1fr; height: 1fr; }
     #viewer { width: 1fr; height: 1fr; align-horizontal: center; scrollbar-gutter: stable; scrollbar-size-vertical: 1; border: round $foreground 30%;
-              border-title-color: $text-muted; border-subtitle-color: $text-muted; link-color: $text-muted; link-style: none; }
+              border-title-color: $text-quiet; border-subtitle-color: $text-quiet; link-color: $text-quiet; link-style: none; }
     #viewer:focus { border: round $accent; }
     #conv_stack { width: 1fr; height: 1fr; }
     #session_panel { width: 30; height: 1fr; background: $panel; padding: 0 1; }
     #session_panel.-hidden { display: none; }
-    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line, .crew-line, .not-run { text-wrap: nowrap; text-overflow: ellipsis; }
-    #sp_title { height: 1; text-style: bold; color: $accent; margin-bottom: 1; }
+    #sp_title, #sp_list, #activity, #todo, CollapsibleTitle, .work-line, .crew-line, .not-run, .left-open, .diff-block { text-wrap: nowrap; text-overflow: ellipsis; }
+    #sp_title { height: 1; text-style: bold; color: $text-accent; margin-bottom: 1; }
     #sp_list { height: 1fr; border: none; background: transparent; padding: 0; }
+    OptionList > .option-list--option-highlighted, OptionList:focus > .option-list--option-highlighted { background: $row; color: $foreground; text-style: none; }
+    MarkdownTableContent > .header { color: $text-primary; }
+    #sp_list > .option-list--option-highlighted { background: $foreground 10%; color: $foreground; text-style: none; }
+    #sp_list:focus > .option-list--option-highlighted { background: $row; }
+    OptionList:ansi > .option-list--option-highlighted, #sp_list:ansi > .option-list--option-highlighted { background: ansi_blue; color: ansi_bright_white; }
     #sp_list > .option-list--option { padding: 0 0 1 0; }
-    #sp_hint { height: auto; color: $text-muted; }
+    #sp_hint { height: auto; color: $text-quiet; }
     .question { height: auto; background: $surface; border: round $foreground 30%; border-title-color: $text-warning; border-title-style: bold; padding: 0 1; }
     .question:focus { border: round $warning; }
-    #talk > .question { dock: bottom; max-height: 100%; overflow-y: auto; }
+    #talk > .question { dock: bottom; max-height: 100%; overflow-y: auto; padding: 0 0 0 1; }           /* on the right stands the free column of its scroll bar */
     .question, .question VerticalScroll { scrollbar-size-vertical: 1; scrollbar-background: $surface; }
+    #talk > .question, .question VerticalScroll { scrollbar-gutter: stable; scrollbar-size-horizontal: 0; }         /* or a line that is folded for the bar is what needs the bar */
     .question VerticalScroll { height: auto; margin: 0 0 1 0; }
     .question-body, .choice, .choice Static, .question-keys { height: auto; }
     .choice-number { width: 7; }
     .choice-title { max-width: 50%; }
     .choice-about { width: 1fr; }
-    .question.-approval .choice-about { max-height: 2; }
     .choice.-chosen .choice-title { text-style: bold; }
     .choice:hover { background: $foreground 8%; }
-    .question-keys { color: $text-muted; margin: 1 0 0 0; }
+    .question-keys { color: $text-quiet; margin: 1 0 0 0; }
     .question .command { height: auto; max-height: 8; margin: 0 0 1 0; padding: 0 1; background: $foreground 8%; }
     .question .command:focus { background: $foreground 8%; }
-    .-low .question .command { max-height: 3; margin: 0; }
+    .question.-tight .command { max-height: 3; margin: 0; }
     .question .pictures { margin: 0 0 1 0; padding: 0; }
-    .-low .question { border: none; border-top: solid $foreground 30%; }
-    .-low .question VerticalScroll { margin: 0; }
-    .-low .question-keys { display: none; margin: 0; }
-    .-low .-says .question-keys { display: block; }
+    .question.-tight { border: none; border-top: solid $foreground 30%; }
+    .question.-tight VerticalScroll { margin: 0; }
+    .question.-tight .question-keys { margin: 0; }
     .conversation { width: 1fr; height: 1fr; padding: 0 1; }
+    .welcome, .welcome-more { height: auto; }
+    .welcome { padding: 1 0 0 2; }
+    .welcome-more { margin: 1 0 0 0; }
+    .left-open { height: 1; width: auto; max-width: 100%; }
+    .trace { color: $text-quiet; padding: 0 0 0 2; margin: 0 0 1 0; }
+    #prompt .text-area--placeholder { color: $text-quiet; }
     #prompt { height: auto; max-height: 10; min-width: 12; }          /* Textual cannot wrap a text into no cells at all */
     #path_picker { height: auto; max-height: 12; border: none; background: $panel; padding: 0 1; }
     #activity { height: 1; padding: 0 1; }
-    #statusline { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
+    ToastRack { dock: top; align: right top; margin: 1 1 0 0; }
+    #statusline { height: 1; background: $panel; color: $text-quiet; padding: 0 1; }
     .user-turn { height: auto; padding: 1 2; margin: 1 0; border-left: thick $accent; background: $primary 28%; color: $text; text-style: bold; }
     .user-turn:ansi { background: ansi_white; color: ansi_black; }
     .diff-block { margin: 0 0 1 0; padding: 0 0 0 2; }
-    .not-run { height: 1; padding: 0 0 0 2; margin: 0 0 1 0; color: $text-muted; }
-    .pictures { height: auto; margin: 0 0 1 0; padding: 0 0 0 2; color: $text-muted; }
+    .not-run { height: 1; padding: 0 0 0 2; margin: 0 0 1 0; color: $text-quiet; }
+    .pictures { height: auto; margin: 0 0 1 0; padding: 0 0 0 2; color: $text-quiet; }
     .pictures:focus { color: $text; }
-    .turn-footer { color: $text-muted; margin: 0 0 1 0; }
+    .turn-footer { color: $text-quiet; margin: 0 0 1 0; }
     SessionPicker { align: center middle; }
     #session_dialog { width: 90%; max-width: 110; height: auto; max-height: 80%; border: thick $primary;
                       background: $surface; padding: 1 2; }
@@ -307,14 +353,15 @@ class KodaTui(App):
     #mcp_dialog { width: 90%; max-width: 110; height: auto; max-height: 80%; border: thick $primary;
                   background: $surface; padding: 1 2; }
     #mcp_title { margin-bottom: 1; }
-    #mcp_dialog.-asks > OptionList, #mcp_dialog.-asks > Static { display: none; }
-    #mcp_list { height: auto; max-height: 10; }
-    #mcp_detail { color: $text-muted; margin-top: 1; height: auto; max-height: 14; }
-    #mcp_dirs { color: $text-muted; margin-top: 1; }
+    #mcp_dialog.-asks > OptionList, #mcp_dialog.-asks > Static, #mcp_dialog.-asks > #mcp_more { display: none; }
+    #mcp_list { height: auto; max-height: 10; text-wrap: nowrap; text-overflow: ellipsis; }
+    #mcp_more { margin-top: 1; scrollbar-size-vertical: 1; }
+    #mcp_detail { color: $text-quiet; height: auto; }
+    #mcp_dirs { color: $text-quiet; margin-top: 1; }
     McpAddScreen { align: center middle; }
     #mcp_add_dialog { width: 90%; max-width: 110; height: auto; border: thick $primary; background: $surface; padding: 1 2; }
     #mcp_add_title { text-style: bold; margin-bottom: 1; }
-    #mcp_add_hint { color: $text-muted; margin-bottom: 1; }
+    #mcp_add_hint { color: $text-quiet; margin-bottom: 1; }
     InfoScreen { align: center middle; }
     ModelScreen { align: center middle; }
     #model_dialog { width: 80%; max-width: 100; height: auto; border: thick $primary; background: $surface; padding: 1 2; }
@@ -322,35 +369,35 @@ class KodaTui(App):
     #model_providers { height: auto; }
     #model_form { height: auto; }
     #model_form Input { margin-bottom: 1; }
-    #model_hint { color: $text-muted; }
+    #model_hint { color: $text-quiet; }
     #info_dialog { width: 80%; max-width: 100; height: auto; max-height: 80%; border: thick $primary;
                    background: $surface; padding: 1 2; }
     #info_title { margin-bottom: 1; text-style: bold; }
     #info_scroll { height: auto; max-height: 100%; }
-    #info_body { color: $text-muted; height: auto; }
+    #info_body { color: $text-quiet; height: auto; }
     ProcessGroup, StepLine { border: none; background: transparent; padding: 0; margin: 0; }
-    ProcessGroup CollapsibleTitle, StepLine CollapsibleTitle { width: 1fr; color: $text-muted; padding: 0; }
+    ProcessGroup CollapsibleTitle, StepLine CollapsibleTitle { width: 1fr; color: $text-quiet; padding: 0; }
     ProcessGroup > Contents { padding: 0 0 0 2; }
     StepLine > Contents { padding: 0 0 0 2; }
-    .work-line { color: $text-muted; height: 2; border-top: solid $foreground 20%; }
-    .work-line:hover, .work-line:focus { color: $text; }
+    .work-line { color: $text-quiet; height: 2; border-top: solid $foreground 20%; }
+    CollapsibleTitle:hover, .work-line:hover, .crew-line:hover, .left-open:hover { color: $text; background: transparent; }
+    CollapsibleTitle:focus, .work-line:focus, .crew-line:focus, .agent-head:focus, .turn-footer:focus, .left-open:focus, .diff-block:focus { color: $text; background: $accent 30%; }
     .crew, .crew-rows, .agent-row, .agent-body { height: auto; }
     .crew-line, .agent-head { height: 1; }
-    .crew-line { color: $text-muted; }
-    .crew-line:hover, .crew-line:focus { color: $text; }
+    .crew-line { color: $text-quiet; }
     .crew.-several .crew-rows { border-left: solid $foreground 20%; padding: 0 0 0 1; }
-    .agent-head:hover, .agent-head:focus { background: $foreground 8%; }
+    .agent-head:hover { background: $foreground 8%; }
     .agent-body { margin: 0 0 0 2; }
-    .agent-task { color: $text-muted; }
+    .agent-task { color: $text-quiet; }
     .agent-head > .agent--works { color: $text-accent; }
     .agent-head > .agent--done { color: $text-success; }
     .agent-head > .agent--failed { color: $text-error; }
     .agent-head > .agent--asks, .agent-head > .agent--stopped { color: $text-warning; }
-    .agent-head > .agent--waits, .agent-head > .agent--quiet { color: $text-muted; }
+    .agent-head > .agent--waits, .agent-head > .agent--quiet { color: $text-quiet; }
     #todo { height: auto; max-height: 8; padding: 0 1; border-left: thick $accent; margin: 1 1 0 1; }
-    StepLine Static { color: $text-muted; }
-    StepLine.-run CollapsibleTitle { color: $text-disabled; }
-    StepLine.-fail CollapsibleTitle { color: $error; }
+    StepLine Static { color: $text-quiet; }
+    StepLine.-run CollapsibleTitle { color: $text-quiet; }
+    StepLine.-fail CollapsibleTitle { color: $text-error; }
     ReasoningStep CollapsibleTitle { text-style: italic; }
     """
 
@@ -362,7 +409,6 @@ class KodaTui(App):
         self._memory = memory
         self._notice = notice
         self._auto_yes = auto_yes
-        self._mode = "yolo" if auto_yes else "manual"
         self._run_task_fn = run_task_fn
 
         # Settings, model and servers hold for all sessions. /model and /mcp change them.
@@ -381,6 +427,8 @@ class KodaTui(App):
         self._new_run(session)
 
         self._pressed: dict[str, float] = {}  # when a key that wants a second press was last pressed, see _again()
+        self._word = "", 0.0                  # what such a second press does, and until when that is said
+        self._has_room = True                 # for the line that says what goes on
         self._last_key_at = 0.0               # wherever it went
         self._gauged = -1                     # what the server had counted when the gauge was drawn
         self._baseline: list | None = None    # tokens of what stands in front of every conversation, see _static_rows()
@@ -442,7 +490,13 @@ class KodaTui(App):
             if not event.is_forwarded and self._for_the_prompt(event):
                 if not self.query_one("#main").display:
                     self._close_viewer()
-                self.screen.set_focus(self._pen)        # at once, because the next letters are on their way: who types while koda starts, or a keyboard that writes whole words
+                card, prompt = self._active.question, self.query_one("#prompt", PromptArea)
+                number = event.character.isdecimal() and card is not None and card.field is None         # it answers from everywhere, whatever stands in the prompt
+                before = card.typed() if self.focused is card and card is not None else ""
+                goes = card if number else self._pen            # at once, because the next letters are on their way: who types while koda starts, or a keyboard that writes whole words
+                self._leaves_panel(goes) if self.query_one(SessionPanel).in_use else self.screen.set_focus(goes)
+                if before:
+                    prompt.insert(before)
         await super().on_event(event)
 
     # --- the window ---
@@ -455,8 +509,8 @@ class KodaTui(App):
                     with Vertical(id="conv_stack"):
                         yield self._active.conv
                     yield Static("", id="todo", markup=False)
-                yield Static("", id="activity", markup=False)
-                yield Static(self._statusline_text(), id="statusline", markup=False)
+                yield Fitted(self._show_activity, id="activity")
+                yield Fitted(self._refresh_statusline, id="statusline")
                 yield OptionList(id="path_picker")
                 yield PromptArea(id="prompt", tab_behavior="focus", placeholder=_HINT)
             yield Viewer()
@@ -478,6 +532,7 @@ class KodaTui(App):
         self.register_theme(KODA_DARK)
         chosen = self._settings.koda_theme if self._settings is not None else ""
         self.theme = chosen if chosen in self.available_themes else KODA_DARK.name
+        self.theme_changed_signal.subscribe(self, lambda _: self._sync_activity() or self._refresh_statusline())         # their colors are those of the moment they were written
         self._active.conv.display = True
         for part in ("#activity", "#todo", "#path_picker"):
             self.query_one(part).display = False
@@ -487,8 +542,11 @@ class KodaTui(App):
         prompt = self.query_one("#prompt", PromptArea)
         prompt.commands = self._commands
         prompt.focus()
-        if self._active.session.history:        # koda --resume or --continue
+        if self._active.session.turns:        # koda --resume or --continue
             self.call_later(self._replay_history, self._active)
+        else:
+            self._active.conv.mount(self._welcome(self._active))
+            self._active.conv.anchor()          # near the prompt, where one looks
         if self._notice:
             self.notify(self._notice, severity="warning")
         if self._mcp_dirs:
@@ -509,15 +567,30 @@ class KodaTui(App):
         self.call_after_refresh(self._refresh_statusline)
         self.call_after_refresh(self._make_room, True)
 
-    def get_system_commands(self, screen):
-        """In the language of the person, and without Maximize: one widget over the whole window would hide the answer or the prompt. What the keys do is told by /help."""
-        for title, about, callback, *_ in super().get_system_commands(screen):
-            name = title.lower()
-            if callback == screen.action_maximize:
-                continue
-            if known(f"palette.{name}"):
-                title, about = phrase(f"palette.{name}"), phrase(f"palette.{name}_about")
-            yield SystemCommand(title, about, partial(self._cmd_help, "") if name == "keys" else callback)
+    @property
+    def finds(self) -> list[tuple[str, str, Callable]]:
+        """What Ctrl+P knows: (name, what it does, function that does it)."""
+        screenshot = phrase("palette.screenshot"), phrase("palette.screenshot_about"), lambda: self.set_timer(0.1, self.deliver_screenshot)
+        return [*((name, about, partial(self.takes, name)) for name, about in self.commands.items()), screenshot]
+
+    @property
+    def commands(self) -> dict[str, str]:
+        """koda's own, and what they do. Two names of the same thing count as one."""
+        first = {}
+        for name, (about, does) in self._commands.items():
+            first.setdefault(does, (name, about))
+        return dict(first.values())
+
+    def takes(self, command: str) -> None:
+        """One was picked from a list. It goes the way of what is written, and stops at the prompt where it needs words."""
+        if command in _WANT_WORDS:          # what stands there makes room, or it would be part of the name
+            run, prompt = self._active, self.query_one("#prompt", PromptArea)
+            run.draft = "\n".join(filter(None, [run.draft, prompt.text]))
+            prompt.text = f"{command} "
+            prompt.move_cursor(prompt.document.end)
+            prompt.focus()
+        else:
+            self.post_message(PromptArea.Submitted(command))
 
     def action_command_palette(self) -> None:
         if not CommandPalette.is_open(self):
@@ -583,10 +656,10 @@ class KodaTui(App):
         return cells
 
     def _ctx_tokens(self, run: SessionRun) -> int:
-        """Of the next prompt: what the server counted last, or an estimate before the first answer."""
+        """Of the next prompt: what the server counted last, or an estimate before the first answer and behind a cut."""
         from ..agent.context import count_tokens
         transcript = run.session.transcript
-        return transcript.counted or sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())
+        return transcript.counted or int((sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())) * transcript.ratio)
 
     def _statusline_text(self) -> Text:
         """In a narrow window the branch goes first, then the servers, then the drawing of the gauge."""
@@ -595,27 +668,45 @@ class KodaTui(App):
         self._gauged = run.session.transcript.counted
         used, budget = self._ctx_tokens(run), self._ctx_budget
         ratio = min(1.0, used / budget) if budget else 0.0
-        color = self._theme_color("success" if ratio < 0.5 else "warning" if ratio < 0.8 else "error")
+        color = self._theme_color("text-success" if ratio < 0.5 else "text-warning" if ratio < 0.8 else "text-error")
         filled = round(ratio * _GAUGE_CELLS)
         parts: dict[str, tuple[str, str]] = {}
         if waiting:     # a narrow window has no panel to say so. The branch and the servers make room for it
-            parts["waiting"] = phrase("statusline.others_wait", n=waiting) if waiting > 1 else phrase("statusline.another_waits"), f"bold {self._theme_color('warning')}"
-        parts |= {"model": (self._model_name or phrase("model.none"), "bold"), "mode": (self._mode, "dim")}
+            parts["waiting"] = phrase("statusline.others_wait", n=waiting) if waiting > 1 else phrase("statusline.another_waits"), f"bold {self._theme_color('text-warning')}"
+        parts |= {"model": (self._model_name or phrase("model.none"), "bold"), "mode": self._asks()}
         if (branch := run.session.branch) and not waiting:
-            parts["branch"] = f"⎇ {branch}", "dim"
+            parts["branch"] = f"⎇ {branch}", self._quiet
         if self._mcp_dirs and not waiting:
-            parts["mcp"] = self._mcp_text(), "dim"
-        parts |= {"context": (f"  {phrase('statusline.context')} ", "dim"), "gauge": ("█" * filled + "░" * (_GAUGE_CELLS - filled) + " ", color), "used": (f"{ratio:.0%}", f"bold {color}")}
+            parts["mcp"] = self._mcp_text(), self._quiet
+        parts |= {"context": (f"  {phrase('statusline.context')} ", self._quiet), "gauge": ("█" * filled + "░" * (_GAUGE_CELLS - filled) + " ", color), "used": (f"{ratio:.0%}", f"bold {color}")}
         width = next((line.content_size.width for line in self.query("#statusline")), 0) or 1_000         # it is drawn once before it has a place
-        for leaves in ("", "branch", "mcp", "gauge", "waiting"):
+        for leaves in ("", "branch", "mcp", "gauge", "context", "mode", "waiting"):
             parts.pop(leaves, None)
             t = Text()
             for name, (text, style) in parts.items():
-                t.append(" · " if t and name not in ("context", "gauge", "used") else "", style="dim")
+                t.append("  " if name == "used" and "context" not in parts else " · " if t and name not in ("context", "gauge", "used") else "", style=self._quiet)
                 t.append(text, style=style)
             if t.cell_len <= width:
                 break
         return t
+
+    def _asks(self) -> tuple[str, str]:
+        """(how much koda asks before it changes or runs something, how that looks): after a wide yes nobody should believe hours later that it still asks."""
+        loud = self._theme_color("text-warning")
+        if self._auto_yes:
+            return phrase("statusline.asks_nothing"), loud
+        kinds = [scope.kind for scope in self._granted]
+        wide = [phrase(f"statusline.free.{kind}") for kind in ("edits", "shell") if kind in kinds]
+        some = [phrase("statusline.free.commands")] * bool({"same", "commands"} & {*kinds} and "shell" not in kinds) + [phrase("statusline.free.tools")] * ("tool" in kinds)
+        if not kinds:
+            return phrase("statusline.asks"), self._quiet
+        return phrase("statusline.not_asked", what=", ".join([*wide, *some])), loud if wide else self._quiet
+
+    @property
+    def _granted(self) -> list:
+        """What the person has allowed for this session."""
+        grants = getattr(self.runner.approver, "grants", None)
+        return grants.scopes if grants else []
 
     def _mcp_text(self) -> str:
         if self._mcp_connecting:
@@ -624,7 +715,8 @@ class KodaTui(App):
         return phrase("statusline.mcp_failed", n=len(self._mcp_tools), failed=failed) if failed else phrase("statusline.mcp", n=len(self._mcp_tools))
 
     def _refresh_statusline(self) -> None:
-        self.query_one("#statusline", Static).update(self._statusline_text())
+        for line in self.query("#statusline"):          # none while koda closes
+            line.update(self._statusline_text())
 
     # --- /status, /context and /model ---
 
@@ -637,7 +729,7 @@ class KodaTui(App):
         return st.provider, self._model_name or name, base_url
 
     def _section_text(self, sections: list, footer: str = "") -> Text:
-        muted, accent = "dim", self._theme_color("text-accent")
+        muted, accent = self._quiet, self._theme_color("text-accent")
         t = Text()
         for i, (head, rows) in enumerate(sections):
             t.append("\n" if i else "")
@@ -671,7 +763,7 @@ class KodaTui(App):
                                                 + (" · Responses API" if provider == "openai" and getattr(st, "use_responses_api", False) else "")),
             ]),
             (phrase("status.part.environment"), [
-                (phrase("status.row.approval"), self._mode + self._granted_text()),
+                (phrase("status.row.approval"), self._granted_text()),
                 (phrase("status.row.sandbox"), guard()),
                 ("MCP", mcp),
                 (phrase("status.row.workspace"), str(self._ws.root)),
@@ -682,8 +774,7 @@ class KodaTui(App):
         self.push_screen(InfoScreen(phrase("status.title"), self._section_text(sections, phrase("status.see_context"))))
 
     def _granted_text(self) -> str:
-        grants = getattr(self.runner.approver, "grants", None)
-        return " · " + phrase("status.allowed", what=", ".join(s.label for s in grants.scopes)) if grants and grants.scopes else ""
+        return phrase("status.allowed", what=", ".join(scope.label for scope in self._granted)) if self._granted else self._asks()[0]
 
     async def _cmd_context(self, arg: str) -> None:
         run, budget = self._active, self._ctx_budget
@@ -691,7 +782,7 @@ class KodaTui(App):
         cells = self._grid_cells(rows)
         used = sum(tok for _, tok, _, _ in rows)
         colors = [self._theme_color(c) for c in _CTX_COLORS]
-        dim = muted = "dim"         # Rich does not know the text-muted of a theme
+        dim = muted = self._quiet
 
         t = Text()
         t.append(f"  {self._model_name or phrase('model.none')}  ", style="bold")
@@ -857,11 +948,11 @@ class KodaTui(App):
         self._mcp_connecting = False
         self._apply_mcp()
         failed = [s.name for s in self._mcp if s.error and s.enabled]
-        if failed:
+        windows = [screen for screen in self.screen_stack if isinstance(screen, McpScreen)]         # also below the dialog that adds a server
+        if failed and not windows:          # there it is seen
             self.notify(phrase("mcp.not_connected", servers=", ".join(failed)), severity="warning")
-        for screen in self.screen_stack:        # also below the dialog that adds a server
-            if isinstance(screen, McpScreen):
-                screen.refresh_servers(connecting=False, servers=self._mcp)
+        for screen in windows:
+            screen.refresh_servers(connecting=False, servers=self._mcp)
 
     def _apply_mcp(self) -> None:
         """The tools hold from the next turn on."""
@@ -944,50 +1035,64 @@ class KodaTui(App):
         server.enabled = on
         await self._reload_mcp(phrase("mcp.turned_on" if on else "mcp.turned_off", server=server.name))
 
+    def get_css_variables(self) -> dict[str, str]:
+        """Of the theme, with texts that can be read: in some themes koda's own words were as pale as 1.1 to 1."""
+        variables = super().get_css_variables()
+        self.theme_variables = variables | for_texts(variables)
+        return self.theme_variables
+
+    @property
+    def _quiet(self) -> str:
+        return self._theme_color(QUIET)
+
     def _theme_color(self, name: str) -> str:
         """The color a theme has for something. The ANSI themes name colors of the terminal, which Rich knows without the prefix."""
         return self.theme_variables.get(name, name).removeprefix("ansi_")
 
     # --- the panel of the sessions ---
 
-    def _states(self) -> dict[str, str]:
-        return {sid: run.state for sid, run in self._runs.items()}
-
     def _open_rows(self) -> list[dict]:
-        """As Session.summaries() has them, but without a look at the disk."""
-        rows = []
-        for run in self._runs.values():
-            s = run.session
-            rows.append({
-                "id": s.id, "title": s.title, "branch": s.branch, "turns": len(s.turns), "first_task": s.turns[0]["task"] if s.turns else "",
-                "answered": s.updated_at, "updated": s.updated_at or s.created_at,
-            })
-        return rows
+        """As Session.summaries() has them, but without a look at the disk, and with the state of each."""
+        return [tamed({**run.session.summary(), "state": run.state}) for run in self._runs.values()]
 
     def _panel_rows(self) -> list[dict]:
-        """The stored sessions and the open ones, which may not be stored yet, by the time of their last answer."""
-        rows = {r["id"]: tamed(r) for r in Session.summaries(self._ws.root)}
-        for row in self._open_rows():
-            rows[row["id"]] = tamed(row)
+        """The stored sessions and the open ones, which may not be stored yet, the newest first."""
+        rows = {r["id"]: tamed({**r, "state": "left" if r["left"] else "idle"}) for r in Session.summaries(self._ws.root)}
+        rows |= {row["id"]: row for row in self._open_rows()}
         return sorted(rows.values(), key=lambda r: r["updated"], reverse=True)
 
     def refresh_panel(self) -> None:
-        self.query_one(SessionPanel).refresh_sessions(self._panel_rows(), self._active_id, self._states(), self._spin())
+        self.query_one(SessionPanel).refresh_sessions(self._panel_rows(), self._active_id, self._spin())
 
     def action_toggle_panel(self) -> None:
+        """Into the list, to the session that needs the person if there is one. From there it closes the list."""
         panel = self.query_one(SessionPanel)
-        panel.toggle_class("-hidden")
-        self._gave_way = False          # from now on it stands as the user wants it
-        if panel.has_class("-hidden"):
+        if panel.has_class("-hidden") or not panel.in_use:
+            waits = next((id for state in ("approval", "new") for id, run in self._runs.items() if run.state == state and run is not self._active), self._active_id)
+            panel.remove_class("-hidden")
+            panel.take_keys(waits)
+        else:
+            panel.add_class("-hidden")
             self._pen.focus()
+        self._gave_way = False          # from now on it stands as the user wants it
+        self.call_after_refresh(self._refresh_statusline)
+
+    def _leaves_panel(self, to: Widget | None = None) -> None:
+        """In a narrow window the list has come up for this one look. to: where the keys go, None for where one writes."""
+        if self._narrow:
+            self.query_one(SessionPanel).add_class("-hidden")
+            self.call_after_refresh(self._refresh_statusline)
+        self.screen.set_focus(to or self._pen)
 
     @on(SessionPanel.Resume)
     async def _on_panel_resume(self, msg: SessionPanel.Resume) -> None:
         await self._switch_to(msg.session_id)
+        self._leaves_panel()
 
     @on(SessionPanel.New)
     async def _on_panel_new(self, msg: SessionPanel.New) -> None:
         await self._cmd_clear("")
+        self._leaves_panel()
 
     @on(SessionPanel.Delete)
     def _on_panel_delete(self, msg: SessionPanel.Delete) -> None:
@@ -1010,14 +1115,17 @@ class KodaTui(App):
                 run.conv.remove()
             try:
                 if Session.delete(self._ws.root, msg.session_id):
-                    self.notify(phrase("session.deleted", session=msg.session_id))
+                    self.notify(phrase("session.deleted", name=named(about)))
             except SessionBusy as e:
                 self.notify(said(e), severity="warning")
             except OSError as e:
                 self.notify(phrase("session.not_deleted", error=e), severity="error")
             self.refresh_panel()
 
-        body = phrase("session.delete_asked", session=msg.session_id)
+        about = next((row for row in self._panel_rows() if row["id"] == msg.session_id), None)
+        if about is None:
+            return
+        body = phrase("session.delete_asked", name=named(about), requests=phrase("session.turns", n=about["turns"]), when=ago(about["updated"]))
         self._ask(self._active, partial(confirmation, phrase("session.delete_title"), body, phrase("session.delete")), done)
 
     async def _switch_to(self, session_id: str) -> None:
@@ -1039,15 +1147,19 @@ class KodaTui(App):
                 return
             run = await self._mount_run(session)
         await self._activate(run)
-        s = run.session
-        self.notify(phrase("session.switched", session=s.id, n=len(s.turns)) + (f" · {phrase('session.answering')}" if run.busy else ""))
 
     async def _mount_run(self, session) -> SessionRun:
         run = self._new_run(session)
         await self.query_one("#conv_stack", Vertical).mount(run.conv)
-        if session.history:
+        if session.turns:
             await self._replay_history(run)
+        else:
+            await run.conv.mount(self._welcome(run))
         return run
+
+    def _welcome(self, run: SessionRun) -> Welcome:
+        rows = [row for row in self._panel_rows() if row["turns"]]
+        return Welcome(from_home(str(self._ws.root)), run.session.branch, not self._auto_yes, [row for row in rows if row["state"] == "left"], not rows)
 
     async def _activate(self, run: SessionRun) -> None:
         prompt = self.query_one("#prompt", PromptArea)
@@ -1056,16 +1168,16 @@ class KodaTui(App):
             prompt.clear()
             self._close_viewer()
         self._active.conv.display = False
-        self._active_id = run.session.id
+        self._active_id, run.unread = run.session.id, False
         run.conv.display = True
         run.conv.anchor()
         self._put_back(run)
         self._show_question()
         self._refresh_statusline()
         self._sync_activity()
+        self._pen.focus()
         self.refresh_panel()
         self.refresh_bindings()
-        self._pen.focus()
         self._show_asked(run)
 
     # --- the activity bar: what goes on, and for how long ---
@@ -1081,10 +1193,11 @@ class KodaTui(App):
 
     def _sync_activity(self) -> None:
         """The bar belongs to the session on the screen. Its clock runs while any session is at work, for the panel."""
+        if not self.is_running:
+            return
         busy, asked = self._active.busy, self._active.question is not None
-        room = self.size.height >= _LOW or not asked        # a low window has only room for the question and the prompt
-        self.default_screen.set_class(self.size.height < _LOW, "-low")
-        self.query_one("#activity", Static).display = busy and room
+        room = self.size.height >= LOW or not asked        # a low window has only room for the question and the prompt
+        self._show_activity(room)
         self.query_one("#statusline", Static).display = self.query_one(Footer).display = room
         self.query_one("#prompt", PromptArea).placeholder = phrase("prompt.asked") if asked else phrase("prompt.at_work") if busy else _HINT
         if asked:
@@ -1103,30 +1216,77 @@ class KodaTui(App):
         self._spin_i = (self._spin_i + 1) % len(_SPINNER)
         run = self._active
         if run.busy:
-            self.query_one("#activity", Static).update(self._activity_text(run))
+            self._show_activity()
             for row in run.turn.agents.values():
                 row.tick(self._spin())
             for step in run.turn.steps.values():
                 step.tick()
         if run.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
             self._refresh_statusline()
-        self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._states(), self._spin())
+        self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._spin())
+
+    def _show_activity(self, room: bool | None = None) -> None:
+        """room: whether there is any for the line, None when that is as before."""
+        line, run = self.query_one("#activity", Static), self._active
+        self._has_room = self._has_room if room is None else room
+        doing, beside = self._activity_text(run) if run.busy else Text(), self._beside(run)
+        line.display = self._has_room and bool(run.busy or beside)
+        if line.display:
+            width = self.query_one("#statusline", Static).content_size.width or self.size.width           # as wide as this one, and has no width of its own before it is seen
+            doing.truncate(max(0, width - beside.cell_len - 2) if beside else width, overflow="ellipsis", pad=bool(beside))
+            line.update(Text.assemble(doing, "  " * bool(beside), beside))
+
+    def _beside(self, run: SessionRun) -> Text:
+        """At the right end of that line: what a second press of a key does, the way back to the end of the conversation, or how to stop."""
+        word, until = self._word
+        if time.monotonic() < until:
+            return Text(word, "bold")
+        if self._is_below(run):
+            key = "Ctrl+End" if self.query_one("#prompt", PromptArea).text else "End"          # that alone moves the cursor in a text
+            return Text(phrase("activity.new_below" if run.news else "activity.below", key=key), f"bold {self._theme_color('text-accent')}")
+        return Text(phrase("activity.how_to_stop"), self._quiet) if run.busy and not run.asked and not run.turn.stopping else Text()
+
+    def _is_below(self, run: SessionRun) -> bool:
+        """Whether there is more of the conversation below what is seen, and nobody follows it."""
+        return run.conv.max_scroll_y - run.conv.scroll_offset.y > 1 and not self._follows(run.conv)
+
+    def _on_scrolled(self, run: SessionRun) -> None:
+        if self.is_running and run is self._active and (below := self._is_below(run)) != run.away:
+            run.away, run.news = below, False
+            self._show_activity()
+
+    @on(Click, "#activity")
+    def _on_activity_clicked(self) -> None:
+        if self._is_below(self._active):
+            self._active.conv.anchor()
+
+    def _whisper(self, word: str) -> None:
+        """What a second press of a key would do, for as long as it would. In the line above the prompt, or as a notice where that has no room."""
+        if not self._has_room:
+            self.notify(word, timeout=_AGAIN_S)
+            return
+        self._word = word, time.monotonic() + _AGAIN_S
+        self._show_activity()
+        self.set_timer(_AGAIN_S + 0.05, self._show_activity)
 
     def _activity_text(self, run: SessionRun) -> Text:
         """What goes on. The call comes last, because it is what a narrow window can do without."""
         turn, t = run.turn, Text()
-        t.append(f"{self._spin()} ", style=f"bold {self._theme_color('accent')}")
-        t.append(phrase("activity.waits_for_answer") if run.asked else turn.label, style="bold")
-        t.append(f" · {elapsed_text(int(time.monotonic() - turn.began))}", style="dim")
+        if run.asked:           # nothing turns while it is the person's turn. A card can still wait for a pause in what they write
+            t.append(f"◐ {phrase('activity.waits_for_answer' if run.question is not None else 'activity.wants_to_ask')}", style=f"bold {self._theme_color('text-warning')}")
+        else:
+            t.append(f"{self._spin()} ", style=f"bold {self._theme_color('text-accent')}")
+            t.append(turn.label, style="bold")
+        t.append(f" · {elapsed_text(int(time.monotonic() - turn.began))}", style=self._quiet)
         if turn.thinking and not run.asked:
-            t.append(f" · {phrase('activity.thinking', tokens=turn.thinking)}", style="dim italic")
+            t.append(f" · {phrase('activity.thinking', tokens=turn.thinking)}", style=f"{self._quiet} italic")
         if run.queue:
             t.append(f" · {phrase('activity.queued', n=len(run.queue))}", style="bold")
         if at_work := sum(row.state == "works" for row in turn.agents.values()):
-            t.append(f" · {phrase('activity.sub_agents', n=at_work)}", style="dim")
+            t.append(f" · {phrase('activity.sub_agents', n=at_work)}", style=self._quiet)
         elif turn.detail and not run.asked:
             step = phrase("activity.and_others", step=turn.detail, n=len(turn.steps) - 1) if len(turn.steps) > 1 else turn.detail
-            t.append(f" · {step}", style="dim")
+            t.append(f" · {step}", style=self._quiet)
         return t
 
     def on_unmount(self) -> None:
@@ -1155,11 +1315,8 @@ class KodaTui(App):
             return typed, [Option(p, id=f"@{p}" if p.endswith("/") else f"@{p} ") for p in paths], start
         if token := prompt.slash_token():
             typed, start = token
-            options = [
-                Option(Text.assemble((name, "bold"), "  ", (summary, "dim")), id=f"{name} ")
-                for name, (summary, _) in self._commands.items() if name.startswith(typed) and name != typed
-            ]
-            return typed, options, start
+            width = max(map(len, self._commands))
+            return typed, [Option(_in_columns(name, width, about, self._quiet), id=f"{name} ") for name, (about, _) in self._commands.items() if name.startswith(typed) and name != typed], start
         return "", [], (0, 0)
 
     @on(TextArea.Changed, "#prompt")
@@ -1168,6 +1325,10 @@ class KodaTui(App):
         prompt = self.query_one("#prompt", PromptArea)
         if prompt.question is not None:
             prompt.question.prompt_has(prompt.text)
+        if not prompt.text and self._active.draft:
+            self.call_later(self._draft_back, self._active)
+        if self._active.away:
+            self._show_activity()
         picker = self.query_one("#path_picker", OptionList)
         token, options, start = self._candidates(prompt)
         if not options or token == self._picker_dismissed:
@@ -1181,11 +1342,18 @@ class KodaTui(App):
         picker.display = prompt.picker_open = True
 
     @on(PromptArea.Page)
-    def _on_page(self, msg: PromptArea.Page) -> None:
-        """The last two lines stay in sight. At its end the conversation is followed again."""
-        conv = self._active.conv
+    async def _on_page(self, msg: PromptArea.Page) -> None:
+        run = self._active
+        if msg.step < 0 and run.conv.query(Older) and run.conv.scroll_target_y <= 0:
+            await self._bring_back(msg.step)
+        else:
+            self._turn_page(run, msg.step, run.conv.scroll_target_y)
+
+    def _turn_page(self, run: SessionRun, pages: float, start: float) -> None:
+        """start: the line that was on top. The last two lines stay in sight. At its end the conversation is followed again."""
+        conv = run.conv
         conv.release_anchor()
-        conv.scroll_relative(y=msg.step * max(1, conv.size.height - 2), animate=False)
+        conv.scroll_to(y=min(max(0, start + pages * max(1, conv.size.height - 2)), conv.max_scroll_y), animate=False)
         if conv.scroll_target_y >= conv.max_scroll_y:
             conv.anchor()
 
@@ -1210,6 +1378,8 @@ class KodaTui(App):
         line, run = event.value.strip(), self._active
         if not line or self._close_requested:
             return
+        if run.asked and run.question is None and line.isdecimal():         # for a card that is about to come up. The agent makes nothing of it
+            return
         name, *arg = line.split(maxsplit=1)
         place = "/" in name[1:] or event.reply and name not in self._commands
         if line.startswith("/") and not place:        # a request can begin with a path: a file dropped on the terminal arrives as one
@@ -1229,6 +1399,7 @@ class KodaTui(App):
                 if run.question is not None and run.question.request is None:
                     self._give_way(run)
                     self._show_question()
+                    self._show_asked(run)           # one of the agent can have waited behind it
                     self.call_later(self._draft_back, run)
                 try:
                     await entry[1]("".join(arg))
@@ -1267,23 +1438,20 @@ class KodaTui(App):
     # --- the commands ---
 
     async def _cmd_help(self, arg: str) -> None:
-        seen, rows = set(), Table.grid(padding=(0, 2, 0, 0))
+        rows = Table.grid(padding=(0, 2, 0, 0))
         rows.add_column(style=f"bold {self._theme_color('text-accent')}", no_wrap=True)
         rows.add_column(overflow="fold")          # else a word that fits to the last cell is cut
-        for name, (summary, fn) in self._commands.items():
-            if fn not in seen:      # /quit is /exit
-                seen.add(fn)
-                rows.add_row(name, Text(summary))
+        for name, about in self.commands.items():
+            rows.add_row(name, Text(about))
         rows.add_row("", "")
         for key in ("send", "new_line", "complete", "page", "steps", "sessions", "picture", "stop", "copy_or_stop", "quit"):
             rows.add_row(phrase(f"key.{key}"), Text(phrase(f"key.{key}_about")))
         self.push_screen(InfoScreen(phrase("command.title"), rows))
 
     async def _cmd_clear(self, arg: str) -> None:
-        """The session before stays open, and the panel leads back to it."""
-        run = await self._mount_run(Session(self._ws.root))
-        await self._activate(run)
-        self.notify(phrase("session.started", session=run.session.id))
+        """The session before stays open, and the panel leads back to it. One in which nothing has been said yet is as good as a new one."""
+        empty = next((run for run in self._runs.values() if not run.session.turns and not run.busy), None)
+        await self._activate(empty or await self._mount_run(Session(self._ws.root)))
 
     async def _cmd_resume(self, arg: str) -> None:
         if arg:
@@ -1300,8 +1468,8 @@ class KodaTui(App):
 
         self.push_screen(SessionPicker(sessions), picked)
 
-    async def _leave_out(self, run: SessionRun, more: int = 0) -> None:
-        """The oldest requests go from the screen when it holds much. The session keeps them. more: requests that were not even drawn."""
+    async def _leave_out(self, run: SessionRun) -> None:
+        """The oldest requests go from the screen when it holds much. The session keeps them."""
         drawn = list(run.conv.children)
         begins = [i for i, w in enumerate(drawn) if w.has_class("user-turn") and not w.has_class("added")]
         for w in drawn[:begins[-_WHOLE]] if len(begins) > _WHOLE else ():
@@ -1313,29 +1481,65 @@ class KodaTui(App):
             if kept == _ON_SCREEN or kept >= _WHOLE and widgets > _DRAWN:
                 break
             kept, first = kept + 1, begin
-        if gone := len(begins) - kept:
-            more += gone
+        if len(begins) > kept:
             await run.conv.remove_children(drawn[:first])
-        if more:
-            run.left_out += more
-            text = phrase("session.left_out", n=run.left_out, path=run.session.path)
-            await run.conv.remove_children(".left-out")
-            await run.conv.mount(Static(text, classes="turn-footer left-out", markup=False), before=0)
+        await self._says_older(run)
+
+    @staticmethod
+    def _older(run: SessionRun) -> list[dict]:
+        """The requests of the session in front of all that stand on the screen. Not a matter of numbers: the session does not keep every request that stands here,
+        and another window can have gone on in it."""
+        turns, seen = run.session.so_far(), {end.key for end in run.conv.query(TurnEnd)}
+        if run.busy and run.session.begun:
+            turns = turns[:-1]          # it has no last line yet
+        return turns[:next((n for n, turn in enumerate(turns) if Session.key_of(turn) in seen), len(turns))]
+
+    async def _says_older(self, run: SessionRun) -> int:
+        """How many there are, for whoever reads."""
+        await run.conv.remove_children(Older)
+        if older := self._older(run):
+            await run.conv.mount(Older(len(older)), before=0)
+        return len(older)
+
+    @on(Older.Asked)
+    async def _on_older(self) -> None:
+        await self._bring_back(-1)
+
+    async def _bring_back(self, pages: float) -> None:
+        """Some of the requests that are not on the screen any more, above the others, and turns pages from where the view was."""
+        run = self._active
+        if not (turns := self._older(run)):
+            return
+        more, conv = self._drawn_again(run, turns, _AT_ONCE), run.conv
+        conv.release_anchor()
+        height, at = conv.virtual_size.height, conv.scroll_offset.y
+        with self.batch_update():
+            await conv.remove_children(Older)
+            await conv.mount_all([*chain.from_iterable(more)], before=0)
+            await self._says_older(run)
+        self._pen.focus()
+        self.call_after_refresh(lambda: self._turn_page(run, pages, at + conv.virtual_size.height - height))
+
+    def _drawn_again(self, run: SessionRun, turns: list[dict], most: int, whole: int = 1, opened: int = 0) -> list[list[Widget]]:
+        """The newest of these requests, as many as fit on the screen, at least `whole` and at most `most`. Of the newest `opened` the way is not folded."""
+        drawn, lines = [], 0
+        for turn in reversed(turns):        # what would be taken off again is not drawn at all
+            asked, way, more = way_of(run.session, turn)
+            text = tame(turn["answer"])
+            lines += text.count("\n") + 3 + more        # each is about two widgets
+            if len(drawn) == most or len(drawn) >= whole and 2 * lines > _DRAWN:
+                break
+            if len(drawn) >= opened and way and isinstance(way[-1], WorkLine):
+                way[-1].show_way(False)
+            drawn.append([question(tame(asked)), *way, *[Markdown(text, classes="answer")] * bool(text), TurnEnd(turn), *traces_behind(run.session, turn)])
+        return drawn[::-1]
 
     async def _replay_history(self, run: SessionRun) -> None:
-        turns, answers, drawn, lines = run.session.turns, run.session.history[1::2], [], 0
-        for turn, answer in zip(reversed(turns), reversed(answers)):        # what would be taken off again is not drawn at all
-            asked, way, more = way_of(run.session, turn)
-            text = tame(answer["content"])
-            lines += text.count("\n") + 3 + more        # each is about two widgets
-            if len(drawn) == _ON_SCREEN or len(drawn) >= _WHOLE and 2 * lines > _DRAWN:
-                break
-            if len(drawn) >= _OPEN and way and isinstance(way[-1], WorkLine):
-                way[-1].show_way(False)
-            drawn.append([question(tame(asked)), *way, Markdown(text, classes="answer")])
-        for widgets in reversed(drawn):
+        turns = run.session.so_far()
+        drawn = self._drawn_again(run, turns, _ON_SCREEN, whole=_WHOLE, opened=_OPEN)
+        for widgets in drawn:
             await run.conv.mount_all(widgets)
-        await self._leave_out(run, len(turns) - len(drawn))
+        await self._leave_out(run)
         run.conv.anchor()
         self.refresh_bindings()         # there may be pictures now
 
@@ -1356,7 +1560,8 @@ class KodaTui(App):
         self.notify(phrase("session.renamed", name=s.title))
 
     async def _cmd_memory(self, arg: str) -> None:
-        self.push_screen(InfoScreen(phrase("memory.title"), self._memory.told() or phrase("memory.empty")))
+        said = [Content.styled(line.removeprefix("### "), "bold $text" if line.startswith("### ") else "") for line in self._memory.told().split("\n")]          # the notes as they are stored: `__init__` is no Markdown
+        self.push_screen(InfoScreen(phrase("memory.title"), Content("\n").join(said) if any(said) else phrase("memory.empty")))
 
     async def _cmd_remember(self, arg: str) -> None:
         scope, note = parse_remember(arg)
@@ -1385,15 +1590,21 @@ class KodaTui(App):
         run.review_timer = self.set_timer(_REVIEW_AFTER_S, start)
 
     async def _cmd_theme(self, arg: str) -> None:
-        """Without a name it lists them. The next koda begins with the one that was chosen."""
+        """Without a name they can be chosen from a list."""
         if not arg:
-            self.notify(phrase("theme.list", theme=self.theme, themes=", ".join(sorted(self.available_themes))), title=phrase("theme.title"))
+            self.search_themes()
         elif arg not in self.available_themes:
             self.notify(phrase("theme.unknown", theme=arg), severity="warning")
         else:
-            self.theme = arg
-            if self._keeps("KODA_THEME", arg):
-                self.notify(phrase("theme.chosen", theme=arg))
+            self.wears(arg)
+
+    def wears(self, theme: str) -> None:
+        """From now on, and the next koda begins with it."""
+        self.theme = theme
+        self._keeps("KODA_THEME", theme)
+
+    def search_themes(self) -> None:
+        self.push_screen(CommandPalette(providers=[Themes], placeholder=phrase("theme.search")))
 
     def _keeps(self, name: str, value: str) -> bool:
         """For the next koda."""
@@ -1465,6 +1676,7 @@ class KodaTui(App):
         def go(others: bool) -> None:
             if waits():         # another session has got something to do since koda has asked
                 return
+            run.conv.anchor()           # they want to see what comes of it
             self._begin(run, phrase("activity.undoing"))        # a request sent meanwhile waits, or it would read files that are about to change
             self.run_worker(partial(run.runner.undo, undo, others), thread=True, group=f"turn-{run.session.id}")
 
@@ -1485,13 +1697,20 @@ class KodaTui(App):
     @on(UndoDone)
     async def _on_undo_done(self, msg: UndoDone) -> None:
         run = self._run_of(msg)
+        back = self._place(run)
+        if msg.files:
+            await run.conv.mount(undone_line(msg.files, msg.aside))
+            self._tell_undone(run)
         self._end_turn(run)
-        self.notify(msg.note, severity="information" if msg.ok else "error")
+        self._then(run, back)
+        if msg.note:
+            self.notify(msg.note, severity="error" if msg.failed else "warning")
         await self._start_queued(run)
 
     async def _cmd_compact(self, arg: str) -> None:
         """The agent writes a memo first, so this can take as long as a reply."""
         run = self._active
+        run.conv.anchor()           # they want to see what comes of it
         self._begin(run, phrase("activity.compacting"))
         self.run_worker(run.runner.compact_now, thread=True, exclusive=True, group=f"turn-{run.session.id}")
 
@@ -1503,6 +1722,8 @@ class KodaTui(App):
             if not line.by_hand:
                 line.show_way(False)
         await self._leave_out(run)
+        for welcome in run.conv.query(Welcome):
+            welcome.over()
         await run.conv.mount(question(tame(task)))
         run.conv.anchor()
         self._ask_local_server()
@@ -1629,8 +1850,10 @@ class KodaTui(App):
                 self.notify(says(msg.phase), severity="warning")
         elif kind == "edit":
             await self._close_prose(run)        # what comes now is another answer
+            self._group_ends(run)
+            await self._put(run, doubted_line(which))
             turn.answer_starts()
-            self.notify(says(msg.phase))
+            turn.label, turn.away = phrase("event.edit"), False
         elif kind in ("verify", "wait"):
             turn.label, turn.detail, turn.away = says(msg.phase), "", which == "server"
         elif kind == "agent":
@@ -1650,7 +1873,12 @@ class KodaTui(App):
             await self._put(run, Static(f"⊘ {says(msg.phase)}", classes="not-run", markup=False))         # the notice goes
             run.turn.answer_starts()
         elif kind == "memory":
-            self.notify(which, title=phrase("memory.noted"))
+            turn.noted.append(which)
+        elif msg.phase == "note:summary":
+            await self._close_prose(run)
+            self._group_ends(run)
+            await self._put(run, shrunk_line())
+            turn.answer_starts()
         elif kind in ("mcp", "note"):
             self.notify(says(msg.phase))
 
@@ -1702,21 +1930,24 @@ class KodaTui(App):
         viewer.focus()
 
     def _stay(self, by: Widget | None = None) -> None:
-        """Called before the conversation gets another width: all that stands above gets another height, and the reader would find themself somewhere else.
+        """Called before the conversation gets another width."""
+        self._then(self._active, self._place(self._active, by))
+
+    def _place(self, run: SessionRun, by: Widget | None = None) -> Callable[[], None]:
+        """Where the view stands, as something that brings it back there: what stands above can get another height, and the reader would find themself somewhere else.
         by: what they look at."""
-        conv = self._active.conv
-        self._keep_up(self._active)
-        if self._follows(conv):
-            return
+        conv = run.conv
+        self._keep_up(run)
         by = by or next((w for w in conv.children if w.display and w.region.bottom > conv.region.y), None)
-        if by is None:
-            return
+        if run is not self._active or self._follows(conv) or by is None:
+            return conv.anchor
         above, height = by.region.y - conv.region.y, by.region.height
 
         def back() -> None:
-            moved = above * by.region.height / max(1, height) if above < 0 else above        # in the middle of a long answer
-            conv.scroll_to(y=by.virtual_region.y - moved, animate=False)
-        self.call_after_refresh(back)
+            if by.is_attached:
+                moved = above * by.region.height / max(1, height) if above < 0 else above        # in the middle of a long answer
+                conv.scroll_to(y=by.virtual_region.y - moved, animate=False)
+        return back
 
     def _make_room(self, resized: bool = False) -> None:
         """For a picture: first the sessions give way, and in a narrow window the conversation too. But a window that gets narrower hides no question."""
@@ -1775,53 +2006,50 @@ class KodaTui(App):
         turn.prose_stream = Markdown.get_stream(md)
         await turn.prose_stream.write(kept)         # the way it came: what update() has set, the next piece would take for a single line
 
-    # Mark, color and words below an answer.
-    _VERDICTS = {
-        "": ("✓", "success", ""),
-        "pass": ("✓", "success", phrase("verdict.pass")),
-        "unverified": ("?", "warning", phrase("verdict.unverified")),
-        "fail": ("✗", "error", phrase("verdict.fail")),
-    }
-
     @on(TurnDone)
     async def _on_turn_done(self, msg: TurnDone) -> None:
         run, result = self._run_of(msg), msg.result
-        final = (result.get("final") or "").strip()
+        final, back = (result.get("final") or "").strip(), self._place(run)
         await self._close_prose(run)
         self._fold(run)
         answered = run.turn.answered and not result.get("taken_back")
         await self._sum_up(run, final if answered else "")
         if final and not answered:
             await self._put(run, Markdown(final, classes="answer"))
-        if not run.turn.widgets:
-            await run.conv.mount(Static(phrase("turn.no_answer"), classes="turn-footer", markup=False))
-        await run.conv.mount(Static(self._footer(run, result), classes="turn-footer"))
-        run.conv.anchor()
-        if result.get("empty_final"):
-            self.notify(self._why_empty(result), severity="error")
+        empty = self._why_empty(result) if result.get("empty_final") else ""
+        kept = run.session.turns[-1] if run.session.turns and not (empty and not result.get("tool_calls")) else self._now(run, "did_no_answer")
+        await self._ends(run, TurnEnd(kept, empty), back)
         if run is not self._active:
-            self.notify(phrase("session.answered", session=run.session.title or run.session.id))
-        self._end_turn(run)
+            run.unread = True
+            self.notify(phrase("session.answered", session=named(run.session.summary())))
+            self.refresh_panel()
         await self._start_queued(run)
         if not run.busy:
             self._review_when_quiet(run)
 
-    def _footer(self, run: SessionRun, result: dict) -> Text:
-        """Below an answer. It is quiet, so that the next question is what the eye finds, unless something is wrong."""
-        verdict = result.get("verdict") or ""
-        mark, color, judged = self._VERDICTS[verdict]
-        color = self._theme_color(color)
-        t = Text()
-        t.append(mark, style=color)
-        t.append(f" {phrase('turn.done', seconds=int(time.monotonic() - run.turn.began))}", style="dim")
-        if judged:
-            t.append(" · ", style="dim")
-            t.append(judged, style=color if verdict == "pass" else f"bold {color}")
-        if result.get("verify_detail"):
-            t.append(f"\n{phrase('verdict.reason', reason=result['verify_detail'])}", style="dim")
-        if result.get("empty_final"):
-            t.append(f"\n{self._why_empty(result)}", style=self._theme_color("warning"))
-        return t
+    @staticmethod
+    def _now(run: SessionRun, how: str, **fields) -> dict:
+        """The end of a request of which the session keeps nothing, as it would keep it."""
+        return {"ended": stored(fact(how, **fields)), "took": int(time.monotonic() - run.turn.began)}
+
+    async def _ends(self, run: SessionRun, end: TurnEnd, back: Callable[[], None]) -> None:
+        """back: brings the view to where it was. Whoever reads further up stays there, and whoever follows sees the end."""
+        self._keep_up(run)
+        await run.conv.mount(end)
+        self._tell_undone(run)          # the agent can have taken back an earlier request
+        if run.turn.noted:
+            self.notify("\n".join(run.turn.noted), title=phrase("memory.noted"))
+        self._end_turn(run)
+        self._then(run, back)
+
+    def _then(self, run: SessionRun, back: Callable[[], None]) -> None:
+        back() if back == run.conv.anchor else self.call_after_refresh(back)
+
+    @staticmethod
+    def _tell_undone(run: SessionRun) -> None:
+        undone = {Session.key_of(turn): bool(turn.get("undone")) for turn in run.session.turns}
+        for end in run.conv.query(TurnEnd):
+            end.set_undone(undone.get(end.key, False))
 
     @staticmethod
     def _why_empty(result: dict) -> str:
@@ -1832,32 +2060,31 @@ class KodaTui(App):
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
         run = self._run_of(msg)
+        back = self._place(run)
         await self._close_prose(run)
-        text = phrase("turn.stopped_after", did=msg.did) if msg.did else phrase("turn.stopped")
-        await run.conv.mount(Static(Text(text, style=f"bold {self._theme_color('warning')}"), classes="turn-footer"))
-        run.conv.anchor()
-        self._end_turn(run)
+        await self._ends(run, TurnEnd(run.session.turns[-1] if msg.did else self._now(run, "end_stopped")), back)
         self._give_back(run, msg.unanswered)
 
     @on(TurnFailed)
     async def _on_turn_failed(self, msg: TurnFailed) -> None:
         run = self._run_of(msg)
         run.turn.failed = True      # the panel says so until the next turn
+        back = self._place(run)
         await self._close_prose(run)
-        text = phrase("turn.failed", error=msg.error)
-        did = f"\n{phrase('turn.did_before', did=msg.did)}" if msg.did else ""
-        await run.conv.mount(Static(Text(f"{text}{did}", style=f"bold {self._theme_color('error')}"), classes="turn-footer"))
-        if run is not self._active or not self._follows(run.conv):          # else it stands in front of them, and a notice would hide the prompt with their request in it
-            self.notify(text, severity="error")
-        run.conv.anchor()
-        self._end_turn(run)
+        if run is not self._active or back != run.conv.anchor:          # else it stands in front of them
+            self.notify(phrase("turn.failed_with", error=msg.error), severity="error")
+        kept = run.session.turns[-1] if msg.did and run.session.turns and run.session.turns[-1].get("ended") else self._now(run, "end_failed", error="") | {"why": msg.error, "did": msg.did}
+        await self._ends(run, TurnEnd(kept), back)
         self._give_back(run, msg.unanswered)
 
     @on(CompactDone)
     async def _on_compact_done(self, msg: CompactDone) -> None:
         run = self._run_of(msg)
+        if msg.note:
+            self.notify(msg.note, title=phrase("compact.title"))
+        else:
+            await self._put(run, shrunk_line(msg.before, msg.after))
         self._end_turn(run)
-        self.notify(msg.note, title=phrase("compact.title"))
         await self._start_queued(run)
 
     @on(Delivered)
@@ -1878,7 +2105,9 @@ class KodaTui(App):
         """Whoever stands at the end goes on following. A key that asks for more than there is has let the view go."""
         conv = run.conv
         at_end = conv.is_vertical_scroll_end and conv.scroll_target_y >= conv.max_scroll_y          # and not on its way up
-        if at_end and not KodaTui._follows(conv):          # each anchor() scrolls, and an answer comes in hundreds of pieces
+        if not at_end:
+            run.news = True
+        elif not KodaTui._follows(conv):          # each anchor() scrolls, and an answer comes in hundreds of pieces
             conv.anchor()
 
     @staticmethod
@@ -1914,11 +2143,12 @@ class KodaTui(App):
     async def _sum_up(self, run: SessionRun, answer: str) -> None:
         """One line in front of an answer that took several steps, see WorkLine."""
         turn = run.turn
-        way = [w for w in turn.widgets[:turn.answer_from] if w.is_attached and not self._stays(w, answer)]
-        steps = [s for w in way if isinstance(w, ProcessGroup) for s in w.steps()] + [row for w in way if isinstance(w, CrewGroup) for row in w.rows]
+        done = [w for w in turn.widgets[:turn.answer_from] if w.is_attached]
+        way = [w for w in done if not self._stays(w, answer)]
+        steps = [s for w in done for s in (w.steps() if isinstance(w, ProcessGroup) else w.rows if isinstance(w, CrewGroup) else [w] if isinstance(w, DiffBlock) else [])]
         if len(way) < 2 or not steps:
             return
-        line = WorkLine(phrase("turn.worked", time=elapsed_text(int(time.monotonic() - turn.began)), steps=in_short(steps)), way)
+        line = WorkLine(phrase("turn.worked", steps=in_short(steps)), way)
         await run.conv.mount(line, before=next((w for w in turn.widgets[turn.answer_from:] if w.is_attached), None))
 
     @staticmethod
@@ -1943,6 +2173,9 @@ class KodaTui(App):
                 row.starts(msg)
             return
         turn.detail = title_of(msg.name, msg.about)
+        if msg.name in EDIT_TOOLS:          # done in a moment, and then a DiffBlock tells all of it. Its line is drawn when it fails
+            turn.steps[msg.run_id] = line_for(msg, None)
+            return
         place = await self._group(run)
         turn.answer_starts()
         line = turn.steps[msg.run_id] = line_for(msg, place.last)
@@ -1986,7 +2219,7 @@ class KodaTui(App):
                 row.prints(msg)
         elif step := run.turn.steps.get(msg.run_id):
             self._keep_up(run)
-            step.prints(msg.text, 2 if self.size.height < _LOW else 5, msg.run_id)
+            step.prints(msg.text, 2 if self.size.height < LOW else 5, msg.run_id)
 
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:
@@ -2004,17 +2237,20 @@ class KodaTui(App):
             turn.detail = ""
         if step is None:
             return
+        if msg.diff:
+            await self._close_prose(run)
+            self._group_ends(run)
+            await self._put(run, DiffBlock(msg.name, step.path, msg.diff))
+            turn.answer_starts()
+            return
+        if not step.is_attached:
+            await (await self._group(run)).add(step)
+            turn.answer_starts()
         if run.conv.is_anchored and not self._follows(run.conv):
             step.keeps_its_height()
         finish_step(step, msg.run_id, msg.output, msg.ok)
         if not msg.ok:
             self._refresh_statusline()       # the call may have found out that a server has ended
-            return
-        summary, _, body = msg.output.partition("\n")
-        if msg.name in DIFF_TOOLS and body.startswith("@@"):        # what was changed is a result, so it stays when the steps fold
-            await self._put(run, DiffBlock(came_of(msg.name, summary, msg.ok, step.about), body))
-            turn.answer_starts()
-            self._group_ends(run)
 
     @on(ApprovalRequest)
     @on(UserQuestion)
@@ -2032,8 +2268,8 @@ class KodaTui(App):
         msg = run.asked[0]
         approves = isinstance(msg, ApprovalRequest)
         if run is not self._active:
-            name = run.session.title or run.session.id
-            text = phrase("session.waits_for_approval", session=name, tool=msg.tool) if approves else phrase("session.waits_for_answer", session=name)
+            name = named(run.session.summary())
+            text = phrase("session.waits_for_approval", session=name, tool=label_of(msg.tool)) if approves else phrase("session.waits_for_answer", session=name)
             self.notify(text, severity="warning")
             return
         wait = self._last_key_at + _TYPING_PAUSE_S - time.monotonic()
@@ -2052,6 +2288,7 @@ class KodaTui(App):
             elif approves and value in (False, None) and not msg.who:           # what a sub-agent may not do stands in its report
                 self.call_later(self._keep_refusal, run, msg)
             msg.resolve(value)
+            self.set_timer(0.3, self._refresh_statusline)       # what is allowed from now on. The approver notes it in its own thread
 
         self._ask(run, partial(approval if approves else enquiry, msg), answered)
         if approves and msg.changing is not None:
@@ -2064,6 +2301,7 @@ class KodaTui(App):
         await self._close_prose(run)
         self._group_ends(run)
         await self._put(run, Markdown(question, classes="answer"))
+        await self._put(run, passed_over())
         run.turn.answer_starts()
 
     async def _keep_refusal(self, run: SessionRun, msg: ApprovalRequest) -> None:
@@ -2079,8 +2317,8 @@ class KodaTui(App):
         prompt, back = self.query_one("#prompt", PromptArea), self.focused
 
         def answered(value) -> None:
-            if run.question.field is not None:
-                prompt.rests()          # a second Enter behind that of the field is not for what stands in the prompt
+            if run.question.on_the_card:
+                prompt.rests()          # a second Enter is not for what stands in the prompt
             run.question = None
             then(value)
             self.call_later(self._draft_back, run)          # the prompt is still being cleared of the answer
@@ -2101,6 +2339,10 @@ class KodaTui(App):
         self._show_question()
         if own:
             prompt.focus()
+
+    def on_app_focus(self) -> None:
+        if (run := self._runs.get(self._active_id)) is not None and run.question is not None:           # a terminal can tell it before the first session is there
+            run.question.is_seen_anew()
 
     @on(Question.Back)
     def _on_back(self) -> None:
@@ -2194,10 +2436,8 @@ class KodaTui(App):
         if self._again("ctrl+c"):
             self._leave()
             return
-        if self._stop(self._active):
-            self.notify(phrase("leave.stops_or_quit"), timeout=_AGAIN_S)
-        else:
-            self.notify(phrase("leave.ctrl_c_again"), timeout=_AGAIN_S)
+        self._stop(self._active)
+        self._whisper(phrase("leave.ctrl_c_again"))
 
     def action_esc(self) -> None:
         """Says no to a question. Otherwise it stops an answer, as in other tools of this kind. That takes two, because the first can be meant for a window that has just closed."""
@@ -2205,20 +2445,43 @@ class KodaTui(App):
         if self.query_one(Viewer).display:          # its frame says so, whoever has the keys
             self._close_viewer()
             return
+        if self.query_one(SessionPanel).in_use:
+            self._leaves_panel()
+            return
+        if self.focused not in (None, prompt, self._pen):           # from a step back to where one writes
+            self._pen.focus()
+            return
         if run.question is not None:
             if run.question.field is not None:
                 run.question.asks_again()           # as the card says
-            elif prompt.has_focus:
-                run.question.action_refuse()
             else:
-                prompt.focus()
+                run.question.action_refuse()
             return
         if not run.busy or run.turn.stopping:
             return
-        if self._again("escape") and self._stop(run):
-            self.notify(phrase("leave.stops"))
+        if not (self._again("escape") and self._stop(run)):
+            self._whisper(phrase("leave.esc_again"))
+
+    def action_focus_next(self) -> None:
+        self._walk(-1)
+
+    def action_focus_previous(self) -> None:
+        self._walk(1)
+
+    def _walk(self, step: int) -> None:
+        """Tab leads from the prompt up through all that can be opened in the conversation, the newest first, and Shift+Tab back down. In a window they do what they do everywhere."""
+        if len(self.screen_stack) > 1:
+            self.screen.focus_next() if step < 0 else self.screen.focus_previous()
+            return
+        conv, pen, card = self._active.conv, self._pen, self._active.question
+        stops = [*(w for w in self.screen.focus_chain if conv in w.ancestors), *filter(None, [card if card and card.field is None else None]), pen]
+        if self.focused in stops[:-1]:
+            goal = stops[max(0, stops.index(self.focused) + step)]
         else:
-            self.notify(phrase("leave.esc_again"), timeout=_AGAIN_S)
+            goal = stops[-2] if self.focused is pen and len(stops) > 1 else pen
+        if goal not in (pen, card):
+            conv.release_anchor()
+        goal.focus()
 
     @property
     def _pen(self) -> TextArea:
@@ -2235,10 +2498,10 @@ class KodaTui(App):
         focused = self.focused
         if not event.is_printable or event.key.rpartition("+")[0] or len(self.screen_stack) != 1 or isinstance(focused, TextArea) or not self.query("#prompt"):
             return False
-        if isinstance(focused, Question) and focused.means(event.character):
+        if isinstance(focused, Question) and (event.character.isdecimal() or self.query_one("#prompt", PromptArea).text):         # what stands there has nothing to do with the card
             return False
         answers = (asked := self._active.question) is not None and asked.field is None and event.character.isdecimal()
-        return answers or not self._shortcuts()
+        return answers or not self._shortcuts() or event.character.isascii() and event.key not in self.screen.active_bindings
 
     def on_key(self, event: Key) -> None:
         """A key that nobody has taken. In silence somebody whose keyboard writes other letters would take koda for dead."""
@@ -2265,6 +2528,15 @@ class KodaTui(App):
         run.turn.label, run.turn.stopping = phrase("activity.stopping"), True
         return True
 
+    async def run_action(self, action, *where, **more) -> bool:
+        """Textual cannot turn a page in a list that it has not laid out yet, and koda would end of it."""
+        try:
+            return await super().run_action(action, *where, **more)
+        except KeyError:
+            if "page_" not in str(action):
+                raise
+            return False
+
     async def _on_message(self, message) -> None:
         """Once koda closes, its widgets go one after the other, and nothing of a turn that still runs is drawn any more."""
         if self._close_requested and isinstance(message, SessionMessage):
@@ -2287,7 +2559,6 @@ class KodaTui(App):
 
 def run_tui(args) -> int:
     ws = Workspace(args.workspace)
-    left = "" if args.resume or args.go_on else Session.unfinished(ws.root)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
 
@@ -2300,12 +2571,9 @@ def run_tui(args) -> int:
     except Exception:       # the screen comes up all the same, and says so when it is asked for something
         pass
 
-    notices = [text, gone_settings()]
-    if left:
-        notices.append(phrase("session.cut_off", session=left))
     app = KodaTui(
         ws, session, Memory(ws.root), None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), auto_yes=args.yolo, settings=settings,
-        model_name=model_name, window=window, notice="\n".join(filter(None, notices)),
+        model_name=model_name, window=window, notice="\n".join(filter(None, [text, gone_settings()])),
     )
     log = child_log_path(ws.root)       # of the servers, whose stderr would end up in the middle of the screen
     before = log.stat().st_size if log.is_file() else 0
@@ -2313,7 +2581,7 @@ def run_tui(args) -> int:
     final = app.runner.session      # the one on the screen at the end, not the one koda started with
     if app.runner.unsaved:
         _err(phrase("session.not_saved", session=final.id))
-    elif final.history:
+    elif final.turns:
         _err(phrase("session.saved", session=final.id))
     farewell()
     if log.is_file() and log.stat().st_size > before:
