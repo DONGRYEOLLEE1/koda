@@ -94,7 +94,7 @@ def _past(folder: Path) -> Iterator[Item]:
     from .memory import left_in
     sessions, memories = sorted({p.stem for p in (folder / ".koda" / "sessions").glob("*.json*")}), left_in(folder)
     if sessions and memories:
-        said = phrase("trust.brings.past_both", sessions=len(sessions), memories=len(memories))
+        said = phrase("trust.brings.past_both", sessions=phrase("trust.brings.sessions", n=len(sessions)), memories=phrase("trust.brings.memories", n=len(memories)))
     elif sessions:
         said = phrase("trust.brings.past_sessions", n=len(sessions))
     elif memories:

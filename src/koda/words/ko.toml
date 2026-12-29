@@ -59,7 +59,9 @@ passes_on = "(사용자의 환경변수 {names} 을(를) 넘긴다)"       # beh
 value_of = "사용자의 환경변수 {names} 의 값이다"       # behind a setting
 past_sessions = "예전 버전의 koda 가 남긴 세션 {n}개를 이어서 씀"
 past_memories = "예전 버전의 koda 가 남긴 기억 {n}개를 이어서 씀"
-past_both = "예전 버전의 koda 가 남긴 세션 {sessions}개와 기억 {memories}개를 이어서 씀"
+past_both = "예전 버전의 koda 가 남긴 {sessions}와 {memories}를 이어서 씀"       # {sessions} and {memories}: the next two
+sessions = "세션 {n}개"
+memories = "기억 {n}개"
 unreadable = "읽지 못했다({kind}: {error})"       # {kind}: a name from the program, such as OSError
 
 [trust.means]      # what comes of a setting, behind it
@@ -74,7 +76,7 @@ writable = "셸 명령이 워크스페이스 밖의 이 폴더에도 쓸 수 있
 was_it_renamed = "이 폴더의 예전 이름이 {path} 인가요? 그러면 거기서 쓰던 세션과 기억을 이어서 씁니다."
 if_it_was_renamed = "이 폴더의 예전 이름이 {path} 라면, 거기서 쓰던 세션과 기억은 터미널에서 koda 를 열어 이어받을 수 있습니다. 여기서 세션을 시작하기 전에 하세요."
 
-[help]      # koda --help. In its texts, also in the sections below, a percent sign is written %%, or koda does not start
+[help]      # koda --help. In what it says of a command or an option a percent sign is written %%, or koda does not start
 koda = "로컬 LLM 기반 coding-agent koda"
 
 [help.command]
@@ -115,26 +117,26 @@ timeout = "서버가 준비될 때까지 기다릴 시간. 설정에 startup_tim
 timeout_form = "초"       # stands for the number behind --timeout
 here = "이 워크스페이스에서만 적용"
 
-[prompt]      # in the box where the person writes, as long as nothing is written there
+[prompt]      # in the box where the person writes, as long as nothing is written there. [Words in square brackets] would vanish, because Textual reads them as markup
 hint = "요청 입력…  (Alt+Enter·Ctrl+J 줄바꿈 · /help 명령 · Ctrl+Q 종료)"
 at_work = "작업 중에도 입력할 수 있습니다. 보낸 말은 다음 단계에서 바로 전달됩니다"
 asked = "또는 직접 답장을 쓰세요…"       # below a question of the agent and the answers it offers
 confirm = "위의 질문에 답하세요"       # below a question of koda itself, where nothing but its answers counts
 
-[keys]      # what the keys do, in the line at the bottom of the window
+[keys]      # what the keys do: the first three in the line at the bottom of the window, the next two in the list of all keys
 quit = "종료"
 sessions = "세션 패널"
 picture = "이미지"
 stop_or_quit = "중단/종료"
 stop = "중단"
-other_letters = "단축키는 영문 글자입니다. 지금 누른 키는 {key} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요."
+other_letters = "단축키는 영문 글자입니다. 지금 누른 키는 {key} 로 들어왔습니다. 영문 자판으로 바꾸고 누르세요."       # a notice, after a shortcut on a keyboard that writes other letters
 
 [window]      # what Esc does in a window over the conversation
 close = "닫기"
 cancel = "취소"
 back = "뒤로"
 
-[activity]      # what goes on, in a line above the prompt. The time it has taken so far follows
+[activity]      # what goes on, in a line above the prompt: one of the first six, the time it has taken so far, then any of the last three. A narrow window cuts off its end
 working = "작업 중"
 waits_for_answer = "답을 기다리는 중"       # from the person
 goes_on = "이어서 진행"       # after a reply that was sent back or broke off
@@ -177,7 +179,7 @@ begins = "하위 에이전트 · {title} · 시작"
 ends = "하위 에이전트 · {title} · 끝남 · 도구 {calls}번 · {seconds}초"
 breaks = "하위 에이전트 · {title} · 멈춤 · 도구 {calls}번 · {seconds}초"
 
-[statusline]      # the line above the prompt with the model, the branch, the servers and how full the window of the model is
+[statusline]      # the line above the prompt with the model, the branch, the servers and how full the window of the model is. A narrow window cuts off its end
 another_waits = "◐ 다른 세션이 답을 기다림 ^B"       # ^B is the key that shows the sessions
 others_wait = "◐ 다른 세션이 답을 기다림 {n} ^B"
 mcp_connecting = "mcp 연결 중"
@@ -209,7 +211,7 @@ theme = "테마 변경: /theme <이름> (인자 없으면 목록)"
 thinking = "사고 줄 표시 전환: /thinking [show|hide]"
 exit = "저장 후 종료"
 
-[command.takes]      # the same for one behind which some words may stand
+[command.takes]      # as command.takes_no_words, for one behind which some words may stand
 undo = "/undo 뒤에는 skip 만 쓸 수 있습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
 thinking = "/thinking 뒤에는 show 또는 hide 만 쓸 수 있습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
 
@@ -337,7 +339,7 @@ not_saved = "세션을 저장하지 못했습니다: {session}"
 turns = "{n}턴"       # how many requests it has had, behind its id
 answering = "답변 중"       # behind one that is at work on a request
 keys = "n 새로 · Enter 전환 · d 삭제 · ^B 접기"
-new = "새 세션"       # new and delete: what a key does
+new = "새 세션"       # new and delete: what a key does. delete is also the yes to the question that comes then
 untitled = "새 세션"       # one in which nothing has been said yet
 empty = "대화 없음"       # in place of the time of its last answer
 waits = "답을 기다림"       # for an answer of the person
@@ -473,11 +475,11 @@ below_window = "에이전트가 답을 기다립니다. 이 창을 닫으면 보
 title = "질문"       # of the agent
 skip = "건너뛰기"
 agent_decides = "에이전트가 알아서 정합니다"       # what comes of question.skip
-answers_in_words = "고르는 대신 이렇게 답합니다"       # what comes of an answer in words, see question.enter_replies
+answers_in_words = "고르는 대신 이렇게 답합니다"       # what comes of an answer in words, behind question.enter_replies
 cancel = "취소"
 choose = "번호를 적거나 ↑↓ 로 고르고 Enter"
 choose_or_esc = "↑↓ 나 번호로 고르고 Enter · Esc {answer}"       # {answer}: approval.no, question.skip or question.cancel
-enter_replies = "Enter 로 답장 · {effect}"       # {effect}: approval.words_passed_on or question.answers_in_words
+enter_replies = "Enter 로 답장"       # with words in the prompt that are none of the answers
 click_or_number = "답하려면 번호를 치거나 마우스로 누르세요"
 draft_is_no_answer = "쓰던 글은 이 질문의 답이 되지 않습니다. 답하려면 글을 지우거나 마우스로 누르세요"
 no_such_answer = "'{typed}' 은(는) 답이 아닙니다. 번호를 적거나 ↑↓ 로 고르고 Enter"
@@ -487,7 +489,7 @@ up = "위"       # up, down, confirm and refuse: what a key does
 down = "아래"
 confirm = "확인"
 refuse = "거부"
-wrong_letter = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."       # the letters that are answers follow
+wrong_letter = "답이 아닙니다(한글 입력 상태면 영문으로 바꾸세요)."       # in `koda run` and `koda chat`. The letters that are answers follow
 
 [approval]      # the question whether a call may run, and what it asks for
 lines = " ({first}~{last}줄)"
@@ -507,7 +509,7 @@ each_time = "이번 한 번만. 세션 동안 허용할 수 없는 호출이라 
 session = "이번 세션 동안 승인"       # what is allowed then stands behind it
 no = "거부"
 not_run = "실행하지 않습니다"
-words_passed_on = "실행하지 않고 이 말을 에이전트에게 전합니다"       # what comes of an answer in words, see question.enter_replies
+words_passed_on = "실행하지 않고 이 말을 에이전트에게 전합니다"       # what comes of an answer in words, behind question.enter_replies
 
 [approval.terminal]      # in `koda run` and `koda chat`: the question whether a call may run, which is answered with a letter and Enter
 title = "[승인 필요] {tool}"
@@ -626,7 +628,7 @@ log = "로그: {path}"
 folders = "설정: {folders}"
 none = "설정된 서버가 없습니다. a 로 추가하거나, 아래 폴더에 *.json 으로 mcpServers 를 두면 다음 실행 때 연결합니다."
 all_connecting = "서버에 연결하는 중입니다."
-add = "추가"       # add, delete, reconnect, toggle and persist: what a key does
+add = "추가"       # add, delete, reconnect, toggle and persist: what a key does. delete is also the yes to delete_title
 delete = "삭제"
 reconnect = "재연결"
 toggle = "이 세션 켜기/끄기"

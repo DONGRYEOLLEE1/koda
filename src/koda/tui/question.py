@@ -136,7 +136,7 @@ class Question(Vertical):
         elif self.older:
             keys = phrase("question.draft_is_no_answer")
         elif at is None:
-            keys = phrase("question.enter_replies", effect=self._in_words) if self._in_words else phrase("question.choose")
+            keys = f"{phrase('question.enter_replies')} · {self._in_words}" if self._in_words else phrase("question.choose")
         else:
             keys = phrase("question.choose_or_esc", answer=self._answers[-1].title)
         self._keys.update(keys + more)
