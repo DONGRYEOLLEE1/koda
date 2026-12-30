@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the README benchmark charts (SVG) from results/<run_id>/results.json.
+"""Draws the charts of a benchmark run (SVG) from results/<run_id>/results.json.
 
     python3 benchmarks/charts.py                      # main-20260930 -> docs/assets/bench-*.svg
     python3 benchmarks/charts.py --run-id <id> --out <dir>

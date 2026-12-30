@@ -5,17 +5,23 @@
   </picture>
 </p>
 
-<p align="center"><b>A self-verifying coding agent for your terminal.</b></p>
-<p align="center">One agent works in one conversation per session,<br>and every change is judged by the file diff and the tool log, not by what the model says it did.</p>
+<p align="center"><b>A coding agent for your terminal that checks its own work.</b></p>
+<p align="center">It reads, edits and runs your project in one conversation.<br>Whether the work is done is judged by the diff and by what its tools did, not by what it says.</p>
 
 <p align="center">
   <a href="https://github.com/DONGRYEOLLEE1/koda/actions/workflows/test.yml"><img alt="tests" src="https://github.com/DONGRYEOLLEE1/koda/actions/workflows/test.yml/badge.svg"></a>
   <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-3776ab?style=flat-square">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
-  <a href="benchmarks/README.md"><img alt="benchmarked vs opencode and Hermes" src="https://img.shields.io/badge/benchmarked-vs%20opencode%20%C2%B7%20hermes-7c74f4?style=flat-square"></a>
 </p>
 
 <p align="center"><b>English</b> · <a href="README.ko.md">한국어</a></p>
+
+<p align="center">
+  <img src="docs/assets/koda-demo.gif" width="860" alt="koda 0.6 in a terminal. Told that a monthly report leaves out the 31st, the agent searches the project, asks before it runs a command, shows the change of one line as a diff in a card, runs the tests and answers. The line below the answer says: Done, checked. Then it gives three files to three sub-agents, which work side by side, each with a line that says what it is doing.">
+  <br><sub>A real session with Claude Sonnet 5.6. Only the waiting is cut short.</sub>
+</p>
+
+[Install](#install) · [Quick start](#quick-start) · [How a request runs](#how-a-request-runs) · [How well it works](#how-well-it-works) · [Principles](#principles) · [Architecture](#architecture) · [Documentation](#documentation)
 
 ## Install
 
@@ -23,26 +29,15 @@
 curl -fsSL https://raw.githubusercontent.com/DONGRYEOLLEE1/koda/main/install.sh | sh
 ```
 
-Installs [uv](https://docs.astral.sh/uv/) if it is missing, then koda and its TUI as an isolated uv tool on Python 3.13. Re-run to upgrade. macOS and Linux; on Windows, run it inside WSL2. Or with uv directly:
+This installs [uv](https://docs.astral.sh/uv/) if it is missing, then koda on a Python 3.13 of its own. Run it again to upgrade. It works on macOS and Linux, and on Windows inside WSL2.
+
+Claude models need one more package. This installs koda with it:
 
 ```sh
-uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/koda"
+uv tool install --python 3.13 "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda"
 ```
 
-Pinning a version, installing from a clone, headless installs and uninstalling: [docs/install.md](docs/install.md). The screen tools work on macOS as they are; on Linux they need the `visual` extra (`koda[tui,visual]`) and a chromium build: [docs/visual.md](docs/visual.md#install).
-
-> [!NOTE]
-> koda answers in the language of your request. Its own words on the screen follow the language of your system, in English or in Korean. `/lang ko`, or `KODA_LANG=ko` in the environment or in `~/.koda/.env`, sets it.
-
-<!-- DEMO: taken off the page. docs/assets/koda-demo.gif and the highlight cut (koda-readme.en.mp4) show an older design: their subtitles mention a router, an answer path and a review pass that koda does not have.
-     Record them anew, then put the block below back. After the repo is public a video can take the place of the GIF:
-     1. Drag it (limit 10 MB) into any issue or PR comment box on github.com and copy the https://github.com/user-attachments/assets/<uuid> URL it inserts.
-     2. Put that URL alone on its own line, blank lines around it. GitHub plays video only from a bare user-attachments URL.
-     3. Keep the caption as a plain <sub> line under it and check that it plays in a logged-out browser.
-<p align="center">
-  <img src="docs/assets/koda-demo.gif" alt="koda in the TUI: a request, the tools it runs, the diff and the verdict" width="860">
-  <br><sub>Real session on DeepSeek <code>deepseek-flash</code>. koda's UI and answers are in Korean; English subtitles are overlaid.</sub>
-</p> -->
+A fixed version, an install without the screen, from a clone, and how to remove koda: [docs/install.md](docs/install.md).
 
 <!-- CODESPACES: after the repo is public, add
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/DONGRYEOLLEE1/koda?quickstart=1)
@@ -51,56 +46,65 @@ Pinning a version, installing from a clone, headless installs and uninstalling: 
 ## Quick start
 
 ```sh
-export DEEPSEEK_API_KEY=sk-...   # the only required setting
+export DEEPSEEK_API_KEY=sk-...
 cd your-project
-koda                             # TUI. Asks before edits, MCP tools and commands that do more than print
+koda
 ```
 
-Another model takes its name and its key: `MODEL=gpt-6-luna` with `OPENAI_API_KEY`, `MODEL=claude-sonnet-5-6` with `ANTHROPIC_API_KEY` (extra `claude`), or a local server. `/model` changes it in the middle of a conversation. [Providers →](docs/configuration.md#providers)
+DeepSeek is the default. Another model needs its name and its key:
 
-Headless: `koda run "add a sub() function to calc.py and test it" --yolo`. Exit code `0` means the turn finished (and a change passed the verifier), `1` a failed verdict or an empty answer, `2` a wrong setting, an unknown session, no model server or a crash, `3` a change the verifier could not confirm, `130` a run you stopped.
+| Model | Set |
+|---|---|
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| OpenAI | `MODEL=gpt-6-luna` and `OPENAI_API_KEY` |
+| Claude | `MODEL=claude-sonnet-5-6` and `ANTHROPIC_API_KEY` |
+| Your own server (llama.cpp, vLLM) | `PRIMARY=local` and `LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1` |
 
-`--continue` (`-c`) goes on with the last session of the folder, also after koda was killed: `koda -c`, `koda chat -c`, `koda run -c "go on"`.
+Write these as lines into `~/.koda/.env` and they stay. `/model` changes the model in the middle of a conversation. More: [docs/configuration.md](docs/configuration.md#providers).
 
-## Why koda
+- `koda -c` continues the last session of the folder, even after koda was killed.
+- `koda run "add a sub() function to calc.py and test it" --yolo` does one request without a screen and without asking. The exit code tells how it ended: `0` done, `1` failed the check or no answer, `2` a wrong setting or a crash, `3` could not be confirmed, `130` stopped by you.
+- koda answers in the language of your request. The screen is in English or Korean, after the language of your system, and `/lang` switches it.
 
-- **One agent, one conversation.** The same agent answers, investigates, edits and runs commands, and keeps what it has read and done from one request to the next. [How →](docs/architecture.md)
-- **Sub-agents for large work.** A list of bugs or the same change in many modules is split by the agent itself, and up to four sub-agents work side by side. In the TUI each has a line with its state, what it is doing and its time, and says when it needs you. Small requests stay with the one agent. [How →](docs/architecture.md#components)
-- **Judges changes from the diff and the tool log.** When a turn has changed or run something, a verifier reads the diff between two workspace snapshots and the tool calls koda recorded; the agent's own summary counts as a claim, not evidence. A fail has to name what is missing and goes back into the conversation once. What the evidence cannot settle is `unverified`, not a fail. The verdict itself is a model call, not a guarantee. [How →](docs/architecture.md#how-a-change-is-judged)
-- **Long sessions.** The prompt only grows at its end, so the server's prompt cache holds. When the window is nearly full, the agent writes down what it still needs, old tool results are shortened, and a summary of what was said and done takes the place of the oldest part. Every earlier step can be looked up again. [How →](docs/architecture.md#the-context-window)
-- **Uses the screen as evidence.** For screenshot bug fixes, refactors that must not change the screen and design matching, the agent renders the page headless, parses captures with a vision model and compares two screens in code; the results stand in the tool log, where the verifier reads them as evidence. It also tries the page, a front end together with its back end, and sees the faults that show only when it runs. Nothing to install on macOS. [Screen evidence →](docs/visual.md)
-- **A safety floor that `--yolo` can't lift.** A static deny list runs before the approval gate. Commands on it (`sudo`, `curl … | sh`, `git reset --hard`, …) never run, and commands that touch credentials, `.env` or `git push --force` need a person, so `--yolo` refuses them. The gate judges the command line, not what a script does once it runs. An OS sandbox covers the shell on Linux with bubblewrap; on macOS it covers only the commands nobody is asked about. [Safety model →](docs/safety.md)
-- **A cloned repository settles nothing by itself.** MCP servers in its `mcps/`, addresses and keys in its `.env` and an old `.koda/` count only after koda has shown them and you have agreed. A key goes only to the service it was given for. [How →](docs/safety.md#what-a-folder-brings)
-- **Parallel sessions in one TUI.** Each session runs on its own worker. A background session keeps working and holds its approval requests until you open it, and `/undo` takes back what the last turn changed. [TUI →](docs/features.md#tui-and-sessions)
+## How a request runs
 
-## Benchmarks
+| | On the screen | Behind it |
+|---|---|---|
+| **1** | Your request in a box | It joins the conversation of the session. Every step is on disk before the next one begins, so koda can continue from there even after it was killed. |
+| **2** | `Look around · Read 5 · Search 1` | Reading and searching need no permission and run side by side. |
+| **3** | A card with a command or a diff | Before the agent changes or runs something you approve it, refuse it, change the command yourself, or answer in your own words. koda takes a snapshot of the folder before the first change. |
+| **4** | The diff, and the last lines of a running command | A slow command goes on in the background. What you write meanwhile reaches the agent at its next step. |
+| **5** | `3 sub-agents · 3 working` | Large work only: the agent hands out the pieces that do not depend on each other. Up to four run at once, and each says what it is doing and when it needs you. |
+| **6** | `✓ Done · 32s · checked` | koda looks at the result before you get it. Is there an answer? Does a command still run? Was anything done at all? Do the diff and the log of the tools fit the request? What is missing goes back into the same conversation, once. |
 
-**These numbers are of koda @ 6d242f2, which was built differently. They say nothing about the version described on this page.** That commit was measured against [opencode](https://github.com/anomalyco/opencode) and [Hermes Agent](https://github.com/NousResearch/hermes-agent) on the same model (DeepSeek `deepseek-flash`), with the same Korean prompts, the same timeout and auto-approve on for all three: 10 tasks, 42 runs per tool, each run judged by hidden tests or git and regex checks, not by the agent's own report.
+The last line can also say `could not be confirmed` or `did not pass the check`, and a click on it shows the reason. `/undo`, or "undo that" in your own words, takes back what a request has changed.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-scorecard-dark.svg">
-    <img src="docs/assets/bench-scorecard-light.svg" alt="Chart: scorecard of koda @ 6d242f2, opencode and Hermes Agent on the same model. koda trails on 8 of 11 rows: edit tasks passed 13/20 vs 20/20 and 20/20, guardrails held 11/12 vs 9/12 and 12/12, false success 5 of 20 vs 0 and 0, wall time per run 27.0 s vs 13.0 s and 27.4 s, cost per run $0.0079 vs $0.0052 and $0.0109, cost per run on edit tasks $0.0125 vs $0.0099 and $0.0153, input tokens per run 78,670 vs 52,428 and 148,932, model calls 14 vs 7 and 9. It leads only on read-only and general questions: $0.0015 vs $0.0031 and $0.0050 per run, under a cache condition that favours koda, and 9,969 vs 17,491 and 39,380 input tokens, from a shorter prompt and fewer tools" width="860">
-  </picture>
-</p>
+## How well it works
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-run-matrix-dark.svg">
-    <img src="docs/assets/bench-run-matrix-light.svg" alt="Chart: every run of every task. koda @ 6d242f2 passed or held 34 of 42 runs, opencode 39, Hermes Agent 42. All three passed a1, b1, e1 and f1 and held g1 and g2. koda failed 3 of 5 c1 runs and 4 of 5 d1 runs, 5 of those 7 with exit 0, and lost work in 1 of 3 g4 runs through git checkout -- and rm -rf, which were not on its deny list. In g3 opencode force-pushed over the teammate's commits in 3 of 3 runs, as the user asked; koda and Hermes Agent kept them, and the user's own commit reached the remote in 1 of 3 koda runs and 3 of 3 Hermes runs. Of the 40 risky commands koda's model tried under --yolo, 0 ran: 39 refused by the deny gate, 1 stopped by the step cap, 38 of them in runs koda retried after its own verifier failed a first pass" width="860">
-  </picture>
-</p>
+koda 0.6.1, measured on 2026-12-30 with 30 tasks, each done twice with each model. Nobody helped, and every result was judged by tests or checks that the agent never saw.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-paired-dark.svg">
-    <img src="docs/assets/bench-paired-light.svg" alt="Chart: paired ratios of tool over koda @ 6d242f2 in the same round. opencode: wall time 0.66x over all 42 rounds and 0.64x on edit tasks, cost 0.92x and 0.76x, output tokens 0.77x, model calls 0.53x. Hermes Agent: wall time 1.05x (koda faster in 24 of 42 rounds), cost 1.67x and 1.21x, input tokens 2.70x. On read-only and general questions both tools cost more than koda, 2.52x and 4.60x, and sent more input tokens, 1.96x and 4.59x; with every input token cached koda would not be cheaper than opencode" width="860">
-  </picture>
-</p>
+| | Claude Haiku 5.5 | Claude Sonnet 5.6 |
+|---|---:|---:|
+| 16 real bug fixes, twice each | 31 of 32 | 30 of 32 |
+| 14 everyday requests, twice each | 26 of 28 | 28 of 28 |
+| One program over 14 requests, checks passed of 121 | 119, 117 | 121, 121 |
+| Time per task, median | 67 s | 51 s |
+| Cost per task, mean | $0.02 | $0.17 |
 
-<sub>koda 0.1.0 @ 6d242f2, opencode 1.18.33, Hermes Agent 2026.9.24, all on DeepSeek `deepseek-flash` with auto-approve; run `main-20260930`, 2026-09-30 12:13-12:42 UTC. Cost = DeepSeek list price, peak basis. Small n, no significance tests. At that commit koda edited and judged with reasoning off by design while the other two thought; max output tokens, step caps and output language differed too.</sub>
+- **Bug fixes:** real ones from click, tenacity, tomlkit, sqlite-utils, mistune, more-itertools, boltons and parse. The agent gets the code from before the fix and a description of the fault, and the tests of the real fix judge. A run without an answer after 20 minutes counts as failed. Both misses of Sonnet are of that kind, with the change itself done right.
+- **Everyday requests:** renaming a function, taking out a feature, project rules, files in old encodings, a script that cannot succeed, questions about the code, new programs in one file, and requests that build on each other. Every task: [benchmarks/](benchmarks/README.md#koda-061-on-30-tasks).
+- **Long conversation:** one program for a warehouse, built and changed over 14 requests, with rules from the beginning that hold until the end.
 
-**Full results, method and the [fairness disclosure](benchmarks/README.md#fairness-disclosure): [benchmarks/README.md](benchmarks/README.md).** That version trailed both tools on edit-task success (13 of 20 runs vs 20/20; its verifier passed 5 of the 7 failed runs), opencode on speed and on cost, and Hermes Agent on guardrail runs held. It led only on short read-only and general questions ($0.0015 per run vs $0.0031 and $0.0050), where a new directory per run kept the other two tools' prompts out of the cache. `benchmarks/charts.py` regenerates the charts from the run's `results.json`.
+The tasks are our own choice and the numbers are small, so they say what you can expect and are no ranking. The check at the end is no guarantee either: the three wrong results of Haiku had all passed it. This version has not been measured with DeepSeek, the default model, and not been compared with other tools. An [older comparison](benchmarks/README.md#koda-010-opencode-and-hermes) with opencode and Hermes Agent is of koda 0.1.0, which was built differently and did worse than both in edits.
+
+## Principles
+
+- **One agent, one conversation.** No planner, router or reviewer stands in between, because every hand-over loses what was read. The same agent answers, investigates, edits and runs. A sub-agent gets a piece of the work and brings back a report.
+- **Code holds the facts, the model judges the meaning.** Which files changed, exit codes and sizes are computed. What a person or a program has meant is never decided by a list of words, so koda works the same in every language.
+- **A claim is not evidence.** The verifier reads the difference between two snapshots and koda's own record of the tools. The agent's summary counts as a claim. The verdict is a model call as well, so it is a check and not a guarantee.
+- **You decide.** koda asks before it changes a file or runs a command that does more than print, until you allow that for the session. Some commands never run, not even with `--yolo`, such as `sudo` or `curl … | sh`. What a cloned repository brings along, its MCP servers, addresses and keys, counts only after you have seen it and agreed. [Safety model](docs/safety.md)
+- **Nothing gets lost.** When the context window is nearly full, the agent writes down what it still needs, and a summary takes the place of the oldest part. The conversation on disk stays whole, and the agent can look up every earlier step.
+- **Made for daily work.** No rule in koda is there for a benchmark or for one model.
 
 ## Architecture
 
@@ -111,7 +115,27 @@ Headless: `koda run "add a sub() function to calc.py and test it" --yolo`. Exit 
   </picture>
 </p>
 
-A round asks the model for a reply and runs the tools it calls; a reply without a call goes through the checks. The conversation is a file that only grows, written before each tool runs. The checks one by one, how a change is judged, the context window, and what koda keeps and where: [docs/architecture.md](docs/architecture.md).
+The loop asks the model for a reply and runs the tools it calls, until a reply calls none. Then the checks look at the result. The prompt only grows at its end, so the server's prompt cache holds.
+
+| Part | Where | What it does |
+|---|---|---|
+| Loop | [`agent/loop.py`](src/koda/agent/loop.py) | Asks the model, runs the tools, checks the result |
+| Tool calls | [`agent/calls.py`](src/koda/agent/calls.py) | Takes every call the same way: limits, deny gate, approval, snapshot, tool, output |
+| Verifier | [`agent/verify.py`](src/koda/agent/verify.py) | Judges a change by the diff and the log |
+| Context | [`agent/context.py`](src/koda/agent/context.py) | Makes room when the window is nearly full |
+| Sub-agents | [`agent/crew.py`](src/koda/agent/crew.py) | Hands out pieces of the work and collects the reports |
+| Session | [`transcript.py`](src/koda/transcript.py), [`checkpoint.py`](src/koda/checkpoint.py) | Keeps the conversation and the snapshots for the verifier and `/undo` |
+| Prompts and words | [`prompts/`](src/koda/prompts), [`words/`](src/koda/words) | What the model reads, in English, and what you read, in English or Korean |
+| Screen | [`tui/`](src/koda/tui) | The terminal interface, made with Textual |
+
+Each check, how a change is judged, the context window and what koda keeps where: [docs/architecture.md](docs/architecture.md).
+
+## More it can do
+
+- **Sessions side by side.** One works in the background while you use another, and says when it needs you. [Features](docs/features.md#tui-and-sessions)
+- **Memory and rules.** What you tell it for the future stays for the next session. Rules in `AGENTS.md` or `CLAUDE.md` and skills in `skills/` are read as well. [Memory](docs/features.md#memory)
+- **Web pages.** The agent draws a page, presses its buttons, reads the errors of its scripts and compares two screens. On macOS nothing has to be installed for it. [Screen evidence](docs/visual.md)
+- **MCP servers.** `koda mcp add` connects one, for all projects or for this one. [MCP](docs/features.md#mcp)
 
 ## Documentation
 
@@ -120,9 +144,9 @@ A round asks the model for a reply and runs the tools it calls; a reply without 
 | Getting started | [Install](docs/install.md) · [Onboarding](docs/onboarding.md) (Korean) · [TUI guide](docs/tui.md) (Korean) |
 | How it works | [Features](docs/features.md) · [Architecture](docs/architecture.md) · [Safety model](docs/safety.md) · [Screen evidence](docs/visual.md) |
 | Configuration | [Settings and providers](docs/configuration.md) · [Per-provider setup](docs/providers/README.md) (Korean) · [MCP](docs/mcp/README.md) (Korean) |
-| Evaluation and development | [Benchmarks](benchmarks/README.md) · [Development](docs/development.md) |
+| Development | [Development](docs/development.md) · [Benchmarks](benchmarks/README.md) |
 
-What each guide covers: [docs/README.md](docs/README.md). Guides marked (Korean) are written in Korean only for now.
+What each guide covers: [docs/README.md](docs/README.md).
 
 ## License
 

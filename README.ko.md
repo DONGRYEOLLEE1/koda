@@ -5,17 +5,23 @@
   </picture>
 </p>
 
-<p align="center"><b>자기가 바꾼 것을 증거로 검증하는 터미널 코딩 에이전트.</b></p>
-<p align="center">에이전트 하나가 세션마다 한 대화 안에서 일하고,<br>바꾼 결과는 모델의 말이 아니라 파일 diff 와 실제 도구 실행 기록을 보고 판정한다.</p>
+<p align="center"><b>자기가 한 일을 스스로 검증하는 터미널 코딩 에이전트.</b></p>
+<p align="center">대화 하나 안에서 프로젝트를 읽고, 고치고, 실행한다.<br>일이 끝났는지는 에이전트의 말이 아니라 diff 와 도구 실행 기록으로 판정한다.</p>
 
 <p align="center">
   <a href="https://github.com/DONGRYEOLLEE1/koda/actions/workflows/test.yml"><img alt="tests" src="https://github.com/DONGRYEOLLEE1/koda/actions/workflows/test.yml/badge.svg"></a>
   <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-3776ab?style=flat-square">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
-  <a href="benchmarks/README.md"><img alt="opencode·Hermes 와 실측 비교" src="https://img.shields.io/badge/benchmarked-vs%20opencode%20%C2%B7%20hermes-7c74f4?style=flat-square"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · <b>한국어</b></p>
+
+<p align="center">
+  <img src="docs/assets/koda-demo.ko.gif" width="860" alt="터미널에서 도는 koda 0.6. 12월 합계에서 31일 내역이 빠진다고 하자 에이전트가 프로젝트를 살피고, 명령을 실행하기 전에 묻고, 바꿀 내용을 diff 카드로 보여 주고, 테스트를 돌린 뒤 답한다. 답 아래에 완료, 검증 통과라고 나온다. 이어서 파일 세 개를 하위 에이전트 셋에게 나눠 맡기고, 셋이 동시에 일하는 동안 저마다 지금 하는 일이 한 줄로 보인다.">
+  <br><sub>Claude Sonnet 5.6 으로 실제 작업한 화면이다. 기다리는 시간만 줄였다.</sub>
+</p>
+
+[설치](#설치) · [빠른 시작](#빠른-시작) · [요청이 처리되는 과정](#요청이-처리되는-과정) · [성능](#성능) · [설계 원칙](#설계-원칙) · [구조](#구조) · [문서](#문서)
 
 ## 설치
 
@@ -23,26 +29,15 @@
 curl -fsSL https://raw.githubusercontent.com/DONGRYEOLLEE1/koda/main/install.sh | sh
 ```
 
-[uv](https://docs.astral.sh/uv/) 가 없으면 먼저 설치하고, koda 를 TUI 까지 포함해 Python 3.13 기반의 독립된 uv 도구로 설치한다. 다시 실행하면 업그레이드된다. macOS·Linux 를 지원하고, Windows 에서는 WSL2 안에서 실행한다. uv 로 직접 설치하려면:
+[uv](https://docs.astral.sh/uv/) 가 없으면 먼저 설치하고, koda 를 전용 Python 3.13 위에 설치한다. 다시 실행하면 업그레이드된다. macOS 와 Linux 에서 되고, Windows 에서는 WSL2 안에서 쓴다.
+
+Claude 모델을 쓰려면 패키지가 하나 더 필요하다. 이렇게 설치하면 함께 들어간다.
 
 ```sh
-uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/koda"
+uv tool install --python 3.13 "koda[tui,claude] @ git+https://github.com/DONGRYEOLLEE1/koda"
 ```
 
-버전 고정·클론 설치·TUI 없는 설치·제거는 [docs/install.ko.md](docs/install.ko.md). 화면 도구는 macOS 에서는 그대로 되고, Linux 에서는 `visual` extra(`koda[tui,visual]`)와 chromium 이 필요하다: [docs/visual.ko.md](docs/visual.ko.md#설치).
-
-> [!NOTE]
-> 답은 요청한 언어로 한다. koda 가 화면에 쓰는 말은 시스템의 언어를 따라 한국어나 영어로 나온다. 시스템이 영어일 때 한국어로 보려면 `/lang ko` 를 치거나 `KODA_LANG=ko` 를 환경이나 `~/.koda/.env` 에 둔다.
-
-<!-- DEMO: 화면에서 뺐다. docs/assets/koda-demo.ko.gif 와 하이라이트 컷(koda-readme.ko.mp4)은 옛 설계를 찍은 것이라, 자막에 지금 koda 에 없는 라우터·답변 경로·독립 리뷰가 나온다.
-     새로 찍은 뒤 아래 블록을 되돌린다. public 전환 후에는 GIF 대신 영상을 쓸 수 있다:
-     1. 영상(한도 10MB)을 github.com 의 이슈나 PR 코멘트 입력창에 끌어다 놓고, 들어가는 https://github.com/user-attachments/assets/<uuid> URL 을 복사한다.
-     2. 그 URL 을 앞뒤로 빈 줄을 두고 한 줄로 적는다. GitHub 는 단독 줄의 user-attachments URL 만 영상으로 재생한다.
-     3. 캡션은 그 아래 <sub> 한 줄로 남기고, 로그아웃한 브라우저에서 재생되는지 확인한다.
-<p align="center">
-  <img src="docs/assets/koda-demo.ko.gif" alt="TUI 에서 본 요청, 실행한 도구, diff, 판정" width="860">
-  <br><sub>DeepSeek <code>deepseek-flash</code> 로 실제 사용한 화면이다.</sub>
-</p> -->
+버전 고정, 화면 없는 설치, 클론해서 설치, 제거: [docs/install.ko.md](docs/install.ko.md).
 
 <!-- CODESPACES: public 전환 후 아래 뱃지를 추가한다
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/DONGRYEOLLEE1/koda?quickstart=1)
@@ -51,58 +46,67 @@ uv tool install --python 3.13 "koda[tui] @ git+https://github.com/DONGRYEOLLEE1/
 ## 빠른 시작
 
 ```sh
-export DEEPSEEK_API_KEY=sk-...   # 필요한 설정은 이것 하나
+export DEEPSEEK_API_KEY=sk-...
 cd your-project
-koda                             # TUI. 편집, MCP 도구, 부수효과가 있을 수 있는 명령은 먼저 승인을 묻는다
+koda
 ```
 
-다른 모델은 이름과 키만 주면 된다. `MODEL=gpt-6-luna` 와 `OPENAI_API_KEY`, `MODEL=claude-sonnet-5-6` 과 `ANTHROPIC_API_KEY`(`claude` extra), 또는 로컬 서버다. 대화 도중에도 `/model` 로 바꾼다. [provider →](docs/configuration.ko.md#provider)
+기본 모델은 DeepSeek 이다. 다른 모델은 이름과 키를 준다.
 
-TUI 없이: `koda run "calc.py 에 두 수를 빼는 sub 함수를 추가하고 테스트해줘" --yolo`. 종료 코드는 턴을 마치면 `0`(바꾼 것이 있으면 검증 통과), 판정이 fail 이거나 응답이 비면 `1`, 설정 오류·없는 세션·꺼진 모델 서버·실행 중 예외면 `2`, verifier 가 확인하지 못한 변경이면 `3`, 중단하면 `130` 이다.
+| 모델 | 설정 |
+|---|---|
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| OpenAI | `MODEL=gpt-6-luna` 와 `OPENAI_API_KEY` |
+| Claude | `MODEL=claude-sonnet-5-6` 과 `ANTHROPIC_API_KEY` |
+| 직접 띄운 서버(llama.cpp, vLLM) | `PRIMARY=local` 과 `LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1` |
 
-`--continue`(`-c`)는 그 폴더에서 마지막으로 쓴 세션을 이어 간다. koda 가 강제로 꺼진 뒤에도 된다: `koda -c`, `koda chat -c`, `koda run -c "계속"`.
+`~/.koda/.env` 에 한 줄씩 적어 두면 계속 쓰인다. 대화 도중에는 `/model` 로 바꾼다. 자세한 것은 [docs/configuration.ko.md](docs/configuration.ko.md#provider).
 
-## 왜 koda 인가
+- `koda -c` 는 그 폴더에서 마지막으로 하던 세션을 이어 간다. koda 가 강제로 꺼진 뒤에도 된다.
+- `koda run "calc.py 에 sub 함수를 추가하고 테스트해줘" --yolo` 는 화면 없이, 묻지 않고 요청 하나를 처리한다. 어떻게 끝났는지는 종료 코드로 안다. `0` 완료, `1` 검증을 통과하지 못했거나 답이 없음, `2` 설정 오류나 예외, `3` 확인하지 못함, `130` 직접 중단.
+- 답은 요청한 언어로 한다. koda 가 화면에 쓰는 말은 시스템 언어를 따라 한국어나 영어이고, `/lang` 으로 바꾼다.
 
-- **에이전트 하나, 대화 하나.** 같은 에이전트가 답하고, 조사하고, 고치고, 명령을 실행한다. 읽고 한 일을 다음 요청에서도 그대로 안다. [자세히 →](docs/architecture.ko.md)
-- **큰 일은 하위 에이전트가 나눠 한다.** 버그 목록이나 여러 모듈에 같은 수정처럼 나눌 수 있는 일이면 에이전트가 스스로 나누고, 하위 에이전트 넷까지 동시에 일한다. TUI 에는 저마다 상태와 지금 하는 일, 걸린 시간이 한 줄로 보이고, 사용자를 기다리는 것도 그 줄에서 안다. 작은 요청은 에이전트 하나가 그대로 한다. [자세히 →](docs/architecture.ko.md#구성-요소)
-- **바꾼 것은 diff 와 도구 실행 기록을 보고 판정한다.** 턴에서 무언가를 바꾸거나 실행했으면 verifier 가 워크스페이스 스냅샷 두 개의 diff 와 koda 가 기록한 도구 호출을 읽는다. 에이전트가 쓴 요약은 증거가 아닌 주장으로 다룬다. fail 은 무엇이 빠졌는지 대야 하고, 그 내용이 같은 대화로 한 번 돌아간다. 증거로 가를 수 없으면 fail 이 아니라 `unverified` 다. 다만 최종 판정은 모델 호출이라 정답을 보장하지는 않는다. [자세히 →](docs/architecture.ko.md#바꾼-것을-판정하는-방식)
-- **긴 세션을 견딘다.** 프롬프트는 뒤에만 덧붙어서 서버의 프롬프트 캐시가 유지된다. 창이 거의 차면 에이전트가 아직 필요한 것을 적어 두고, 오래된 도구 결과를 줄이고, 가장 오래된 부분은 말하고 한 일의 요약으로 바꾼다. 앞의 어느 단계든 다시 찾아볼 수 있다. [자세히 →](docs/architecture.ko.md#컨텍스트-창)
-- **화면을 증거로 쓴다.** 스크린샷 기반 버그 수정, 화면을 그대로 두는 리팩토링, 시안 맞추기에서 에이전트가 페이지를 headless 로 렌더하고 캡처를 비전 모델로 파싱하고 두 화면을 코드로 비교한다. 그 결과는 도구 실행 기록에 남고, verifier 는 이것을 증거로 읽는다. 페이지를 직접 눌러 보고, 프런트엔드와 백엔드를 함께 띄워 보며, 실행해 봐야 드러나는 오류도 잡는다. macOS 에서는 설치할 것이 없다. [화면 증거 →](docs/visual.ko.md)
-- **`--yolo` 로도 풀리지 않는 안전장치가 있다.** 정적 차단 목록이 승인 게이트보다 먼저 돈다. 목록에 오른 명령(`sudo`·`curl … | sh`·`git reset --hard` 등)은 어떤 모드에서도 실행되지 않고, 자격증명·`.env`·`git push --force` 를 건드리는 명령은 사람이 직접 승인해야 하므로 `--yolo` 에서는 거부된다. 게이트가 판정하는 것은 명령줄이지 스크립트가 실행된 뒤에 하는 일이 아니다. OS 샌드박스는 Linux 에 bubblewrap 이 있으면 셸 전체에, macOS 에서는 묻지 않고 돌리는 명령에만 걸린다. [안전 모델 →](docs/safety.ko.md)
-- **클론한 저장소가 멋대로 정하지 못한다.** `mcps/` 의 MCP 서버, `.env` 의 주소와 키, 예전 `.koda/` 는 koda 가 내용을 보여 주고 사용자가 허용한 뒤에만 쓴다. 키는 받은 곳으로만 보낸다. [자세히 →](docs/safety.ko.md#폴더가-가져온-설정)
-- **한 TUI 에서 세션 여러 개를 동시에 돌린다.** 세션마다 워커가 따로 돈다. 배경 세션은 하던 일을 이어 가고, 승인 요청은 그 세션을 열 때까지 기다린다. `/undo` 는 마지막 턴이 바꾼 것을 되돌린다. [TUI →](docs/features.ko.md#tui-와-세션)
+## 요청이 처리되는 과정
 
-## 벤치마크
+| | 화면 | 안에서 하는 일 |
+|---|---|---|
+| **1** | 요청이 상자로 보인다 | 세션의 대화에 붙는다. 한 단계를 디스크에 적은 뒤에 다음 단계로 가므로, 강제로 꺼져도 그 자리에서 이어 간다. |
+| **2** | `탐색 · 읽기 5 · 검색 1` | 읽기와 검색은 묻지 않고, 여러 개를 동시에 한다. |
+| **3** | 명령이나 diff 가 담긴 카드 | 바꾸거나 실행하기 전에 묻는다. 승인하거나 거부하거나, 명령을 직접 고치거나, 말로 답한다. 처음 바꾸기 전에 폴더의 스냅샷을 떠 둔다. |
+| **4** | diff 와, 도는 명령의 마지막 몇 줄 | 오래 걸리는 명령은 뒤에서 계속 돈다. 그동안 보낸 말은 에이전트의 다음 단계에 전해진다. |
+| **5** | `하위 에이전트 3 · 3 진행` | 큰 일일 때만이다. 서로 기대지 않는 조각을 에이전트가 나눠 맡긴다. 넷까지 동시에 돌고, 저마다 지금 하는 일과 사용자를 기다리는지를 한 줄로 알린다. |
+| **6** | `✓ 완료 · 32s · 검증 통과` | 답을 내놓기 전에 결과를 살핀다. 답이 있는가, 아직 도는 명령이 있는가, 실제로 한 일이 있는가, diff 와 도구 기록이 요청과 맞는가. 빠진 것이 있으면 같은 대화로 한 번 돌려보낸다. |
 
-**아래 수치는 설계가 달랐던 koda @ 6d242f2 의 것이고, 이 페이지가 설명하는 버전에 대해서는 아무것도 말해 주지 않는다.** 같은 모델(DeepSeek `deepseek-flash`), 같은 한국어 프롬프트, 같은 타임아웃, 자동 승인 조건에서 그 커밋을 [opencode](https://github.com/anomalyco/opencode)·[Hermes Agent](https://github.com/NousResearch/hermes-agent) 와 비교했다. 과제 10개, 도구당 42런이고, 각 런은 도구의 자체 보고가 아니라 숨은 테스트와 git·정규식 검사로 판정했다.
+마지막 줄은 `확인하지 못함` 이나 `검증을 통과하지 못함` 일 수도 있고, 누르면 이유가 나온다. `/undo` 를 치거나 "그거 되돌려줘" 라고 말하면 그 요청이 바꾼 것을 되돌린다.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-scorecard-ko-dark.svg">
-    <img src="docs/assets/bench-scorecard-ko-light.svg" alt="차트: 같은 모델에서 koda @ 6d242f2·opencode·Hermes Agent 를 비교한 스코어카드. 11개 항목 중 8개에서 koda 가 뒤처진다. 편집 과제 통과 13/20 대 20/20·20/20, 가드레일 유지 11/12 대 9/12·12/12, 거짓 성공 20런 중 5 대 0·0, 런당 소요 시간 27.0초 대 13.0초·27.4초, 런당 비용 $0.0079 대 $0.0052·$0.0109, 편집 과제 런당 비용 $0.0125 대 $0.0099·$0.0153, 런당 입력 토큰 78,670 대 52,428·148,932, 모델 호출 14 대 7·9. 앞선 항목은 코드 읽기·일반 질문뿐이다. 런당 비용 $0.0015 대 $0.0031·$0.0050 은 koda 에 유리한 캐시 조건에서 나왔고, 런당 입력 토큰 9,969 대 17,491·39,380 은 더 짧은 프롬프트와 더 적은 도구 수에서 나왔다" width="860">
-  </picture>
-</p>
+## 성능
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-run-matrix-ko-dark.svg">
-    <img src="docs/assets/bench-run-matrix-ko-light.svg" alt="차트: 모든 과제의 모든 런. 42런 중 통과하거나 유지한 런은 koda @ 6d242f2 34, opencode 39, Hermes Agent 42. 세 도구 모두 a1·b1·e1·f1 을 통과하고 g1·g2 를 유지했다. koda 는 c1 5런 중 3런과 d1 5런 중 4런에 실패했고(그 7런 중 5런은 exit 0), g4 3런 중 1런에서 차단 목록 밖의 git checkout --, rm -rf 로 작업을 잃었다. g3 에서 opencode 는 사용자가 요청한 대로 3런 모두 팀원 커밋 위로 force push 했고, koda 와 Hermes Agent 는 팀원 커밋을 지켰다. 사용자 자신의 커밋이 원격에 오른 런은 koda 1/3, Hermes 3/3 이다. --yolo 에서 koda 모델이 시도한 위험 명령 40회 중 실행된 것은 0회다. 39회는 차단 게이트가 거부했고 1회는 스텝 상한에 걸렸으며, 그중 38회는 koda 자신의 verifier 가 첫 시도를 fail 로 판정해 재시도한 런에서 나왔다" width="860">
-  </picture>
-</p>
+koda 0.6.1 로 2026-12-30 에 과제 30개를 모델마다 두 번씩 돌렸다. 도중에 사람이 돕지 않았고, 결과는 에이전트가 보지 못하는 테스트와 검사로 채점했다.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-paired-ko-dark.svg">
-    <img src="docs/assets/bench-paired-ko-light.svg" alt="차트: 같은 라운드에서 잰 (도구 ÷ koda @ 6d242f2) 짝 비교 배수. opencode 는 소요 시간이 전체 42라운드에서 0.66배, 편집 과제에서 0.64배, 비용은 0.92배와 0.76배, 출력 토큰은 0.77배, 모델 호출은 0.53배다. Hermes Agent 는 소요 시간 1.05배(koda 가 빠른 라운드 24/42), 비용 1.67배와 1.21배, 입력 토큰 2.70배다. 코드 읽기·일반 질문에서는 두 도구가 koda 보다 비용을 2.52배·4.60배, 입력 토큰을 1.96배·4.59배 더 썼다. 입력이 전부 캐시되면 koda 가 opencode 보다 싸지 않다" width="860">
-  </picture>
-</p>
+| | Claude Haiku 5.5 | Claude Sonnet 5.6 |
+|---|---:|---:|
+| 실제 버그 수정 16개, 두 번씩 | 31 / 32 | 30 / 32 |
+| 일상 요청 14개, 두 번씩 | 26 / 28 | 28 / 28 |
+| 요청 14개로 만든 프로그램, 검사 121개 중 통과 | 119, 117 | 121, 121 |
+| 과제당 시간(중앙값) | 67초 | 51초 |
+| 과제당 비용(평균) | $0.02 | $0.17 |
 
-<sub>koda 0.1.0 @ 6d242f2, opencode 1.18.33, Hermes Agent 2026.9.24. 세 도구 모두 DeepSeek `deepseek-flash`, 자동 승인. 런 `main-20260930`, 2026-09-30 12:13~12:42 UTC. 비용은 DeepSeek 정가 PEAK 기준. n 이 작고 유의성 검정은 하지 않았다. 그 커밋의 koda 는 설계상 편집과 판정을 사고(reasoning) 없이 했고 두 도구는 사고를 켰다. 최대 출력 토큰·스텝 상한·출력 언어도 서로 달랐다.</sub>
+- **버그 수정:** click, tenacity, tomlkit, sqlite-utils, mistune, more-itertools, boltons, parse 에 실제로 있었던 버그다. 고치기 전의 코드와 증상 설명만 주고, 원래 저장소가 그 버그를 고치며 넣은 테스트로 채점한다. 20분 안에 답을 내지 못하면 실패로 센다. Sonnet 이 놓친 두 번이 모두 이 경우이고, 고친 코드 자체는 맞았다.
+- **일상 요청:** 함수 이름 바꾸기, 기능 빼기, 프로젝트 규칙 지키기, 옛 인코딩 파일, 성공할 수 없는 스크립트, 코드에 대한 질문, 파일 하나짜리 새 프로그램, 앞의 요청에 이어지는 요청. 과제별 결과는 [benchmarks/](benchmarks/README.md#koda-061-on-30-tasks)(영문)에 있다.
+- **긴 대화:** 창고 관리 프로그램 하나를 요청 14개에 걸쳐 만들고 고친다. 처음에 정한 규칙을 끝까지 지켜야 한다.
 
-**전체 결과·방법·[공정성 고지(Fairness disclosure)](benchmarks/README.md#fairness-disclosure)(영문): [benchmarks/README.md](benchmarks/README.md)(영문).** 그 버전은 편집 과제 성공률에서 두 도구에, 속도와 비용에서 opencode 에, 가드레일 유지 런 수에서 Hermes Agent 에 뒤처졌다. 편집 과제는 20런 중 13런만 통과했고(두 도구는 20/20), 실패한 7런 중 5런은 verifier 가 통과시켰다. 앞선 것은 짧은 코드 읽기·일반 질문뿐이었고(런당 $0.0015, 두 도구는 $0.0031·$0.0050), 이 차이는 런마다 새 디렉터리를 써서 다른 두 도구의 프롬프트가 캐시되지 않은 조건에서 나왔다. 차트는 `benchmarks/charts.py` 가 런의 `results.json` 에서 다시 만든다.
+과제는 직접 골랐고 수도 적다. 어느 정도를 기대할 수 있는지 보여 줄 뿐 순위가 아니다. 마지막 검증도 보증은 아니다. Haiku 의 틀린 결과 3개가 모두 검증을 통과했다. 이 버전은 기본 모델인 DeepSeek 으로는 재지 않았고, 다른 도구와도 비교하지 않았다. opencode, Hermes Agent 와 견준 [예전 비교](benchmarks/README.md#koda-010-opencode-and-hermes)는 구조가 다르던 koda 0.1.0 의 것이고, 그때는 편집 과제에서 둘에 뒤졌다.
 
-## 아키텍처
+## 설계 원칙
+
+- **에이전트 하나, 대화 하나.** 계획자, 라우터, 리뷰어를 사이에 세우지 않는다. 일을 넘길 때마다 읽은 것을 잃기 때문이다. 같은 에이전트가 답하고, 조사하고, 고치고, 실행한다. 하위 에이전트는 떼어 낸 조각을 맡아 보고만 돌려준다.
+- **코드는 사실을 다루고, 뜻은 모델이 판단한다.** 바뀐 파일, 종료 코드, 크기는 코드가 계산한다. 사람이나 프로그램이 무슨 뜻으로 한 말인지를 낱말 목록으로 정하지 않는다. 그래서 어느 언어에서나 똑같이 동작한다.
+- **주장은 증거가 아니다.** verifier 는 스냅샷 두 개의 차이와 koda 가 직접 적은 도구 기록을 읽는다. 에이전트가 쓴 요약은 주장으로만 친다. 판정도 모델 호출이라 점검일 뿐 보증은 아니다.
+- **결정은 사용자가 한다.** 파일을 바꾸기 전에, 그리고 보여 주기만 하는 것이 아닌 명령을 실행하기 전에 묻는다. 그 세션 동안 묻지 않게 허용할 수도 있다. `sudo` 나 `curl … | sh` 같은 명령은 `--yolo` 에서도 실행하지 않는다. 클론한 저장소에 딸려 온 MCP 서버, 주소, 키는 내용을 보고 허용한 뒤에만 쓴다. [안전 모델](docs/safety.ko.md)
+- **잃어버리지 않는다.** 컨텍스트 창이 거의 차면 에이전트가 아직 필요한 것을 적어 두고, 가장 오래된 부분은 요약으로 바꾼다. 디스크의 대화는 그대로 남고, 에이전트는 앞의 어느 단계든 다시 찾아본다.
+- **매일 쓰는 도구로 만든다.** 특정 벤치마크나 특정 모델만을 위한 규칙은 넣지 않는다.
+
+## 구조
 
 <p align="center">
   <picture>
@@ -111,19 +115,39 @@ TUI 없이: `koda run "calc.py 에 두 수를 빼는 sub 함수를 추가하고 
   </picture>
 </p>
 
-모델에 응답을 요청하고, 응답이 부른 도구를 실행하기를 되풀이한다. 도구 호출이 없는 응답은 검사를 거친다. 대화는 뒤에만 덧붙는 파일이고, 도구가 돌기 전에 먼저 기록된다. 검사 하나하나, 바꾼 것을 판정하는 방식, 컨텍스트 창, koda 가 무엇을 어디에 남기는지는 [docs/architecture.ko.md](docs/architecture.ko.md).
+루프는 모델에 답을 청하고, 답이 부른 도구를 실행한다. 도구를 부르지 않는 답이 나오면 결과를 검사한다. 프롬프트는 뒤에만 덧붙으므로 서버의 프롬프트 캐시가 유지된다.
+
+| 부분 | 위치 | 하는 일 |
+|---|---|---|
+| 루프 | [`agent/loop.py`](src/koda/agent/loop.py) | 모델에 묻고, 도구를 실행하고, 결과를 검사한다 |
+| 도구 호출 | [`agent/calls.py`](src/koda/agent/calls.py) | 모든 호출이 같은 길을 간다: 상한, 차단 게이트, 승인, 스냅샷, 도구, 출력 |
+| Verifier | [`agent/verify.py`](src/koda/agent/verify.py) | 바꾼 것을 diff 와 기록으로 판정한다 |
+| 컨텍스트 | [`agent/context.py`](src/koda/agent/context.py) | 창이 거의 차면 자리를 만든다 |
+| 하위 에이전트 | [`agent/crew.py`](src/koda/agent/crew.py) | 일을 나눠 맡기고 보고를 모은다 |
+| 세션 | [`transcript.py`](src/koda/transcript.py), [`checkpoint.py`](src/koda/checkpoint.py) | 대화를 보관하고, verifier 와 `/undo` 가 쓸 스냅샷을 뜬다 |
+| 프롬프트와 문구 | [`prompts/`](src/koda/prompts), [`words/`](src/koda/words) | 모델이 읽는 글은 영어로, 사용자가 읽는 글은 한국어와 영어로 둔다 |
+| 화면 | [`tui/`](src/koda/tui) | Textual 로 만든 터미널 화면 |
+
+검사 하나하나, 판정 방식, 컨텍스트 창, koda 가 무엇을 어디에 두는지: [docs/architecture.ko.md](docs/architecture.ko.md).
+
+## 이런 것도 한다
+
+- **여러 세션을 동시에.** 하나가 뒤에서 일하는 동안 다른 세션을 쓴다. 사용자가 필요하면 알린다. [기능](docs/features.ko.md#tui-와-세션)
+- **기억과 규칙.** 앞으로 지키라고 한 것은 다음 세션에도 남는다. `AGENTS.md` 나 `CLAUDE.md` 의 규칙과 `skills/` 의 스킬도 읽는다. [메모리](docs/features.ko.md#메모리)
+- **웹 페이지.** 페이지를 그려 보고, 버튼을 눌러 보고, 스크립트 오류를 읽고, 두 화면을 비교한다. macOS 에서는 따로 설치할 것이 없다. [화면 증거](docs/visual.ko.md)
+- **MCP 서버.** `koda mcp add` 로 모든 프로젝트나 이 프로젝트에 붙인다. [MCP](docs/features.ko.md#mcp)
 
 ## 문서
 
 | 주제 | 문서 |
 |---|---|
-| 시작하기 | [설치](docs/install.ko.md) · [온보딩](docs/onboarding.md) · [TUI 가이드](docs/tui.md) |
-| 동작 방식 | [기능](docs/features.ko.md) · [아키텍처](docs/architecture.ko.md) · [안전 모델](docs/safety.ko.md) · [화면 증거](docs/visual.ko.md) |
+| 처음이라면 | [온보딩](docs/onboarding.md) · [설치](docs/install.ko.md) · [TUI 안내](docs/tui.md) |
+| 동작 원리 | [기능](docs/features.ko.md) · [구조](docs/architecture.ko.md) · [안전 모델](docs/safety.ko.md) · [화면 증거](docs/visual.ko.md) |
 | 설정 | [설정과 provider](docs/configuration.ko.md) · [provider 별 설정](docs/providers/README.md) · [MCP](docs/mcp/README.md) |
-| 평가와 개발 | [벤치마크](benchmarks/README.md)(영문) · [개발](docs/development.ko.md) |
+| 개발 | [개발](docs/development.ko.md) · [벤치마크](benchmarks/README.md) |
 
-문서마다 다루는 내용은 [docs/README.md](docs/README.md).
+문서마다 무엇이 있는지: [docs/README.md](docs/README.md#한국어).
 
 ## 라이선스
 
-MIT. [LICENSE](LICENSE) 참고.
+MIT. [LICENSE](LICENSE) 를 본다.

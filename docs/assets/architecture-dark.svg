@@ -12,7 +12,7 @@
 <path d="M392 200 H408" fill="none" stroke="#6e77a6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="48" y="226" width="344" height="40" rx="10" fill="#22242f" stroke="#3b3f57" stroke-width="1.5" id="arch-entry1"/>
 <text x="66" y="253" font-size="18" font-weight="600" fill="#e6e9ff" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-entry1">koda chat</text>
-<text x="178" y="253" font-size="18" fill="#9aa5ce" data-box="arch-entry1">REPL · batch from a pipe</text>
+<text x="178" y="253" font-size="18" fill="#9aa5ce" data-box="arch-entry1">REPL · reads a pipe</text>
 <path d="M392 246 H408" fill="none" stroke="#6e77a6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="48" y="272" width="344" height="40" rx="10" fill="#22242f" stroke="#3b3f57" stroke-width="1.5" id="arch-entry2"/>
 <text x="66" y="299" font-size="18" font-weight="600" fill="#e6e9ff" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-entry2">koda run</text>
@@ -28,7 +28,7 @@
 <text x="504" y="238" font-size="32" font-weight="700" fill="#e6e9ff" data-box="arch-model">model</text>
 <text x="504" y="272" font-size="18" fill="#c0caf5" data-box="arch-model">one system prompt</text>
 <text x="504" y="298" font-size="18" fill="#c0caf5" data-box="arch-model">the whole conversation</text>
-<text x="504" y="324" font-size="18" fill="#9aa5ce" data-box="arch-model">thinks as the model needs</text>
+<text x="504" y="324" font-size="18" fill="#9aa5ce" data-box="arch-model">thinks as needed</text>
 <text x="504" y="350" font-size="18" fill="#9aa5ce" data-box="arch-model">≤ 1,000 calls per request</text>
 <rect x="824" y="196" width="260" height="172" rx="14" fill="#191a24" stroke="#7c74f4" stroke-width="2.5" id="arch-tools"/>
 <text x="846" y="238" font-size="32" font-weight="700" fill="#e6e9ff" data-box="arch-tools">tools</text>
@@ -59,7 +59,7 @@
 <circle cx="795" cy="530" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
 <text x="795" y="534.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">5</text>
 <text x="813" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">does the evidence agree?</text>
-<text x="838" y="472" font-size="16" fill="#9aa5ce" data-box="arch-checks">4 and 5 ask a model</text>
+<text x="1066" y="472" font-size="16" fill="#9aa5ce" text-anchor="end" data-box="arch-checks">4 and 5 ask a model</text>
 <path d="M482 512 H468 Q456 512 456 500 V294 Q456 282 468 282 H480" fill="none" stroke="#f7768e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
 <text x="470" y="406" font-size="16" fill="#f7768e">a note goes back</text>
 <rect x="1160" y="140" width="392" height="228" rx="14" fill="#191a24" stroke="#7ee787" stroke-width="2.5" id="arch-verifier"/>
@@ -77,7 +77,7 @@
 <rect x="1160" y="432" width="392" height="158" rx="14" fill="#22242f" stroke="#6e77a6" stroke-width="2" id="arch-answer"/>
 <text x="1182" y="472" font-size="28" font-weight="700" fill="#e6e9ff" data-box="arch-answer">answer</text>
 <text x="1182" y="506" font-size="18" fill="#c0caf5" data-box="arch-answer">when no check objects any more</text>
-<text x="1182" y="533" font-size="18" fill="#9aa5ce" data-box="arch-answer">a failed answer is marked for the next turn</text>
+<text x="1182" y="533" font-size="18" fill="#9aa5ce" data-box="arch-answer">a failed one is marked as such</text>
 <text x="1182" y="560" font-size="18" fill="#9aa5ce" data-box="arch-answer">koda run: exit 0 · 1 fail · 3 unverified</text>
 <path d="M1084 511 H1158" fill="none" stroke="#7c74f4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-primary)"/>
 <text x="48" y="668" font-size="16" font-weight="700" fill="#9aa5ce" letter-spacing="1.6">EVERY TOOL CALL</text>
