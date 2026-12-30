@@ -34,7 +34,7 @@ from .transcript import _sendable
 from .words import phrase
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_ADDRESS = re.compile(r"(\w[\w+.-]*://)(?:[^\s/@'\"]*@)?([^\s/?#'\"]+)[^\s'\"]*")
+_ADDRESS = re.compile(r"((?<!\w)\w[\w+.-]*://)(?:[^\s/@'\"]*@)?([^\s/?#'\"]+)[^\s'\"]*")
 _HEADER = re.compile(r"\bb'[^']*'|\bb\"[^\"]*\"")         # as httpx repeats one that it refuses
 _LOG_BYTES = 4 * 1024 * 1024        # of the stderr of the servers. A longer log begins anew when the next one starts
 # What a definition says to koda. The adapter ends at a key that it does not know.
@@ -420,8 +420,8 @@ def last_words(spec: dict, path: Path) -> list[str]:
     for name in _ENV_REF.findall(json.dumps(spec)):
         if len(values.get(name, "")) > 7:           # a shorter one is no key, and other words can have it in them
             text = text.replace(values[name], f"${{{name}}}")
-    lines = [line for line in _without_keys(text).splitlines() if line.strip()]
-    return [line[:_WIDE] + "…" * (len(line) > _WIDE) for line in lines[-_LAST:]]
+    lines = [line[:9 * _WIDE] for line in text.splitlines() if line.strip()][-_LAST:]            # looking for addresses in all of a long one takes seconds
+    return [line[:_WIDE] + "…" * (len(line) > _WIDE) for line in _without_keys("\n".join(lines)).splitlines()]
 
 
 @asynccontextmanager
