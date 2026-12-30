@@ -169,8 +169,7 @@ def test_token_stream_accumulates(tmp_path):
             texts = [_static_text(w) for w in conv.query(".user-turn")]
             assert any("설명해줘" in t for t in texts)
             footers = [_static_text(w) for w in conv.query(".turn-footer")]
-            assert any("완료" in t for t in footers)
-            assert not any("route:" in t or "trace:" in t for t in footers)   # 진단용 값은 답변 아래에 남기지 않는다
+            assert footers == ["  ✓ 완료"]          # what helps to find a fault does not stand below the answer
     asyncio.run(go())
 
 

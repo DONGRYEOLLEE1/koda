@@ -383,12 +383,12 @@ def test_a_picture_is_opened_beside_the_conversation(drawing, ghostty):
     async def go():
         async with drawing.run_test(size=(120, 40)) as pilot:
             view, prompt = drawing.query_one(Viewer), drawing.query_one("#prompt")
-            assert "이미지" not in [key.description for key in drawing.query("FooterKey")]
+            assert await _wait(pilot, lambda: drawing.query("FooterKey")) and "이미지" not in [key.description for key in drawing.query("FooterKey")]
             await pilot.press("ctrl+o")
             assert not view.display         # there is none yet
             await _submit(pilot, "그려줘")
             assert await _wait(pilot, lambda: drawing.query(Pictures) and len(drawing.query(Pictures).last().shown) == 2)
-            await _wait(pilot, lambda: "이미지" in [key.description for key in drawing.query("FooterKey")])
+            assert await _wait(pilot, lambda: "이미지" in [key.description for key in drawing.query("FooterKey")])
             small = drawing.query(Pictures).last()
             await pilot.click(small, offset=(3, 3))
             assert await _wait(pilot, lambda: view.path == drawing.files[0] and view._large.picture is not None)

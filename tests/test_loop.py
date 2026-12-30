@@ -1003,7 +1003,7 @@ def test_one_request_of_very_many_steps(ws, window):
         if "the memo that you write now" in last:
             return reply(says(words(800, len(memos(run)))))
         if messages[-1].type == "tool":
-            whole.append("[" in last[:40] and last.rstrip().endswith("끝"))
+            whole.append("[" in last[:40] and last.rstrip().endswith("끝") and "koda: To save room" not in last)
         done = sum(e.kind == "tool" for e in run.transcript.entries)
         (ws / "f.txt").write_text(words(500, done) + "끝\n")
         return reply(calls(("run_command", {"command": f"cat f.txt # {done}"}), text=words(30, done)) if done < 110 else says("다 했다"))
