@@ -1,5 +1,5 @@
-"""Not a test itself: test_words.py runs it in a process of its own, because the language of a koda is fixed when it starts. It goes through what koda shows and
-prints everything that stands on the screen. No command in here does anything but make an empty file in a temporary folder, look at that folder, or fail."""
+"""Not a test itself: test_words.py runs it in a process of its own, because the language of a koda is fixed when it starts. `walk.py en|ko` goes through what koda shows on a
+screen in that language and prints everything that stands there. No command in here does anything but make an empty file in a temporary folder, look at that folder, or fail."""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-os.environ["KODA_LANG"] = "en"
+os.environ["KODA_LANG"] = LANGUAGE = sys.argv[1]
 HOME = Path(tempfile.mkdtemp()).resolve()
 os.environ["HOME"] = str(HOME)
 
@@ -221,7 +221,7 @@ def command_line(ws: Path) -> None:
 
 def main() -> None:
     A._TYPING_PAUSE_S, Q.A_MOMENT_S = 0.02, 0
-    for scene in (windows, work, narrow, lost):
+    for scene in (windows, work, *[narrow] * (LANGUAGE == "en"), lost):
         ws = Path(tempfile.mkdtemp()).resolve()
         asyncio.run(asyncio.wait_for(scene(ws), 60))
     command_line(ws)

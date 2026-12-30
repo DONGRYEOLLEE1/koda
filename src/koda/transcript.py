@@ -40,7 +40,7 @@ class Decided(str):
 SUMMARY = "record"          # the kind of the entry that holds a summary of the old conversation, as the logs on the disk have it
 ENDS = 1_000                # characters that stay of a long text once it is out of sight: of an old result, or of an old request in a summary
 _HALF = re.compile("[\ud800-\udfff]")
-FAILED = "오류: "            # in front of a result whose call has failed, for the model: only Claude's API has a field for it. Nothing in koda reads it
+FAILED = "Error: "           # in front of a result whose call has failed, for the model: only Claude's API has a field for it
 
 
 @dataclass

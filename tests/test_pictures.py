@@ -383,12 +383,12 @@ def test_a_picture_is_opened_beside_the_conversation(drawing, ghostty):
     async def go():
         async with drawing.run_test(size=(120, 40)) as pilot:
             view, prompt = drawing.query_one(Viewer), drawing.query_one("#prompt")
-            assert "이미지" not in [key.description for key in drawing.query("FooterKey")]
+            assert await _wait(pilot, lambda: drawing.query("FooterKey")) and "이미지" not in [key.description for key in drawing.query("FooterKey")]
             await pilot.press("ctrl+o")
             assert not view.display         # there is none yet
             await _submit(pilot, "그려줘")
             assert await _wait(pilot, lambda: drawing.query(Pictures) and len(drawing.query(Pictures).last().shown) == 2)
-            await _wait(pilot, lambda: "이미지" in [key.description for key in drawing.query("FooterKey")])
+            assert await _wait(pilot, lambda: "이미지" in [key.description for key in drawing.query("FooterKey")])
             small = drawing.query(Pictures).last()
             await pilot.click(small, offset=(3, 3))
             assert await _wait(pilot, lambda: view.path == drawing.files[0] and view._large.picture is not None)
@@ -518,7 +518,7 @@ def test_the_conversation_stands_where_it_stood_when_a_picture_opens_and_closes(
         for path in files:
             on_token(f"{words}\n\n{words}")
             post(ToolStart(path.name, "render_page", "a.html"))
-            post(ToolEnd(path.name, "렌더 완료", name="render_page"))
+            post(ToolEnd(path.name, "Rendered", name="render_page"))
             on_phase(f"picture:{path}")
         on_token(words)
         return _result(final=words)
@@ -558,7 +558,7 @@ def test_the_key_for_a_picture_is_named_in_a_session_that_is_opened_again(tmp_pa
     kept = ArtifactStore(saved.root, saved.id).picture(png(tmp_path / "a.png", 1280, 800).read_bytes(), "home")
     n = saved.transcript.user("그려줘").n
     saved.transcript.ai(calls(("render_page", {"target": "a.html"}), text="그립니다."))
-    saved.transcript.tool(ToolMessage("렌더 완료", tool_call_id=saved.transcript.entries[-1].data["calls"][0]["id"], name="render_page", additional_kwargs={"pictures": [str(kept)]}))
+    saved.transcript.tool(ToolMessage("Rendered", tool_call_id=saved.transcript.entries[-1].data["calls"][0]["id"], name="render_page", additional_kwargs={"pictures": [str(kept)]}))
     saved.transcript.ai(says("끝"))
     saved.transcript.end()
     saved.add_turn("그려줘", "끝")
@@ -586,7 +586,7 @@ def test_pictures_belong_to_the_steps_they_stand_below(tmp_path, ghostty):
         post(ToolEnd("0", "다 됐다", name="delegate"))
         on_phase(f"picture:{theirs}")
         post(ToolStart("1", "render_page", "a.html"))
-        post(ToolEnd("1", "렌더 완료", name="render_page"))
+        post(ToolEnd("1", "Rendered", name="render_page"))
         on_phase(f"picture:{own}")
         return _result(final="끝")
 

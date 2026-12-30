@@ -6,7 +6,7 @@ from ..skills import Skill, skill_body
 
 
 def make_skill_tools(skills: list[Skill]) -> list:
-    """스킬 목록에 바인딩된 조회 도구. skills 가 비면 빈 리스트."""
+    """The tool that loads a skill. Without skills there is none."""
 
     if not skills:
         return []
@@ -16,14 +16,14 @@ def make_skill_tools(skills: list[Skill]) -> list:
 
     @tool
     def skill(name: str) -> str:
-        """관련 스킬의 전체 지침을 불러온다. 현재 요청에 관련된 스킬이 있다고 판단될 때만 호출하라.
+        """Loads the full instructions of a skill that is relevant. Call it only when you judge that there is a skill that has to do with the current request.
 
         Args:
-            name: 불러올 스킬 이름
+            name: The name of the skill to load
         """
         s = by_name.get(name)
         if s is None:
-            raise ToolException(f"'{name}' 스킬이 없습니다. 사용 가능한 스킬:\n{names_list}")
+            raise ToolException(f"There is no skill '{name}'. Skills you can use:\n{names_list}")
         return skill_body(s)
 
     return [skill]

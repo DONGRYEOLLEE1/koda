@@ -591,7 +591,7 @@ def render(agg: dict, manifest: dict, run_id: str) -> str:
     L.append("- koda sends `reasoning_effort: none` by design for its router/planner/coder/verifier (non-thinking, "
              "temperature 0); only its read/answer/explore paths think. opencode and hermes send the requested "
              "effort. Effort therefore cannot be equalized; the wire distribution above is the disclosure.")
-    L.append("- koda's prompts force Korean final answers, so every task prompt is Korean. opencode and Hermes "
+    L.append("- Every task prompt is Korean, because the prompts of koda before 0.3 forced Korean final answers. opencode and Hermes "
              "choose the answer language themselves (the templates' code and docs are English), so some of their "
              "answers are English; the per-run distribution above is part of the output-token comparison.")
     L.append("- Tool calls = function calls the model emitted, measured on the wire, excluding structured-output "

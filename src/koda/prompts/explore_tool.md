@@ -1,4 +1,4 @@
-읽기 전용 탐색 에이전트에게 질문 하나를 맡긴다. 여러 파일이나 문서를 훑어야 하는 넓은 탐색에 쓰고, 결과는 요약으로 돌아온다. 파일 하나를 볼 때는 직접 read_file 을 쓴다.
+Gives one question to a read-only exploring agent. Use it for broad searches that have to go through several files or documents. The result comes back as a summary. To look at a single file, use read_file yourself.
 
 Args:
-    question: 알아내야 할 것. 탐색 에이전트는 이 대화를 모르니 알아야 할 것을 모두 적는다. 화면에도 보이니 사용자가 요청에 쓴 언어로 적는다
+    question: What has to be found out. The exploring agent does not know this conversation, so write down everything it has to know. It also shows on the screen, so write it in the language of the user's request

@@ -114,7 +114,7 @@ def test_a_turn_is_stored_when_nobody_reads_what_koda_says_about_it(cli, tmp_pat
     ours, theirs = os.pipe()
 
     def step(kw):
-        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "Edited: a.py:1"))
         kw["on_token"]("먼저 설정부터 보면")
         os.close(ours)
         if stop:
@@ -127,7 +127,7 @@ def test_a_turn_is_stored_when_nobody_reads_what_koda_says_about_it(cli, tmp_pat
     assert cli(argv, [step], stdin="하나\n둘\n") == code
     pipe.close()            # as Python does when it ends. What nobody has taken would make 120 of the exit code
     session = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
-    assert session.turns[-1]["answer"] == answer and (names(session.turns[-1].get("ended")) == {"end_stopped"}) is stop and session.turns[-1]["record"] == "수정한 파일: a.py" and len(session.turns) == 1
+    assert session.turns[-1]["answer"] == answer and (names(session.turns[-1].get("ended")) == {"end_stopped"}) is stop and session.turns[-1]["record"] == "changed files: a.py" and len(session.turns) == 1
 
 
 def test_a_conversation_nobody_can_read_any_more_ends(cli, tmp_path, monkeypatch):
@@ -135,7 +135,7 @@ def test_a_conversation_nobody_can_read_any_more_ends(cli, tmp_path, monkeypatch
 
     def step(kw):
         os.close(ours)
-        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "Edited: a.py:1"))
         raise KeyboardInterrupt
 
     pipe = open(theirs, "w", encoding="utf-8")
@@ -177,7 +177,7 @@ def test_a_full_disk_at_the_end_of_a_turn_does_not_end_the_chat(cli, tmp_path, m
 
 def test_run_that_breaks_says_what_was_done(cli, capsys):
     def broken(kw):
-        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "Edited: a.py:1"))
         raise RuntimeError("x")
 
     def stopped(kw):
@@ -190,12 +190,12 @@ def test_run_that_breaks_says_what_was_done(cli, capsys):
 
 def test_chat_survives_a_stopped_turn_and_remembers_it(cli, tmp_path):
     def stopped(kw):
-        kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함"))
+        kw["tool_log"].calls.append(("edit_file", "a.py", True, "Edited: a.py:1"))
         raise KeyboardInterrupt
 
     assert cli(["chat"], [stopped, _result("이어서 했다")], stdin="하나\n둘\n/undo\n/exit\n", terminal=True) == 0
     assert [t for t, _ in cli.given] == ["하나", "둘"]
-    assert "수정한 파일: a.py" in cli.given[1][1]["session"].transcript.view()[0].text       # the next request goes with it
+    assert "changed files: a.py" in cli.given[1][1]["session"].transcript.view()[0].text       # the next request goes with it
     saved = Session.load(tmp_path, Session.list_ids(tmp_path)[0])
     assert [t["task"] for t in saved.turns] == ["하나", "둘"]
 
@@ -573,7 +573,7 @@ def test_the_user_hears_that_a_server_ends_with_koda(cli, tmp_path, capsys, argv
         assert cli(argv, [step], stdin=stdin) == 0
         ended = {line for line in capsys.readouterr().err.splitlines() if "함께 껐습니다" in line}
         assert ended == {f"koda 와 함께 껐습니다: {c}" for c in ("sleep 41.17", "sleep 41.18 & echo up", "sleep 41.19")}
-        assert ["직접 띄울 명령을 알려 줘라" in t for t in told[:2]] == [argv[0] == "run"] * 2 and "up" in told[1]
+        assert ["Give them the command to start it themselves" in t for t in told[:2]] == [argv[0] == "run"] * 2 and "up" in told[1]
     finally:
         proc._reap()
 

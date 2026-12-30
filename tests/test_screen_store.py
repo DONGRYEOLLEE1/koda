@@ -169,13 +169,13 @@ def test_save_refuses_a_symlinked_target_file(ws, tmp_path):
 
 def test_resolve_image_rejects_extension_missing_file_and_size(ws, monkeypatch):
     (ws.root / "note.txt").write_text("x")
-    with pytest.raises(ValueError, match="확장자"):
+    with pytest.raises(ValueError, match="Image extension"):
         resolve_image(ws, "note.txt")
     with pytest.raises(FileNotFoundError):
         resolve_image(ws, "nope.png")
 
     monkeypatch.setattr(store, "MAX_IMAGE_BYTES", 4)
-    with pytest.raises(ValueError, match="너무 크다"):
+    with pytest.raises(ValueError, match="too large"):
         resolve_image(ws, "bug.png")
 
 
@@ -186,7 +186,7 @@ def test_resolve_parse_only_under_renders(ws):
     (ws.root / "copy.parse.json").write_text("{}")
 
     assert resolve_parse(ws, ".koda/renders/bug.parse.json") == p
-    with pytest.raises(ValueError, match="아래에만"):
+    with pytest.raises(ValueError, match="only found below"):
         resolve_parse(ws, "copy.parse.json")
     with pytest.raises(ValueError):
         resolve_parse(ws, "bug.png")
@@ -201,7 +201,7 @@ def test_resolve_parse_rejects_oversized_files(ws, monkeypatch):
     p.write_text("{}")
 
     monkeypatch.setattr(store, "MAX_PARSE_BYTES", 1)
-    with pytest.raises(ValueError, match="너무 크다"):
+    with pytest.raises(ValueError, match="too large"):
         resolve_parse(ws, ".koda/renders/bug.parse.json")
 
 
@@ -250,7 +250,7 @@ def test_save_and_load_parse_round_trip(ws):
     parse = ScreenParse(
         image="bug.png", size=Size(w=1280, h=800), scene=Scene(kind="page", summary="요약"),
         elements=[Element(id="e1", type="HEADING", text="오늘의 추천", bbox=[40, 120, 420, 180])],
-        issues=[Issue(kind="overlap", elements=["e1", "e2"], detail="HEADING 과 TEXT 가 40% 겹침")],
+        issues=[Issue(kind="overlap", elements=["e1", "e2"], detail="HEADING and TEXT overlap by 40%")],
     )
 
     path = save_parse(ws, parse)
@@ -269,7 +269,7 @@ def test_save_diff_uses_from_key_and_stem_names(ws):
     result = DiffResult(
         before="before.parse.json", after="after.parse.json", tolerance=30, equal=False, matched=1,
         text_changed=[TextChange(before="e1", after="e1", from_="a", to="b")],
-        summary="차이 1건 · 누락 0 · 추가 0 · 글자 변경 1 · 이동 0 (허용 30)",
+        summary="Differences: 1 · missing 0 · added 0 · text changed 1 · moved 0 (tolerance 30)",
     )
 
     path = save_diff(ws, result)
@@ -394,5 +394,5 @@ def test_resolve_dom_and_meta_only_under_renders(ws, monkeypatch):
 
     (renders_dir(ws) / "a.meta.json").write_text('{"target": "x"}')
     monkeypatch.setattr(store, "MAX_PARSE_BYTES", 4)
-    with pytest.raises(ValueError, match="너무 크다"):
+    with pytest.raises(ValueError, match="too large"):
         resolve_meta(ws, ".koda/renders/a.meta.json")

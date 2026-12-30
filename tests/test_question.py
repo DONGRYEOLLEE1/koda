@@ -1683,7 +1683,7 @@ def test_a_picture_that_is_none_goes_back_to_the_agent(tmp_path):
     pick = lambda path: calls(("ask_user", {"question": "어느 것?", "options": [{"label": "하나", "picture": path}, {"label": "둘"}]}))
     run = Run(tmp_path, [pick("a.png"), pick("gone.png"), pick("a.txt"), says("끝")], own_tools=make_ask_tool(lambda *a: asked.append(a), Workspace(tmp_path)))
     run()
-    assert not asked and "이미지 파일이 아니다" in run.texts(1)[-1] and "없음: gone.png" in run.texts(2)[-1] and "확장자" in run.texts(3)[-1]
+    assert not asked and "is not an image file" in run.texts(1)[-1] and "No such image file: gone.png" in run.texts(2)[-1] and "Image extension" in run.texts(3)[-1]
 
 
 def test_the_card_of_a_deletion_says_that_nothing_is_deleted(tmp_path):

@@ -20,10 +20,10 @@ MAX_LINES_PER_KIND = 20
 _TEXT_WIDTH = 60
 
 DiffMethod = Literal["pixel", "dom", "vlm"]
-_METHOD_LABEL = {"pixel": "픽셀 동일", "dom": "DOM 비교", "vlm": "VLM 비교"}
-SOURCE_IDENTICAL_NOTE = "소스 동일(리팩토링 증거 아님)"
-STALE_INPUTS_NOTE = "이전 실행 산출물"
-VLM_ERROR_NOTE = "이동과 type 변경에는 비전 모델의 오차가 섞인다"
+_METHOD_LABEL = {"pixel": "pixels identical", "dom": "DOM comparison", "vlm": "VLM comparison"}
+SOURCE_IDENTICAL_NOTE = "source identical (not evidence for a refactoring)"
+STALE_INPUTS_NOTE = "from an earlier run"
+VLM_ERROR_NOTE = "moves and type changes include errors of the vision model"
 
 # Types whose text-less instances are grouping or decoration. A VLM reports them inconsistently
 # between two parses of near-identical screens, so their missing/added go to container_diff.
@@ -163,17 +163,17 @@ def _without(items: Sequence, taken: Sequence) -> list:
 def summarize(result: DiffResult) -> str:
     """The fixed first line: verdict, method, counts and tolerance. ToolLog keeps only the first lines."""
     if result.method == "pixel":
-        line = "동등 · 픽셀 동일"
+        line = "Equal · pixels identical"
     else:
         label = _METHOD_LABEL[result.method]
-        tol = f"허용 {result.tolerance_px}px" if result.method == "dom" else f"허용 {result.tolerance}"
+        tol = f"tolerance {result.tolerance_px}px" if result.method == "dom" else f"tolerance {result.tolerance}"
         if result.equal:
             n = result.matched
-            line = f"동등 · {label} · 요소 {n}/{n} 일치 · 이동 0 · 글자 변경 0 ({tol})"
+            line = f"Equal · {label} · elements matched {n}/{n} · moved 0 · text changed 0 ({tol})"
         else:
             a, b = len(result.missing), len(result.added)
             c, d = len(result.text_changed), len(result.moved)
-            line = f"차이 {a + b + c + d}건 · {label} · 누락 {a} · 추가 {b} · 글자 변경 {c} · 이동 {d} ({tol})"
+            line = f"Differences: {a + b + c + d} · {label} · missing {a} · added {b} · text changed {c} · moved {d} ({tol})"
     if result.source_identical:
         line += f" · {SOURCE_IDENTICAL_NOTE}"
     return line
@@ -311,7 +311,7 @@ def _short(text: str) -> str:
 def _capped(lines: list[str]) -> list[str]:
     if len(lines) <= MAX_LINES_PER_KIND:
         return lines
-    return lines[:MAX_LINES_PER_KIND] + [f"... 외 {len(lines) - MAX_LINES_PER_KIND}개"]
+    return lines[:MAX_LINES_PER_KIND] + [f"... and {len(lines) - MAX_LINES_PER_KIND} more"]
 
 
 def _element_line(label: str, e: DiffElement) -> str:
@@ -326,7 +326,7 @@ def notes(result: DiffResult) -> list[str]:
     """Second-line remarks: VLM side counts the verifier must not treat as differences, what a VLM gets wrong, and stale inputs."""
     parts = []
     if result.method == "vlm":
-        parts += [f"type 변경 {len(result.type_changed)} · 컨테이너 차이 {len(result.container_diff)}", VLM_ERROR_NOTE]
+        parts += [f"type changed {len(result.type_changed)} · container differences {len(result.container_diff)}", VLM_ERROR_NOTE]
     if result.stale_inputs:
         parts.append(STALE_INPUTS_NOTE)
     return parts
@@ -337,11 +337,11 @@ def render_diff(result: DiffResult) -> str:
     lines = [result.summary]
     remarks = notes(result)
     if remarks:
-        lines.append("참고: " + " · ".join(remarks))
-    lines += _capped([_element_line("누락", e) for e in result.missing])
-    lines += _capped([_element_line("추가", e) for e in result.added])
-    lines += _capped([f"글자 변경: {_ids(c.before, c.after)} \"{_short(c.from_)}\" → \"{_short(c.to)}\"" for c in result.text_changed])
-    lines += _capped([f"이동: {m.before}→{m.after} {m.delta}" for m in result.moved])
-    lines += _capped([f"type 변경: {_ids(c.before, c.after)} {c.from_} → {c.to}" for c in result.type_changed])
-    lines += _capped([_element_line(f"컨테이너 {'누락' if c.side == 'missing' else '추가'}", c) for c in result.container_diff])
+        lines.append("Note: " + " · ".join(remarks))
+    lines += _capped([_element_line("Missing", e) for e in result.missing])
+    lines += _capped([_element_line("Added", e) for e in result.added])
+    lines += _capped([f"Text changed: {_ids(c.before, c.after)} \"{_short(c.from_)}\" → \"{_short(c.to)}\"" for c in result.text_changed])
+    lines += _capped([f"Moved: {m.before}→{m.after} {m.delta}" for m in result.moved])
+    lines += _capped([f"Type changed: {_ids(c.before, c.after)} {c.from_} → {c.to}" for c in result.type_changed])
+    lines += _capped([_element_line(f"Container {'missing' if c.side == 'missing' else 'added'}", c) for c in result.container_diff])
     return "\n".join(lines)

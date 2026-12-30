@@ -163,7 +163,7 @@ def test_without_git_the_verifier_hears_that_there_is_no_list(tmp_path, monkeypa
     monkeypatch.setenv("PATH", "/nonexistent")
     turn = Turn(tmp_path).edit("a.py", "x = 2\n").besides({"b.py": "2\n"}).end()
     assert turn.before == turn.after == "" and turn.evidence() == (["…", "M a.py *"], "")
-    assert "git 이 없거나" in again(way_back(tmp_path, turn.before, turn.log.edits)["why"])
+    assert "There is no git" in again(way_back(tmp_path, turn.before, turn.log.edits)["why"])
 
 
 def test_diff_of_a_file_in_another_encoding_can_be_read(tmp_path):
@@ -754,7 +754,7 @@ def test_snapshots_go_after_a_week_and_newer_ones_stay_whole(tmp_path):
     for path in old.store.dir.rglob("*"):
         os.utime(path, (long_ago, long_ago))
     new = Turn(tmp_path).edit("lib/b.py", "2\n").end()
-    with pytest.raises(OSError, match="더는 남아 있지 않다"):
+    with pytest.raises(OSError, match="is not there any more"):
         new.store.plan(record)
     assert new.undo() == (["lib/b.py"], {}) and _tree(tmp_path) == {"a.py": b"2\n", "lib/b.py": b"1\n"}
 

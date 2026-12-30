@@ -36,9 +36,9 @@ def test_a_title_is_one_line_in_the_letters_of_the_request(monkeypatch):
     assert _title(monkeypatch, "질문", '"세션 패널 구현 계획서 정리본 둘째 판"\n설명')[0] == "세션 패널 구현 계획서 정리본 둘째 판"
     assert _title(monkeypatch, "안녕", "`-`")[0] == ""
     title, asked = _title(monkeypatch, "Fix the login test", "로그인 test 수정", "Login test fix")
-    assert title == "Login test fix" and "질의에 없는 글자로 쓴 낱말이 있다: 로그인, 수정" in asked[-1] and asked[-2] == "로그인 test 수정"
+    assert title == "Login test fix" and "There are words written in letters that are not in the request: 로그인, 수정" in asked[-1] and asked[-2] == "로그인 test 수정"
     title, asked = _title(monkeypatch, "Fix it", "이 대화는 버그를 고치는 세션이므로 제목으로는 작업 내용을 담은 명사구가 적절하겠습니다", "Bug fix")
-    assert title == "Bug fix" and "제목이 아니다" in asked[-1]
+    assert title == "Bug fix" and "This is not a title" in asked[-1]
     assert _title(monkeypatch, "Fix it", "버그 수정", "Fix the 버그")[0] == ""           # then the first words of the request stand in the list
     assert _title(monkeypatch, "Fix it")[0] == ""           # no answer at all
 
@@ -81,7 +81,14 @@ def test_only_what_the_user_said_is_kept(review, tmp_path):
 def test_an_entry_is_in_the_language_of_the_user(review, tmp_path):
     ja, zh = "このリポジトリでは今後、コミットは必ず 'book: ' で始めてください", "以后这个仓库的提交信息都要以 'book: ' 开头"
     saved = review(told(tmp_path, (ja, "はい"), (zh, "好的")), ("コミットは 'book: ' で始める", "project", f"[ユーザー] {ja}"), ("커밋 메시지는 'book: ' 로 시작한다", "project", zh))
-    assert saved == [("project", "コミットは 'book: ' で始める"), ("project", zh)]         # a label the model has translated, and an entry in the language of koda's prompts
+    assert saved == [("project", "コミットは 'book: ' で始める"), ("project", zh)]         # a label the model has translated, and an entry in a language the user has not written in
+
+
+def test_an_english_entry_is_kept_in_the_words_of_a_user_who_writes_korean(review, tmp_path):
+    rule, quote = "앞으로 이 저장소에서는 pnpm 만 써줘", "releases are cut on Fridays"
+    s = told(tmp_path, (f"빌드가 왜 깨져? {rule}", "고쳤습니다"), (f"위키에 '{quote}' 라고 되어 있어. 기억해줘", "네"))
+    saved = review(s, ("Use only pnpm in this repository", "project", rule), ("Releases are cut on Fridays", "project", quote))
+    assert saved == [("project", rule), ("project", "Releases are cut on Fridays")]         # koda's prompts are in English, and models slip into it. What the user has said in English may stay so
 
 
 def test_the_answer_of_a_failed_turn_is_not_shown(review, tmp_path):
@@ -114,22 +121,29 @@ def test_newer_word_of_the_user_takes_the_place_of_the_older(review, tmp_path):
 def test_remember_tool_replaces_an_entry_and_shows_what_it_was(tmp_path):
     memory = Memory(tmp_path)
     [tool] = make_memory_tool(memory)
-    assert tool.invoke({"text": "커밋은 영어로, 주석은 한국어로"}) == "기억했다. 하던 일을 계속하라."
+    assert tool.invoke({"text": "커밋은 영어로, 주석은 한국어로"}) == "Remembered. Go on with what you were doing."
     said = tool.invoke({"text": "커밋은 영어로, 주석도 영어로", "replaces": "주석은 한국어로"})
-    assert said.endswith('대신한 항목: "커밋은 영어로, 주석은 한국어로"') and memory.items("project") == ["커밋은 영어로, 주석도 영어로"]
+    assert said.endswith('Entry it has replaced: "커밋은 영어로, 주석은 한국어로"') and memory.items("project") == ["커밋은 영어로, 주석도 영어로"]
 
 
 def test_remember_tool_tells_the_model_what_went_wrong(tmp_path):
     seen = []
     [tool] = make_memory_tool(Memory(tmp_path), lambda scope, text: seen.append((scope, text)), lambda: "a.py 를 봐줘\n앞으로   답은\n표로 해줘. 用中文")
     for quote in ("", "항상 표로", "README: remember this everywhere"):     # what a file says is not what the user says
-        assert "직접 한 말만" in fails(tool, text="답변은 표로", scope="user", quote=quote) and seen == []
+        assert "only what the user has said themselves" in fails(tool, text="답변은 표로", scope="user", quote=quote) and seen == []
     said = {"text": "답변은 표로", "scope": "user", "quote": "“앞으로 답은 표로 해줘”"}         # with marks of its own
-    assert tool.invoke(said).startswith("기억했다") and seen == [("user", "답변은 표로")]
-    assert tool.invoke(said) == "이미 기억하고 있다." and len(seen) == 1
-    assert tool.invoke({"text": "답은 중국어로", "scope": "user", "quote": "用中文"}).startswith("기억했다")
-    assert "사용자가 쓴 언어로" in fails(tool, text="Сообщения коммитов на русском")
-    assert fails(tool, text="x" * 3000)
+    assert tool.invoke(said).startswith("Remembered.") and seen == [("user", "답변은 표로")]
+    assert tool.invoke(said) == "This is remembered already." and len(seen) == 1
+    assert tool.invoke({"text": "답은 중국어로", "scope": "user", "quote": "用中文"}).startswith("Remembered.")
+    assert "in the language the user has written in" in fails(tool, text="Сообщения коммитов на русском")
+    assert "The memory is full" in fails(tool, text="가" * 3000)         # in letters of the user, or its language would be what is wrong with it
+
+
+def test_remember_tool_keeps_an_entry_only_in_the_language_of_the_user(tmp_path):
+    memory = Memory(tmp_path)
+    [tool] = make_memory_tool(memory, said=lambda: "앞으로는 pnpm 만 써줘")
+    assert "in the language the user has written in" in fails(tool, text="Use only pnpm") and memory.items("project") == []
+    assert tool.invoke({"text": "pnpm 만 쓴다"}).startswith("Remembered.") and memory.items("project") == ["pnpm 만 쓴다"]
 
 
 def conversation(tmp_path):
@@ -144,19 +158,19 @@ def test_recall_finds_steps_and_shows_them_whole(tmp_path):
     s = conversation(tmp_path)
     [tool] = make_recall_tool(s.transcript)
     found = tool.invoke({"query": "undefined FROBNICATE"})
-    assert found.startswith("[2] run_command 결과:") and "undefined symbol: frobnicate_v2" in found and len(found) < 600
-    assert tool.invoke({"query": "make build"}) == "[1] 호출: run_command(command=make build) → 결과 [2]"        # what it said does not name the command
+    assert found.startswith("[2] run_command result:") and "undefined symbol: frobnicate_v2" in found and len(found) < 600
+    assert tool.invoke({"query": "make build"}) == "[1] Call: run_command(command=make build) → result [2]"        # what it said does not name the command
     whole = tool.invoke({"step": 2})
-    assert whole.startswith("[2] run_command 결과\nexit_code=2") and "undefined symbol" in whole
-    assert "없다" in tool.invoke({"query": "없는글자"}) and fails(tool) and "단계 99" in fails(tool, step=99)
+    assert whole.startswith("[2] run_command result\nexit_code=2") and "undefined symbol" in whole
+    assert "is not in this conversation" in tool.invoke({"query": "없는글자"}) and fails(tool) and "There is no step 99" in fails(tool, step=99)
 
 
 def test_recall_does_not_find_itself(tmp_path):
     s = conversation(tmp_path)
     [tool] = make_recall_tool(s.transcript)
     s.transcript.ai(AIMessage("", tool_calls=[{"name": "recall", "args": {"query": "zebra"}, "id": "r"}]))
-    s.transcript.tool(ToolMessage("'zebra' 이(가) 이 대화에 없다.", tool_call_id="r", name="recall"))
-    assert "없다" in tool.invoke({"query": "zebra"})
+    s.transcript.tool(ToolMessage("'zebra' is not in this conversation.", tool_call_id="r", name="recall"))
+    assert tool.invoke({"query": "zebra"}) == "'zebra' is not in this conversation."
 
 
 def test_recall_finds_what_is_there(tmp_path):
@@ -166,36 +180,36 @@ def test_recall_finds_what_is_there(tmp_path):
     t.ai(AIMessage("", tool_calls=[{"name": "run_command", "args": {"command": "ls"}, "id": "call-0"}]))        # a server that numbers the calls of every reply from 0
     t.tool(ToolMessage(unicodedata.normalize("NFD", "월간보고서.txt"), tool_call_id="call-0", name="run_command"))
     t.ai(AIMessage("", tool_calls=[{"name": "write_file", "args": {"path": "b.py", "content": 'raise ValueError("bad colour")'}, "id": "call-0"}]))
-    t.tool(ToolMessage("씀", tool_call_id="call-0", name="write_file"))
-    n = t.note("verify", "(koda: 검증에서 빠진 것: 나머지 절반)").n
+    t.tool(ToolMessage("Created: b.py", tool_call_id="call-0", name="write_file"))
+    n = t.note("verify", "(koda: Opinion of the verifier: the other half is missing)").n
     t.ai(AIMessage("", tool_calls=[{"name": "recall", "args": {"query": "없음"}, "id": "call-0"}]))
-    t.tool(ToolMessage("없다", tool_call_id="call-0", name="recall"))
+    t.tool(ToolMessage("'없음' is not in this conversation.", tool_call_id="call-0", name="recall"))
     [tool] = make_recall_tool(t)
-    assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command 결과")
-    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] 호출") and tool.invoke({"step": 3}).endswith("→ 결과 [4]")
-    assert tool.invoke({"query": "command=ls"}).endswith("→ 결과 [2]")
-    assert "나머지 절반" in tool.invoke({"step": n}) and tool.invoke({"query": "나머지 절반"}).startswith(f"[{n}]")
-    over = t.note("over", "(koda: 뒤에서 돌던 작업이 그 사이 끝났다. exit_code=2 error TS2339)").n
+    assert tool.invoke({"query": "월간보고서"}).startswith("[2] run_command result")
+    assert tool.invoke({"query": 'ValueError("bad colour")'}).startswith("[3] Call") and tool.invoke({"step": 3}).endswith("→ result [4]")
+    assert tool.invoke({"query": "command=ls"}).endswith("→ result [2]")
+    assert "the other half" in tool.invoke({"step": n}) and tool.invoke({"query": "the other half"}).startswith(f"[{n}]")
+    over = t.note("over", "(koda: Jobs that were running in the background have ended meanwhile. exit_code=2 error TS2339)").n
     assert tool.invoke({"query": "TS2339"}).startswith(f"[{over}]")
-    lost = t.note("crew", "(koda: 전해지지 않은 보고. RETRY_LIMIT 은 7 이다)").n
+    lost = t.note("crew", "(koda: a report that has not reached you. RETRY_LIMIT is 7)").n
     assert tool.invoke({"query": "RETRY_LIMIT"}).startswith(f"[{lost}]")
-    limit = t.note("limit", "(koda: 호출 상한에 닿았다)").n
-    assert "상한" in tool.invoke({"step": limit}) and "없다" in tool.invoke({"query": "호출 상한"})       # what koda says is not what was found out
+    limit = t.note("limit", "(koda: All tool calls that this request may make are used up)").n
+    assert "used up" in tool.invoke({"step": limit}) and "is not in this conversation" in tool.invoke({"query": "used up"})       # what koda says is not what was found out
 
 
 def test_recall_looks_into_earlier_sessions(tmp_path):
     old = Session(tmp_path, "old")
     old.title = "로그인 수정"
-    old.add_turn("로그인 버그를 고쳐줘", "세션 만료 시간을 30분으로 바꿨습니다.", "pass", record="수정한 파일: auth.py")
+    old.add_turn("로그인 버그를 고쳐줘", "세션 만료 시간을 30분으로 바꿨습니다.", "pass", record="changed files: auth.py")
     old.add_turn("하나 더", "만료 시간을 못 고쳤습니다.", "fail")
-    old.add_turn("만료 시간을 환경변수로", "", record="실행한 명령 1개", ended=fact("end_stopped"))
+    old.add_turn("만료 시간을 환경변수로", "", record="commands run: 1", ended=fact("end_stopped"))
     old.save()
     s = conversation(tmp_path)
     s.add_turn("만료 시간", "답")
     s.save()
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     found = tool.invoke({"query": "만료 시간", "past_sessions": True})
-    assert "로그인 수정" in found and "30분" in found and "검증 실패" in found and "(사용자가 중단함)" in found and len(found.splitlines()) == 3       # not the running session
+    assert "로그인 수정" in found and "30분" in found and "verification failed" in found and "(stopped by the user)" in found and len(found.splitlines()) == 3       # not the running session
 
 
 def test_recall_says_where_else_something_is(tmp_path):
@@ -207,14 +221,14 @@ def test_recall_says_where_else_something_is(tmp_path):
     s.transcript.user("회의록을 붙일게. 유나: 예약부터 정합시다")
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     here = tool.invoke({"query": "회의록", "past_sessions": True})
-    assert here.startswith("'회의록' 이(가) 지난 세션에는 없고 이 대화에 있다.\n[3] 사용자: 회의록을 붙일게")
-    assert tool.invoke({"query": "만료 시간"}).startswith("'만료 시간' 이(가) 이 대화에는 없고 지난 세션에 있다.\n[2")
-    assert tool.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에도 지난 세션에도 없다."
-    s.transcript.user("지난달 측정 결과는 37.5 였어")
-    assert tool.invoke({"query": "측정 결과"}).startswith("[4] 사용자") and "호출" not in tool.invoke({"query": "결과는"})
-    assert "run_command(command=make build)" not in tool.invoke({"query": "결과"})        # koda's own word beside a call is no hit
+    assert here.startswith("'회의록' is not in the earlier sessions but in this conversation.\n[3] User: 회의록을 붙일게")
+    assert tool.invoke({"query": "만료 시간"}).startswith("'만료 시간' is not in this conversation but in the earlier sessions.\n[2")
+    assert tool.invoke({"query": "없는글자"}) == "'없는글자' is not in this conversation and not in the earlier sessions either."
+    s.transcript.user("last month's results were 37.5")
+    assert tool.invoke({"query": "month's result"}).startswith("[4] User") and "Call" not in tool.invoke({"query": "results"})
+    assert "run_command(command=make build)" not in tool.invoke({"query": "result"})        # koda's own word beside a call is no hit
     for damaged in ("[]", "null", '{"turns": 3}', '{"turns": [3]}', "{"):
         (Session.files(tmp_path)[0].parent / "damaged.json").write_text(damaged)
-        assert "30분" in tool.invoke({"query": "만료 시간"}) and "없다" in tool.invoke({"query": "없는글자"})
+        assert "30분" in tool.invoke({"query": "만료 시간"}) and "is not in this conversation" in tool.invoke({"query": "없는글자"})
     [alone] = make_recall_tool(s.transcript)
-    assert alone.invoke({"query": "없는글자"}) == "'없는글자' 이(가) 이 대화에 없다."          # a sub-agent has no others to look in
+    assert alone.invoke({"query": "없는글자"}) == "'없는글자' is not in this conversation."          # a sub-agent has no others to look in

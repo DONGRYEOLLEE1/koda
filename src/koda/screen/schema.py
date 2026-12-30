@@ -83,10 +83,10 @@ def _coerce_bbox(value: Any) -> list:
 class ElementOut(BaseModel):
     """One element as the vision model reports it."""
 
-    type: ElementType = Field(description="요소 종류. 16종 중 하나")
-    text: str = Field(default="", json_schema_extra=no_default, description="보이는 글자 그대로. 글자가 없으면 빈 문자열")
-    bbox: list[int] = Field(description="[x0, y0, x1, y1]. 좌표는 이미지 전체를 0~1000 으로 본 정규화 값")
-    state: str = Field(default="", json_schema_extra=no_default, description="enabled·disabled·checked·focused 처럼 보이는 상태. 없으면 빈 문자열")
+    type: ElementType = Field(description="Kind of the element. One of the 16 kinds")
+    text: str = Field(default="", json_schema_extra=no_default, description="The visible text just as it is. An empty string when there is no text")
+    bbox: list[int] = Field(description="[x0, y0, x1, y1]. The coordinates are normalized: the whole image counts as 0 to 1000")
+    state: str = Field(default="", json_schema_extra=no_default, description="A state that can be seen, such as enabled, disabled, checked or focused. An empty string when there is none")
 
     @field_validator("type", mode="before")
     @classmethod
@@ -107,9 +107,9 @@ class ElementOut(BaseModel):
 class ScreenParseOut(BaseModel):
     """Structured output schema for the parse_screen vision call."""
 
-    summary: str = Field(description="화면 전체를 한 문장으로 요약")
-    kind: str = Field(description="장면 종류: page, dialog, form, list, card_grid, error, other 중 하나")
-    elements: list[ElementOut] = Field(default_factory=list, description="보이는 UI 요소 전부")
+    summary: str = Field(description="The whole screen summed up in one sentence")
+    kind: str = Field(description="Kind of the scene: one of page, dialog, form, list, card_grid, error, other")
+    elements: list[ElementOut] = Field(default_factory=list, description="All UI elements that can be seen")
 
 
 Coord = Annotated[int, Field(ge=0, le=COORD_MAX)]
@@ -209,11 +209,11 @@ def normalize_parse(
         bbox = [_clip(v) for v in (x0, y0, x1, y1)]
         etype = coerce_type(raw.type)
         if out_of_bounds:
-            frame = f"{w}x{h}" if pixels else f"0~{COORD_MAX}"
+            frame = f"{w}x{h}" if pixels else f"0 to {COORD_MAX}"
             size_issues.append(Issue(
                 kind="out_of_bounds",
                 elements=[eid],
-                detail=f"{etype} 좌표 {list(raw.bbox)} 가 {frame} 을 벗어남",
+                detail=f"{etype} coordinates {list(raw.bbox)} go beyond {frame}",
             ))
         elements.append(Element(id=eid, type=etype, text=raw.text, bbox=bbox, state=raw.state))
 

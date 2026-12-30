@@ -19,9 +19,10 @@ def test_words_in_other_letters(answer, said, words):
 
 
 @pytest.mark.parametrize("text, said, is_foreign", [
-    ("이 저장소의 커밋은 `book: ` 로 시작한다", "commit messages start with 'book: ' from now on", True), ("Commits start with `book: `", "커밋은 book: 으로 시작해줘", False),
+    ("이 저장소의 커밋은 `book: ` 로 시작한다", "commit messages start with 'book: ' from now on", True), ("Commits start with `book: `", "커밋은 book: 으로 시작해줘", True),
     ("이 저장소의 커밋은 'book: ' 로 시작한다", "以后提交信息都要以 'book: ' 开头", True), ("コミットは「book: 」で始める", "今後コミットは必ず 'book: ' で始めてください", False),
     ("The shop みどり closes on Mondays", "the green shop closes on mondays", False), ("테스트는 make x", "👍 1", False), ("테스트는 make x", "", False),
+    ("Use only pnpm", "앞으로는 pnpm 만 써줘", True), ("`make x`", "테스트는 make x 로 돌려", False), ("Run the tests with uv run pytest", "Our guide says: run the tests with uv run pytest. 이거 기억해줘", False),
 ])
 def test_text_of_another_language(text, said, is_foreign):
     assert foreign(text, said) is is_foreign

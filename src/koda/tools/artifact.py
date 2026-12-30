@@ -6,18 +6,18 @@ from ..artifacts import ArtifactStore
 
 
 def make_artifact_tools(store: ArtifactStore) -> list:
-    """artifact 저장소에 바인딩된 재조회 도구 목록."""
+    """The tool that reads on in an output that was cut."""
 
     @tool
     def read_artifact(artifact_id: str, start_line: int = 1, end_line: int = 200) -> str:
-        """절단된 도구 출력의 원문에서 지정한 줄 범위를 읽는다.
+        """Reads the given range of lines from the original of a tool output that was cut.
 
-        도구 결과에 "전체는 read_artifact('<id>', ...)" 안내가 있을 때 그 id 로 호출하라.
+        When the result of a tool has the note "See the whole with read_artifact('<id>', ...)", call this with that id.
 
         Args:
-            artifact_id: 안내 문구에 표시된 artifact id (예: "003-run_command")
-            start_line: 시작 줄 (1-기반)
-            end_line: 끝 줄 (포함)
+            artifact_id: The artifact id in that note (for example "003-run_command")
+            start_line: The first line (counted from 1)
+            end_line: The last line (included)
         """
         return store.read_range(artifact_id, start_line, end_line)
 

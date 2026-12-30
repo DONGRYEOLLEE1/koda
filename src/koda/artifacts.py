@@ -16,7 +16,7 @@ from .credentials import redact
 from .textfile import write_atomic
 
 _LONGEST_LINE = 2000        # a page of an output is a range of lines, so one endless line could not be read on
-MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 파일당 hard cap
+MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # of one file
 ROOM: ContextVar[int] = ContextVar("room", default=10**9)       # characters the result of the running call may have
 _PICTURES = {"png": rb"\x89PNG\r\n\x1a\n", "jpg": rb"\xff\xd8\xff", "gif": rb"GIF8[79]a", "webp": rb"RIFF....WEBP"}      # by their first bytes
 _AROUND = 300       # of them for what stands around a page: where it is from, and where it goes on
@@ -39,11 +39,11 @@ def fitting(lines: list[str]) -> list[str]:
 
 
 class ArtifactStore:
-    """세션(또는 run) 단위 artifact 저장소. 저장 전 redaction·size cap 을 집행한다."""
+    """The long outputs of one session. What is stored was redacted and has a largest size."""
 
     def __init__(self, ws_root: Path, run_id: str):
         self.dir = store_of(ws_root) / "artifacts" / run_id
-        # 같은 세션의 다음 턴이 같은 디렉터리를 이어 쓴다 — 기존 최대 번호+1 로 이어 충돌 방지.
+        # The next turn of the session goes on in the same folder, so it counts on from the highest number.
         nums = [int(n) for p in self.dir.glob("*.txt") if (n := p.name.partition("-")[0]).isdecimal()] \
             if os.path.isdir(self.dir) else []
         self._seq = max(nums, default=0)
@@ -77,13 +77,13 @@ class ArtifactStore:
         """Lines start to end, counted from 1. The id comes from the model and nobody is asked, so it is looked up and never becomes part of a path."""
         have = {p.stem: p for p in sorted(self.dir.glob("*.txt"))}
         if artifact_id not in have:
-            raise ToolException(f"artifact '{artifact_id}' 없음. 사용 가능: {', '.join(have) or '(없음)'}")
+            raise ToolException(f"There is no artifact '{artifact_id}'. Available: {', '.join(have) or '(none)'}")
         lines = have[artifact_id].read_text(encoding="utf-8", errors="replace").splitlines()
         start, end = max(1, start), min(len(lines), end)
         if start > len(lines):
-            raise ToolException(f"시작 줄 {start} 이 총 {len(lines)}줄을 벗어남")
+            raise ToolException(f"Start line {start} is beyond the end. Lines in all: {len(lines)}")
         shown = fitting([f"{i}: {line}" for i, line in enumerate(lines[start - 1:end], start)])
         last = start + len(shown) - 1
         go_on = f"read_artifact('{artifact_id}', start_line={last + 1})"
-        more = f"\n…(여기까지 보였다. 이어서 보려면 {go_on}, 총 {len(lines)}줄)" if last < end else ""
-        return f"[{artifact_id} {start}-{last}/{len(lines)}줄]\n" + "\n".join(shown) + more
+        more = f"\n…(shown up to here. To go on: {go_on}, lines in all: {len(lines)})" if last < end else ""
+        return f"[{artifact_id} lines {start}-{last}/{len(lines)}]\n" + "\n".join(shown) + more

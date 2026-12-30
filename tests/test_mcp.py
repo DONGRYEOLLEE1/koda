@@ -121,8 +121,8 @@ def test_a_server_that_fails_leaves_the_others_alone(tmp_path, monkeypatch):
     _fake_adapters(monkeypatch, [])
     by = {s.name: s for s in asyncio.run(M.connect_mcp(tmp_path))}
     assert [t.name for t in by["ok"].tools] == ["mcp__ok__echo"] and not by["ok"].error
-    assert by["bad"].tools == by["late"].tools == by["odd"].tools == [] and by["bad"].error == "서버에 연결하지 못했다(refused)"
-    assert "0.1초 안에" in by["late"].error and "startup_timeout" in by["late"].error and "startup_timeout 의 값은 30 꼴이어야 한다" in by["odd"].error
+    assert by["bad"].tools == by["late"].tools == by["odd"].tools == [] and by["bad"].error == "the server could not be reached (refused)"
+    assert "within 0.1 seconds" in by["late"].error and "startup_timeout" in by["late"].error and "the value of startup_timeout has to look like 30" in by["odd"].error
     assert isinstance(by["late"].error, Fact)           # so that the person hears it in a language of their own
     said = []
     assert [t.name for t in asyncio.run(M.load_mcp_tools(tmp_path, on_log=said.append))] == ["mcp__ok__echo"]
@@ -221,18 +221,18 @@ def test_a_server_that_has_ended_is_named_and_the_next_call_starts_it_again(proc
         assert await _says(ping) == "pong"
         os.kill(process.started()[-1], signal.SIGKILL)
         said = await asyncio.gather(ping.ainvoke({}), ping.ainvoke({}), return_exceptions=True)
-        assert all(isinstance(e, M.ServerGone) and "없어졌고" in str(e) and "다시 연결한다" in str(e) for e in said)
+        assert all(isinstance(e, M.ServerGone) and "is gone, and" in str(e) and "connected again" in str(e) for e in said)
         assert server.error and server.active_tools and len(process.started()) == 1       # its tools stay in the list, or nobody would call it back
         assert await asyncio.gather(_says(ping), _says(ping)) == ["pong"] * 2             # two at once start it once
         assert len(process.started()) == 2 and server.error == ""
         for _ in range(2):
-            with pytest.raises(M.ServerGone, match="서버가 답하지 않고 끝났다"):
+            with pytest.raises(M.ServerGone, match="the server ended without an answer"):
                 await die.ainvoke({})
         assert await _says(ping) == "pong" and len(process.started()) == 4
 
         server.enabled = False
         await M.disconnect_server(server)
-        with pytest.raises(M.ServerGone, match="사용자가 껐다"):
+        with pytest.raises(M.ServerGone, match="the user has turned it off"):
             await ping.ainvoke({})
         assert len(process.started()) == 4
 
@@ -402,7 +402,7 @@ def test_nothing_the_sdk_logs_reaches_the_terminal(tmp_path):
 spec = {{"command": {sys.executable!r}, "args": ["-c", "print('no message')"], "transport": "stdio"}}
 print(asyncio.run(M.connect_server(M.server_of("x", spec))).error)"""
     ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
-    assert (ended.stdout, ended.stderr) == ("서버가 답하지 않고 끝났다\n", "")
+    assert (ended.stdout, ended.stderr) == ("the server ended without an answer\n", "")
 
 
 @pytest.mark.parametrize("error, said", [
@@ -482,7 +482,7 @@ def test_a_variable_comes_from_the_environment_or_an_env_file(user, monkeypatch)
         "hf": {"url": "https://hf/mcp", "headers": {"Authorization": "Bearer ${HF_TOKEN}"}}}})
     servers = _defined(user)
     assert servers["exa"].conn["url"].endswith("exaApiKey=from-env-file") and servers["hf"].conn["headers"]["Authorization"] == "Bearer from-environ"
-    assert (servers["x"].error, servers["x"].broken) == ("환경변수 미설정: MISSING_KEY", True) and not servers["exa"].broken
+    assert (servers["x"].error, servers["x"].broken) == ("environment variables that are not set: MISSING_KEY", True) and not servers["exa"].broken
 
 
 def test_a_tool_of_a_server_has_a_name_of_its_own_that_every_service_takes():
@@ -562,7 +562,7 @@ def test_one_odd_entry_leaves_the_others_alone(tmp_path, monkeypatch):
     assert {t.name for t in tools} == {M.name_of(server, "echo") for server in ("beside", "path", name)}
     servers = {s.name: s for s in mcp_servers(folder)}
     assert "odd.json" in servers["tilted"].error and "No closing quotation" in servers["tilted"].error and any("'tilted'" in m and "odd.json" in m for m in said)
-    assert all(servers[n].broken and servers[n].error.startswith("형식 오류") for n in ("tilted", "text", "list.json", "top.json", "bare.json", "comma.json", "old.yaml"))
+    assert all(servers[n].broken and servers[n].error.startswith("wrong format") for n in ("tilted", "text", "list.json", "top.json", "bare.json", "comma.json", "old.yaml"))
     assert "line 1 column 17" in servers["comma.json"].error        # the whole reason
     assert servers["path"].conn["command"] == "/Users/Lee's tools/server"
     assert find_config(name, tmp_path) and remove_config(name, tmp_path) and find_config("tilted", tmp_path)
@@ -572,4 +572,4 @@ def test_what_is_wrong_with_the_settings_is_not_taken_away_by_connecting(tmp_pat
     _write(tmp_path, "a.json", {"mcpServers": {"needsvar": {"url": "https://x.example/mcp?key=${NO_SUCH_VAR_XYZ}"}}})
     (tmp_path / "bad.json").write_text('{"mcpServers": {"b": {}, }}', encoding="utf-8")
     servers = {s.name: s for s in asyncio.run(connect_mcp([tmp_path]))}
-    assert servers["needsvar"].error.startswith("환경변수 미설정") and servers["bad.json"].error.startswith("형식 오류")
+    assert servers["needsvar"].error.startswith("environment variables that are not set") and servers["bad.json"].error.startswith("wrong format")

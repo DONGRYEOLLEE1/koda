@@ -83,7 +83,7 @@ class Crew:
             seen, explores = Seen(), role == "explore"
             hands = make_readonly_tools(agent.ws) if explores else make_all_tools(agent.ws, agent.jobs, seen)
             changed = lambda: agent.log.edited_by(key)
-            did = lambda: {loop.turn.start: section("notes", "piece_files", files=", ".join(changed()) or "없음")}
+            did = lambda: {loop.turn.start: section("notes", "piece_files", files=", ".join(changed()) or "none")}
             loop = agent.new_loop(agent.head(log, role).current(), log, [*hands, *agent.kit.shared, *make_recall_tool(log)], lambda text: None,
                                   tell, agent.ears.listener(), seen, on_wait=waits, did=did)
             words = task if explores else load_prompt("worker_task").format(request="\n".join(agent.asked()), title=title, task=task)
@@ -103,10 +103,10 @@ class Crew:
                     agent.session.transcript.add("agent", id=id, ended=ended, calls=limits.used, files=files, tokens=asdict(loop.tokens))
                 told(_FOR_THE_SCREEN.get(ended, "ends"), calls=limits.used, seconds=round(time.monotonic() - began), files=files, how=ended,
                      why=why or phrase("sub_agent.no_report") * (ended == "silent"), words=redact(last[:_SHOWN])[0])
-        named = ", ".join(files) or "없음"
+        named = ", ".join(files) or "none"
         if not report:
             raise ToolException("\n".join(filter(None, [
-                note_text("no_report", why=broke or "답이 비어 있다", calls=limits.used, files=named), last and note_text("last_words", text=both_ends(last, _LAST_WORDS))])))
+                note_text("no_report", why=broke or "the answer is empty", calls=limits.used, files=named), last and note_text("last_words", text=both_ends(last, _LAST_WORDS))])))
         facts = [section("notes", "piece"), _state(ended), section("notes", "piece_calls", n=limits.used), "" if explores else section("notes", "piece_files", files=named)]
         return f"{report}\n\n(koda: {' · '.join(filter(None, facts))})", Kept(pictures)
 

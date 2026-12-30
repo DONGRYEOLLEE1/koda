@@ -79,7 +79,7 @@ def test_only_the_change_that_somebody_has_agreed_to_is_made(ws, call, meanwhile
         return True
     run = Run(ws, [calls(("read_file", {"path": "a.py"})), calls(call), says("끝")], approver=approver)
     run()
-    assert ((ws / "a.py").read_text() != meanwhile(_BODY)) is made and ("보고 있는 동안 바뀌었다" in run.texts(2)[-1]) is not made
+    assert ((ws / "a.py").read_text() != meanwhile(_BODY)) is made and ("changed while the user was looking at this edit" in run.texts(2)[-1]) is not made
 
 
 def test_an_edit_that_the_system_forbids_is_a_call_that_has_failed(ws):
@@ -88,7 +88,7 @@ def test_an_edit_that_the_system_forbids_is_a_call_that_has_failed(ws):
     try:
         run = Run(ws, [calls(EDIT), says("읽을 권한이 없습니다")])
         run()
-        assert "PermissionError" in run.texts(1)[-1] and "처리하지 못했다" not in run.texts(1)[-1] and len(run.model.requests) == 2 and len(run.log.calls) == 1
+        assert "PermissionError" in run.texts(1)[-1] and "could not be processed" not in run.texts(1)[-1] and len(run.model.requests) == 2 and len(run.log.calls) == 1
     finally:
         (ws / "a.py").chmod(0o644)
 
@@ -98,7 +98,7 @@ def test_failed_verdict_continues_the_same_conversation(ws):
     r = run()
     assert (r["answer"], r["verdict"], r["retries"]) == ("b.py 도 만들었다", "pass", 1)
     third = run.texts(2)
-    assert "고쳐줘" in third and "끝" in third and any("수정함: a.py" in t for t in third)       # request, first answer and first edit are all still there
+    assert "고쳐줘" in third and "끝" in third and any("Edited: a.py" in t for t in third)       # request, first answer and first edit are all still there
     assert "빠진 요구" in third[-1] and run.notes(2) == ["verify"]
     note, = (e for e in run.transcript.entries if e.kind == "note")
     assert again(note.data["why"]).said.startswith("빠진 것: ") and "edit:" + again(note.data["why"]).said.splitlines()[0] in run.phases         # the person hears why it goes on
@@ -109,7 +109,7 @@ def test_the_verifier_knows_what_a_yes_replies_to(ws):
     asked()
     run = Run(ws, [calls(EDIT), says("바꿨다")], task="응 그거 맞아", transcript=asked.transcript)
     run()
-    assert "1번째: b.py 의 x 를 2 로 바꿔줘" in run.model.judged[0] and "[직전 답변]\nb.py 는 없습니다. 이름이 비슷한 a.py 를 고칠까요?" in run.model.judged[0]
+    assert "Request 1: b.py 의 x 를 2 로 바꿔줘" in run.model.judged[0] and "[Previous answer]\nb.py 는 없습니다. 이름이 비슷한 a.py 를 고칠까요?" in run.model.judged[0]
 
 
 def test_second_failed_verdict_ends_the_turn(ws):
@@ -123,7 +123,7 @@ def test_second_failed_verdict_ends_the_turn(ws):
 def test_a_claim_without_any_tool_is_sent_back_once_then_fails(ws):
     run = Run(ws, [says("테스트 10건을 추가하고 커밋했습니다.")])
     r = run()
-    assert (r["verdict"], r["verify_detail"]) == ("fail", "이 요청에서 바뀌거나 실행된 것이 없다.") and run.notes() == ["no_work"]
+    assert (r["verdict"], r["verify_detail"]) == ("fail", "Nothing was changed or run in this request.") and run.notes() == ["no_work"]
     assert not run.model.judged           # nobody has to judge that nothing has happened
 
 
@@ -131,7 +131,7 @@ def test_a_question_in_front_of_such_a_claim_is_no_work(ws):
     asks = calls(("ask_user", {"question": "어디에 저장할까요?", "options": [{"label": "SQLite"}]}))
     run = Run(ws, [asks, says("저장 기능을 넣고 테스트까지 돌렸습니다.")], own_tools=make_ask_tool(lambda question, options: None, Workspace(ws)))
     r = run()
-    assert (r["verdict"], r["verify_detail"]) == ("fail", "이 요청에서 바뀌거나 실행된 것이 없다.") and run.notes() == ["no_work"] and not run.model.judged
+    assert (r["verdict"], r["verify_detail"]) == ("fail", "Nothing was changed or run in this request.") and run.notes() == ["no_work"] and not run.model.judged
 
 
 def test_a_question_behind_such_a_claim_is_no_failure(ws):
@@ -144,7 +144,7 @@ def test_a_question_behind_such_a_claim_is_no_failure(ws):
 
 def test_a_call_that_was_refused_does_not_undo_what_has_run(ws):
     run = Run(ws, [calls(READ), calls(("run_command", {"command": "sudo ls"})), says("x 는 1 입니다")], work=False, task="x 가 뭐야?")
-    assert run()["verdict"] == "pass" and "read_file" in run.model.judged[0] and "막음" in run.model.judged[0]
+    assert run()["verdict"] == "pass" and "read_file" in run.model.judged[0] and "blocked by koda" in run.model.judged[0]
 
 
 def test_files_can_be_read_again_once_the_conversation_was_cut(ws):
@@ -174,7 +174,7 @@ def test_an_answer_about_files_nobody_has_opened_is_sent_back(ws):
     r = run()
     assert (r["answer"], r["verdict"]) == ("x 하나뿐이다", None) and run.notes(1) == ["no_work"]
     later = Run(ws, [says("x 는 한도다")], work=False, task="그게 뭐야?", transcript=run.transcript)
-    assert later()["answer"] == "x 는 한도다" and "[직전 답변]\nx 하나뿐이다" in later.model.asked[0]
+    assert later()["answer"] == "x 는 한도다" and "[Previous answer]\nx 하나뿐이다" in later.model.asked[0]
     assert later.model.asked[0].count("read_file(") == 1          # what has been read before needs no second look
 
 
@@ -217,7 +217,7 @@ def test_cut_write_is_not_run(ws):
     assert run()["answer"] == "나눠 썼다"
     assert (ws / "new.py").read_text() == "part 1"
     second = run.model.requests[1]
-    assert "출력 한도에서 잘려" in second[-1].text and len(str(second[-2].tool_calls)) < 1000     # the cut text does not fill the context
+    assert "The reply was cut off at the output limit" in second[-1].text and len(str(second[-2].tool_calls)) < 1000     # the cut text does not fill the context
 
 
 def test_cut_replies_do_not_go_on_forever(ws):
@@ -231,7 +231,7 @@ def test_broken_json_goes_back_to_the_model(ws):
                        response_metadata={"finish_reason": "tool_calls"})
     run = Run(ws, [broken, calls(EDIT), says("고쳤다")])
     assert run()["answer"] == "고쳤다"
-    assert "올바른 JSON 이 아니라" in run.model.requests[1][-1].text
+    assert "were not valid JSON" in run.model.requests[1][-1].text
 
 
 def test_call_with_unfinished_arguments_is_not_run_even_if_the_server_says_nothing(ws):
@@ -241,7 +241,7 @@ def test_call_with_unfinished_arguments_is_not_run_even_if_the_server_says_nothi
     run()
     assert (ws / "a.py").read_text() == "x = 1\n"
     results = [m.text for m in run.model.requests[1] if m.type == "tool"]
-    assert any("잘려" in t for t in results) and any("x = 1" in t for t in results)      # the intact read of the same reply ran
+    assert any("The reply was cut off at the output limit" in t for t in results) and any("x = 1" in t for t in results)      # the intact read of the same reply ran
 
 
 def test_intact_call_next_to_a_broken_one_still_runs(ws):
@@ -255,7 +255,7 @@ def test_intact_call_next_to_a_broken_one_still_runs(ws):
 def test_thinking_that_used_up_the_reply_is_dropped(ws):
     run = Run(ws, [says("", finish="length", reasoning_content="생각 " * 5000), calls(EDIT), says("고쳤다")])
     assert run()["answer"] == "고쳤다"
-    assert "생각이 출력 한도를" in run.texts(1)[-1] and not any(m.additional_kwargs.get("reasoning_content") for m in run.model.requests[1])
+    assert "The thinking used up the output limit" in run.texts(1)[-1] and not any(m.additional_kwargs.get("reasoning_content") for m in run.model.requests[1])
 
 
 def test_cut_answer_is_continued_and_joined(ws):
@@ -290,8 +290,8 @@ def test_words_instead_of_a_yes_reach_the_agent_before_anything_else_runs(ws):
     run()
     assert asked == ["touch npm-1", "touch pnpm"] and [p.name for p in ws.glob("*npm*")] == ["pnpm"]
     *_, first, second, words = run.model.requests[1]
-    assert "실행하지 않았다" in first.text and "실행하지 않았다" in second.text and words.text == "npm 말고 pnpm 으로 해"
-    assert not run.log.declined and "사용자가 승인 대신 다른 말을 함" in run.log.evidence()
+    assert "This call was not run" in first.text and "This call was not run" in second.text and words.text == "npm 말고 pnpm 으로 해"
+    assert not run.log.declined and "the user said something else instead of approving" in run.log.evidence()
 
 
 def test_the_person_can_change_a_command_before_it_runs(ws):
@@ -332,7 +332,7 @@ def test_a_changed_command_that_is_stopped_is_told_as_the_one_that_ran(ws):
     killed.add("change", call=killed.entries[-1].data["calls"][0]["id"], args={"command": "touch mine"})
     killed.mend()
     assert "`touch mine`" in killed.entries[-2].data["content"] and killed.entries[-2].data["args"] == {"command": "touch mine"}
-    assert result["fate"] == "cut" and result["args"] == {"command": "touch begun; sleep 30"} and "네가 낸 명령은 실행되지 않았다" in result["content"] and "touch begun" in result["content"]
+    assert result["fate"] == "cut" and result["args"] == {"command": "touch begun; sleep 30"} and "the command that you gave was not run" in result["content"] and "touch begun" in result["content"]
 
 
 def test_of_a_long_command_only_what_was_changed_is_told():
@@ -377,7 +377,7 @@ def test_waiting_for_an_approval_does_not_block_cancelling(ws):
 
     took, result = asyncio.run(main())
     assert took < 0.5 and (ws / "a.py").read_text() == "x = 1\n"
-    assert result["fate"] == "never" and "실행되지 않았다" in result["content"]
+    assert result["fate"] == "never" and "The call was not run" in result["content"]
 
 
 # --- tools ---
@@ -397,7 +397,7 @@ def test_tool_that_raises_answers_with_the_error(ws):
     finally:
         (ws / "a.py").chmod(0o644)
     results = [m.text for m in run.model.requests[1] if m.type == "tool"]
-    assert results[0].startswith("오류: PermissionError") and "워크스페이스 밖" in results[1]
+    assert results[0].startswith("Error: PermissionError") and "outside the workspace" in results[1]
 
 
 def test_a_failure_in_the_words_of_a_server_is_one(ws):
@@ -411,7 +411,7 @@ def test_a_failure_in_the_words_of_a_server_is_one(ws):
     lookup = convert_mcp_tool_to_langchain_tool(Session(), Tool(name="lookup", inputSchema={"type": "object", "properties": {"query": {"type": "string"}}}))
     run = Run(ws, [calls(("lookup", {"query": "x"})), says("권한이 없어 찾지 못했다")], extra_tools=[lookup])
     run()
-    assert run.texts(1)[-1] == "오류: Error: 403 Forbidden" and '- #1 lookup("query": "x") → 실패:\n    Error: 403 Forbidden' in run.model.judged[0]
+    assert run.texts(1)[-1] == "Error: Error: 403 Forbidden" and '- #1 lookup("query": "x") → failure:\n    Error: 403 Forbidden' in run.model.judged[0]
 
 
 def test_calls_of_one_reply_run_in_order(ws):
@@ -445,13 +445,13 @@ def test_comparison_waits_for_the_render_it_reads(ws):
         """render"""
         await asyncio.sleep(0.3)
         seen.append("render")
-        return "렌더 완료"
+        return "Rendered"
 
     @tool
     async def screen_diff(before: str, after: str) -> str:
         """compare"""
         seen.append("compare")
-        return "동등"
+        return "Equal"
 
     Run(ws, [calls(("render_page", {"target": "a"}), ("screen_diff", {"before": "a", "after": "b"})), says("같다")], extra_tools=[render_page, screen_diff])()
     assert seen == ["render", "compare"]
@@ -478,7 +478,7 @@ def test_nobody_is_asked_about_a_call_with_an_argument_the_tool_does_not_have(ws
     wrong = calls(("run_command", {"argv": ["ls"], "command": "touch made.txt"}), ("run_command", {"cmd": "sudo -n true"}))
     run = Run(ws, [wrong, says("끝")], approver=lambda n, a: asked.append(a) or True)
     run()
-    assert not asked and not (ws / "made.txt").exists() and all("run_command 의 인자: command" in t for t in run.texts(1)[-2:])
+    assert not asked and not (ws / "made.txt").exists() and all("Arguments of run_command: command" in t for t in run.texts(1)[-2:])
 
 
 def test_command_nobody_was_asked_about_cannot_write(ws, monkeypatch):
@@ -497,7 +497,7 @@ def test_step_limit_ends_the_run(ws):
     run = Run(ws, [lambda m: calls(("run_command", {"command": f"cat a.py; echo {next(n)}"}))], max_calls=12)
     run()
     assert len(run.log.calls) == 12 and len(run.model.requests) < 25
-    assert run.model.options[12].get("tool_choice") == "none" and run.notes(12) == ["limit"] and "12번을 모두 썼다" in run.texts(12)[-1]
+    assert run.model.options[12].get("tool_choice") == "none" and run.notes(12) == ["limit"] and "are used up (limit: 12)" in run.texts(12)[-1]
 
 
 def test_repeated_long_output_counts_as_the_same_result(ws):
@@ -513,7 +513,7 @@ def test_model_that_repeats_one_call_for_ever_is_wound_up_early(ws):
     run = Run(ws, [lambda m: calls(("run_command", {"command": "cat a.py"}))])
     run()
     closing = next(i for i, o in enumerate(run.model.options) if o.get("tool_choice") == "none")
-    assert len(run.log.calls) == 11 and closing == 21 and "되풀이됐다" in run.texts(closing)[-1] and len(run.model.requests) < 40
+    assert len(run.log.calls) == 11 and closing == 21 and "have only repeated what was seen before" in run.texts(closing)[-1] and len(run.model.requests) < 40
 
 
 # --- a server that fails ---
@@ -530,7 +530,7 @@ def test_server_that_stays_down_raises(ws, no_wait):
     run = Run(ws, [calls(EDIT), Dropped("down")], retry_s=0.05)
     with pytest.raises(httpx.TransportError):
         run()
-    assert "수정한 파일: a.py" in run.log.digest()          # the caller can still record what happened
+    assert "changed files: a.py" in run.log.digest()          # the caller can still record what happened
 
 
 class APIError(Exception):
@@ -564,7 +564,7 @@ def test_answer_whose_correction_broke_off_is_in_doubt(ws, no_wait):
     slow = ("run_command", {"command": "sleep 1.3; echo '3 failed'; exit 1", "timeout": 1})
     run = Run(ws, [calls(slow), says("곧 끝난다"), Dropped("down")], retry_s=0.05)
     r = run()
-    assert (r["answer"], r["verdict"]) == ("곧 끝난다", "unverified") and "그 전의 답" in r["verify_detail"]
+    assert (r["answer"], r["verdict"]) == ("곧 끝난다", "unverified") and "the answer before that is shown" in r["verify_detail"]
 
 
 def test_empty_continuation_keeps_the_first_answer(ws):
@@ -628,7 +628,7 @@ def test_window_that_is_smaller_than_believed_is_found_and_kept(ws, monkeypatch)
     assert len(refused) <= 3
 
 
-@pytest.mark.parametrize("files, way_back", [(24, "더 보려면 offset="), (100, "recall(step=")])
+@pytest.mark.parametrize("files, way_back", [(24, "To see more, call again with offset="), (100, "recall(step=")])
 def test_many_files_read_at_once_do_not_end_the_turn(ws, files, way_back):
     for i in range(files):
         (ws / f"f{i}.txt").write_text("".join(f"{i} {n} alpha beta gamma delta\n" for n in range(500)))
@@ -660,7 +660,7 @@ def test_a_retry_after_a_cut_does_not_cut_again(ws, no_wait):
     run = Run(ws, [*filled(ws, 9), Dropped("x"), Dropped("x"), Dropped("x"), says("끝")], work=False, window=40_000)
     run()
     after = [run.texts(i) for i in range(9, 13)]
-    assert after[0] == after[1] == after[2] == after[3] and "(koda: 이 대화의 앞부분은" in after[0][1]
+    assert after[0] == after[1] == after[2] == after[3] and "(koda: The beginning of this conversation" in after[0][1]
 
 
 def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
@@ -679,7 +679,7 @@ def test_trim_keeps_recent_steps_and_what_the_agent_was_sent_back_for(ws):
     run = Run(ws, steps, verdicts=["fail", "pass"], window=42000, extra_tools=[big(i) for i in range(14)])
     run()
     last = run.texts(-1)
-    assert any("데이터 0123456789" in t and "koda: 자리를" not in t for t in last)       # the newest result is whole
+    assert any("데이터 0123456789" in t and "koda: To save room" not in t for t in last)       # the newest result is whole
     assert any("빠진 요구" in t for t in last) and any("고쳐줘" in t for t in last)
 
 
@@ -699,7 +699,7 @@ def test_cancel_stops_the_command_and_leaves_a_record(ws):
 
     run = asyncio.run(main())
     assert not running()
-    assert "수정한 파일: a.py" in run.log.digest() and "도중에 멈춘 호출" in run.log.digest() and command in run.log.digest()
+    assert "changed files: a.py" in run.log.digest() and "calls that stopped halfway" in run.log.digest() and command in run.log.digest()
     assert [e.data.get("fate") for e in run.transcript.entries if e.kind == "tool"] == [None, "cut", "never"]
 
 
@@ -730,7 +730,7 @@ def test_words_of_the_user_reach_the_agent_at_the_next_step(ws):
     run = Run(ws, [calls(EDIT), calls(("write_file", {"path": "b.py", "content": "y"})), says("둘 다 했다")], inbox=inbox)
     run()
     assert run.texts(1)[-1] == "b.py 도 만들어줘"
-    assert "덧붙인 말" in run.model.judged[0] and "- b.py 도 만들어줘" in run.model.judged[0]
+    assert "What the user has added during the work" in run.model.judged[0] and "- b.py 도 만들어줘" in run.model.judged[0]
 
 
 def test_words_that_arrive_with_the_answer_wait_for_the_next_turn(ws):
@@ -775,9 +775,9 @@ def test_long_run_is_cut_as_often_as_needed(ws):
     assert len([c for c in run.log.calls if c[0] == "read_file"]) == 160            # nothing was done twice
     assert SUMMARY in cuts(run) and len(cuts(run)) <= 16                            # and one cut lasts for many steps
     first = run.model.requests[-1][1].text
-    assert first.startswith("(koda: 이 대화의 앞부분은") and first.count("(koda: 이 대화의 앞부분은") == 1
-    assert "사용자: 파일을 모두 읽어줘. 이름은 snake_case 로" in first and "아직 끝나지 않았다" in first and "읽기·검색" in first
-    assert len(memos(run)) == len(cuts(run)) and run.texts()[-1].count("메모") < 3
+    assert first.startswith("(koda: The beginning of this conversation") and first.count("(koda: The beginning of this conversation") == 1
+    assert "User: 파일을 모두 읽어줘. 이름은 snake_case 로" in first and "it is not finished yet" in first and "reads, searches and the like" in first
+    assert len(memos(run)) == len(cuts(run)) and max(text.count("메모") for text in run.texts()) == 1
 
 
 def test_agent_writes_down_what_it_needs_before_a_cut(ws):
@@ -786,7 +786,7 @@ def test_agent_writes_down_what_it_needs_before_a_cut(ws):
         (ws / f"n{i}.txt").write_text("회의 이야기\n" * 500 + f"담당은 사람{i} 이다")
 
     def model(messages):
-        if "적어 둬라" in messages[-1].text:
+        if "the memo that you write now" in messages[-1].text:
             assert run.model.options[-1]["tool_choice"] == "none" and not cuts(run)[len(memos(run)):]      # it still sees everything
             return says(f"n0: 사람0 ... 여기까지 {len(memos(run))}")
         done = len(run.log.calls)
@@ -796,9 +796,9 @@ def test_agent_writes_down_what_it_needs_before_a_cut(ws):
     assert run()["answer"] == "다 읽었다" and 2 < len(memos(run)) == len(cuts(run))
     last = "".join(run.texts())
     # The newest memo takes the place of the others, and nobody sees the question again.
-    assert f"여기까지 {len(memos(run)) - 1}" in last and "여기까지 0" not in last and "적어 둬라" not in last
+    assert f"여기까지 {len(memos(run)) - 1}" in last and "여기까지 0" not in last and "the memo that you write now" not in last
     assert "사람0" not in "".join(run.tokens) and "wait:memo" in run.phases             # a memo for itself is no part of the answer
-    assert "여기까지 0" in make_recall_tool(run.transcript)[0].invoke({"query": "여기까지 0"})
+    assert "n0: 사람0 ... 여기까지 0" in make_recall_tool(run.transcript)[0].invoke({"query": "여기까지 0"})
 
 
 def test_many_files_at_once_push_out_nothing_that_came_before(ws):
@@ -812,9 +812,9 @@ def test_many_files_at_once_push_out_nothing_that_came_before(ws):
     assert run()["answer"] == "다 읽었다" and not memos(run) and SUMMARY not in cuts(run) and "note:cut" in run.phases
     said = [m.text for m in run.model.requests[-1] if m.type == "tool"]
     assert "79번 항목은 값79" in said[0] and "40번 항목은 값40" in said[0]
-    whole = [i for i in range(16) if "전문은 recall" not in said[i + 1]]
+    whole = [i for i in range(16) if "Full text: recall" not in said[i + 1]]
     assert whole == list(range(len(whole))) and 4 < len(whole) < 16 and "15번 회의" in said[16]
-    assert f"{16 - len(whole)}개는 앞뒤만 실었다" in run.model.requests[-1][-1].text         # or it takes them for read
+    assert f"only both ends are given of {16 - len(whole)} of them" in run.model.requests[-1][-1].text         # or it takes them for read
     known = run.agent.session.seen.current
     assert known(ws / "n0.md") and known(ws / "n15.md") is None         # nor may it write over what it has not seen
 
@@ -828,7 +828,7 @@ def test_the_question_for_a_memo_leaves_room_for_itself(ws):
         size, most = run.agent.loop.context.fixed + count_tokens(messages[1:]), run.model.options[-1].get("max_completion_tokens") or 32_000
         if size + most > 48_000:
             return Refused("This model's maximum context length is 48000 tokens")
-        if "적어 둬라" in messages[-1].text:
+        if "the memo that you write now" in messages[-1].text:
             return says("메모")
         done = len(run.log.calls)
         return calls(*(("read_file", {"path": f"{i:03}-a-weekly-meeting-of-the-whole-team.md"}) for i in range(done, done + 5))) if done < 90 else says("다 읽었다")
@@ -843,7 +843,7 @@ def test_an_agent_is_not_told_that_it_reads_again_what_it_has_never_seen(ws):
     looks = [calls(*(("read_file", {"path": f"n{i}.md"}) for i in some)) for some in (range(16), range(12, 16), range(12, 16), range(12))]
     run = Run(ws, [*looks, says("다 읽었다")], work=False, window=60_000)
     assert run()["answer"] == "다 읽었다" and len(memos(run)) > 1
-    told = [re.findall(r"n\d+\.md", m.split("전에 읽은 ")[1].split("다시 읽었다")[0]) if "전에 읽은 " in m else [] for m in memos(run)]
+    told = [re.findall(r"n\d+\.md", m.split("you have read ")[1].split(" again, which you had read before")[0]) if "you have read " in m else [] for m in memos(run)]
     assert told[0] == [] and any(told) and all(int(name[1:-3]) >= 12 for names in told[:2] for name in names)
 
 
@@ -864,8 +864,8 @@ def test_the_question_for_a_memo_names_the_files_that_go(ws):
     asked = []
 
     def model(messages):
-        if "적어 둬라" in messages[-1].text:
-            asked.append((len(run.log.calls), messages[-1].text.split("보이지 않게 되는 파일: ")[1].split(". 하나도")[0].split(", ")))
+        if "the memo that you write now" in messages[-1].text:
+            asked.append((len(run.log.calls), messages[-1].text.split("Files that go out of sight this time: ")[1].split(". Leave none")[0].split(", ")))
             return says("메모")
         done = len(run.log.calls)
         return calls(("read_file", {"path": f"n{done}.md"}), ("run_command", {"command": f"echo {done}"})) if done < 60 else says("다 읽었다")
@@ -890,9 +890,9 @@ def test_a_file_that_was_looked_up_again_goes_under_its_name():
     half._file = lambda result: loop.Loop._file(half, result)
     leaving = lambda first: loop.Loop._leaving(half, first)
     assert [half._file(t.entries[n]) for n in range(2, 17, 2)] == ["a.md", "a.md", "", "b.md", "a.md", "", "", ""]
-    assert "파일: a.md, b.md." in leaving(99) and "파일: a.md." in leaving(8)
+    assert "out of sight this time: a.md, b.md." in leaving(99) and "out of sight this time: a.md." in leaving(8)
     t.add("short", limits={2: 100, 4: 100})
-    assert "파일: b.md, a.md." in leaving(99) and not leaving(8)
+    assert "out of sight this time: b.md, a.md." in leaving(99) and not leaving(8)
 
 
 @pytest.mark.parametrize("edits, goes_round", [(False, True), (True, False)])
@@ -904,10 +904,10 @@ def test_an_agent_that_reads_the_same_again_and_again_hears_of_it(ws, edits, goe
     writes = lambda i: [calls(("write_file", {"path": f"out{i}.txt", "content": "x"}))] if edits else []
     run = Run(ws, [step for i, look in enumerate(looks) for step in (look, *writes(i))] + [says("다 봤다")], work=False, window=24_000)
     run()
-    told = [m for m in memos(run) if "앞부분을 비운다" in m]
+    told = [m for m in memos(run) if "the beginning has been cleared" in m]
     assert len(memos(run)) > 1 and bool(told) is goes_round
     if goes_round:
-        assert "번째로 앞부분을 비운다" in told[0] and ".txt, f" in told[0] and "delegate" in told[0]
+        assert " times in this request" in told[0] and ".txt, f" in told[0] and "delegate" in told[0]
 
 
 def test_the_thought_before_a_memo_does_not_take_its_room(ws):
@@ -915,7 +915,7 @@ def test_the_thought_before_a_memo_does_not_take_its_room(ws):
     limits = []
 
     def model(messages):
-        if "적어 둬라" in messages[-1].text:
+        if "the memo that you write now" in messages[-1].text:
             limits.append(run.model.options[-1].get("max_completion_tokens"))
             return says("값 " * 9000 + "꼬리")
         done = len(run.log.calls)
@@ -931,7 +931,7 @@ def test_the_thought_before_a_memo_does_not_take_its_room(ws):
 
 def test_cut_comes_also_when_nothing_could_be_written_down(ws):
     def model(messages):
-        if "적어 둬라" in messages[-1].text:
+        if "the memo that you write now" in messages[-1].text:
             return ValueError("no such tool_choice")
         done = len(run.log.calls)
         return calls(("read_file", {"path": f"f{done}.txt"})) if done < 60 else says("다 읽었다")
@@ -940,7 +940,7 @@ def test_cut_comes_also_when_nothing_could_be_written_down(ws):
         (ws / f"f{i}.txt").write_text(("abcdefgh " * 60 + "\n") * 10)
     run = Run(ws, [model], work=False, window=40_000, memo=None)
     assert run()["answer"] == "다 읽었다" and cuts(run) and not memos(run)
-    assert "읽기·검색" in run.model.requests[-1][1].text            # what koda has seen is there all the same
+    assert "reads, searches and the like" in run.model.requests[-1][1].text            # what koda has seen is there all the same
 
 
 def test_window_that_is_smaller_than_believed(ws):
@@ -972,7 +972,7 @@ def test_what_a_summary_left_out_is_found_again(ws):
     run.model.steps = [then_look]
     run()
     found, whole = [m.text for m in run.model.requests[-1] if m.type == "tool"][-2:]
-    assert "read_file 결과" in found.splitlines()[0] and whole.endswith("끝 23") and "파일 23" in whole
+    assert "read_file result" in found.splitlines()[0] and whole.endswith("끝 23") and "파일 23" in whole
 
 
 def words(n, i=0):
@@ -1000,10 +1000,10 @@ def test_one_request_of_very_many_steps(ws, window):
         last = messages[-1].text
         if refused:
             return refused
-        if "적어 둬라" in last:
+        if "the memo that you write now" in last:
             return reply(says(words(800, len(memos(run)))))
         if messages[-1].type == "tool":
-            whole.append("[" in last[:40] and last.rstrip().endswith("끝"))
+            whole.append("[" in last[:40] and last.rstrip().endswith("끝") and "koda: To save room" not in last)
         done = sum(e.kind == "tool" for e in run.transcript.entries)
         (ws / "f.txt").write_text(words(500, done) + "끝\n")
         return reply(calls(("run_command", {"command": f"cat f.txt # {done}"}), text=words(30, done)) if done < 110 else says("다 했다"))
@@ -1071,7 +1071,7 @@ def test_an_answer_that_comes_before_the_result_of_a_command_is_sent_back_with_w
     slow = ("run_command", {"command": "echo started; sleep 1.8; echo 'passed: 3' > r.txt; cat r.txt; exit 4", "timeout": 1})
     run = Run(ws, [calls(EDIT, slow), says("테스트를 돌려 두었다"), calls(("job", {"action": "wait"})), says("4 로 끝났다")])
     r = run()
-    assert r["answer"] == "4 로 끝났다" and run.notes(2) == ["job"] and "작업 1 · 실행 중" in run.texts(2)[-1] and "started" in run.texts(2)[-1]
+    assert r["answer"] == "4 로 끝났다" and run.notes(2) == ["job"] and "job 1 · running" in run.texts(2)[-1] and "Output so far:\nstarted" in run.texts(2)[-1]
     assert "exit_code=4" in run.texts(3)[-1] and "A r.txt" in run.model.judged[0]          # what it wrote after its call is still the work of this turn
 
 
@@ -1094,7 +1094,7 @@ def test_a_server_holds_up_no_answer(ws, quick):
 
 def test_what_the_agent_leaves_running_is_named_once(ws, quick):
     run = Run(ws, [calls(("run_command", {"command": "sleep 35.52", "timeout": 1})), says("돌고 있다"), says("그대로 둡니다")], jobs=quick)
-    assert run()["answer"] == "그대로 둡니다" and run.notes() == ["job"] and "실행 중" in run.texts()[-1]
+    assert run()["answer"] == "그대로 둡니다" and run.notes() == ["job"] and "job 1 · running" in run.texts()[-1]
     later = Run(ws, [says("4")], work=False, transcript=run.transcript, jobs=quick)
     assert later()["answer"] == "4" and len(later.model.requests) == 1 and len(quick.running()) == 1
 
@@ -1106,10 +1106,10 @@ def test_what_has_ended_since_is_told_in_the_next_turn(ws, quick):
     later = Run(ws, [says("서버가 죽었다")], work=False, transcript=first.transcript, jobs=quick)
     later()
     said = later.texts()[-1]
-    assert "exit_code=3" in said and said.index("port taken") < said.index("사용자의 말은") < said.index("고쳐줘") and not quick.all()
+    assert "exit_code=3" in said and said.index("port taken") < said.index("The user's words are below this") < said.index("고쳐줘") and not quick.all()
     again = Run(ws, [says("4")], work=False, transcript=first.transcript, jobs=quick)
     again()
-    assert "그 사이 끝났다" not in again.texts()[-1]        # once is enough
+    assert "have ended meanwhile" not in again.texts()[-1]        # once is enough
     t = first.transcript                                    # the job is forgotten, so its result must outlive the next cut
     assert "exit_code=3" in compose(t, len(t.entries), len(t.entries), {}, "", 5000) and "port taken" in make_recall_tool(t)[0].invoke({"query": "exit_code=3"})
 
@@ -1173,7 +1173,7 @@ def test_the_result_of_a_job_is_on_record_as_that_of_its_command(ws):
     slow = ("run_command", {"command": "sleep 1.3\npython3 -m py_compile a.py nothing.py", "timeout": 1})
     run = Run(ws, [calls(EDIT, slow), calls(("job", {"action": "wait"})), says("실패했다")])
     run()
-    assert "py_compile a.py nothing.py) → 성공:\n    exit_code=1\n" in run.model.judged[0]
+    assert "py_compile a.py nothing.py) → success:\n    exit_code=1\n" in run.model.judged[0]
 
 
 def test_server_that_died_at_once_is_noticed(ws, quick):
@@ -1192,7 +1192,7 @@ def test_file_is_not_overwritten_unseen(ws):
     run = Run(ws, [calls(write), calls(("read_file", {"path": "CHANGES.txt"})), calls(write), says("썼다")])
     run()
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
-    assert "본 기록이 없다" in results[0] and results[2].startswith("덮어씀") and (ws / "CHANGES.txt").read_text() == "새 줄\n"
+    assert "there is no record that you have seen" in results[0] and results[2].startswith("Overwritten") and (ws / "CHANGES.txt").read_text() == "새 줄\n"
 
 
 @pytest.mark.parametrize("look", [[("read_file", {"path": "b.py"})], [("read_file", {"path": f"{name}.py"}) for name in "bcdefghi"]])
@@ -1206,8 +1206,8 @@ def test_a_file_that_was_cut_for_its_length_is_not_overwritten(ws, look):
     run()
     results = [m.text for m in run.model.requests[-1] if m.type == "tool"]
     first, last = results[len(look)], results[-1]
-    assert "300줄 중 1–" in results[0]
-    assert "모두 본 기록이 없다" in first and last.startswith("덮어씀")
+    assert re.search(r"\(lines 1-\d+ of 300 shown", results[0])
+    assert "there is no record that you have seen all of it" in first and last.startswith("Overwritten")
 
 
 def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(ws):
@@ -1219,10 +1219,10 @@ def test_what_somebody_has_changed_since_is_read_again_before_it_is_overwritten(
     first = Run(ws, [calls(("write_file", {"path": "b.py", "content": "1"})), calls(("write_file", {"path": "b.py", "content": "2"})), user_edits, says("끝")], seen=seen)
     first()
     results = [m.text for m in first.model.requests[-1] if m.type == "tool"]
-    assert results[1].startswith("덮어씀") and "마지막으로 본 뒤에 바뀌었다" in results[2] and (ws / "b.py").read_text() == "2, 사용자의 줄"
+    assert results[1].startswith("Overwritten") and "has changed since you last saw it" in results[2] and (ws / "b.py").read_text() == "2, 사용자의 줄"
     later = Run(ws, [calls(("write_file", {"path": "b.py", "content": "4"})), says("끝")], transcript=first.transcript, seen=seen)         # known in the next turn too
     later()
-    assert "마지막으로 본 뒤에 바뀌었다" in [m.text for m in later.model.requests[-1] if m.type == "tool"][-1]
+    assert "has changed since you last saw it" in [m.text for m in later.model.requests[-1] if m.type == "tool"][-1]
 
 
 def test_answer_in_chinese_is_written_again(ws):
@@ -1248,10 +1248,10 @@ def test_what_the_user_takes_back_during_the_work_is_not_missing(ws):
     run = Run(ws, [calls(EDIT), says("a.py 를 고쳤고 b.py 는 말씀대로 두었습니다.")], task="둘 다 고쳐줘", inbox=lambda: [said.pop()] if said else [])
     run()
     asked = run.model.judged[0]
-    assert asked.index("둘 다 고쳐줘") < asked.index("[일하는 도중에 사용자가 덧붙인 말") < asked.index("- b.py 는 다른 사람이") and "요청에서 빠졌" in asked
+    assert asked.index("둘 다 고쳐줘") < asked.index("[What the user has added during the work") < asked.index("- b.py 는 다른 사람이") and "is no longer part of the request" in asked
     failed = Run(ws, [calls(("edit_file", {"path": "a.py", "old": "x = 2", "new": "x = 3"})), says("고쳤습니다."), says("그대로 두었습니다.")], verdicts=["fail", "pass"])
     failed()
-    assert "이 의견보다 앞선다" in failed.texts(2)[-1] and "사용자의 말과 맞는가" in failed.texts(2)[-1]
+    assert "come before this opinion" in failed.texts(2)[-1] and "agree with the user's words" in failed.texts(2)[-1]
 
 
 def test_leave_the_user_has_asked_for_is_asked(ws):
@@ -1289,8 +1289,8 @@ def test_verifier_knows_what_was_asked_before(ws):
         run = Run(ws, [calls(("write_file", {"path": f"f{i}.py", "content": "1"})), says("했다")], transcript=t, task=f"규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 {i}" + " 설명" * 2000 * (i == 2))
         run()
         t.end()
-    seen = run.model.judged[0].split("[지금 요청]")[0]
-    assert "1번째: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and seen.count(" 설명") == 2000         # word for word: half a request reads like another one
+    seen = run.model.judged[0].split("[Current request]")[0]
+    assert "Request 1: 규칙: 끝날 때마다 CHANGES.txt 에 적어. 일 1" in seen and seen.count(" 설명") == 2000         # word for word: half a request reads like another one
 
 
 def _earlier(ws, asked: list[str], task: str, answer: str, **kw) -> str:
@@ -1303,7 +1303,7 @@ def _earlier(ws, asked: list[str], task: str, answer: str, **kw) -> str:
     (ws / "a.py").write_text("x = 1\n")
     run = Run(ws, [calls(EDIT), says(answer)], transcript=t, task=task, **kw)
     run()
-    return run.model.judged[0].split("[지금 요청]")[0]
+    return run.model.judged[0].split("[Current request]")[0]
 
 
 def test_verifier_reads_the_earlier_requests_the_newest_first(ws):
@@ -1314,10 +1314,10 @@ def test_verifier_reads_the_earlier_requests_the_newest_first(ws):
         t.end()
     run = Run(ws, [calls(EDIT), says("만들었습니다")], transcript=t, task="다음 화면도")
     run()
-    seen = run.model.judged[0].split("[지금 요청]")[0]
-    assert all(text in seen for text in asked) and seen.index("1번째: 규칙이야") < seen.index("29번째: ")
+    seen = run.model.judged[0].split("[Current request]")[0]
+    assert all(text in seen for text in asked) and seen.index("Request 1: 규칙이야") < seen.index("Request 29: ")
     short = run.agent._earlier(2000)            # where there is less room, the older the shorter
-    assert asked[-1] in short and asked[-6] not in short and "자 생략)…" in short and len(short) < 2100
+    assert asked[-1] in short and asked[-6] not in short and "…(characters left out: " in short and len(short) < 2100
 
 
 def test_a_revised_specification_is_shown_beside_the_first(ws):
@@ -1337,11 +1337,11 @@ def test_what_goes_on_is_shown_whole_however_long_the_session_is(ws, before):
     demands = "요구 사항\n" + "\n".join(f"REQ-{i:02d}: 모듈 {i} 를 새 클라이언트로 옮기고 확인한다" for i in range(80))
     for _ in range(2):
         t.user(demands)
-        t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다.)")
+        t.note("stopped", "(koda: The request above stopped before it was finished.)")
         t.end()
     run = Run(ws, [calls(EDIT), says("끝냈다")], transcript=t, task="계속해줘")
     run()
-    seen = run.model.judged[0].split("[지금 요청]")[0]
+    seen = run.model.judged[0].split("[Current request]")[0]
     assert seen.count("REQ-00") == 2 == seen.count("REQ-40") == seen.count("REQ-79") and "탭 대신 빈칸" in seen and len(seen) < 41_000
 
 
@@ -1353,7 +1353,7 @@ def test_a_request_that_was_taken_back_is_marked(ws):
         t.end()
     run = Run(ws, [calls(EDIT), says("고쳤다")], transcript=t, task="출고일을 보여줘", turns=lambda: [{"request": 0}, {"request": 3, "undone": True}])
     run()
-    assert "2번째 (되돌림): 앞으로 날짜는" in run.model.judged[0] and "1번째: head()" in run.model.judged[0]
+    assert "Request 2 (undone): 앞으로 날짜는" in run.model.judged[0] and "Request 1: head()" in run.model.judged[0]
 
 
 def test_verifier_knows_the_rules_that_hold_for_every_request(ws):
@@ -1361,7 +1361,7 @@ def test_verifier_knows_the_rules_that_hold_for_every_request(ws):
     Memory(ws).remember("고친 것은 docs/history.md 에 적는다")
     run = Run(ws, [calls(EDIT), says("고쳤다")])
     run()
-    rules, noted = run.model.judged[0].split("[프로젝트 규칙")[1].split("[기억해 둔 것")
+    rules, noted = run.model.judged[0].split("[Project rules")[1].split("[Memory")
     assert "탭 대신 빈칸" in rules and "docs/history.md 에 적는다" in noted
 
 
@@ -1370,9 +1370,9 @@ def test_verifier_sees_what_was_remembered_in_this_turn_and_that_nothing_was(ws)
     rule = "오류 문구는 언제나 영어로 쓴다"
     kept, forgot = Run(ws, [calls(EDIT, ("remember", {"text": rule})), says("고쳤다")], own_tools=make_memory_tool(Memory(ws))), Run(ws, [calls(EDIT), says("고쳤다")])
     forgot()
-    assert "[기억해 둔 것" in (seen := forgot.model.judged[0]) and seen.split("[기억해 둔 것")[1].strip().endswith("(없음)")
+    assert "[Memory" in (seen := forgot.model.judged[0]) and seen.split("[Memory")[1].strip().endswith("(none)")
     kept()
-    assert rule in kept.model.judged[0].split("[기억해 둔 것")[1]
+    assert rule in kept.model.judged[0].split("[Memory")[1]
 
 
 def test_who_does_not_want_a_judge_has_none(ws):
@@ -1386,12 +1386,12 @@ def test_verifier_knows_the_request_that_was_broken_off(ws):
     spec = "요구 사항\n" + "\n".join(f"REQ-{i:02d}: 모듈 {i} 를 옮긴다" for i in range(80))
     for text in (spec, "계속해줘"):
         t.user(text)
-        t.note("stopped", "(koda: 앞 요청은 답이 나오기 전에 멈췄다. 그때까지 한 일: 수정한 파일: m1.py)")
+        t.note("stopped", "(koda: The request above stopped before it was finished. Done until then: changed files: m1.py)")
         t.end()
     run = Run(ws, [calls(EDIT), says("끝냈다")], transcript=t, task="계속해줘")
     run()
     judged = run.model.judged[0]
-    assert "REQ-00" in judged and "REQ-79" in judged and "1번째 (중단됨)" in judged and "수정한 파일: m1.py" in judged
+    assert "REQ-00" in judged and "REQ-79" in judged and "Request 1 (stopped)" in judged and "changed files: m1.py" in judged
 
 
 def test_names_no_server_takes_back(ws):
@@ -1399,14 +1399,14 @@ def test_names_no_server_takes_back(ws):
     run()
     sent = [c["name"] for m in run.model.requests[1] for c in getattr(m, "tool_calls", [])]
     results = [m.text for m in run.model.requests[1] if m.type == "tool"]
-    assert sent == ["functions_read_file", "multi_tool_use_parallel", "unknown"] and all("도구는 없다" in r and "read_file" in r for r in results)
+    assert sent == ["functions_read_file", "multi_tool_use_parallel", "unknown"] and all("There is no tool" in r and "read_file" in r for r in results)
 
 
 @pytest.mark.parametrize("piece", ["/pm", "한 번 더 확인합니다. ", "\n\nHmm, wait. " + "The screenshot might only capture the rocket in flight, and that is fine. " * 3 + "Let's render it."])
 def test_a_reply_that_goes_in_circles_is_broken_off(ws, piece):
     run = Run(ws, [calls(READ), says("값은 이렇다." + piece * (9000 // len(piece))), says("찾았다")], work=False)
     assert run()["answer"] == "찾았다" and run.phases.count("lost:endless") == 1
-    assert "되풀이되어 끊고" in run.texts()[-1] and not any(piece * 9 in t for t in run.texts())
+    assert "repeated the same text without end, so it was broken off" in run.texts()[-1] and not any(piece * 9 in t for t in run.texts())
 
 
 @pytest.mark.parametrize("ending", ["stop", "length"])
@@ -1435,7 +1435,7 @@ def test_a_call_that_writes_one_thing_over_and_over_is_broken_off():
 
     for text in ("# end\\n" * 20_000, "\\u00e9" * 20_000):
         got = reply(text)
-        assert got.bad and got.keep is None and not got.calls and "바뀐 파일도 없다" in got.note and len("".join(sent)) < 6000
+        assert got.bad and got.keep is None and not got.calls and "no file has changed" in got.note and len("".join(sent)) < 6000
     row = "[0, 0, 0, 0, 0, 0, 0, 0],\\n"            # a map in a game
     for text, how in ((row * 120, {}), ("".join(f"[{i}, 0, 0, 0],\\n" for i in range(3000)), {}), (row * 350, {"watch": False})):
         assert [c["name"] for c in reply(text, **how).calls] == ["edit_file"]
@@ -1443,7 +1443,7 @@ def test_a_call_that_writes_one_thing_over_and_over_is_broken_off():
 
 def test_an_answer_goes_on_where_it_was_cut_although_its_next_part_went_in_circles(ws):
     run = Run(ws, [says("1장. 처음은 이렇", finish="length"), says("그리고 " * 1200), says("습니다. 2장. 끝.")], work=False)
-    assert run()["answer"] == "1장. 처음은 이렇습니다. 2장. 끝." and "끊긴 자리부터" in run.texts()[-1]
+    assert run()["answer"] == "1장. 처음은 이렇습니다. 2장. 끝." and "from where it broke off" in run.texts()[-1]
 
 
 def test_what_the_user_wants_over_and_over_is_written(ws):
@@ -1467,7 +1467,7 @@ def test_the_screen_is_told_of_a_picture_and_the_log_keeps_its_place(ws):
     @tool(response_format="content_and_artifact")
     async def draw() -> tuple:
         """Draws."""
-        return "그렸다", Drawn(PNG, "home")
+        return "Drawn", Drawn(PNG, "home")
 
     run = Run(ws, [calls(("draw", {})), says("끝")], extra_tools=[draw])
     run.agent.loop.calls.output._store = ArtifactStore(ws.root, "s")

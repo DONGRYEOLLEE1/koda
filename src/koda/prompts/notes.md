@@ -2,269 +2,269 @@ What koda itself says to the model in the middle of a conversation. One section 
 note_text(name, **fields) in prompts/__init__.py fills them in and puts `(koda: ...)` around it, so the frame does not stand here.
 
 ## memo_wanted
-대화가 길어져 곧 앞부분이 보이지 않게 된다. 남는 것은 사용자의 말, 최근 몇 단계, 그리고 네가 지금 적는 메모다. 도구 결과와 생각, 네가 쓴 글 가운데 남은 일에 필요한 것을 지금 적어 둬라. 도구를 부르지 말고 글로만 적는다.
-- 알아낸 값과 결론: 파일이나 항목마다 하나씩, 이름과 값을 정확히 옮긴다. 확실하지 않은 것은 확실하지 않다고 적는다.
-- 정한 것과 그 이유, 해 봤지만 안 된 것.
-- 끝낸 일과 남은 일: 일을 작은 부분으로 나눠 부분마다 끝났는지와 그 결론을 적는다. 지금 보이는 것으로 판단할 수 있는 부분은 여기서 판단해 끝낸다. 미루면 같은 것을 다시 읽어야 한다.
-- 사용자가 말한 이름, 형식, 숫자, 규칙은 네 말로 바꿔 적지 않는다. 남은 일에 필요하면 원문을 따옴표 안에 글자 그대로 옮긴다. 앞뒤에 말을 붙이거나 고쳐 적으면, 그 뒤로는 원문 대신 메모를 따르게 된다.
-이 메모가 앞선 메모를 대신한다. 앞선 메모에서 아직 필요한 것은 적힌 그대로 옮기고, 파일에 적어 둔 것은 어디에 있는지만 적는다. 중요한 것부터 적고 {tokens}토큰을 넘기지 않는다. 넘으면 뒤가 잘린다.
+The conversation has become long, and its beginning will soon be out of sight. What stays is the user's words, the last few steps, and the memo that you write now. Write down now what the rest of the work needs from the tool results, your thoughts and what you have written. Do not call a tool, write text only.
+- Values and conclusions that you have found: one entry for each file or item, with names and values copied exactly. Where something is not certain, write that it is not certain.
+- What you have decided and why, and what you have tried that did not work.
+- What is finished and what is left: divide the work into small parts, and write for each part whether it is finished, and its conclusion. If you can judge a part by what you see now, judge it here and finish it. If you put it off, you have to read the same again.
+- Do not put names, formats, numbers and rules that the user has stated into your own words. If the rest of the work needs them, copy the original letter for letter in quotation marks. If you add words around it or change it, you will follow the memo from then on instead of the original.
+This memo takes the place of the earlier one. Copy what is still needed from the earlier one just as it is written there, and of what you have written into a file say only where it is. Write what matters most first, and do not go over {tokens} tokens. If it is longer, its end is cut off.
 
 ## leaving
-이번에 보이지 않게 되는 파일: {files}. 하나도 빼지 말고, 파일마다 남은 일에 필요한 것을 판단해 한 줄씩 적는다. 여기 적지 않은 것은 다시 읽어야 한다.
+Files that go out of sight this time: {files}. Leave none of them out. Judge for each file what the rest of the work needs from it, and write one line on each. What you do not write down here has to be read again.
 
 ## again
-이 요청에서 {times}번째로 앞부분을 비운다. 지난번 뒤로 바뀐 파일은 없고, 전에 읽은 {files} 를 다시 읽었다. 이 일에 필요한 것이 한꺼번에 다 들어가지 않는다는 뜻이다. 다시 모두 읽고 시작하면 또 여기로 온다. 끝낸 부분이 하나라도 늘게 메모를 적고, 그 뒤에는 남은 부분 하나를 골라 거기 필요한 곳만 읽고 끝낸 다음 다음 것으로 넘어가라.
+With this, the beginning has been cleared {times} times in this request. No file has changed since the last time, and you have read {files} again, which you had read before. This means that what this work needs does not all fit in at once. If you start by reading all of it again, you will come back to this point. Write the memo so that at least one more part is finished. After that, choose one of the parts that are left, read only the places it needs, finish it, and then go on to the next.
 
 ## again_share
-남은 부분이 여럿이면 부분마다 하나씩 `explore`(조사)나 `delegate`(수정까지)에 맡기는 것이 낫다. 하위 에이전트는 저마다 자기 자리에서 읽고 결론만 돌려준다.
+If several parts are left, it is better to give each part to an `explore` (to look into it) or a `delegate` (to make the changes too) of its own. Each sub-agent reads in a space of its own and returns only the conclusion.
 
 ## memo
-대화가 길어 앞부분을 줄였다. 그 전에 네가 적어 둔 메모다. 하던 일이 있으면 이어서 하라. 끝난 것으로 적은 부분은 다시 확인하지 말고, 남은 부분에 필요한 곳만 읽는다. 항목이 여럿인 일이면 하나를 끝낼 때마다 결과를 파일에 바로 적는다. 파일에 적은 것은 앞부분이 또 비워져도 남는다.
+The conversation was long, so its beginning was shortened. This is the memo that you wrote before that. If you were in the middle of some work, go on with it. Do not check again the parts that are written down as finished, and read only the places that the remaining parts need. If the work has several items, write the result into a file right away each time you finish one. What is written in a file stays, even when the beginning is cleared again.
 
 {memo}
 
 ## memo_between
-대화를 줄여 앞부분을 요약으로 바꿨다. 그 전에 네가 적어 둔 메모다.
+The conversation was shortened, and its beginning was replaced with a summary. This is the memo that you wrote before that.
 
 {memo}
 
-이 메모는 너만 본다. 다음 요청에 필요한 것만 여기서 쓴다. 남은 일로 적은 것은 사용자가 이어서 하자고 할 때 한다. 그 전에는 하지도 않고, 답에서 남아 있다고 말하지도 않는다.
+Only you see this memo. Use only what the next request needs from it. Do the work that is written there as left only when the user says to go on with it. Before that, do not say in an answer that it is left.
 
 ## summary
-이 대화의 앞부분은 길이 때문에 아래 요약으로 바꿨다. 새 요청이 아니라 지금까지 있었던 일이다. 사용자의 말은 원문이고, 긴 것은 앞뒤만 남아 있다. "한 일" 은 그 요청에서 실제로 한 것을 koda 가 적은 것이다. 대괄호 안은 단계 번호다.
-- 사용자가 정한 규칙과 이미 정한 것은 지금도 유효하다. 나중에 바꾼 것이 있으면 나중 것이 맞다.
-- 여기에 없는 값, 오류 문구, 파일 내용을 기억나는 것처럼 적지 마라. 필요하면 `recall(step=번호)` 로 그 단계의 전문을 보거나 `recall(query=...)` 로 찾아라.
-- 파일은 그 뒤에 바뀌었을 수 있으니 지금 내용은 파일에서 확인하라. 요구나 규칙이 적힌 파일로 일하던 중이면, 이어서 하기 전에 그 파일을 다시 읽어라.
+The beginning of this conversation was replaced with the summary below because of its length. It is not a new request, it is what has happened so far. The user's words are the original text, and of long ones only both ends are left. "Done" is what was really done in that request, written down by koda. The numbers in square brackets are step numbers.
+- The rules that the user has set and what has already been decided still hold. If something was changed later, the later one is right.
+- Do not write values, error messages or file contents that are not here as if you remembered them. When you need them, see the full text of that step with `recall(step=number)`, or search with `recall(query=...)`.
+- Files may have changed since then, so check in the file what it holds now. If you were working from a file that has requirements or rules in it, read that file again before you go on.
 
 ## beginning
-자리가 없어 첫머리만 남겼다. 전문은 recall(step={step})
+There is no room, so only the beginning is kept. Full text: recall(step={step})
 
 ## left_out
-이보다 오래된 요청 {count}개는 길이 때문에 뺐다. recall(query=...) 로 찾을 수 있다.
+Requests older than these, left out for length: {count}. They can be found with recall(query=...).
 
 ## running
-지금 하고 있는 요청은 [{step}] 이고 아직 끝나지 않았다. 처음부터 다시 하지 말고 이어서 하라. 같은 일을 되풀이하기 전에 지금 상태부터 확인한다. 지금까지 한 일: {did}
+The request you are working on now is [{step}], and it is not finished yet. Do not start over, go on with it. Check the present state before you do the same work again. Done so far: {did}
 
 ## limit
-{why}. 도구를 호출하지 말고 지금까지의 결과로 답하라. 끝낸 것과 끝내지 못한 것을 구분해 적어라.
+{why}. Do not call a tool, answer with the results so far. Tell apart in the answer what is finished and what is not.
 
 ## go_on
-답이 출력 한도에서 잘렸다. 같은 내용을 되풀이하지 말고 끊긴 자리부터 이어서 써라.
+The answer was cut off at the output limit. Do not repeat the same content, go on writing from where it broke off.
 
 ## thought_too_long
-생각이 출력 한도를 다 써서 답도 도구 호출도 나오지 않았다. 다음 한 단계만 짧게 정하고 바로 도구를 호출하거나 답하라. 쓰던 답이 앞에서 잘렸으면 끊긴 자리부터 이어서 써라.
+The thinking used up the output limit, so there was neither an answer nor a tool call. Decide only the next step, briefly, and call a tool or answer at once. If an answer that you were writing was cut off before this, go on writing from where it broke off.
 
 ## circles
-방금 응답은 같은 글이 끝없이 되풀이되어 끊고 버렸다. 실행된 것도 바뀐 파일도 없다. 되풀이되던 부분을 빼고 다시 하라. 쓰던 답이 앞에서 잘렸으면 끊긴 자리부터 이어서 써라. 같은 줄이 정말 그만큼 필요하면 그것을 만드는 짧은 명령을 실행하고, 사용자가 그런 되풀이를 청한 것이면 다시 써라.
+The last reply repeated the same text without end, so it was broken off and thrown away. Nothing was run and no file has changed. Do it again without the part that was repeated. If an answer that you were writing was cut off before this, go on writing from where it broke off. If the same line is really needed that many times, run a short command that makes it, and if the user has asked for such a repetition, write it again.
 
 ## cut_call
-응답이 출력 한도에서 잘려 이 도구 호출은 실행하지 않았다. 파일은 바뀌지 않았다. 내용을 나눠라: write_file 로 앞부분을 먼저 만들고, 나머지는 patch_file 의 파일 끝 삽입이나 edit_file 로 이어 붙여라.
+The reply was cut off at the output limit, so this tool call was not run. No file has changed. Split the content: make the first part with write_file, then add the rest with patch_file, inserting at the end of the file, or with edit_file.
 
 ## bad_json
-도구 인자가 올바른 JSON 이 아니라 실행하지 않았다. 따옴표와 역슬래시를 이스케이프해 같은 호출을 다시 하라.
+The tool arguments were not valid JSON, so the call was not run. Escape quotation marks and backslashes and make the same call again.
 
 ## interrupted
-이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라.
+koda stopped before this call was finished. It is not known how far it got, so check the present state if you need to.
 
 ## not_begun
-이 호출을 실행하기 전에 koda 가 멈췄다. 실행되지 않았다.
+koda stopped before it ran this call. The call was not run.
 
 ## killed
-앞 요청을 하는 도중에 koda 가 꺼졌다. 이어서 할 때는 같은 일을 되풀이하기 전에 지금 상태부터 확인하라.
+koda was closed in the middle of the request above. When you go on with it, check the present state before you do the same work again.
 
 ## rejected
-바로 앞 답은 검증을 통과하지 못했다. 확인되지 않은 것으로 다뤄라. 검증 의견: {why}
+The answer right before this did not pass the verification. Treat it as not confirmed. Opinion of the verifier: {why}
 
 ## stopped
-앞 요청은 끝나기 전에 멈췄다({why}). 이미 나온 답이 있어도 확인되지 않은 것으로 다루고, 끝나지 않은 일이 있을 수 있으니 이어서 할 때는 지금 상태부터 본다.
-그때까지 한 일: {done}
-쓰다 만 답 가운데 사용자가 본 것: {seen}
+The request above stopped before it was finished ({why}). Even if there is an answer already, treat it as not confirmed. Some of the work may not be finished, so when you go on with it, look at the present state first.
+Done until then: {done}
+What the user has seen of the answer that was being written: {seen}
 
 ## undone
-사용자가 /undo 로 요청 "{task}" 에서 바꾼 것을 되돌렸다. 이 파일들은 그 요청 이전의 내용이다: {files}
-되돌리기 직전의 파일이 있는 곳: {aside}
+With /undo the user has taken back what was changed in the request "{task}". These files have the content from before that request: {files}
+Where the files are as they were right before the undo: {aside}
 
 ## shortened
-자리를 아끼려고 {chars}자 중 앞뒤만 남겼다. 전문은 recall(step={step})
+To save room, only both ends of {chars} characters are kept. Full text: recall(step={step})
 
 ## portions
-한 번에 받은 결과가 창보다 커서 {cut}개는 앞뒤만 실었다. 가운데는 아직 보지 않은 것이니 본 것으로 치지 않는다. 온전히 실린 것에서 필요한 것을 먼저 알아내 적어 두고, 나머지는 들어갈 만큼씩 나눠 다시 본다.
+The results that came at once were larger than the window, so only both ends are given of {cut} of them. You have not seen the middle yet, so do not count it as seen. First find out what you need from the results that are given whole and write it down, then look at the rest again, in portions that fit.
 
 ## job
-답이 나왔지만, 네가 띄운 명령 가운데 결과를 아직 보지 않은 것이 있다. '실행 중' 인 것의 결과가 필요하면 job(action="wait") 로 기다리고, 서버처럼 계속 돌 것이면 그대로 둔다. 할 일이 남았으면 이어서 하고, 아니면 다시 답하라. 방금 쓴 답은 사용자에게 보이지 않으니 마지막 답에는 요청 전체에 대한 보고를 적는다.
+There is an answer, but you have not yet seen the result of some of the commands that you have started. If you need the result of one that is 'running', wait for it with job(action="wait"), and if it is meant to keep running, like a server, leave it as it is. If there is work left, go on with it, otherwise answer again. The user does not see the answer you have just written, so write a report on the whole request in the last answer.
 
 {results}
 
 ## jobs_over
-뒤에서 돌던 작업이 그 사이 끝났다.
+Jobs that were running in the background have ended meanwhile.
 
 {results}
 
-작업의 결과는 여기까지다. 사용자의 말은 이 아래에 있다.
+The results of the jobs end here. The user's words are below this.
 
 ## wrong_arguments
-인자가 맞지 않아 실행하지 않았다({problems}). {tool} 의 인자: {names}
+The arguments do not fit, so the call was not run ({problems}). Arguments of {tool}: {names}
 
 ## no_more_calls
-{why}. 실행하지 않았다. 더는 도구를 호출하지 말고 지금까지 알아낸 것으로 답하라.
+{why}. The call was not run. Do not call any more tools, answer with what you have found out so far.
 
 ## nothing_new
-앞에서 한 호출이고, 마지막 {times}번의 호출이 새로 알려 준 것이 없어 실행하지 않았다. 기다리는 것이면 `sleep` 을 앞에 붙인 명령이나 job 으로 한 번에 기다리고, 아니면 다른 방법을 쓰거나 다음 단계로 넘어가라.
+You have made this call before, and the last {times} calls have told you nothing new, so it was not run. If you are waiting for something, wait for it in one go, with a command that has `sleep` in front or with job. Otherwise use another way or go on to the next step.
 
 ## went_well
-앞에서 `{failed}` 는 exit_code={code} 로 끝났고, 거기에 무언가를 더한 이 명령은 통했다. 이 프로젝트에서 늘 이렇게 해야 하는 것이면 다음 세션이 다시 헤매지 않게 통한 명령을 그대로 remember 로 적어 둔다. 이번에만 필요한 것이거나 비밀값이 들어 있으면 적지 않는다.
+Before this, `{failed}` ended with exit_code={code}, and this command, which adds something to it, worked. If it always has to be done like this in this project, write down the command that worked, just as it is, with remember, so that the next session does not have to find it out again. If it is needed only this time, or has a secret in it, do not write it down.
 
 ## output_cut
-출력이 길어 가운데를 뺐다. 전체는 read_artifact('{id}', start_line, end_line) 로 본다. 총 {lines}줄이다.
+The output is long, so its middle was left out. See the whole with read_artifact('{id}', start_line, end_line). Lines in all: {lines}.
 
 ## no_picture
-{kind}: 도구가 돌려준 그림이나 파일은 여기 싣지 못한다. 글로 된 결과를 주는 도구를 쓰거나, 파일로 저장해 analyze_image 로 보라.
+{kind}: a picture or file that a tool has returned cannot be put here. Use a tool that gives its result as text, or save it to a file and look at it with analyze_image.
 
 ## no_such_tool
-'{tool}' 도구는 없다. 쓸 수 있는 도구: {tools}
+There is no tool '{tool}'. Tools that you can use: {tools}
 
 ## call_broke
-이 호출을 처리하지 못했다({error}). 도구는 실행됐을 수 있으니 필요하면 지금 상태를 확인하라.
+This call could not be processed ({error}). The tool may have run, so check the present state if you need to.
 
 ## mark_in_command
-명령에 든 {mark} 는 koda 가 보여 줄 때 넣은 표시이고 실제 내용이 아니라서 실행하지 않았다. 값을 옮겨 적지 말고, 파일을 옮기거나 변수로 읽는 명령을 써라.
+The {mark} in the command is a mark that koda puts in when it shows something, and not the real content, so the command was not run. Do not copy the value out, use a command that moves the file or reads it through a variable.
 
 ## denied
-{reason}. 승인 여부와 상관없이 실행할 수 없는 명령이다.
+{reason}. This command cannot be run, whether it is approved or not.
 
 ## needs_a_person
-{reason}. 사람의 승인이 있어야 하는 명령이라 자동 승인(--yolo)으로는 실행할 수 없다.
+{reason}. This command needs the approval of a person, so it cannot be run with automatic approval (--yolo).
 
 ## would_discard
-{what}. 그래서 실행하지 않았다. 네가 바꾼 것만 되돌리려면 그 부분을 직접 고쳐라. 사용자가 그 내용까지 버리라고 한 것이면 같은 호출을 다시 하라. 다음에는 실행된다.
+{what}. So it was not run. To take back only what you have changed, edit that part yourself. If the user has told you to throw that content away as well, make the same call again. The next time it will be run.
 
 ## declined
-사용자가 '{tool}' 실행을 승인하지 않았다. 같은 호출을 다시 하지 말고, 다른 방법이 없으면 무엇을 하지 못했는지 답에 적어라.
+The user did not approve running '{tool}'. Do not make the same call again. If there is no other way, write in the answer what you could not do.
 
 ## in_words
-사용자가 '{tool}' 을 승인하거나 거부하는 대신 할 말을 적었다. 이 호출은 실행하지 않았다. 바로 뒤에 오는 사용자의 말을 읽고 거기에 맞게 하라. 이 호출을 하지 말라는 말이 아니고 아직 필요하면 다시 하라. 그때 다시 묻는다.
+Instead of approving or refusing '{tool}', the user has written something. This call was not run. Read the user's words that come right after this and act on them. If they do not tell you to leave this call out and you still need it, make it again. The user will then be asked again.
 
 ## rewritten
-사용자가 승인하면서 명령을 고쳤다. 바로 뒤에 오는 사용자의 말이 그것이다. 위의 결과는 고친 명령 `{command}` 의 것이고, 네가 낸 명령은 실행되지 않았다. 사용자가 그렇게 정했으니 네 명령을 다시 내지 마라.
+The user changed the command while approving it. The user's words that come right after this are that change. The result above is that of the changed command `{command}`, and the command that you gave was not run. The user has decided it that way, so do not give your command again.
 
 ## rewritten_in_vain
-사용자가 네 명령을 `{command}` 로 고쳤고, 위의 말은 그 명령에 대한 것이다. 네가 낸 명령도 실행되지 않았다.
+The user changed your command to `{command}`, and the words above are about that command. The command that you gave was not run either.
 
 ## rewritten_cut
-사용자가 네 명령을 `{command}` 로 고쳐서 실행하게 했다. 끊긴 것은 그 명령이고, 네가 낸 명령은 실행되지 않았다.
+The user changed your command to `{command}` and had it run. That is the command that was broken off, and the command that you gave was not run.
 
 ## no_image
-'{path}' 은(는) 이미지 파일이 아니다. PNG, JPEG, WebP 를 준다.
+'{path}' is not an image file. Give a PNG, JPEG or WebP.
 
 ## answered
-사용자가 답했다. 답은 바로 뒤에 오는 사용자의 말이다.
+The user has answered. The answer is the user's words that come right after this.
 
 ## passed_over
-사용자가 답하지 않고 넘겼다. 네가 판단해 정하고 이어서 하라. 어떻게 정했는지는 마지막 답에 적는다.
+The user has passed the question over without an answer. Decide it by your own judgement and go on. Write in the last answer how you decided it.
 
 ## strange_words
-네 답에 사용자가 쓰지 않는 문자의 말이 있다: {words}
-뜻한 것이 아니면 사용자가 쓰는 언어로 바꿔 답 전체를 다시 적어라. 번역이나 인용처럼 뜻한 것이면 앞의 답을 그대로 다시 적어라. 도구는 부르지 마라. 사용자는 방금 쓴 답을 보지 못했다.
+Your answer has words in letters that the user does not use: {words}
+If they are not meant, put them into the language that the user writes in and write the whole answer again. If they are meant, as in a translation or a quotation, write the same answer again just as it was. Do not call a tool. The user has not seen the answer you have just written.
 
 ## strange_title
-질의에 없는 글자로 쓴 낱말이 있다: {words}. 질의를 쓴 언어로 다시 쓴다. 제목만 출력한다.
+There are words written in letters that are not in the request: {words}. Write it again in the language of the request. Write the title alone.
 
 ## no_title
-제목이 아니다. 두세 낱말의 제목만 다시 쓴다. 제목만 출력한다.
+This is not a title. Write again, only a title of two or three words. Write the title alone.
 
 ## empty
-답이 비어 있다. 작업이 끝났으면 실제로 수행하고 확인한 것을 근거로 결과를 보고하고, 끝나지 않았으면 다음 도구를 지금 호출해 이어서 진행하라. 도구 결과에 오류 안내가 있으면 그 안내를 따르라.
+The answer is empty. If the work is finished, report the result on the basis of what you have really done and checked. If it is not finished, call the next tool now and go on. If a tool result has a note on an error, follow that note.
 
 ## objection
-검증 단계가 이 작업을 완료로 인정하지 않았다. 사용자의 새 요청이 아니라 하고 있던 요청의 일이다.
+The verification step did not accept this work as complete. This is not a new request of the user, it belongs to the request you were working on.
 
-검증 의견:
+Opinion of the verifier:
 {detail}
 
-의견은 틀릴 수 있다. 검증기는 앞선 대화를 줄여서 본다. 고치기 전에 두 가지를 확인하라.
-1. 의견이 요구하는 것이 사용자의 말과 맞는가. 사용자가 지금까지 정해 준 것과 하지 말라고 한 것이 이 의견보다 앞선다. 어긋나는 부분은 고치지 말고, 사용자의 어느 말 때문인지 답에 적는다.
-2. 의견이 말하는 상태가 사실인가. 파일과 명령으로 확인한다. 사실이 아니면 고치지 말고, 그것을 보여 주는 결과를 답에 넣는다.
-둘 다 맞으면 그 부분만 고치고 관련된 가장 작은 확인을 다시 실행하라. 이미 끝낸 일을 처음부터 다시 하지 마라.
-마지막 답만 결과로 남는다. 그것은 이 의견에 대한 대답이 아니라 요청 전체에 대한 보고이고, 결론부터 적는다. 검증이나 의견이 있었다는 말은 쓰지 않는다. 고치지 않기로 한 것이 있을 때만 그것과 까닭을 적는다.
+The opinion can be wrong. The verifier sees the conversation before this in a shortened form. Check two things before you repair anything.
+1. Does what the opinion asks for agree with the user's words? What the user has set so far and what they have said not to do come before this opinion. Where the opinion goes against what the user has said, do not repair that part, and write in the answer which words of the user are the reason.
+2. Is the state really as the opinion says? Check it with files and commands. If it is not, do not repair it, and put the result that shows this into the answer.
+If both are true, repair only that part and run the smallest check that belongs to it again. Do not do finished work over again from the start.
+Only the last answer stays as the result. It is not a reply to this opinion but a report on the whole request, and it begins with the conclusion. Do not write that there was a verification or an opinion. Only when there is something that you have decided not to repair, write what it is and why.
 
 ## changed
-이 대화가 시작된 뒤에 바뀐 것이 있다. 앞에 적힌 것 대신 이것이 맞다.
+Something has changed since this conversation began. What stands here is right, in place of what was written before.
 
 {parts}
 
 ## said_meanwhile
-너와 다른 에이전트들이 일하는 동안 사용자가 이렇게 말했다. 네가 맡은 일에 해당하는 것만 따르고, 새로 시키는 일은 본 에이전트가 한다.
+While you and the other agents were at work, the user said this. Follow only what concerns the work you were given. New work that the user asks for is done by the main agent.
 {text}
 
 ## of_a_piece
-이것은 하위 에이전트 "{title}" 가 낸 명령이었다. 사용자가 고친 명령이 그 자리에서 이미 실행됐으니 다시 실행하지 마라.
+This was a command of the sub-agent "{title}". The command as the user changed it has already been run there, so do not run it again.
 
 ## no_report
-하위 에이전트가 보고를 남기지 못했다({why}). 도구를 {calls}번 호출했고, 그때까지 한 일은 남아 있다. 수정 도구로 바꾼 파일: {files}. 지금 상태를 직접 확인하고 남은 것만 이어서 하라.
+The sub-agent could not leave a report ({why}). Tool calls that it made: {calls}. What it had done until then is still there. Files changed with the edit tools: {files}. Check the present state yourself and go on only with what is left.
 
 ## last_words
-하위 에이전트가 마지막으로 한 말이다. 확인되지 않았다: {text}
+This is the last thing that the sub-agent said. It is not confirmed: {text}
 
 ## piece
-하위 에이전트
+sub-agent
 
 ## piece_done
-끝까지 했다
+finished its work
 
 ## piece_limit
-도구 호출 한도에 걸려 여기까지만 하고 보고했다
+reached the limit of tool calls, so it got only this far and reported
 
 ## piece_circle
-같은 호출만 되풀이해 여기까지만 하고 보고했다
+only repeated the same calls, so it got only this far and reported
 
 ## piece_cut
-답이 중간에 끊겨 여기까지만 보고했다
+its answer broke off in the middle, so it reported only this far
 
 ## piece_silent
-보고 없이 끝났다
+ended without a report
 
 ## piece_broken
-도중에 끊겼다
+broke off halfway
 
 ## piece_stopped
-사용자가 중단했다
+stopped by the user
 
 ## piece_waiting
-시작하지 않았다
+did not begin
 
 ## piece_killed
-koda 가 꺼져 끊겼다
+broke off when koda was closed
 
 ## crew_over
-앞에서 맡긴 일 가운데 보고가 너에게 전해지지 않은 것이다. 끝난 것은 그 보고가 아래에 있다. 지금도 맞는지 확인하고 써라.
+This is work that you handed over before and whose report has not reached you. Where it was finished, its report is below. Check whether it is still right before you use it.
 {agents}
 
 ## piece_calls
-도구 호출 {n}번
+tool calls: {n}
 
 ## piece_files
-수정 도구로 바꾼 파일: {files}
+files changed with the edit tools: {files}
 
 ## jobs_now
-지금 뒤에서 도는 작업
+Jobs that are running in the background now
 {jobs}
 
 ## list_now
-네가 적은 할 일 목록
+The to-do list that you have written
 {todos}
 
 ## no_work
-이번 요청에서 도구를 하나도 쓰지 않고 답했다. 실제로 보거나 바꾸거나 실행한 것이 없다. 필요한 도구를 지금 호출해 일하거나 확인하고, 그 결과에 근거해 다시 답하라.
-할 수 없는 일이면 하지 않았다는 것과 그 이유를 적어라. 사용자가 정해야만 할 수 있는 일이면 그것 한 가지를 물어라.
+You have answered this request without using a single tool. You have not really seen, changed or run anything. Now call the tools that are needed, do the work or check it, and answer again on the basis of the results.
+If it is work that you cannot do, write that you have not done it and why. If it is work that can only be done once the user has decided something, ask that one thing.
 
 ## began_earlier
-위의 수정보다 먼저 시작한 명령이다
+this command was started before the edits above
 
 ## left_running
-이 명령이 띄운 프로세스가 아직 돌고 있다. 프로세스 그룹 {group}. {until}
+A process that this command has started is still running. Process group {group}. {until}
 
 ## newest_output
-출력이 많아 앞부분은 빼고 마지막 {megabytes}MB 만 읽었다
+There is a lot of output, so its beginning was left out and only the last {megabytes} MB were read
 
 ## ran_sealed
-이 명령은 네트워크와 쓰기가 막힌 곳에서 돌았다. 그 때문에 실패했을 수 있으니 '없다' 나 '로그인되지 않았다' 로 결론 내지 마라
+This command ran in a place where the network and writing are blocked. It may have failed because of that, so do not conclude that something 'does not exist' or is 'not logged in'

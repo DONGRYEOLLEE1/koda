@@ -27,7 +27,7 @@ from ..textfile import both_ends, printable
 from ..threads import in_thread
 from ..tools.ask import reply
 from ..toolnames import EDIT_TOOLS, OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS, SIDE_BY_SIDE
-from ..tools.filesystem import CUT_MARK
+from ..tools.filesystem import CUT_MARKS
 from ..tools.sandbox import can_seal
 from ..transcript import _sendable
 from ..words import phrase
@@ -72,7 +72,7 @@ class Gate:
         if call["name"] != "run_command":
             return None
         command = command_text(call["args"])
-        if mark := next((m for m in (MASK, CUT_MARK) if m in command), ""):
+        if mark := next((m for m in (MASK, *CUT_MARKS) if m in command), ""):
             if call.get("changed"):
                 self._on_refused(phrase("approval.masked", mark=mark))
             return self._refuse(call, note_text("mark_in_command", mark=mark))
@@ -140,6 +140,9 @@ class Gate:
             raise
 
 
+_CHANGED = 1500         # characters that are kept of what somebody has taken out of a command, and of what they have put in
+
+
 def change_in_words(before: str, after: str) -> str:
     """What the person has made of a command, as something they have said. Of a long one only the lines that differ: a whole script twice would fill the window, and the screen."""
     if len(before) + len(after) < 600 and before.count("\n") + after.count("\n") < 4:
@@ -147,7 +150,12 @@ def change_in_words(before: str, after: str) -> str:
     old, new = before.splitlines(), after.splitlines()
     first = next((n for n, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
     same = next((n for n, (a, b) in enumerate(zip(reversed(old[first:]), reversed(new[first:]))) if a != b), min(len(old), len(new)) - first)
-    lines = lambda sign, them: both_ends("\n".join(f"{sign} {line}" for line in them[first:len(them) - same]), 1500)
+
+    def lines(sign: str, them: list[str]) -> str:
+        """The screen shows them as words of the person, so what says that the middle is left out is in their language."""
+        text = "\n".join(f"{sign} {line}" for line in them[first:len(them) - same])
+        return text if len(text) <= _CHANGED else f"{text[:_CHANGED // 2]}\n{phrase('tool.cut')}\n{text[-_CHANGED // 2:]}"
+
     return reply(f"$ {short(before)}", "\n".join(filter(None, [lines("-", old), lines("+", new)])))
 
 
@@ -173,8 +181,8 @@ class Limits:
     def over(self) -> str:
         """Why no more tools run, "" while they may."""
         if self.spent:
-            return f"이 요청에 쓸 수 있는 도구 호출 {self.most}번을 모두 썼다"
-        return f"도구를 {self._stale}번 이어서 불렀지만 앞에서 본 것만 되풀이됐다" if self._stale >= 2 * NOTHING_NEW else ""
+            return f"All tool calls that this request may make are used up (limit: {self.most})"
+        return f"{self._stale} tool calls in a row have only repeated what was seen before" if self._stale >= 2 * NOTHING_NEW else ""
 
     def forgive(self) -> None:
         """New instructions have come. The number of calls stays."""
@@ -248,7 +256,7 @@ class Output:
             result.additional_kwargs["diff"] = shortened(redact(printable(result.artifact))[0], _DIFF)         # masked before anything is cut, or half of a key would stay
         if not isinstance(content, str):
             content = "\n".join(b if isinstance(b, str) else b.get("text") or note_text("no_picture", kind=b.get("type")) for b in content)
-        content = redact(printable(content))[0] or "(출력 없음)"
+        content = redact(printable(content))[0] or "(no output)"
         if len(content) > self.most:
             content = both_ends(content, self.most) + self._way_back(result.name or "tool", content)
         result.content = content
@@ -311,7 +319,7 @@ def _wrong(tool, args: dict) -> str:
     except ValidationError as e:
         problems = [f"{'.'.join(map(str, p['loc']))}: {p['msg']}" for p in e.errors()]
     if unknown:
-        problems.append(f"없는 인자: {', '.join(unknown)}")
+        problems.append(f"no such argument: {', '.join(unknown)}")
     return note_text("wrong_arguments", problems="; ".join(problems), tool=tool.name, names=", ".join(tool.args)) if problems else ""
 
 

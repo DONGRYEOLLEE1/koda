@@ -6,15 +6,16 @@ from pathlib import Path
 from string import Formatter
 
 _DIR = Path(__file__).parent
-LANGUAGE = "ko"         # of the prompts, and of what the tools give back
+LANGUAGE = "en"         # of the prompts, and of what the tools give back
+_BEFORE = "korean"      # it was until koda 0.5
 
 
 @lru_cache(maxsize=None)
 def load_prompt(name: str) -> str:
-    """prompts/<name>.md 를 읽어 반환한다."""
+    """The text of prompts/<name>.md."""
     path = _DIR / f"{name}.md"
     if not path.exists():
-        raise FileNotFoundError(f"프롬프트 파일 없음: {path}")
+        raise FileNotFoundError(f"There is no prompt file {path}")
     return path.read_text(encoding="utf-8").strip()
 
 
@@ -38,7 +39,7 @@ def _shape(file: str, name: str) -> re.Pattern:
 
 def is_section(text: str, file: str, name: str = "") -> bool:
     """Whether a text begins like this one, whatever stood in its fields. Of a result only its text is kept, and the screen has to know what it was."""
-    return bool(_shape(file, name).match(text))
+    return bool(_shape(file, name).match(text) or (name or file) in _sections(_BEFORE) and _shape(_BEFORE, name or file).match(text))
 
 
 def note_text(name: str, /, **fields) -> str:

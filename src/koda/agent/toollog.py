@@ -54,7 +54,7 @@ def short(text: str) -> str:
 
 def _first_line(text: str) -> str:
     """What a tool says first: a shell the exit code, an edit what it has changed, a failure its reason."""
-    return short(next((line for line in text.splitlines() if line.strip()), "(출력 없음)"))
+    return short(next((line for line in text.splitlines() if line.strip()), "(no output)"))
 
 
 def _came(said: str) -> str:
@@ -63,7 +63,7 @@ def _came(said: str) -> str:
     return ended[0] if ended else fact("did_goes_on" if any(is_section(said, "command", name) for name in ("goes_on", "started")) else "did_not_finish")
 
 
-_STOPPED = {"koda": "koda가 막음", "declined": "사용자가 막음", "in_words": "사용자가 승인 대신 다른 말을 함"}      # why a call never ran
+_STOPPED = {"koda": "blocked by koda", "declined": "blocked by the user", "in_words": "the user said something else instead of approving"}      # why a call never ran
 
 
 class ToolLog(BaseCallbackHandler):
@@ -234,9 +234,9 @@ class ToolLog(BaseCallbackHandler):
         gone = 0
         while left < 0 and gone < len(lines) - 1:
             left, gone = left + len(lines[gone]), gone + 1
-        blocks = [f"(앞선 호출 {gone}건은 길이 때문에 뺐다. 실행되지 않았다는 뜻이 아니다)"] if gone else []
-        blocks += lines[gone:] + [f"- (실행되지 않음) {name}({short(args)}): {_STOPPED[why]}" for name, args, why in self.refused]
-        return "\n".join(blocks) or "(없음)"
+        blocks = [f"(earlier calls, left out for length: {gone}. That does not mean that they were not run)"] if gone else []
+        blocks += lines[gone:] + [f"- (not run) {name}({short(args)}): {_STOPPED[why]}" for name, args, why in self.refused]
+        return "\n".join(blocks) or "(none)"
 
     def looked(self, room: int = 10**9) -> str:
         """What came back from reading and searching, the newest first as far as `room` characters reach. A table or a summary is right or wrong by this alone."""
@@ -251,7 +251,7 @@ class ToolLog(BaseCallbackHandler):
         """whole: set in, so that no output can pass for another line of the list."""
         name, args, ok, said = self.calls[i]
         if whole:
-            args, said = indent(both_ends(_shown(args), _LONG), "    ").strip(), "\n    " + indent(said or "(출력 없음)", "    ").strip()
+            args, said = indent(both_ends(_shown(args), _LONG), "    ").strip(), "\n    " + indent(said or "(no output)", "    ").strip()
         else:
-            args, said = short(args), " " + _first_line(said) + " …(나머지 출력 생략)" * ("\n" in said)
-        return f"- #{i + 1} {name}({args}) → {'성공' if ok else '실패'}:{said}"
+            args, said = short(args), " " + _first_line(said) + " …(rest of the output left out)" * ("\n" in said)
+        return f"- #{i + 1} {name}({args}) → {'success' if ok else 'failure'}:{said}"

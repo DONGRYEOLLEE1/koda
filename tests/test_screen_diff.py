@@ -21,7 +21,7 @@ from koda.screen.diff import (
 from koda.screen.dom import DomBox
 from koda.screen.schema import Element, Scene, ScreenParse, Size
 
-VLM_NOTE_ZERO = f"참고: type 변경 0 · 컨테이너 차이 0 · {VLM_ERROR_NOTE}"
+VLM_NOTE_ZERO = f"Note: type changed 0 · container differences 0 · {VLM_ERROR_NOTE}"
 
 
 def _parse(image: str, *elements: tuple[str, str, list[int]], render: bool = True, size=(1280, 800)) -> ScreenParse:
@@ -48,7 +48,7 @@ def test_identical_parses_are_equal_with_fixed_summary():
     assert r.pixel_identical is False
     assert r.matched == 2
     assert (r.before, r.after, r.tolerance) == ("before.parse.json", "after.parse.json", 30)
-    assert r.summary == "동등 · VLM 비교 · 요소 2/2 일치 · 이동 0 · 글자 변경 0 (허용 30)"
+    assert r.summary == "Equal · VLM comparison · elements matched 2/2 · moved 0 · text changed 0 (tolerance 30)"
     assert render_diff(r) == f"{r.summary}\n{VLM_NOTE_ZERO}"
 
 
@@ -108,17 +108,17 @@ def test_missing_added_text_changed_and_moved_with_summary():
     assert [(c.before, c.after, c.from_, c.to) for c in r.text_changed] == [("e1", "e1", "오늘의 추천", "오늘 추천")]
     assert [(m.before, m.after, m.delta) for m in r.moved] == [("e3", "e2", 60)]
     assert [(c.side, c.id, c.type) for c in r.container_diff] == [("added", "e4", "ICON")]
-    assert r.summary == "차이 4건 · VLM 비교 · 누락 1 · 추가 1 · 글자 변경 1 · 이동 1 (허용 30)"
+    assert r.summary == "Differences: 4 · VLM comparison · missing 1 · added 1 · text changed 1 · moved 1 (tolerance 30)"
 
     text = render_diff(r)
     assert text.splitlines() == [
         r.summary,
-        f"참고: type 변경 0 · 컨테이너 차이 1 · {VLM_ERROR_NOTE}",
-        '누락: e2 BUTTON "받기" [700,600,820,660]',
-        '추가: e5 TEXT "새 문단" [40,400,420,440]',
-        '글자 변경: e1 "오늘의 추천" → "오늘 추천"',
-        "이동: e3→e2 60",
-        '컨테이너 추가: e4 ICON "" [900,10,930,40]',
+        f"Note: type changed 0 · container differences 1 · {VLM_ERROR_NOTE}",
+        'Missing: e2 BUTTON "받기" [700,600,820,660]',
+        'Added: e5 TEXT "새 문단" [40,400,420,440]',
+        'Text changed: e1 "오늘의 추천" → "오늘 추천"',
+        "Moved: e3→e2 60",
+        'Container added: e4 ICON "" [900,10,930,40]',
     ]
 
 
@@ -142,7 +142,7 @@ def test_same_text_wins_over_a_nearer_element_with_different_text():
 
     assert [(m.before, m.after, m.delta) for m in r.moved] == [("e1", "e2", 283)]
     assert [a.id for a in r.added] == ["e1"] and r.text_changed == [] and r.missing == []
-    assert r.summary == "차이 2건 · VLM 비교 · 누락 0 · 추가 1 · 글자 변경 0 · 이동 1 (허용 30)"
+    assert r.summary == "Differences: 2 · VLM comparison · missing 0 · added 1 · text changed 0 · moved 1 (tolerance 30)"
 
 
 def test_text_change_only_within_tolerance_else_missing_and_added():
@@ -153,13 +153,13 @@ def test_text_change_only_within_tolerance_else_missing_and_added():
     r_near = diff_parses(before, near, tolerance=30)
     assert [(c.from_, c.to) for c in r_near.text_changed] == [("구매", "구매하기")]
     assert r_near.missing == [] and r_near.added == [] and r_near.matched == 1
-    assert r_near.summary == "차이 1건 · VLM 비교 · 누락 0 · 추가 0 · 글자 변경 1 · 이동 0 (허용 30)"
+    assert r_near.summary == "Differences: 1 · VLM comparison · missing 0 · added 0 · text changed 1 · moved 0 (tolerance 30)"
 
     r_far = diff_parses(before, far, tolerance=30)
     assert r_far.text_changed == []
     assert [m.id for m in r_far.missing] == ["e1"] and [a.id for a in r_far.added] == ["e1"]
     assert r_far.matched == 0
-    assert r_far.summary == "차이 2건 · VLM 비교 · 누락 1 · 추가 1 · 글자 변경 0 · 이동 0 (허용 30)"
+    assert r_far.summary == "Differences: 2 · VLM comparison · missing 1 · added 1 · text changed 0 · moved 0 (tolerance 30)"
 
 
 def test_same_text_with_different_type_is_a_type_change_not_a_difference():
@@ -174,9 +174,9 @@ def test_same_text_with_different_type_is_a_type_change_not_a_difference():
     assert [(c.before, c.after, c.from_, c.to) for c in r.type_changed] == [("e1", "e1", "BUTTON", "LINK")]
     assert r.equal is True
     assert render_diff(r).splitlines() == [
-        "동등 · VLM 비교 · 요소 1/1 일치 · 이동 0 · 글자 변경 0 (허용 30)",
-        f"참고: type 변경 1 · 컨테이너 차이 0 · {VLM_ERROR_NOTE}",
-        "type 변경: e1 BUTTON → LINK",
+        "Equal · VLM comparison · elements matched 1/1 · moved 0 · text changed 0 (tolerance 30)",
+        f"Note: type changed 1 · container differences 0 · {VLM_ERROR_NOTE}",
+        "Type changed: e1 BUTTON → LINK",
     ]
 
 
@@ -201,7 +201,7 @@ def test_container_with_text_is_a_real_missing():
     assert [m.type for m in r.missing] == ["CARD"]
     assert [(c.side, c.type) for c in r.container_diff] == [("missing", "NAV")]
     assert r.equal is False
-    assert r.summary == "차이 1건 · VLM 비교 · 누락 1 · 추가 0 · 글자 변경 0 · 이동 0 (허용 30)"
+    assert r.summary == "Differences: 1 · VLM comparison · missing 1 · added 0 · text changed 0 · moved 0 (tolerance 30)"
 
 
 def test_moved_uses_tolerance_as_strict_boundary():
@@ -217,7 +217,7 @@ def test_moved_uses_tolerance_as_strict_boundary():
     barely = _parse("a.png", ("TEXT", "x", [30, 0, 40, 11]))
     r = diff_parses(before, barely, tolerance=30)
     assert [(m.before, m.after, m.delta) for m in r.moved] == [("e1", "e1", 31)]
-    assert render_diff(r).splitlines()[-1] == "이동: e1→e1 31"
+    assert render_diff(r).splitlines()[-1] == "Moved: e1→e1 31"
 
 
 def test_tolerance_is_clamped_to_5_and_200():
@@ -228,10 +228,10 @@ def test_tolerance_is_clamped_to_5_and_200():
 
     low = diff_parses(before, after, tolerance=-5)
     assert low.equal and low.moved == [] and low.tolerance == 5
-    assert low.summary == "동등 · VLM 비교 · 요소 1/1 일치 · 이동 0 · 글자 변경 0 (허용 5)"
+    assert low.summary == "Equal · VLM comparison · elements matched 1/1 · moved 0 · text changed 0 (tolerance 5)"
 
     high = diff_parses(before, after, tolerance=1000)
-    assert high.tolerance == 200 and high.summary.endswith("(허용 200)")
+    assert high.tolerance == 200 and high.summary.endswith("(tolerance 200)")
     assert pixel_identical_result("b.png", "a.png", tolerance=1000).tolerance == 200
 
 
@@ -244,8 +244,8 @@ def test_render_diff_caps_each_kind_at_twenty_lines():
 
     assert len(lines) == 1 + 1 + 20 + 1
     assert lines[1] == VLM_NOTE_ZERO
-    assert lines[2].startswith("누락: e1 TEXT")
-    assert lines[-1] == "... 외 5개"
+    assert lines[2].startswith("Missing: e1 TEXT")
+    assert lines[-1] == "... and 5 more"
 
 
 def test_render_diff_collapses_newlines_in_text():
@@ -254,14 +254,14 @@ def test_render_diff_collapses_newlines_in_text():
 
     lines = render_diff(diff_parses(before, after)).splitlines()
 
-    assert lines[2] == '누락: e1 CARD "제목 가격" [0,0,10,10]'
+    assert lines[2] == 'Missing: e1 CARD "제목 가격" [0,0,10,10]'
 
 
 def test_text_change_renders_both_ids_when_they_differ():
     r = DiffResult(before="b.parse.json", after="a.parse.json", method="dom", summary="s",
                    text_changed=[TextChange(before="e2", after="e3", from_="a", to="b")])
 
-    assert render_diff(r).splitlines() == ["s", '글자 변경: e2→e3 "a" → "b"']
+    assert render_diff(r).splitlines() == ["s", 'Text changed: e2→e3 "a" → "b"']
 
 
 def test_source_identical_and_stale_inputs_are_shown():
@@ -271,8 +271,8 @@ def test_source_identical_and_stale_inputs_are_shown():
     r = diff_parses(before, after, source_identical=True, stale_inputs=True)
 
     assert r.source_identical and r.stale_inputs
-    assert r.summary == "동등 · VLM 비교 · 요소 1/1 일치 · 이동 0 · 글자 변경 0 (허용 30) · 소스 동일(리팩토링 증거 아님)"
-    assert render_diff(r).splitlines()[1] == f"{VLM_NOTE_ZERO} · 이전 실행 산출물"
+    assert r.summary == "Equal · VLM comparison · elements matched 1/1 · moved 0 · text changed 0 (tolerance 30) · source identical (not evidence for a refactoring)"
+    assert render_diff(r).splitlines()[1] == f"{VLM_NOTE_ZERO} · from an earlier run"
 
 
 # --- pixel short circuit ---
@@ -281,12 +281,12 @@ def test_pixel_identical_result_short_circuits():
     r = pixel_identical_result("before.png", "after.png", tolerance=30)
 
     assert r.pixel_identical is True and r.equal is True and r.method == "pixel"
-    assert r.summary == "동등 · 픽셀 동일"
+    assert r.summary == "Equal · pixels identical"
     assert r.matched == 0 and r.missing == [] and r.moved == []
-    assert render_diff(r) == "동등 · 픽셀 동일"
+    assert render_diff(r) == "Equal · pixels identical"
 
     r = pixel_identical_result("before.png", "after.png", source_identical=True, stale_inputs=True)
-    assert render_diff(r) == "동등 · 픽셀 동일 · 소스 동일(리팩토링 증거 아님)\n참고: 이전 실행 산출물"
+    assert render_diff(r) == "Equal · pixels identical · source identical (not evidence for a refactoring)\nNote: from an earlier run"
 
 
 # --- DOM comparison ---
@@ -299,7 +299,7 @@ def test_dom_identical_boxes_are_equal_with_px_summary():
 
     assert r.method == "dom" and r.equal and r.matched == 2
     assert (r.before, r.after, r.tolerance_px) == ("before.dom.json", "after.dom.json", DEFAULT_TOLERANCE_PX)
-    assert r.summary == "동등 · DOM 비교 · 요소 2/2 일치 · 이동 0 · 글자 변경 0 (허용 2px)"
+    assert r.summary == "Equal · DOM comparison · elements matched 2/2 · moved 0 · text changed 0 (tolerance 2px)"
     assert render_diff(r) == r.summary
 
 
@@ -319,7 +319,7 @@ def test_dom_move_by_center_or_size_beyond_tolerance():
     assert diff_dom(before, shifted_2).equal
     r = diff_dom(before, shifted_3)
     assert [(m.before, m.after, m.delta) for m in r.moved] == [("d1", "d1", 3)]
-    assert r.summary == "차이 1건 · DOM 비교 · 누락 0 · 추가 0 · 글자 변경 0 · 이동 1 (허용 2px)"
+    assert r.summary == "Differences: 1 · DOM comparison · missing 0 · added 0 · text changed 0 · moved 1 (tolerance 2px)"
     assert [(m.delta) for m in diff_dom(before, wider).moved] == [6]
     assert diff_dom(before, wider, tolerance_px=6).equal
 
@@ -335,10 +335,10 @@ def test_dom_text_change_missing_and_added():
     assert [(a.id, a.type) for a in r.added] == [("d2", "LINK")]
     assert r.moved == [] and r.type_changed == [] and r.container_diff == []
     assert render_diff(r).splitlines() == [
-        "차이 3건 · DOM 비교 · 누락 1 · 추가 1 · 글자 변경 1 · 이동 0 (허용 2px)",
-        '누락: d2 BUTTON "받기" [700,600,820,660]',
-        '추가: d2 LINK "더보기" [0,0,60,30]',
-        '글자 변경: d1 "오늘의 추천" → "오늘 추천"',
+        "Differences: 3 · DOM comparison · missing 1 · added 1 · text changed 1 · moved 0 (tolerance 2px)",
+        'Missing: d2 BUTTON "받기" [700,600,820,660]',
+        'Added: d2 LINK "더보기" [0,0,60,30]',
+        'Text changed: d1 "오늘의 추천" → "오늘 추천"',
     ]
 
 

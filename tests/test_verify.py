@@ -27,7 +27,7 @@ def _judged(answer) -> tuple[tuple[str, str], str]:
             return RunnableLambda(ask)
 
     out = asyncio.run(V.verify(Judge(), 122_000, asked=["버그를 모두 고쳐줘", "b.py 는 두고"], answer="고쳤다", calls="- #1 edit_file(a.py)", changed=["M a.py"],
-                               diff="+x = 2", earlier=lambda room: "1번째: 탭 대신 빈칸", rules="영어로"))
+                               diff="+x = 2", earlier=lambda room: "Request 1: 탭 대신 빈칸", rules="영어로"))
     return out, given[0]
 
 
@@ -90,8 +90,8 @@ def test_nobody_waits_for_a_verdict_longer_than_a_minute(monkeypatch):
 def test_the_judge_reads_what_was_recorded():
     _, given = _judged({"reasoning": "됐다", "verdict": "pass"})
     places = [given.index(part) for part in ("탭 대신 빈칸", "버그를 모두 고쳐줘", "- b.py 는 두고", "고쳤다", "#1 edit_file", "M a.py", "+x = 2", "영어로")]
-    assert places == sorted(places) and "직전 답변" not in given         # nothing is said of what there is not
-    assert given.endswith("(없음)")          # but that nothing is remembered is something to go by
+    assert places == sorted(places) and "Previous answer" not in given         # nothing is said of what there is not
+    assert given.endswith("(none)")          # but that nothing is remembered is something to go by
 
 
 def test_the_judge_reads_the_sources_in_the_room_that_is_left():
@@ -105,9 +105,9 @@ def test_the_judge_reads_the_sources_in_the_room_that_is_left():
         asyncio.run(V.verify(Judge(), window, asked=["표로 정리해줘"], answer="했다", calls="- #1 read_file(a.md)", changed=["A t.csv"], diff=diff, looked=looked))
         return given[-1]
 
-    sources = lambda room: "- #1 read_file(a.md) → 성공:\n    1| 택시 41,500원" if room > 60 else ""
+    sources = lambda room: "- #1 read_file(a.md) → success:\n    1| 택시 41,500원" if room > 60 else ""
     text = ask(122_000, "+택시,41500", sources)
-    assert text.endswith("1| 택시 41,500원") and text.index("+택시,41500") < text.index("[읽은 것") and "[읽은 것" not in ask(122_000, "+x", "")
+    assert text.endswith("1| 택시 41,500원") and text.index("+택시,41500") < text.index("[What was read") and "[What was read" not in ask(122_000, "+x", "")
     diff = "+한 줄 고침\n" * 20_000
     full, without = ask(122_000, diff, sources), ask(122_000, diff, "")
     assert full.count("+한 줄 고침") == without.count("+한 줄 고침") and text_tokens(full) < 20_200         # the diff gives nothing up for it
@@ -124,16 +124,16 @@ def test_letters_that_weigh_more_take_no_more_room():
                 out, room = [page, *out], room - len(page)
         return "".join(out)
 
-    text = V.case_file([("읽은 것", newest)], 9000)
+    text = V.case_file([("What was read", newest)], 9000)
     assert 5000 < text_tokens(text) < 9100 and "회의에서 정한 것" in text
 
 
 def test_all_that_the_judge_reads_fits_into_one_budget():
     # Korean takes three times the tokens of code. A diff of 32,000 characters alone would have been two thirds of a small window.
     long, code = "가나다라마바사 " * 20_000, "value = compute(value)\n" * 5000
-    parts = [("요청", "버튼을 고쳐줘"), ("실행", lambda room: both_ends(code, room)), ("diff", long), ("규칙", ""), ("기억", long)]
+    parts = [("Current request", "버튼을 고쳐줘"), ("Tool runs", lambda room: both_ends(code, room)), ("diff", long), ("Project rules", ""), ("Memory", long)]
     text = V.case_file(parts, 8000)
-    assert text_tokens(text) < 8200 and "버튼을 고쳐줘" in text and "[규칙]" not in text and text.count("자 생략)…") == 3
+    assert text_tokens(text) < 8200 and "버튼을 고쳐줘" in text and "[Project rules]" not in text and text.count("…(characters left out: ") == 3
     sizes = [text_tokens(part) for part in text.split("[")[2:]]
     assert max(sizes) < 1.2 * min(sizes)                        # what is too long shares the room alike
-    assert V.case_file(parts[:2], 10**6) == f"[요청]\n버튼을 고쳐줘\n\n[실행]\n{code}"
+    assert V.case_file(parts[:2], 10**6) == f"[Current request]\n버튼을 고쳐줘\n\n[Tool runs]\n{code}"

@@ -119,7 +119,7 @@ def _narrow(line: str, row: Row) -> str:
 
 def _ends(text: str, room: int) -> str:
     """Both ends of a text that is too long, nothing when not even the note has room."""
-    note = f"\n... (이 파일의 diff 가운데 {len(text) - room}자 생략)\n"
+    note = f"\n... (characters left out of the diff of this file: {len(text) - room})\n"
     room -= len(note)
     return f"{text[:room * 2 // 3]}{note}{text[len(text) - room // 3:]}" if room > 0 else ""
 

@@ -84,7 +84,7 @@ def test_a_command_that_prints_without_end_is_stopped(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "_READ_BYTES", 2000)
     began = time.monotonic()
     r = _run("yes", tmp_path)
-    assert r.stopped and r.flooded and time.monotonic() - began < 5 and "앞부분은 빼고" in r.output and len(r.output) < 3000
+    assert r.stopped and r.flooded and time.monotonic() - began < 5 and "its beginning was left out" in r.output and len(r.output) < 3000
 
 
 @pytest.mark.skipif(not shutil.which("perl"), reason="needs perl to start a group of its own")
@@ -158,8 +158,8 @@ def shell(make_workspace):
 def test_slow_command_goes_on_and_gives_its_result_later(shell):
     use, jobs, ws = shell
     first, waited = use(("run_command", {"command": "echo start; sleep 1.6; echo end; exit 3", "timeout": 1}), ("job", {"action": "wait", "seconds": 10}))
-    assert first.startswith("아직 실행 중이다(작업 1, 1초") and "start" in first
-    assert waited.startswith('exit_code=3\n[작업 1: "echo start; sleep 1.6; echo end; exit 3"]') and waited.endswith("start\nend")
+    assert first.startswith("Still running (job 1, after 1 s)") and "start" in first
+    assert waited.startswith('exit_code=3\n[job 1: "echo start; sleep 1.6; echo end; exit 3"]') and waited.endswith("start\nend")
     assert not jobs.all() and not (ws.root / ".koda").exists()
 
 
@@ -172,7 +172,7 @@ def test_job_outlives_the_turn_that_started_it(shell):
 def test_server_in_the_background(shell):
     use, jobs, _ = shell
     started, listed, _, read, stopped = use(("run_command", {"command": "echo ready; sleep 37.31", "background": True}), ("job", {"action": "list"}), 0.3, ("job", {"action": "read"}), ("job", {"action": "stop", "id": 1}))
-    assert "작업 1" in started and "실행 중" in listed and "ready" in read and "멈췄다" in stopped
+    assert "job 1 (PID=" in started and "job 1 · running · " in listed and read.endswith("ready") and "Stopped: job 1" in stopped
     assert not _alive("37.31") and not jobs.all()
 
 
@@ -205,12 +205,12 @@ def test_the_servers_of_a_folder_are_known_whoever_started_them(tmp_path, monkey
 def test_stopping_a_job_ends_what_its_shell_has_left_behind(shell):
     use, jobs, _ = shell
     out = use(("run_command", {"command": "sleep 47.51 & echo up", "background": True}), 0.4, ("job", {"action": "stop"}))
-    assert "멈췄다" in out[2] and not _alive("47.51")
+    assert "Stopped: job 1" in out[2] and not _alive("47.51")
 
 
 def test_wrong_number_names_the_jobs_there_are(shell):
     use, jobs, _ = shell
-    assert "id=7" in use(("job", {"action": "read", "id": 7}))[0] and use(("job", {"action": "list"}))[0] == "(뒤에서 도는 작업이 없다)"
+    assert "id=7" in use(("job", {"action": "read", "id": 7}))[0] and use(("job", {"action": "list"}))[0] == "(no jobs in the background)"
 
 
 def test_stopping_the_turn_ends_slow_commands_but_nothing_that_may_run_on(shell):
@@ -265,7 +265,7 @@ def test_newest_output_of_a_job_that_never_stops_printing(shell, monkeypatch):
     monkeypatch.setattr(proc, "_READ_BYTES", 50)
     use, jobs, _ = shell
     out = use(("run_command", {"command": "seq 1 500; sleep 36.64", "background": True}), 0.4, ("job", {"action": "read"}), ("job", {"action": "wait", "seconds": 1}))
-    assert out[2].endswith("499\n500") and "앞부분은 빼고" in out[2] and "실행 중" in out[3]
+    assert out[2].endswith("499\n500") and "its beginning was left out" in out[2] and "job 1 · running · " in out[3]
 
 
 def test_log_of_a_program_that_prints_for_days_does_not_fill_the_disk(shell, monkeypatch):
@@ -275,20 +275,20 @@ def test_log_of_a_program_that_prints_for_days_does_not_fill_the_disk(shell, mon
     use, jobs, _ = shell
     use(("run_command", {"command": "i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done; echo last; sleep 36.66", "background": True}), 2.5)
     command = jobs.all()[0].command
-    assert command._size() < 60_000 and command.trimmed and command.output().endswith("last") and "앞부분은 빼고" in command.output()
+    assert command._size() < 60_000 and command.trimmed and command.output().endswith("last") and "its beginning was left out" in command.output()
 
 
 def test_python_prints_at_once_although_nobody_looks(shell):
     use, _, _ = shell
     out = use(("run_command", {"command": "python3 -c \"import time; print('first'); time.sleep(36.65)\"", "background": True}), 0.8, ("job", {"action": "read"}))
-    assert "first" in out[2]
+    assert out[2].endswith("first")
 
 
 def test_there_is_a_limit_of_jobs(shell, monkeypatch):
     use, jobs, _ = shell
     monkeypatch.setattr(proc, "MAX_JOBS", 1)
-    assert "이미 1개다" in use(("run_command", {"command": "sleep 40.34", "background": True}), ("run_command", {"command": "sleep 40.34", "background": True}))[1]
-    assert use(("run_command", {"command": "sleep 41.35", "timeout": 1}))[0].startswith("시간 초과") and not _alive("41.35")
+    assert "there are already 1 jobs" in use(("run_command", {"command": "sleep 40.34", "background": True}), ("run_command", {"command": "sleep 40.34", "background": True}))[1]
+    assert use(("run_command", {"command": "sleep 41.35", "timeout": 1}))[0].startswith("Stopped by the timeout") and not _alive("41.35")
 
 
 def test_somebody_who_watches_sees_the_end_of_what_a_command_prints(tmp_path, monkeypatch):

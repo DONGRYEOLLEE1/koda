@@ -10,8 +10,8 @@ NAME = "todo_write"
 
 
 class Todo(BaseModel):
-    content: str = Field(description="할 일 하나를 짧은 구절로")
-    status: Literal["pending", "in_progress", "completed"] = Field(description="pending 아직, in_progress 지금 하는 중, completed 끝남")
+    content: str = Field(description="One thing to do, as a short phrase in the language of the user's request")
+    status: Literal["pending", "in_progress", "completed"] = Field(description="pending: not yet, in_progress: being done now, completed: finished")
 
 
 def in_words(todos: list[dict]) -> str:
@@ -41,14 +41,14 @@ def make_todo_tool(told):
     """told(list): puts it on the screen."""
     @tool
     def todo_write(todos: list[Todo]) -> str:
-        """할 일 목록을 사용자의 화면에 보인다. 단계가 여럿이라 시간이 걸리는 일에만 쓰고, 두세 단계로 끝나는 일에는 쓰지 않는다.
-        시작할 때 목록을 만들고, 한 항목을 끝낼 때마다 전체 목록을 다시 보내 상태를 고친다. 지금 하는 것 하나만 in_progress 로 둔다.
-        이것만 따로 호출하지 말고 다음에 할 도구 호출과 한 응답에서 함께 호출한다. 마지막 답을 쓰기 전에 모두 completed 로 바꾼다. 하지 않기로 한 것은 목록에서 빼고 답에 이유를 적는다.
+        """Shows a to-do list on the user's screen. Use it only for work that has several steps and so takes time, not for work that is done in two or three steps.
+        Make the list when you begin, and each time you have finished an item, send the whole list again with the new status. Only the one item you are working on is in_progress.
+        Do not call it on its own, call it in the same reply as the next tool call you are going to make. Set all items to completed before you write the last answer. Take out of the list what you have decided not to do, and give the reason in the answer.
 
         Args:
-            todos: 전체 목록. 앞의 목록을 대신한다
+            todos: The whole list. It takes the place of the one before
         """
         items = [t.model_dump() for t in todos]
         told(items)
-        return f"목록을 고쳤다: {in_words(items)}" if items else "목록을 비웠다."
+        return f"List updated: {in_words(items)}" if items else "List cleared."
     return [todo_write]

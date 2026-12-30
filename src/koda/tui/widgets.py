@@ -39,6 +39,7 @@ from ..config import PROVIDER_PROFILES
 from ..facts import again, names
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
+from ..notes import SUB_AGENTS
 from ..prompts import LANGUAGE, is_section, section
 from ..session import Session
 from ..textfile import tame, visible
@@ -240,6 +241,11 @@ def gist(output: str) -> str:
     return " · ".join(filter(None, [f"exit_code={m[1]}" if m[1] != "0" else "", last]))
 
 
+def _by_a_server(tool: str, text: str) -> bool:
+    """Whether a server has said this, and not koda of a server that is gone."""
+    return tool.startswith("mcp__") and not is_section(text.partition(": ")[2].partition(": ")[2], "server_gone")
+
+
 def came_of(tool: str, output: str, ok: bool, diff: str = "") -> str:
     """What came of a call, in one line. koda has written its results for the model, so whoever reads another language gets that in words of their own.
     What a file, a program or a server has said stays as it is. diff: see ToolEnd."""
@@ -251,7 +257,7 @@ def came_of(tool: str, output: str, ok: bool, diff: str = "") -> str:
     if tool in (*SHELL_TOOLS, "job") and ok and not _EXIT.match(output):
         return phrase("came_of.goes_on") if any(is_section(output, "command", name) for name in ("goes_on", "started", "job_runs")) else \
             phrase("came_of.stopped") if is_section(output, "command", "job_stopped") else phrase("came_of.done")
-    if _EXIT.match(output) or tool.startswith("mcp__") and not is_section(line.partition(": ")[2].partition(": ")[2], "server_gone"):
+    if _EXIT.match(output) or _by_a_server(tool, line):
         return line
     if not ok:
         return _why_not(output.removeprefix(phrase("tool.error", text="")))
@@ -261,7 +267,10 @@ def came_of(tool: str, output: str, ok: bool, diff: str = "") -> str:
         return phrase("came_of.hits", n=int(re.findall(r"\d+", line.partition("]")[0])[-1]))
     if tool in ("read_file", "list_files"):         # a remark of koda stands in brackets, in place of lines or names
         return phrase("came_of.nothing") if line.startswith("(") and line.endswith(")") else line
-    return line if tool == "analyze_image" else phrase("came_of.done")
+    if tool == "screen_diff":
+        found = re.match(r"Equal\b|Differences: (\d+)", line)
+        return line if not found else phrase("came_of.differs", n=int(found[1])) if found[1] else phrase("came_of.equal")       # an old log says it in Korean
+    return line if tool in ("analyze_image", *SUB_AGENTS) else phrase("came_of.done")
 
 
 # Sections of prompts/files.md by the entry in [came_of.not_done].
@@ -277,13 +286,16 @@ def _why_not(said: str) -> str:
     return " · ".join(filter(None, [phrase("came_of.failed"), why and phrase(f"came_of.not_done.{why}")]))
 
 
+_FROM_ELSEWHERE = LOOKS | {"analyze_image", "read_artifact", "recall", "skill", *SUB_AGENTS}         # what these give back a file, a model or the conversation has said
+
+
 def _opened(tool: str, output: str, ok: bool) -> str:
     """The output below a step that was opened. Where it is koda that speaks to the model there, that is said."""
     if not output or _EXIT.match(output):
         return output.replace(section("command", "no_output"), phrase("step.no_output")) or phrase("step.no_output")
-    if output.startswith(phrase("step.cut_off")) or tool.startswith("mcp__") or ok and (tool not in EDIT_TOOLS or language() == LANGUAGE):
+    if output.startswith(phrase("step.cut_off")) or _by_a_server(tool, output) or ok and (tool in _FROM_ELSEWHERE or language() == LANGUAGE):
         return output
-    return f"{phrase('step.for_the_model') if language() == LANGUAGE else phrase('step.for_the_model_in', language=phrase(f'lang.{LANGUAGE}'))}\n{output}"
+    return f"{phrase('step.for_the_model')}\n{output}"
 
 
 def went_wrong(output: str, ok: bool) -> bool:
@@ -641,7 +653,7 @@ class Step(Protocol):
 
 
 def in_short(steps: list[Step]) -> str:
-    """What was done in these steps: `읽기 6 · 검색 2 · 명령 10 · 실패 1`. Thoughts count when there is nothing else."""
+    """What was done in these steps: `Read 6 · Search 2 · Command 10 · failed 1`. Thoughts count when there is nothing else."""
     acts = [s for s in steps if not isinstance(s, ReasoningStep)] or steps
     done = [*Counter(what for s in acts for what in s.labels).items(), (phrase("step.failed"), sum(s.failures for s in acts))]
     return " · ".join(f"{what} {n}" for what, n in done if n)

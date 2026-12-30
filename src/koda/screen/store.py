@@ -37,10 +37,10 @@ def renders_dir(ws: Workspace) -> Path:
     clone can carry one) would redirect every save outside the workspace, so both are refused."""
     d = ws.root / RENDERS_DIR
     if d.parent.is_symlink() or d.is_symlink():
-        raise SandboxError(f"{RENDERS_DIR} 가 심볼릭 링크다. 워크스페이스 밖을 가리킬 수 있어 쓰지 않는다")
+        raise SandboxError(f"{RENDERS_DIR} is a symbolic link. It may point outside the workspace, so nothing is written there")
     d.mkdir(parents=True, exist_ok=True)
     if ws.root not in d.resolve().parents:
-        raise SandboxError(f"{RENDERS_DIR} 가 워크스페이스 밖을 가리킨다")
+        raise SandboxError(f"{RENDERS_DIR} points outside the workspace")
     if not (ignore := d.parent / ".gitignore").exists():
         ignore.write_text("*\n")        # what koda draws never shows up in the user's git status
     return d
@@ -58,11 +58,11 @@ def _resolve_inside(ws: Workspace, rel: str | Path) -> Path:
     The .koda name compares case-insensitively because APFS and NTFS would otherwise open .KODA/."""
     p = ws.place(rel).resolve()
     if p != ws.root and ws.root not in p.parents:
-        raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
+        raise SandboxError(f"The path is outside the workspace: {rel}")
     parts = p.relative_to(ws.root).parts
     if parts and parts[0].lower() == ".koda":
         if len(parts) < 3 or parts[1] != "renders":
-            raise SandboxError(f"'.koda' 아래에서는 {RENDERS_DIR}/ 만 읽을 수 있다: {rel}")
+            raise SandboxError(f"Below '.koda' only {RENDERS_DIR}/ can be read: {rel}")
     return p
 
 
@@ -84,38 +84,38 @@ def resolve_image(ws: Workspace, rel: str, extensions=frozenset(IMAGE_EXTENSIONS
     ext = p.suffix.lower().lstrip(".")
     if ext not in extensions:
         allowed = ", ".join(sorted(extensions))
-        raise ValueError(f"허용되지 않는 이미지 확장자: .{ext or '없음'}. 지원: {allowed}.")
+        raise ValueError(f"Image extension that is not allowed: .{ext or '(none)'}. Supported: {allowed}.")
     if not p.is_file():
-        raise FileNotFoundError(f"이미지 파일이 없음: {rel}")
+        raise FileNotFoundError(f"No such image file: {rel}")
     size = p.stat().st_size
     if size > MAX_IMAGE_BYTES:
-        raise ValueError(f"이미지 파일이 너무 크다({size} bytes). 최대 {MAX_IMAGE_BYTES} bytes.")
+        raise ValueError(f"The image file is too large ({size} bytes). At most {MAX_IMAGE_BYTES} bytes.")
     return p
 
 
 def _resolve_json(ws: Workspace, rel: str, suffix: str, label: str) -> Path:
     p = _resolve_inside(ws, rel)
     if not p.name.endswith(suffix):
-        raise ValueError(f"{label} 파일이 아니다({suffix} 로 끝나야 한다): {rel}")
+        raise ValueError(f"Not a {label} file (it has to end in {suffix}): {rel}")
     if not p.is_file():
-        raise FileNotFoundError(f"{label} 파일이 없음: {rel}")
+        raise FileNotFoundError(f"No such {label} file: {rel}")
     size = p.stat().st_size
     if size > MAX_PARSE_BYTES:
-        raise ValueError(f"{label} 파일이 너무 크다({size} bytes). 최대 {MAX_PARSE_BYTES} bytes.")
+        raise ValueError(f"The {label} file is too large ({size} bytes). At most {MAX_PARSE_BYTES} bytes.")
     return p
 
 
 def _resolve_render_json(ws: Workspace, rel: str, suffix: str, label: str) -> Path:
     p = _resolve_json(ws, rel, suffix, label)
     if not is_render_path(ws, p):
-        raise ValueError(f"{label} 파일은 {RENDERS_DIR}/ 아래에만 있다: {rel}")
+        raise ValueError(f"A {label} file is only found below {RENDERS_DIR}/: {rel}")
     return p
 
 
 def resolve_parse(ws: Workspace, rel: str) -> Path:
     """Path of a .parse.json under .koda/renders/, with suffix and size checked. parse_screen writes
     only there, so a parse elsewhere in the workspace was not made by koda and is not evidence."""
-    return _resolve_render_json(ws, rel, PARSE_SUFFIX, "파싱")
+    return _resolve_render_json(ws, rel, PARSE_SUFFIX, "parse")
 
 
 def resolve_dom(ws: Workspace, rel: str) -> Path:
@@ -125,7 +125,7 @@ def resolve_dom(ws: Workspace, rel: str) -> Path:
 
 def resolve_meta(ws: Workspace, rel: str) -> Path:
     """Path of a .meta.json under .koda/renders/, with the same size limit as the other JSON artifacts."""
-    return _resolve_render_json(ws, rel, META_SUFFIX, "메타")
+    return _resolve_render_json(ws, rel, META_SUFFIX, "meta")
 
 
 def stem(name: str | Path) -> str:
@@ -194,7 +194,7 @@ def _dump(model: BaseModel) -> str:
 
 def _write(path: Path, data: str | bytes) -> None:
     if path.is_symlink():
-        raise SandboxError(f"{path.name} 가 심볼릭 링크다. 워크스페이스 밖을 가리킬 수 있어 쓰지 않는다")
+        raise SandboxError(f"{path.name} is a symbolic link. It may point outside the workspace, so nothing is written there")
     if isinstance(data, bytes):
         path.write_bytes(data)
     else:

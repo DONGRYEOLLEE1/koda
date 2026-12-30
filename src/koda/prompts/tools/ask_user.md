@@ -1,2 +1,6 @@
-사용자에게 선택지를 내밀고 답을 기다린다. 사용자만 정할 수 있고, 그것 없이는 잘못 만들게 되는 것이 있을 때만 쓴다. 코드나 파일을 보면 알 수 있는 것은 묻지 말고 찾아본다. 나중에 바꾸기 쉬운 것은 네가 정하고 답에 적는다. 도구를 실행해도 되는지는 묻지 않는다. 필요한 승인은 koda 가 따로 받는다.
-한 번에 한 가지만 묻는다. 사용자는 고르는 대신 직접 답을 쓰거나 건너뛸 수 있다.
+Shows the user options and waits for the answer. Use it only when the user alone can decide something and you would build the wrong thing without it. Do not ask about what the code or the files can tell you, look it up. What is easy to change later you decide yourself, and you say in the answer what you chose. Do not ask whether you may run a tool. If an approval is needed, koda gets it separately.
+Ask only one thing at a time. Instead of choosing, the user can write an answer of their own or skip the question.
+
+Args:
+    question: What has to be decided, in one or two sentences in the language of the user's request
+    options: 2 to 4 options that differ from each other. Put the one you recommend first

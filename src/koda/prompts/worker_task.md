@@ -1,5 +1,5 @@
-[사용자의 요청 원문. 배경으로만 읽는다]
+[The user's request in their own words. Read it as background only]
 {request}
 
-[맡은 일: {title}]
+[Your work: {title}]
 {task}

@@ -56,5 +56,5 @@ def load_project(root: Path, model: str = "", max_rules: int = 16_000) -> Projec
     top = next((p for p in (root, *root.parents) if os.path.exists(p / ".git")), None)
     system = "macOS, BSD userland" if platform.system() == "Darwin" else platform.system()
     about_the_shell = "\n".join(filter(None, [writable_places(), *_asleep(root)]))
-    environment = load_prompt("environment").format(root=root, system=system, repository=top or "없음", model=model or "-", language=screen(), shell=about_the_shell)
+    environment = load_prompt("environment").format(root=root, system=system, repository=top or "none", model=model or "-", language=screen(), shell=about_the_shell)
     return Project(environment.strip(), _rules(root, top, max_rules))

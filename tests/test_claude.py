@@ -25,9 +25,9 @@ from koda.workspace import Workspace
 def test_a_conversation_in_the_words_of_the_service():
     gpt = AIMessage([{"type": "reasoning", "id": "rs_1", "encrypted_content": "x"}, {"type": "text", "text": "읽겠습니다.", "index": 1}], tool_calls=[{"name": "read_file", "args": {"path": "a.py"}, "id": "call_1"}])
     own = AIMessage([{"type": "thinking", "thinking": "", "signature": "s1", "index": 0}, {"type": "tool_use", "id": "t1", "index": 1}, {"type": "text", "text": " ", "index": 2}], tool_calls=[{"name": "edit_file", "args": {"path": "a.py"}, "id": "t1"}])
-    system, told = to_claude([SystemMessage("너는 koda 다"), HumanMessage("고쳐줘"), gpt, ToolMessage("x = 1", tool_call_id="call_1", name="read_file"), own,
+    system, told = to_claude([SystemMessage("You are koda"), HumanMessage("고쳐줘"), gpt, ToolMessage("x = 1", tool_call_id="call_1", name="read_file"), own,
                               ToolMessage("", tool_call_id="t1", name="edit_file", status="error"), HumanMessage([{"type": "text", "text": "이 화면이야"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}])])
-    assert system == [{"type": "text", "text": "너는 koda 다"}] and [m["role"] for m in told] == ["user", "assistant", "user", "assistant", "user"]
+    assert system == [{"type": "text", "text": "You are koda"}] and [m["role"] for m in told] == ["user", "assistant", "user", "assistant", "user"]
     assert told[1]["content"] == [{"type": "text", "text": "읽겠습니다."}, {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "a.py"}}]          # of another model its words and calls alone
     assert told[3]["content"] == [{"type": "thinking", "thinking": "", "signature": "s1"}, {"type": "tool_use", "id": "t1", "name": "edit_file", "input": {"path": "a.py"}}]          # its own thought as it was, though there is nothing in it
     result, words, picture = told[4]["content"]
@@ -206,7 +206,7 @@ def test_a_turn_from_the_request_to_the_verdict(play, tmp_path):
 def test_half_a_call_is_never_run(play, tmp_path, stop):
     server, out = play(reply(("use", "write_file", WRITE[:-8]), stop=stop), reply(("use", "write_file", WRITE), stop="tool_use"), reply(("text", "썼다")))
     assert out["answer"] == "썼다" and (tmp_path / "a.py").read_text() == "LIMIT = 1000\n"
-    assert "잘려" in server.bodies[1]["messages"][-1]["content"][0]["content"][0]["text"]
+    assert "was cut off at the output limit" in server.bodies[1]["messages"][-1]["content"][0]["content"][0]["text"]
 
 
 def test_a_gateway_that_speaks_as_the_service_does_gets_its_own_key():

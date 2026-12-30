@@ -80,10 +80,12 @@ def system_prompt(name: str, skills=(), project: Project | None = None, memory_t
         parts.append(load_prompt("memory_intro") + "\n\n" + memory_text)
     # Without the date a model takes the time of its training for today.
     parts.append(load_prompt("today").format(today=_today()))
+    # All of this is in English, and a small model slips into it between two calls. To name the language of the screen here draws the answer to a request in another language into it.
+    parts.append(load_prompt("language"))
     return "\n\n".join(parts)
 
 
-_PARTS = {"environment": "실행 환경", "memory": "기억", "date": "오늘 날짜", "rules": "프로젝트 규칙", "skills": "쓸 수 있는 스킬"}
+_PARTS = {"environment": "Environment", "memory": "Memory", "date": "Today", "rules": "Project rules", "skills": "Skills"}
 
 
 class Head:
@@ -120,7 +122,7 @@ class Head:
         if "memory" in changed and self._its_own(last):
             del changed["memory"]
         if changed:
-            self._transcript.note("changed", note_text("changed", parts="\n\n".join(f"[{_PARTS[name]}]\n{text or '(없음)'}" for name, text in changed.items())))
+            self._transcript.note("changed", note_text("changed", parts="\n\n".join(f"[{_PARTS[name]}]\n{text or '(none)'}" for name, text in changed.items())))
         return self._transcript.last("head").data["system"]
 
     def _its_own(self, since: Entry) -> bool:
@@ -294,7 +296,7 @@ class Agent:
 
     def _did(self) -> dict[int, str]:
         """For a summary: what koda has seen each request do, by its entry in the log."""
-        undone = "(사용자가 /undo 로 되돌렸다) "
+        undone = "(undone by the user with /undo) "
         before = {t.get("request", t.get("cut_off")): undone * bool(t.get("undone")) + (t.get("record") or "") for t in self.session.turns}
         return before | {self.loop.turn.start: self.log.digest()}
 
@@ -402,10 +404,10 @@ class Agent:
         The newest first, as far as `room` characters reach. None has more than a quarter of what is left: one long paste must not push out all others."""
         undone, lines = {t.get("request", t.get("cut_off")) for t in self.session.turns if t.get("undone")}, []
         for number, (entry, words, note) in reversed([*enumerate(self.loop.transcript.requests(self.loop.turn.start), 1)]):
-            marks = " (중단됨)" * bool(note) + " (되돌림)" * (entry in undone)
-            line = f"{number}번째{marks}: " + both_ends("\n".join([*words, note]).strip(), room // 4)
+            marks = " (stopped)" * bool(note) + " (undone)" * (entry in undone)
+            line = f"Request {number}{marks}: " + both_ends("\n".join([*words, note]).strip(), room // 4)
             if len(line) > room:
-                lines.append(f"(그 앞의 요청 {number}개는 길이 때문에 뺐다)")
+                lines.append(f"(requests before these, left out for length: {number})")
                 break
             lines.append(line)
             room -= len(line)

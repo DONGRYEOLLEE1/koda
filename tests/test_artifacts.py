@@ -34,9 +34,9 @@ def test_one_endless_line_can_be_read_page_by_page(tmp_path):
 def test_read_range_errors(tmp_path):
     store = ArtifactStore(tmp_path, "run1")
     store.save("t", "only\n")
-    with pytest.raises(ToolException, match="없음"):
+    with pytest.raises(ToolException, match="There is no artifact"):
         store.read_range("999-zzz")
-    with pytest.raises(ToolException, match="벗어남"):
+    with pytest.raises(ToolException, match="is beyond the end"):
         store.read_range("001-t", 99, 200)
 
 
@@ -47,7 +47,7 @@ def test_only_artifacts_of_the_session_can_be_read(tmp_path):
     ArtifactStore(tmp_path / "ws", "run2").save("t", "of another session\n")
     (tmp_path / "recovery-codes.txt").write_text("1111-2222\n")
     for name in (str(tmp_path / "recovery-codes"), "../../../../recovery-codes", "../run2/001-t", "", "."):
-        with pytest.raises(ToolException, match="없음"):
+        with pytest.raises(ToolException, match="There is no artifact"):
             store.read_range(name)
     assert "mine" in store.read_range("001-t")
 

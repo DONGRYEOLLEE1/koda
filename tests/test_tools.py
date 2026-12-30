@@ -27,7 +27,7 @@ def test_read_and_search_tools(make_workspace):
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"x.txt": "hello\n"}))}
     assert tools["read_file"].invoke({"path": "x.txt"}) == "1| hello"   # 줄번호 부여
     out = tools["search_text"].invoke({"query": "hello", "path": "."})
-    assert "x.txt:1:hello" in out and "총 1 히트" in out
+    assert "x.txt:1:hello" in out and "[hits 1-1 of 1]" in out
 
 
 def test_search_text_caps_hits(make_workspace):
@@ -35,7 +35,7 @@ def test_search_text_caps_hits(make_workspace):
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"m.txt": src}))}
     out = tools["search_text"].invoke({"query": "match", "max_hits": 10})
     assert out.count("m.txt:") == 10                  # max_hits 만큼만 표시
-    assert "총 50 히트" in out and "40 히트 생략" in out
+    assert "[hits 1-10 of 50]" in out and "hits left out: 40." in out
 
 
 def test_search_text_glob_filter(make_workspace):
@@ -50,7 +50,7 @@ def test_read_file_offset_limit_range(make_workspace):
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"big.py": src}))}
     out = tools["read_file"].invoke({"path": "big.py", "offset": 5, "limit": 3})
     assert out.startswith("5| line5\n6| line6\n7| line7")          # 지정 구간만
-    assert "총 20줄 중 5–7" in out                                 # 더 있음 안내
+    assert "lines 5-7 of 20 shown" in out                          # there is more, and it says so
 
 
 def test_what_the_agent_asks_for_counts(make_workspace):
@@ -65,7 +65,7 @@ def test_read_file_rejects_binary(make_workspace):
     ws = make_workspace({})
     (ws.root / "bin.dat").write_bytes(b"PK\x03\x04\x00\x00binary")
     tools = {t.name: t for t in make_filesystem_tools(ws)}
-    assert "바이너리" in fails(tools["read_file"], path="bin.dat")
+    assert "looks like a binary or non-text file" in fails(tools["read_file"], path="bin.dat")
 
 
 def test_list_files_tool_and_truncation(make_workspace):
@@ -73,7 +73,7 @@ def test_list_files_tool_and_truncation(make_workspace):
     tools = {t.name: t for t in make_filesystem_tools(make_workspace(files))}
     out = tools["list_files"].invoke({"path": "."})
     assert "f0.txt" in out and "f4.txt" in out
-    assert "5개 중 2개 표시" in tools["list_files"].invoke({"path": ".", "max_entries": 2})
+    assert "2 of 5 shown" in tools["list_files"].invoke({"path": ".", "max_entries": 2})
 
 
 def test_a_folder_that_is_closed_is_not_called_empty(make_workspace, tmp_path):
@@ -88,13 +88,13 @@ def test_a_folder_that_is_closed_is_not_called_empty(make_workspace, tmp_path):
 def test_read_tool_sandbox_escape_blocked(make_workspace):
     # 샌드박스 위반은 실행되지 않고, 에이전트가 경로를 고칠 수 있게 오류 메시지로 반환된다
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"a.txt": "x"}))}
-    assert "워크스페이스 밖" in fails(tools["read_file"], path="../../etc/passwd")
+    assert "outside the workspace" in fails(tools["read_file"], path="../../etc/passwd")
 
 
 def test_a_missing_file_is_named_with_those_that_have_a_similar_name(make_workspace):
     read = make_filesystem_tools(make_workspace({"agents.py": "REAL_CODE"}))[0]
-    assert fails(read, path="agent.py") == "파일이 없음: agent.py. 이름이 비슷한 파일: agents.py"
-    assert fails(read, path="zzz") == "파일이 없음: zzz."
+    assert fails(read, path="agent.py") == "No such file: agent.py. Files with a similar name: agents.py"
+    assert fails(read, path="zzz") == "No such file: zzz."
 
 
 def test_reader_tools_include_readonly_shell(make_workspace):
@@ -116,7 +116,7 @@ def test_long_command_output_keeps_both_ends(make_workspace):
     assert "\n10000\n" in out
     cut = Output(ArtifactStore(ws.root, "r")).fit(ToolMessage(content=out, tool_call_id="1", name="run_command")).content
     assert cut.startswith("exit_code=0\n1\n2\n3\n") and "\n20000\n" in cut
-    assert "생략" in cut and "read_artifact('001-run_command'" in cut and len(cut) < 13_000
+    assert "…(characters left out: " in cut and "read_artifact('001-run_command'" in cut and len(cut) < 13_000
 
 
 def test_editor_write_creates_file(make_workspace):
@@ -136,7 +136,7 @@ def test_editor_edit_unique_match(make_workspace):
 def test_editor_edit_rejects_nonunique(make_workspace):
     ws = make_workspace({"a.py": "v\nv\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    assert "2회 일치" in fails(tools["edit_file"], path="a.py", old="v", new="w")
+    assert "matches 2 times" in fails(tools["edit_file"], path="a.py", old="v", new="w")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "v\nv\n"
 
 
@@ -145,7 +145,7 @@ def test_editor_delete_and_sandbox(make_workspace):
     tools = {t.name: t for t in make_editor_tools(ws)}
     tools["delete_path"].invoke({"path": "gone.txt"})
     assert not (ws.root / "gone.txt").exists()
-    assert "워크스페이스 밖" in fails(tools["write_file"], path="../evil.txt", content="x")
+    assert "outside the workspace" in fails(tools["write_file"], path="../evil.txt", content="x")
 
 
 @pytest.fixture
@@ -161,8 +161,8 @@ def test_helper_scripts_may_lie_in_the_temp_folder(make_workspace, temp):
     ws = make_workspace({})
     t = {x.name: x for x in [*make_filesystem_tools(ws), *make_editor_tools(ws)]}
     script = f"{temp}/new/check.py"
-    assert t["write_file"].invoke({"path": script, "content": "one\n"}).startswith(f"생성함: {script}")
-    assert t["edit_file"].invoke({"path": script, "old": "one", "new": "two"}).startswith("수정함")
+    assert t["write_file"].invoke({"path": script, "content": "one\n"}).startswith(f"Created: {script}")
+    assert t["edit_file"].invoke({"path": script, "old": "one", "new": "two"}).startswith("Edited")
     assert "two" in t["read_file"].invoke({"path": script}) and (temp / "new/check.py").read_text() == "two\n"
 
 
@@ -205,13 +205,13 @@ def test_edit_replace_all(make_workspace):
     tools = {t.name: t for t in make_editor_tools(ws)}
     out = tools["edit_file"].invoke({"path": "a.py", "old": "v", "new": "w", "replace_all": True})
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "w\nw\nw\n"
-    assert out.startswith("수정함: a.py, 3곳")
+    assert out.startswith("Edited: a.py, 3 places")
 
 
 def test_edit_no_match_suggests_line(make_workspace):
     ws = make_workspace({"a.py": "def hello():\n    return 1\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    assert "비슷한 줄" in fails(tools["edit_file"], path="a.py", old="def helo():", new="x")                  # 근접 후보 안내
+    assert "Most similar lines:" in fails(tools["edit_file"], path="a.py", old="def helo():", new="x")                  # names what comes close
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "def hello():\n    return 1\n"  # 무변경
 
 
@@ -226,7 +226,7 @@ def test_multi_edit_applies_all(make_workspace):
 def test_multi_edit_rolls_back_on_failure(make_workspace):
     ws = make_workspace({"a.py": "x = 1\ny = 2\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    assert "롤백" in fails(tools["multi_edit"], path="a.py", edits=[{"old": "x = 1", "new": "x = 10"}, {"old": "NOPE", "new": "z"}])
+    assert "rolled back" in fails(tools["multi_edit"], path="a.py", edits=[{"old": "x = 1", "new": "x = 10"}, {"old": "NOPE", "new": "z"}])
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 2\n"  # 전부 롤백
 
 
@@ -244,13 +244,13 @@ def test_an_edit_tells_the_agent_one_line_and_the_screen_the_whole_diff(make_wor
         return result.content, shown[-1].diff.splitlines()
 
     said, seen = play("edit_file", old="line 3\n", new="line 3\nmore\n")
-    assert said == "수정함: a.py:4 (+1/-0)" and seen == ["@@ -2,6 +2,7 @@", " line 1", " line 2", " line 3", "+more", " line 4", " line 5", " line 6"]           # where it is, and not only the words the agent has given
+    assert said == "Edited: a.py:4 (+1/-0)" and seen == ["@@ -2,6 +2,7 @@", " line 1", " line 2", " line 3", "+more", " line 4", " line 5", " line 6"]           # where it is, and not only the words the agent has given
     said, seen = play("multi_edit", edits=[{"old": "more\n", "new": ""}, {"old": "line 9\n", "new": "nine\n"}])
-    assert said == "수정함: a.py, 2건 (+1/-2)" and {"-more", "-line 9", "+nine"} <= set(seen)
+    assert said == "Edited: a.py, edits: 2 (+1/-2)" and {"-more", "-line 9", "+nine"} <= set(seen)
     said, seen = play("patch_file", start_line=1, end_line=200, replacement="\n".join(f"new {i}" for i in range(200)), expected_head="line 0")
-    assert said == "패치함: a.py, 1-200줄 (+200/-200)" and "+new 199" in seen
+    assert said == "Patched: a.py, lines 1-200 (+200/-200)" and "+new 199" in seen
     said, seen = play("write_file", content="".join(f"new {i}\n" for i in range(199)))           # a file that is written anew shows what is another one
-    assert said.startswith("덮어씀: a.py (") and seen == ["@@ -197,4 +197,3 @@", " new 196", " new 197", " new 198", "-new 199"]
+    assert said.startswith("Overwritten: a.py (") and seen == ["@@ -197,4 +197,3 @@", " new 196", " new 197", " new 198", "-new 199"]
 
 
 # --- the format of a file survives an edit ---
@@ -307,15 +307,15 @@ def test_mask_is_never_written_into_a_file(make_workspace):
     assert "9f8e" not in key and "sk-proj" not in client
     for name, args in (("edit_file", {"old": "port = 1", "new": key}), ("write_file", {"content": shown}), ("patch_file", {"start_line": 1, "end_line": 1, "replacement": key, "expected_head": key}),
                        ("multi_edit", {"edits": [{"old": "port = 1", "new": client}]})):
-        assert "가린 표시이지 파일의 내용이 아니다" in fails(t[name], path="env.sample", **args), name
-    assert "가린 표시" in fails(t["edit_file"], path="env.sample", old=key, new="KEY=1")         # copied exactly, and still not in the file
+        assert "is not part of the file but koda's mark for a secret that it has masked" in fails(t[name], path="env.sample", **args), name
+    assert "mark for a secret that it has masked" in fails(t["edit_file"], path="env.sample", old=key, new="KEY=1")         # copied exactly, and still not in the file
     for line in (key, client):          # in a new file the value would be lost for good
-        assert "가린 표시" in fails(t["write_file"], path="new.conf", content=line)
+        assert "mark for a secret that it has masked" in fails(t["write_file"], path="new.conf", content=line)
     assert (ws.root / "env.sample").read_text() == secret and not (ws.root / "new.conf").exists()
-    assert t["patch_file"].invoke({"path": "env.sample", "start_line": 3, "end_line": 3, "replacement": "", "expected_head": client}).startswith("패치함")      # taking the line out needs no value
+    assert t["patch_file"].invoke({"path": "env.sample", "start_line": 3, "end_line": 3, "replacement": "", "expected_head": client}).startswith("Patched")      # taking the line out needs no value
     # The plain word is the user's own, also next to a secret: a log filter may print it.
     for path, old in (("log.py", "x = 1"), ("env.sample", "port = 1")):
-        assert t["edit_file"].invoke({"path": path, "old": old, "new": 'print({"password": "[REDACTED]"})'}).startswith("수정함")
+        assert t["edit_file"].invoke({"path": path, "old": old, "new": 'print({"password": "[REDACTED]"})'}).startswith("Edited")
 
 
 def test_other_marks_of_koda_are_never_written_into_a_file(make_workspace):
@@ -332,12 +332,22 @@ def test_other_marks_of_koda_are_never_written_into_a_file(make_workspace):
         page = Output().fit(ToolMessage(t["read_file"].invoke({"path": name}), tool_call_id="1", name="read_file")).content
         first, second, third = (line.split("| ", 1)[1] for line in page.splitlines())
         for tool, args in (("write_file", {"content": f"{first}\n{second}\nnew\n"}), ("patch_file", {"start_line": 2, "end_line": 3, "replacement": f"{second}\nnew", "expected_head": second}), ("edit_file", {"old": third, "new": second})):
-            assert "표시이지 파일의 내용이 아니다" in fails(t[tool], path=name, **args), (name, tool)
-        assert "표시이지" in fails(t["edit_file"], path=name, old=second, new="x") and (ws.root / name).read_bytes() == before
+            assert "is not part of the file but koda's mark for" in fails(t[tool], path=name, **args), (name, tool)
+        assert "koda's mark for" in fails(t["edit_file"], path=name, old=second, new="x") and (ws.root / name).read_bytes() == before
         assert fails(t["write_file"], path="moved.txt", content=second)
-        assert t["patch_file"].invoke({"path": name, "start_line": 2, "end_line": 2, "replacement": "new", "expected_head": second}).startswith("패치함")
+        assert t["patch_file"].invoke({"path": name, "start_line": 2, "end_line": 2, "replacement": "new", "expected_head": second}).startswith("Patched")
     ws.root.joinpath("doc.md").write_text("a \ufffd b\n")
-    assert t["edit_file"].invoke({"path": "doc.md", "old": "a \ufffd", "new": "c \ufffd"}).startswith("수정함")       # it is really in this file
+    assert t["edit_file"].invoke({"path": "doc.md", "old": "a \ufffd", "new": "c \ufffd"}).startswith("Edited")       # it is really in this file
+
+
+def test_the_mark_of_koda_0_5_for_a_long_line_is_never_written_into_a_file(make_workspace):
+    # A session from then that goes on still shows it, and copied into the file it would take the place of the end of the line.
+    line = ".b{background:url(data:image/png;base64," + "QUJD" * 1500 + ")}"
+    ws = make_workspace({"style.css": f".a{{color:red}}\n{line}\n"})
+    t, shown = _editors(ws), f"{line[:2000]}…(긴 줄 생략: 이 줄은 {len(line)}자다. 셸의 `cut -c2001-` 나 search_text 로 나머지를 볼 수 있다)"
+    for name, args in (("write_file", {"content": f".a{{color:blue}}\n{shown}\n"}), ("edit_file", {"old": ".a{color:red}", "new": shown}), ("edit_file", {"old": shown, "new": "x"})):
+        assert "is not part of the file but koda's mark for the end of a long line that it has cut off" in fails(t[name], path="style.css", **args), name
+    assert (ws.root / "style.css").read_text() == f".a{{color:red}}\n{line}\n"
 
 
 def test_git_directory_and_root_cannot_be_changed(make_workspace):
@@ -360,8 +370,8 @@ def test_kodas_own_folder_cannot_be_deleted(make_workspace, monkeypatch, path):
 def test_degenerate_edits_are_explained(make_workspace):
     ws = make_workspace({"a.py": "def total(items):\n    return sum(items)\n"})
     t = _editors(ws)
-    assert "비어 있다" in fails(t["edit_file"], path="a.py", old="", new="x")
-    assert "같다" in fails(t["edit_file"], path="a.py", old="sum", new="sum")
+    assert "old is empty" in fails(t["edit_file"], path="a.py", old="", new="x")
+    assert "old and new are the same" in fails(t["edit_file"], path="a.py", old="sum", new="sum")
     assert "2|     return sum(items)" in fails(t["edit_file"], path="a.py", old="return add(items)", new="    return sum(items)")       # made before: its own line is the nearest
 
 
@@ -373,8 +383,8 @@ def test_search_takes_a_file_and_a_regex(make_workspace):
     assert "src/a.py:1:def load_config(path):" in search.invoke({"query": "load_config", "path": "src/a.py"})
     assert "src/a.py:1:" in search.invoke({"query": r"def \w+\(path", "path": "src"})
     assert "src/a.py:2:" in search.invoke({"query": "Path(path)"})              # also a valid regex, still found as plain text
-    assert "총 2 히트" in search.invoke({"query": "load"})                        # lower case ignores case
-    assert "총 1 히트" in search.invoke({"query": "LOAD"})
+    assert "[hits 1-2 of 2]" in search.invoke({"query": "load"})                        # lower case ignores case
+    assert "[hits 1-1 of 1]" in search.invoke({"query": "LOAD"})
     assert "nope" in fails(search, query="x", path="nope")
 
 
@@ -392,9 +402,9 @@ def test_long_read_ends_with_the_real_length_and_next_offset(make_workspace):
     for _ in range(12):
         out = asyncio.run(calls.one({"name": "read_file", "args": {"path": "big.py", "offset": offset}, "id": "1"})).content
         seen += [int(n) for n in __import__("re").findall(r"^\s*(\d+)\| ", out, __import__("re").M)]
-        if "더 보려면" not in out:
+        if "To see more" not in out:
             break
-        assert "총 1500줄" in out
+        assert "of 1500 shown" in out
         offset = int(out.rsplit("offset=", 1)[1].split(")")[0].split()[0])
     assert seen == list(range(1, 1501))                    # nothing skipped, nothing read twice
 
@@ -407,10 +417,10 @@ def test_deleting_a_link_leaves_what_it_points_to(make_workspace):
     (ws.root / "alias.txt").symlink_to("real.txt")
     t = _editors(ws)
     for name in ("current", "alias.txt"):
-        assert "링크" in t["delete_path"].invoke({"path": name})
+        assert "Deleted the link" in t["delete_path"].invoke({"path": name})
         assert not (ws.root / name).is_symlink()
     assert (ws.root / "releases/42/app.py").exists() and (ws.root / "real.txt").exists()
-    assert t["delete_path"].invoke({"path": "releases/42/app.py"}).startswith("삭제함")
+    assert t["delete_path"].invoke({"path": "releases/42/app.py"}).startswith("Deleted: ")
 
 
 @pytest.mark.parametrize("path", ["sub/.git/config", ".GIT/config", "sub/.git"])
@@ -418,7 +428,7 @@ def test_no_repository_can_be_changed(make_workspace, path):
     ws = make_workspace({"sub/.git/config": "[core]\n", ".git/config": "[core]\n"})
     t = _editors(ws)
     for name, args in (("write_file", {"content": "x"}), ("delete_path", {})):
-        assert "git 저장소" in fails(t[name], path=path, **args)
+        assert "internals of the git repository" in fails(t[name], path=path, **args)
 
 
 @pytest.mark.parametrize("glob, found", [
@@ -433,10 +443,10 @@ def test_search_takes_globs_as_models_write_them(make_workspace, glob, found):
 
 def test_search_says_what_it_could_not_do(make_workspace):
     search = {t.name: t for t in make_filesystem_tools(make_workspace({"a.py": "x\n"}))}["search_text"]
-    assert "UTF-8 이 아닌 파일" in search.invoke({"query": "예약"}) and "UTF-8" not in search.invoke({"query": "x"})
-    assert "[0 히트]" in (out := search.invoke({"query": "foo(|bar("})) and "parenthes" in out or "regex" in out       # in the words of the program
+    assert "In files that are not UTF-8" in search.invoke({"query": "예약"}) and "UTF-8" not in search.invoke({"query": "x"})
+    assert "[0 hits]" in (out := search.invoke({"query": "foo(|bar("})) and ("parenthes" in out or "regex" in out)       # in the words of the program
     said = search.invoke({"query": "nothing\\|x", "glob": "*.py"})        # as grep writes it
-    assert said.startswith("[0 히트]") and "'또는' 은 | 로 쓴다" in said and "'또는'" not in search.invoke({"query": "nothing"})
+    assert said.startswith("[0 hits]") and "'or' is written as |" in said and "'or'" not in search.invoke({"query": "nothing"})
 
 
 def test_listing_shows_the_project_and_not_what_it_builds(make_workspace):
@@ -460,7 +470,7 @@ def test_paths_as_people_and_models_write_them(tmp_path, monkeypatch, home):
     with pytest.raises(SandboxError):
         ws.resolve("~/elsewhere.py")
     read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
-    assert "폴더다" in fails(read, path="src")
+    assert "is a folder" in fails(read, path="src")
 
 
 def test_search_does_not_follow_a_link_out_of_the_workspace(tmp_path):
@@ -477,12 +487,12 @@ def test_match_in_a_very_long_line_is_shown(make_workspace):
     hit = ws.search_text("session_timeout").hits[0]
     assert '"session_timeout": 37' in hit and len(hit) < 340
     read = make_filesystem_tools(ws)[0].invoke({"path": "c.json"})
-    assert "cut -c" in read and "자다" in read
+    assert "cut -c" in read and "7623 characters in all" in read
 
 
 def test_list_says_when_files_lie_deeper(make_workspace):
     ws = make_workspace({"src/a/b/c/d/x.py": "1"})
-    assert "더 아래에 1개" in make_filesystem_tools(ws)[2].invoke({"path": "src"})
+    assert "Files further down: 1." in make_filesystem_tools(ws)[2].invoke({"path": "src"})
 
 
 # --- text that is nearly UTF-8, UTF-16, odd line ends ---
@@ -493,7 +503,7 @@ def test_one_stray_byte_does_not_change_the_encoding(make_workspace):
     (ws.root / "auth.py").write_bytes(raw)
     assert ws.search_text("로그인").hits == ["auth.py:2:def 로그인():"]
     out = _editors(ws)["edit_file"].invoke({"path": "auth.py", "old": "return 1", "new": "return 2  # 고침"})
-    assert out.startswith("수정함") and (ws.root / "auth.py").read_bytes() == raw.replace(b"return 1", "return 2  # 고침".encode())
+    assert out.startswith("Edited") and (ws.root / "auth.py").read_bytes() == raw.replace(b"return 1", "return 2  # 고침".encode())
     for other in ("안녕하세요 반갑습니다\n".encode("cp949"), "caf\xe9 25\xb0C\n".encode("latin-1")):
         (ws.root / "o.txt").write_bytes(other)
         _editors(ws)["patch_file"].invoke({"path": "o.txt", "start_line": 2, "end_line": 1, "replacement": "x", "expected_head": ""})
@@ -505,7 +515,7 @@ def test_read_file_names_the_format_it_does_not_show(make_workspace):
     ws = make_workspace({"plain.csv": "id,name\n"})
     (ws.root / "excel.csv").write_bytes(b"\xef\xbb\xbfid,name\r\n")
     read = {t.name: t for t in make_filesystem_tools(ws)}["read_file"]
-    assert read.invoke({"path": "excel.csv"}) == "(형식: UTF-8(BOM)·CRLF)\n1| id,name" and read.invoke({"path": "plain.csv"}) == "1| id,name"
+    assert read.invoke({"path": "excel.csv"}) == "(format: UTF-8(BOM)·CRLF)\n1| id,name" and read.invoke({"path": "plain.csv"}) == "1| id,name"
 
 
 def test_stray_bytes_never_reach_a_request():
@@ -530,5 +540,5 @@ def test_unusual_files_keep_their_bytes(make_workspace, raw):
 def test_edit_across_mixed_line_ends(make_workspace):
     ws = make_workspace({})
     (ws.root / "m.txt").write_bytes(b"one\r\ntwo\r\nthree\nfour\r\n")
-    assert _editors(ws)["edit_file"].invoke({"path": "m.txt", "old": "one\ntwo", "new": "1\n2"}).startswith("수정함")
+    assert _editors(ws)["edit_file"].invoke({"path": "m.txt", "old": "one\ntwo", "new": "1\n2"}).startswith("Edited")
     assert (ws.root / "m.txt").read_bytes() == b"1\r\n2\r\nthree\nfour\r\n"

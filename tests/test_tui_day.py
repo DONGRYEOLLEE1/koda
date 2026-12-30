@@ -59,7 +59,7 @@ def test_the_same_change_stands_in_the_question_and_then_in_the_conversation(tmp
         for tool, diff in (("edit_file", change), ("write_file", unified("", "x\n" * 30))):
             record.append(await in_thread(approver, tool, {"path": "src/deep/a.py", "diff": diff}))
             post(ToolStart(tool, tool, "src/deep/a.py"))
-            post(ToolEnd(tool, "수정함", name=tool, diff=diff))
+            post(ToolEnd(tool, "Edited", name=tool, diff=diff))
         return _result(final="끝")
 
     async def go():
@@ -413,7 +413,7 @@ def test_the_gauge_says_the_same_when_a_shortened_session_is_opened_again(tmp_pa
     session.add_turn("일", "답")
     session.save()
     session.transcript.user("일")
-    session.transcript.add(SUMMARY, text="요약 " * 3000, keep=1, ratio=2.0)
+    session.transcript.add(SUMMARY, text="summary " * 3000, keep=1, ratio=2.0)
     sizes = []
 
     async def go():

@@ -24,8 +24,8 @@ LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _OSASCRIPT = "/usr/bin/osascript"
 _TIMEOUT_S = 45
 _MASKED = "Script error"        # what a page opened as a file is told of the faults of its scripts
-_PROMISE = "처리하지 않은 Promise 오류: "
-_AS_FILE = "파일로 연 페이지에서는 import 와 fetch 가 막힌다. 서버로 띄우거나 한 파일에 담아라"
+_PROMISE = "unhandled Promise error: "
+_AS_FILE = "In a page that is opened as a file, import and fetch are blocked. Serve it from a server or put everything into one file"
 
 _JXA = r"""ObjC.import('WebKit'); ObjC.import('Cocoa'); ObjC.import('Carbon');
 function run(argv) {
@@ -356,14 +356,14 @@ def _run(folder: Path, job: dict, running: list) -> tuple[dict, bytes]:
 def _unopened(told: dict, seconds: float) -> str:
     """Why there is no page."""
     if elsewhere := [*(told.get("blocked") or []), *(told.get("apps") or [])]:
-        return f"{elsewhere[0]} 로 넘기는데 그 포트에서 듣는 서버가 없다. 떠 있는지, 포트가 맞는지 보라" if unheard(elsewhere[:1]) else f"다른 곳으로 넘긴다: {elsewhere[0]}. koda 는 받은 주소와 네가 띄운 서버만 연다"
-    late = f"서버가 {seconds:.0f}초 안에 답하지 않았다"
+        return f"it redirects to {elsewhere[0]}, but no server listens at that port. See whether it is up and whether the port is right" if unheard(elsewhere[:1]) else f"it redirects to another place: {elsewhere[0]}. koda opens only the address it was given and servers that you have started"
+    late = f"the server did not answer within {seconds:.0f} seconds"
     if told.get("saved"):
-        return "서버가 첨부 파일로 보내 브라우저가 내려받는다"
+        return "the server sends it as an attachment, so a browser downloads it"
     if told.get("answers"):
         status, kind = next(iter(told["answers"].values()))
-        return f"서버가 내용 없이 {status} 로 답했다" if status in (204, 205) else late if told.get("stopped") is None else f"서버가 content-type {kind or '없이'} 로 보내 브라우저가 내려받는다"
-    known = {None: late, -1001: late, -1004: "서버에 연결되지 않는다. 떠 있는지 보라", -1005: "서버가 답하지 않고 연결을 끊었다. 서버의 출력에서 오류를 보라", -1007: "리다이렉트가 끝나지 않는다", 103: "브라우저가 막는 포트다. 다른 포트로 띄워라"}
+        return f"the server answered {status} without content" if status in (204, 205) else late if told.get("stopped") is None else f"the server sends it as content-type {kind or '(none)'}, so a browser downloads it"
+    known = {None: late, -1001: late, -1004: "there is no connection to the server. See whether it is up", -1005: "the server closed the connection without an answer. Look for the error in the output of the server", -1007: "the redirects do not end", 103: "browsers block this port. Start the server at another port"}
     return known.get(told.get("stopped")) or next(iter((told.get("broken") or {}).values()), "")
 
 
@@ -377,7 +377,7 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
     said, heard, answers = told.get("said") or [], told.get("heard"), told.get("answers") or {}
     blocked, missing, thrown = dict.fromkeys(told.get("blocked") or []), {}, []
     refusals = [row.split(" ", 2) for row in told.get("refused") or [] if not row.endswith("/favicon.ico")]         # WebKit asks for it, for a page that plays a sound
-    refused, answered = {address for *_, address in refusals}, [f"서버가 {status} 로 답했다: {'' if how == 'GET' else how + ' '}{address}" for status, how, address in refusals]
+    refused, answered = {address for *_, address in refusals}, [f"the server answered {status}: {'' if how == 'GET' else how + ' '}{address}" for status, how, address in refusals]
 
     def absent(address: str, why: str = "", media: bool = False) -> None:
         status, kind = answers.get(address) or (0, "")
@@ -389,10 +389,10 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
                 if not path.resolve().is_relative_to(root):
                     blocked[address] = None
                     return
-                why = "파일은 있지만 그림이나 소리로 읽히지 않는다. 내용을 보라" if media else f"파일은 있다. {_AS_FILE}"         # a page that is a file may load the one kind and not the other
+                why = "the file is there, but it cannot be read as a picture or a sound. Look at its content" if media else f"the file is there. {_AS_FILE}"         # a page that is a file may load the one kind and not the other
         elif status:
-            came = f"서버는 {kind or 'content-type 없이'} 로 보냈다"
-            why = f"{came}. 그림이나 소리로 읽히지 않는다" if media else why or came
+            came = f"the server sent it as content-type {kind or '(none)'}"
+            why = f"{came}. It cannot be read as a picture or a sound" if media else why or came
         missing.setdefault(address, why)
 
     for kind, text in said:
@@ -416,12 +416,12 @@ def _faults(told: dict, page: str, root: Path, origins: list[str]) -> tuple[list
             if own and (kind == "script" or not own.is_file()) or text in blocked or text in refused:
                 absent(text)
             elif heard is None or not (blocked or missing or thrown or refused):       # else the reason is among them
-                imports.append(f"{text or '페이지'} 의 {'스크립트가 import' if kind == 'script' else '스타일이 @import'} 하는 것을 불러오지 못했다" + (". 차단한 주소 때문일 수 있다" if blocked else f". {_AS_FILE}" if page.startswith("file:") and kind == "script" else ""))
-    nameless = "스크립트 오류가 났는데 자리를 알 수 없다(" + ("파일로 연 페이지다. 서버로 띄워 다시 그리면 나온다" if page.startswith("file:") else "iframe 안이거나 다른 주소에서 온 스크립트다") + ")"
+                imports.append(f"{text or 'the page'}: what its {'script imports' if kind == 'script' else 'style takes in with @import'} was not loaded" + (". A blocked address may be the reason" if blocked else f". {_AS_FILE}" if page.startswith("file:") and kind == "script" else ""))
+    nameless = "a script error came up, but its place cannot be known (" + ("the page is opened as a file. Serve it from a server and render it again, and the place shows" if page.startswith("file:") else "it is in an iframe, or the script comes from another address") + ")"
     errors = [nameless if text.startswith(_MASKED) else text for kind, text in said if kind == "error" and not (thrown and text.startswith(_MASKED))]
-    errors = [text + (" (차단한 주소 때문일 수 있다)" if blocked and "module script failed" in text else "") for text in errors + thrown]
+    errors = [text + (" (a blocked address may be the reason)" if blocked and "module script failed" in text else "") for text in errors + thrown]
     first = int(bool(refusals) and refusals[0][2] == next(iter(answers), ""))         # the page itself
-    return [*answered[:first], *errors, *answered[first:], *(f"불러오지 못함: {address}" + (f" ({why})" if why else "") for address, why in missing.items()), *imports], list(blocked)
+    return [*answered[:first], *errors, *answered[first:], *(f"not loaded: {address}" + (f" ({why})" if why else "") for address, why in missing.items()), *imports], list(blocked)
 
 
 def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, script: str = "", *, init: str, measure: str, boxes: str, tallest: int, patience_s: float, settle_s: float, moving_s: float, running: list | None = None, servers: tuple[str, ...] = ()) -> Shot:
@@ -446,7 +446,7 @@ def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, scri
         errors, blocked = _faults(told, url, root, origins)
         kind = next(iter((told.get("answers") or {}).values()), (0, ""))[1] if origin else ""
         at = (played or {}).pop("at", "") or told["at"]
-        return Shot(png, told.get("boxes") or [], errors, blocked, bool(told.get("capped")), kind, played=played or ({"error": f"{patience_s:.0f}초 안에 끝나지 않았다"} if script else None),
+        return Shot(png, told.get("boxes") or [], errors, blocked, bool(told.get("capped")), kind, played=played or ({"error": f"did not end within {patience_s:.0f} seconds"} if script else None),
                     at="" if _same(at, job["url"]) else at, apps=told.get("apps") or [], saved=told.get("saved") or "")
     finally:
         shutil.rmtree(folder, ignore_errors=True)

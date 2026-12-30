@@ -24,14 +24,14 @@ def test_patch_replace(make_workspace):
     ws = make_workspace({"a.py": "x = 1\ny = 2\nz = 3\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
     out = tools["patch_file"].invoke({"path": "a.py", "start_line": 2, "end_line": 2, "replacement": "y = 20", "expected_head": "y = 2"})
-    assert "패치함" in out
+    assert "Patched" in out
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 20\nz = 3\n"
 
 
 def test_patch_anchor_mismatch_no_change(make_workspace):
     ws = make_workspace({"a.py": "x = 1\ny = 2\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    assert "앵커 불일치" in fails(tools["patch_file"], path="a.py", start_line=2, end_line=2, replacement="y = 20", expected_head="WRONG")
+    assert "Anchor mismatch" in fails(tools["patch_file"], path="a.py", start_line=2, end_line=2, replacement="y = 20", expected_head="WRONG")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 2\n"   # 무변경(자기검증)
 
 
@@ -47,10 +47,10 @@ def test_second_patch_of_a_reply_does_not_hit_another_line(make_workspace):
     # Both have the numbers that read_file has shown, and the first takes two lines away.
     ws = make_workspace({"a.py": "".join(f"line{i}\n" for i in range(1, 11))})
     patch = {t.name: t for t in make_editor_tools(ws)}["patch_file"]
-    assert patch.invoke({"path": "a.py", "start_line": 2, "end_line": 3, "replacement": "", "expected_head": "line2"}).startswith("패치함")
+    assert patch.invoke({"path": "a.py", "start_line": 2, "end_line": 3, "replacement": "", "expected_head": "line2"}).startswith("Patched")
     out = fails(patch, path="a.py", start_line=7, end_line=7, replacement="NEW", expected_head="line7")
-    assert "앵커 불일치" in out and "실제: line9" in out and "지금 5번째 줄에 있다" in out
-    assert patch.invoke({"path": "a.py", "start_line": 5, "end_line": 5, "replacement": "NEW", "expected_head": "line7\nline8\n"}).startswith("패치함")       # models also give the first few lines
+    assert "Anchor mismatch" in out and "actual: line9" in out and "is now at line 5." in out
+    assert patch.invoke({"path": "a.py", "start_line": 5, "end_line": 5, "replacement": "NEW", "expected_head": "line7\nline8\n"}).startswith("Patched")       # models also give the first few lines
     assert (ws.root / "a.py").read_text().split() == ["line1", "line4", "line5", "line6", "NEW", "line8", "line9", "line10"]
     assert "expected_head" in patch.get_input_schema().model_json_schema()["required"]
 
@@ -58,7 +58,7 @@ def test_second_patch_of_a_reply_does_not_hit_another_line(make_workspace):
 def test_patch_out_of_range_no_change(make_workspace):
     ws = make_workspace({"a.py": "x = 1\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    assert "범위" in fails(tools["patch_file"], path="a.py", start_line=5, end_line=9, replacement="z", expected_head="")
+    assert "Wrong range start=5 end=9" in fails(tools["patch_file"], path="a.py", start_line=5, end_line=9, replacement="z", expected_head="")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "x = 1\n"
 
 
@@ -94,5 +94,5 @@ def test_patch_insert_anchor_catches_drift(make_workspace):
     # 삽입에서도 expected_head 로 드리프트를 잡는다
     ws = make_workspace({"a.py": "a\nDRIFT\nb\n"})
     tools = {t.name: t for t in make_editor_tools(ws)}
-    assert "앵커 불일치" in fails(tools["patch_file"], path="a.py", start_line=2, end_line=1, replacement="X", expected_head="b")
+    assert "Anchor mismatch" in fails(tools["patch_file"], path="a.py", start_line=2, end_line=1, replacement="X", expected_head="b")
     assert (ws.root / "a.py").read_text(encoding="utf-8") == "a\nDRIFT\nb\n"   # 무변경

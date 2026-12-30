@@ -150,7 +150,7 @@ def test_workspace_file_iframe_allowed_and_outside_one_blocked(site):
 
 
 def test_source_digest_follows_the_whole_tree_not_the_target_file(site):
-    # Spec 7.9: a refactor that touches only the stylesheet must not read as 소스 동일.
+    # Spec 7.9: a refactor that touches only the stylesheet must not read as source identical.
     css = site.root / "site" / "style.css"
     before = render(site, "site/clean.html", name="digest_a")
     css.write_text("h1 { margin-top: 40px; }", encoding="utf-8")
@@ -217,7 +217,7 @@ def test_missing_playwright_gives_the_install_hint(site, monkeypatch):
     with pytest.raises(RenderError) as exc:
         render(site, "site/clean.html", name="nope")
     assert str(exc.value) == PLAYWRIGHT_MISSING
-    assert "설치하지 말고" in PLAYWRIGHT_MISSING and "docs/visual.md" in PLAYWRIGHT_MISSING        # what a tool says last is what a small model does next
+    assert "Do not install one" in PLAYWRIGHT_MISSING and "docs/visual.md" in PLAYWRIGHT_MISSING        # what a tool says last is what a small model does next
 
     tool = {t.name: t for t in make_screen_tools(site, None)}["render_page"]
     assert fails(tool, target="site/clean.html") == PLAYWRIGHT_MISSING
@@ -230,9 +230,9 @@ def test_rejects_non_local_urls_non_html_and_escapes(site):
             check_target(site, bad)
     with pytest.raises(RenderError, match="HTML"):
         check_target(site, "site/style.css")
-    with pytest.raises(RenderError, match="워크스페이스 밖"):
+    with pytest.raises(RenderError, match="outside the workspace"):
         check_target(site, "../outside.html")
-    with pytest.raises(RenderError, match="없다"):
+    with pytest.raises(RenderError, match="There is no such file"):
         check_target(site, "site/missing.html")
     with pytest.raises(RenderError, match=".koda"):
         check_target(site, ".koda/renders/x.html")
@@ -249,7 +249,7 @@ def test_viewport_rules():
     assert parse_viewport("1600×900") == (1600, 900) and parse_viewport(" 200 X 200 ") == (200, 200)
     assert parse_viewport("2000x1200") == (2000, 1200)
     for bad in ("100x100", "2001x200", "200x2001", "2000x2000", "abc", "1280", "1280x", ""):
-        with pytest.raises(RenderError, match="뷰포트"):
+        with pytest.raises(RenderError, match="The viewport"):
             parse_viewport(bad)
 
 
@@ -274,19 +274,19 @@ def test_render_page_tool_output_format(site):
     out = invoke(tool, target="site/index.html", name="tool")
     lines = out.splitlines()
 
-    assert lines[0].startswith("렌더 완료 · .koda/renders/tool.png · 1280x800 · 콘솔 에러 2건 · 외부 차단 3건 · DOM 요소 ")
-    assert lines[1] == f"파일: {(site.root / '.koda' / 'renders' / 'tool.png').as_uri()}"
-    assert lines[2].startswith("DOM 요소 ") and lines[2].endswith(" · .koda/renders/tool.dom.json")
-    assert lines[3].startswith("차단한 주소: https://example.com/x.css, https://example.com/x.png, file://")
-    assert lines[4] == "콘솔: boom" and lines[5].endswith("late")
+    assert lines[0].startswith("Rendered · .koda/renders/tool.png · 1280x800 · console errors: 2 · outside requests blocked: 3 · DOM elements: ")
+    assert lines[1] == f"File: {(site.root / '.koda' / 'renders' / 'tool.png').as_uri()}"
+    assert lines[2].startswith("DOM elements: ") and lines[2].endswith(" · .koda/renders/tool.dom.json")
+    assert lines[3].startswith("Blocked addresses: https://example.com/x.css, https://example.com/x.png, file://")
+    assert lines[4] == "Console: boom" and lines[5].endswith("late")
     assert len(lines) == 6
 
     capped = invoke(tool, target="site/tall.html", full_page=True, viewport="600x400")
-    assert capped.splitlines()[0].startswith(f"렌더 완료 · .koda/renders/site_tall.png · 600x{MAX_FULL_PAGE_HEIGHT} · 콘솔 에러 0건 · 외부 차단 0건 · DOM 요소 ")
-    assert capped.splitlines()[0].endswith("높이 상한 적용")
+    assert capped.splitlines()[0].startswith(f"Rendered · .koda/renders/site_tall.png · 600x{MAX_FULL_PAGE_HEIGHT} · console errors: 0 · outside requests blocked: 0 · DOM elements: ")
+    assert capped.splitlines()[0].endswith("height limit applied")
 
     assert fails(tool, target="https://example.com") == NOT_LOCAL
-    assert fails(tool, target="site/clean.html", viewport="10x10").startswith("뷰포트")
+    assert fails(tool, target="site/clean.html", viewport="10x10").startswith("The viewport")
 
 
 @pytest.fixture(scope="module")
@@ -350,7 +350,7 @@ def test_localhost_url_allows_same_origin_only(site, served):
 
     assert r.name == f"127.0.0.1_{served}_served.html"
     # Nobody listens at port 1, so nothing was kept from the page: that is a server which is down, and a fault to be told.
-    assert r.blocked == 0 and [e.partition(" (")[0] for e in r.console_errors] == ["불러오지 못함: http://127.0.0.1:1/x.js"]
+    assert r.blocked == 0 and [e.partition(" (")[0] for e in r.console_errors] == ["not loaded: http://127.0.0.1:1/x.js"]
     assert any(b.text == "served" for b in r.boxes)
     assert store.load_meta(r.meta).source_digest == source_digest(site)      # a URL target has the tree digest too
 
@@ -381,7 +381,7 @@ def test_popup_service_worker_websocket_and_redirect_cannot_reach_another_origin
         assert r.blocked == 1 and hits == [] and r.console_errors == []
 
     hits.clear()
-    with pytest.raises(RenderError, match="페이지를 열 수 없다"):
+    with pytest.raises(RenderError, match="The page cannot be opened"):
         render(site, f"http://127.0.0.1:{served}/redirect-out", name="redir")
     assert hits == []
     r = render(site, f"http://127.0.0.1:{served}/redirect-in", name="redir")       # same-origin redirects still work
@@ -389,7 +389,7 @@ def test_popup_service_worker_websocket_and_redirect_cannot_reach_another_origin
 
 
 def test_unreachable_localhost_is_an_error(site):
-    with pytest.raises(RenderError, match="페이지를 열 수 없다"):
+    with pytest.raises(RenderError, match="The page cannot be opened"):
         render(site, "http://127.0.0.1:1/", name="down")
     assert not (site.root / ".koda" / "renders" / "down.png").exists()
 
@@ -444,7 +444,7 @@ def test_documents_served_without_an_html_content_type_still_render_as_html(site
 
     tool = {t.name: t for t in make_screen_tools(site, None)}["render_page"]
     out = invoke(tool, target=f"http://127.0.0.1:{served}/plain.txt", name="plain")
-    assert out.splitlines()[0].startswith("렌더 완료 · .koda/renders/plain.png")
-    assert any(line.startswith("경고: 서버가 문서를 content-type text/plain") for line in out.splitlines())
+    assert out.splitlines()[0].startswith("Rendered · .koda/renders/plain.png")
+    assert any(line.startswith("Warning: the server sends the document as content-type text/plain") for line in out.splitlines())
     out = invoke(tool, target=f"http://127.0.0.1:{served}/served.html", name="served")
-    assert not any(line.startswith("경고:") for line in out.splitlines())
+    assert not any(line.startswith("Warning:") for line in out.splitlines())

@@ -118,7 +118,7 @@ def _ask_git(folder: Path, *args: str, **env: str) -> subprocess.CompletedProces
 
 
 def _too_slow(folder: Path) -> TimeoutError:
-    return TimeoutError(f"{folder} 에 파일이 너무 많아 목록을 제때 만들지 못했다. 더 좁은 폴더를 지정하라")
+    return TimeoutError(f"There are too many files in {folder}, so the list could not be made in time. Name a narrower folder")
 
 
 def split_names(output: bytes) -> list[str]:

@@ -1,3 +1,3 @@
-이미지를 보고 질문에 질문과 같은 언어로 답하라. 질문이 비어 있으면 무엇이 보이는지 적어라. 보이는 것만 항목별로 짧게 적고, 잘 보이지 않거나 추측한 것은 그렇다고 밝혀라. 인사말과 맺음말은 쓰지 않는다.
+Look at the image and answer the question in the language of the question. When the question is empty, write in {language} what can be seen. Write only what can be seen, item by item and short, and say so where something is hard to see or a guess. Write no greeting and no closing words.
 
-질문: {question}
+Question: {question}

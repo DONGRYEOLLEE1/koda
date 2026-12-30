@@ -188,7 +188,7 @@ def cmd_disable(args) -> int:
 
 
 def register(sub) -> None:
-    """`koda mcp ...` 서브커맨드 등록. 문법은 claude·codex 와 맞춰 문서의 명령을 그대로 옮길 수 있게 한다."""
+    """`koda mcp ...`. It is written like the commands of claude and codex, so that one from the documentation of a server can be taken over as it stands."""
     p = sub.add_parser("mcp", help=phrase("help.command.mcp"))
     ops = p.add_subparsers(dest="mcp_cmd", required=True)
 

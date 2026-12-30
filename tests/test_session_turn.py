@@ -117,13 +117,13 @@ def test_next_turn_sees_what_really_ran(session):
     second = play(session, "확인해줘", [calls(("read_file", {"path": "a.py"})), says("2 다")])
     ran = [c["name"] for m in second.model.requests[0] for c in getattr(m, "tool_calls", [])]
     assert ran == ["edit_file"]                                     # the answer claimed a test run, the conversation shows none
-    assert Session.load(session.root, session.id).turns[1]["record"] == "읽기·검색 등 1번"
+    assert Session.load(session.root, session.id).turns[1]["record"] == "reads, searches and the like: 1"
 
 
 def test_failed_verdict_is_told_to_the_next_turn(session):
     play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("테스트도 통과했다")], verdicts=["fail"])
     second = play(session, "다음", [says("응")], work=False)
-    assert "검증을 통과하지 못했다" in second.texts(0)[-1] and second.texts(0)[-1].endswith("다음")
+    assert "did not pass the verification" in second.texts(0)[-1] and second.texts(0)[-1].endswith("다음")
 
 
 # --- /undo ---
@@ -136,7 +136,7 @@ def test_undo_goes_back_one_turn_at_a_time(session):
     assert session.turns[1]["undo"] is None
     loaded = Session.load(session.root, session.id)                 # survives a restart
     assert back(Undo(loaded).run()) == (["a.py", "b.py"], {}) and a.read_text() == "x = 2\n"
-    assert "/undo 로 요청 \"3 으로\"" in (said := loaded.transcript.view()[-1].text) and "a.py, b.py" in said and "undone" in said
+    assert "With /undo the user has taken back what was changed in the request \"3 으로\"" in (said := loaded.transcript.view()[-1].text) and "a.py, b.py" in said and "undone" in said
     assert back(Undo(loaded).run()) == (["a.py"], {}) and a.read_text() == "x = 1\n" and Undo(loaded).turn is None
 
 
@@ -170,7 +170,7 @@ def test_what_a_command_writes_behind_its_call_is_seen(session):
 
 def test_what_a_sub_agent_has_changed_is_the_turns_own_work(session):
     def model(messages):
-        if "[맡은 일" in str(messages[1].content):
+        if "[Your work: " in str(messages[1].content):
             return says("고쳤다") if messages[-1].type == "tool" else calls(edit("x = 1", "x = 2"))
         return says("했다") if messages[-1].type == "tool" else calls(("delegate", {"title": "a", "task": "a.py 를 고쳐라"}))
 
@@ -204,7 +204,7 @@ def test_undo_waits_for_the_koda_that_is_at_work_in_the_session(session):
             undo.run()
         assert session.transcript.path.read_bytes() == before
     play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")])
-    with pytest.raises(OSError, match="다른 창에서"):              # not the turn the user was shown
+    with pytest.raises(OSError, match="in another window"):              # not the turn the user was shown
         undo.run()
     assert (session.root / "a.py").read_text() == "x = 3\n" and back(Undo(other).run()) == (["a.py"], {})
 
@@ -214,12 +214,12 @@ def test_undo_names_its_request_when_no_turn_is_left(session):
     here = Undo(Session.load(session.root, session.id))
     here.plan()
     Undo(session).run()             # in another window, while the question stands here
-    with pytest.raises(OSError, match="다른 창"):
+    with pytest.raises(OSError, match="in another window"):
         here.run()
     assert here.words == "2 로"
     session.begin("이게 뭐야?")         # and koda is killed before it has changed anything
     undo = Undo(Session.load(session.root, session.id))
-    with pytest.raises(OSError, match="되돌릴 기록이 없"):
+    with pytest.raises(OSError, match="there is no record to go back to"):
         undo.plan()
     assert undo.words == "이게 뭐야?"
 
@@ -244,7 +244,7 @@ def test_undo_stops_at_a_turn_without_a_snapshot(session, monkeypatch):
     assert "note:no_undo" in run.phases and "…\nM a.py *" in run.model.judged[0]
     session = Session.load(session.root, session.id)
     for ask in (Undo(session).plan, Undo(session).run):
-        with pytest.raises(OSError, match="기록하지 못했다"):
+        with pytest.raises(OSError, match="could not be recorded"):
             ask()
     Undo(session).skip()
     assert back(Undo(session).run()) == ([], {"a.py": ""})          # changed since, by the turn that was skipped
@@ -257,7 +257,7 @@ def test_turn_stored_by_an_older_koda_or_no_longer_in_the_store_cannot_be_undone
     session.save()
     undo = Undo(Session.load(session.root, session.id))
     for ask in (undo.plan, undo.run):
-        with pytest.raises(OSError, match="기록이"):
+        with pytest.raises(OSError, match="there is no record to go back to|the record of this turn is not there any more"):
             ask()
     undo.skip()
     assert Undo(Session.load(session.root, session.id)).turn is None
@@ -298,11 +298,11 @@ def test_the_agent_takes_back_requests_in_any_order(three):
     a, b = three.root / "a.py", three.root / "b.py"
     run = undoing(three, "4 로")
     assert [re.sub(r"- \w+ ", "", line) for line in run.texts(1)[-1].split("\n")[1:]] == ['"4 로": a.py', '"3 으로": a.py, b.py', '"2 로": a.py']
-    assert a.read_text() == "x = 3\n" and "a.py (이전 상태로)" in run.texts(2)[-1] and "undone" in run.texts(2)[-1]
+    assert a.read_text() == "x = 3\n" and "a.py (back to its earlier state)" in run.texts(2)[-1] and "/undone/" in run.texts(2)[-1]
     assert "-x = 4" in run.model.judged[0] and "M a.py\n" in run.model.judged[0]      # it is the turn's own doing
     session = Session.load(three.root, three.id)
     undoing(session, "3 으로", task="그 전 것도")
-    assert a.read_text() == "x = 2\n" and not b.exists() and '"4 로" (되돌림): a.py' in undoing(session, task="뭐 했지?").texts(1)[-1]
+    assert a.read_text() == "x = 2\n" and not b.exists() and '"4 로" (undone): a.py' in undoing(session, task="뭐 했지?").texts(1)[-1]
     undoing(session, "그 전 것도", "방금 거 되돌려줘", task="아니다, 둘 다 다시 살려줘")
     assert a.read_text() == "x = 4\n" and b.exists()
 
@@ -310,8 +310,8 @@ def test_the_agent_takes_back_requests_in_any_order(three):
 def test_an_id_nobody_has_been_shown_changes_nothing(three):
     asked, steps = [], [calls(("undo", {"request": "1"})), calls(("undo", {"path": "a.py"})), says("못 했다")]
     run = play(three, "되돌려줘", steps, undo=True, approver=lambda name, args: asked.append(name) or True)
-    assert (three.root / "a.py").read_text() == "x = 4\n" and asked == [] and "새것부터" in run.texts(1)[-1] and "undo 의 인자: request" in run.texts(2)[-1]
-    assert "되돌릴 것이 없다" in undoing(Session(three.root)).texts(1)[-1]
+    assert (three.root / "a.py").read_text() == "x = 4\n" and asked == [] and "the newest first" in run.texts(1)[-1] and "Arguments of undo: request" in run.texts(2)[-1]
+    assert "There is nothing to undo" in undoing(Session(three.root)).texts(1)[-1]
 
 
 def test_the_agent_takes_back_what_commands_have_changed_when_it_says_so(session):
@@ -319,8 +319,8 @@ def test_the_agent_takes_back_what_commands_have_changed_when_it_says_so(session
     play(session, "이름 바꿔줘", [calls(edit("x = 1", "x = 2"), shell("echo 2 > b.txt; mv gen.txt out.txt")), says("했다")])
     asked, approver = [], lambda name, args: asked.append(args["about"]) or True
     run = undoing(session, "이름 바꿔줘", approver=approver)
-    assert "a.py (수정 도구만으로 바뀐 것이 아닌 것: b.txt, gen.txt, out.txt)" in run.texts(1)[-1]
-    assert all(part in run.texts(2)[-1] for part in ("a.py (이전 상태로)", "b.txt (없앰)", "gen.txt (복구)", "`echo 2 > b.txt; mv gen.txt out.txt`", "everything=true"))
+    assert "a.py (not changed by the edit tools alone: b.txt, gen.txt, out.txt)" in run.texts(1)[-1]
+    assert all(part in run.texts(2)[-1] for part in ("a.py (back to its earlier state)", "b.txt (removed)", "gen.txt (restored)", "`echo 2 > b.txt; mv gen.txt out.txt`", "everything=true"))
     assert tree(session) == {"a.py": "x = 1\n", "b.txt": "2\n", "out.txt": "1\n"}
     run = undoing(session, "이름 바꿔줘", task="명령으로 한 것도 전부", more={"everything": True}, approver=approver)
     assert tree(session) == {"a.py": "x = 1\n", "gen.txt": "1\n"} and "D b.txt\n" in run.model.judged[0]         # it is the turn's own doing
@@ -331,7 +331,7 @@ def test_a_request_that_has_only_run_commands_is_no_failure_and_no_question(sess
     play(session, "만들어줘", [calls(shell("echo 1 > b.txt")), says("했다")])
     asked = []
     run = undoing(session, "만들어줘", approver=lambda name, args: asked.append(args) or True)
-    assert "되돌린 파일이 없다" in run.texts(2)[-1] and "b.txt (없앰)" in run.texts(2)[-1] and run.log.calls[-1][2] and not run.log.put_back
+    assert 'No file of the request "만들어줘" was put back' in run.texts(2)[-1] and "b.txt (removed)" in run.texts(2)[-1] and run.log.calls[-1][2] and not run.log.put_back
     assert asked == [] and Undo(session).turn["task"] == "만들어줘"
 
 
@@ -414,7 +414,7 @@ def test_a_turn_that_breaks_off_after_an_undo_says_so(three):
             run()
         assert '요청 "4 로"' in turn.interrupted(fact("end_failed", error="TimeoutError"))
     session = Session.load(three.root, three.id)
-    assert '요청 "4 로"' in session.transcript.entries[-1].data["text"] and session.turns[2]["undone"] and Undo(session).turn["task"] == "방금 거 되돌려줘"
+    assert 'the request "4 로"' in session.transcript.entries[-1].data["text"] and session.turns[2]["undone"] and Undo(session).turn["task"] == "방금 거 되돌려줘"
 
 
 # --- turns that are stopped, or that cannot be stored ---
@@ -430,7 +430,7 @@ def test_the_judge_knows_what_a_request_that_was_broken_off_had_done(session):
     steps = [calls(edit("x = 1", "x = 2"), ("write_file", {"path": "c.py", "content": "z = 1\n"})), calls(shell("echo KEY=2 > .env; sleep 30"))]
     stopped(session, "a 는 2 로, b 는 3 으로", steps, lambda run: "KEY=2" in (session.root / ".env").read_text())
     said = play(session, "계속해", [calls(edit("y = 1", "y = 3", "b.py")), says("다 했다")]).model.judged[0]
-    assert "1번째 (중단됨): a 는 2 로, b 는 3 으로" in said and "수정한 파일: a.py, c.py" in said
+    assert "Request 1 (stopped): a 는 2 로, b 는 3 으로" in said and "changed files: a.py, c.py" in said
     assert "+y = 3" in said and "+x = 2" not in said and "KEY=1" not in said
 
 
@@ -438,9 +438,9 @@ def test_the_judge_reads_the_file_a_request_points_to(session):
     put(session, {"docs/BUGS.md": "- x 가 1 이다\n- y 가 없다\n", "b.py": "b = 1\n"})
     look = calls(*(("read_file", {"path": path}) for path in ("docs/BUGS.md", "b.py", "a.py")))
     said = play(session, "BUGS.md 대로 a.py 를 고쳐줘", [look, calls(edit("x = 1", "x = 2")), says("했다")]).model.judged[0]
-    named = said.partition("[요청이 이름을 댄 파일]")[2].partition("\n\n[")[0]
+    named = said.partition("[Files that the request names]")[2].partition("\n\n[")[0]
     assert named == "\n--- docs/BUGS.md\n1| - x 가 1 이다\n2| - y 가 없다"              # a.py stands in the diff, and nobody has spoken of b.py
-    assert "요청이 이름을 댄 파일" not in play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")]).model.judged[0]
+    assert "Files that the request names" not in play(session, "3 으로", [calls(edit("x = 2", "x = 3")), says("했다")]).model.judged[0]
 
 
 @pytest.mark.parametrize("dropped", [False, True])
@@ -477,7 +477,7 @@ def test_answer_is_kept_when_only_its_check_was_stopped(session, monkeypatch):
     assert stopped(session, "2 로", [calls(edit("x = 1", "x = 2")), says("고쳤다")], lambda run: checking)
     monkeypatch.undo()
     assert session.turns[-1]["verdict"] == "unverified" and session.turns[-1]["answer"] == "고쳤다" and names(session.turns[-1]["ended"]) == {"end_stopped"}
-    assert "확인되지 않은 것으로" in play(session, "다음", [says("응")], work=False).texts(0)[-1] and back(Undo(session).run()) == (["a.py"], {})
+    assert "treat it as not confirmed" in play(session, "다음", [says("응")], work=False).texts(0)[-1] and back(Undo(session).run()) == (["a.py"], {})
 
 
 def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
@@ -487,7 +487,7 @@ def test_stopping_the_repair_of_an_answer_keeps_the_answer(session):
         turn.log.checkpoint = ""
         t.user("2 로")
         t.ai(AIMessage("바꿨다"))
-        t.note("verify", "테스트를 돌리지 않았다")
+        t.note("verify", "the tests were not run")
         assert turn.interrupted(fact("end_stopped"))
     assert session.turns[-1]["verdict"] == "unverified" and session.turns[-1]["answer"] == "바꿨다" and names(session.turns[-1]["ended"]) == {"end_stopped"}
 
@@ -524,7 +524,7 @@ def test_turn_that_did_nothing_is_not_kept(session):
         assert turn.interrupted(fact("end_failed", error="TimeoutError")) == "" and not session.transcript.entries       # the agent never had it, and a note would speak of the request before
         turn.begin()
         session.transcript.user("질문")
-        assert turn.interrupted(fact("end_stopped")) == "" and "끝나기 전에 멈췄다(사용자가 중단함)" in session.transcript.view()[-1].text
+        assert turn.interrupted(fact("end_stopped")) == "" and "stopped before it was finished (stopped by the user)" in session.transcript.view()[-1].text
         turn.begin()
         assert not turn.finish({"final": "", "empty_final": True, "tool_calls": 0})
     assert Session.load(session.root, session.id).turns == [] and Undo(session).turn is None
@@ -583,10 +583,10 @@ def test_turn_whose_end_the_log_could_not_take_is_kept(session, monkeypatch, fai
         turn.begin()
         with pytest.raises(OSError):
             Run(session.root, steps, task="2 로", transcript=session.transcript, log=turn.log)()
-        turn.interrupted("오류로 끝남: OSError")
+        turn.interrupted("ended with an error: OSError")
     monkeypatch.undo()
     sent = play(session, "다음", [says("응")], work=False).texts(0)       # the harness checks that every call has its result
-    assert "앞 요청을 하는 도중에" in sent[-1] and sent[-1].endswith("다음") and [t["task"] for t in session.turns] == ["2 로", "다음"]
+    assert "in the middle of the request above" in sent[-1] and sent[-1].endswith("다음") and [t["task"] for t in session.turns] == ["2 로", "다음"]
     assert back(Undo(session).run()) == (["a.py"], {}) and (session.root / "a.py").read_text() == "x = 1\n"
 
 
@@ -634,7 +634,7 @@ def test_going_on_after_a_crash_keeps_the_two_halves_apart(tmp_path):
     (tmp_path / "b.py").write_text("y = 1\n")
     session = killed(tmp_path, [calls(edit("x = 1", "x = 2"))])
     said = play(session, "계속해", [calls(edit("y = 1", "y = 2", "b.py")), says("했다")]).model.judged[0]
-    assert "(중단됨): " in said and "+y = 2" in said and "+x = 2" not in said
+    assert "(stopped): " in said and "+y = 2" in said and "+x = 2" not in said
     again = Session.load(tmp_path, session.id)
     assert back(Undo(again).run()) == (["b.py"], {}) and (tmp_path / "a.py").read_text() == "x = 2\n"
     assert back(Undo(again).run()) == (["a.py"], {}) and (tmp_path / "a.py").read_text() == "x = 1\n"

@@ -26,9 +26,9 @@ def _words(text: str, step: int, most: int) -> str:
 
 def _request(steps: list[Entry], did: str, kinds: tuple[str, ...], most: int) -> str:
     """One request: the words of the user in so many characters, what it has done, and the notes of these kinds."""
-    said = [f"[{e.n}] 사용자: {_words(e.data['text'], e.n, most)}" for e in steps if e.kind == "user"]
+    said = [f"[{e.n}] User: {_words(e.data['text'], e.n, most)}" for e in steps if e.kind == "user"]
     told = [f"[{e.n}] {_words(e.data['text'], e.n, min(most, ENDS))}" for e in steps if e.kind == "note" and e.data["note"] in kinds]
-    return "\n".join([*said, *([f"한 일: {did}"] if did else []), *told])
+    return "\n".join([*said, *([f"Done: {did}"] if did else []), *told])
 
 
 def compose(transcript: Transcript, first: int, current: int, did: dict[int, str], facts: str, room: int) -> str:
@@ -37,7 +37,7 @@ def compose(transcript: Transcript, first: int, current: int, did: dict[int, str
     Where that is not enough, what the requests have done goes first, then all but the beginning of long words, and at last the oldest requests."""
     head, tail = note_text("summary"), [*_memos(transcript, first), facts]
     if current < first:
-        tail.insert(-1, note_text("running", step=current, did=did.get(current) or "모름"))
+        tail.insert(-1, note_text("running", step=current, did=did.get(current) or "not known"))
     left, kept, sizes = max(room // 4, room - text_tokens("".join([head, *tail]))), {}, {}          # a long memo takes no request away
     starts = [n for n, *_ in transcript.requests(first)]
     steps = {n: transcript.entries[n:end] for n, end in zip(starts, [*starts[1:], first])}

@@ -16,11 +16,11 @@ from ..prompts import section
 from ..textfile import STRAY_MARK, NotTextError, TextFormat, decode, encode, write_atomic
 from ..toolnames import EDIT_TOOLS
 from ..workspace import Workspace
-from .filesystem import CUT_MARK, MAX_LINE_CHARS, as_shown, not_found
+from .filesystem import CUT_MARKS, MAX_LINE_CHARS, as_shown, not_found
 from .sandbox import find_file
 
 # What koda shows in place of something else. The file does not have it.
-MARKS = {MASK: "비밀값을 가린 표시", CUT_MARK: "긴 줄의 뒷부분을 줄인 표시", STRAY_MARK: "UTF-8 이 아닌 글자를 대신한 표시"}
+MARKS = {MASK: "a secret that it has masked", **dict.fromkeys(CUT_MARKS, "the end of a long line that it has cut off"), STRAY_MARK: "a character that is not UTF-8"}
 
 
 def _apply_patch(text: str, start: int, end: int, replacement: str) -> str:
@@ -51,13 +51,13 @@ def _no_match_help(text: str, old: str, path: str) -> str:
 
 
 def _multi_match_help(text: str, old: str, path: str) -> str:
-    """old 다중 일치 시 각 위치(줄번호)와 대안(더 긴 문맥/replace_all)을 제시."""
+    """Where old matches, and what to do about it."""
     starts, idx = [], text.find(old)
     while idx != -1 and len(starts) < 5:
         starts.append(text.count("\n", 0, idx) + 1)
         idx = text.find(old, idx + 1)
     total = text.count(old)
-    locs = ", ".join(map(str, starts)) + (" 등" if total > 5 else "")
+    locs = ", ".join(map(str, starts)) + (" and more" if total > 5 else "")
     return section("files", "matches", path=path, total=total, lines=locs)
 
 
@@ -117,7 +117,7 @@ class Editor:
         return self.guarded(find_file(self._ws, path), path)
 
     def _read(self, path: str) -> tuple[Path, str, TextFormat]:
-        """(대상, 텍스트, 저장 형식)"""
+        """(the file, its text, how it is stored)"""
         p = self.target(path)
         try:
             return p, *decode(p.read_bytes(), self._ws.encodings.get(p, ""))
@@ -158,7 +158,7 @@ class Editor:
                 before, fmt = decode(p.read_bytes(), self._ws.encodings.get(p, ""))
             except NotTextError:
                 pass
-        said = f"{'덮어씀' if existed else '생성함'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)"
+        said = f"{'Overwritten' if existed else 'Created'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)"
         return self._plan(p, path, said, before, content, fmt, whole=True)
 
     def edit_file(self, path: str, old: str, new: str, replace_all: bool = False) -> Plan:
@@ -176,8 +176,8 @@ class Editor:
         if count > 1 and not replace_all:
             raise ToolException(_multi_match_help(text, old, path))
         new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-        where = f", {count}곳" if count > 1 else f":{text[:text.find(old)].count("\n") + 1}"
-        return self._plan(p, path, f"수정함: {path}{where}", text, new_text, fmt)
+        where = f", {count} places" if count > 1 else f":{text[:text.find(old)].count("\n") + 1}"
+        return self._plan(p, path, f"Edited: {path}{where}", text, new_text, fmt)
 
     def multi_edit(self, path: str, edits: list) -> Plan:
         p, text, fmt = self._read(path)
@@ -191,7 +191,7 @@ class Editor:
             if c != 1:
                 raise ToolException(section("files", "edits_matches", i=i, total=c) if c else section("files", "edits_no_match", i=i))
             work = work.replace(e["old"], e["new"], 1)
-        return self._plan(p, path, f"수정함: {path}, {len(edits)}건", text, work, fmt)
+        return self._plan(p, path, f"Edited: {path}, edits: {len(edits)}", text, work, fmt)
 
     def patch_file(self, path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> Plan:
         p, text, fmt = self._read(path)
@@ -213,7 +213,7 @@ class Editor:
             now = [at for at in range(1, total + 1) if fits(at)]
             advice = section("files", "patch_moved", line=now[0]) if len(now) == 1 else section("files", "patch_look_again")
             raise ToolException(section("files", "patch_anchor", path=path, start=start_line, wanted=expected_head.rstrip("\n"), really=as_shown(lines[start_line - 1]), advice=advice))
-        return self._plan(p, path, f"패치함: {path}, {start_line}-{end_line}줄", text, _apply_patch(text, start_line, end_line, replacement), fmt)
+        return self._plan(p, path, f"Patched: {path}, lines {start_line}-{end_line}", text, _apply_patch(text, start_line, end_line, replacement), fmt)
 
     @property
     def about(self) -> dict:
@@ -231,51 +231,51 @@ class Editor:
 
 
 def make_editor_tools(ws: Workspace, seen=None) -> list:
-    """워크스페이스에 바인딩된 파일 변경 도구 목록 (위험). seen: see Editor."""
+    """The tools that change files. seen: see Editor."""
     editor = Editor(ws, seen)
 
     @tool(response_format="content_and_artifact")
     def write_file(path: str, content: str) -> tuple[str, str]:
-        """파일을 생성하거나 전체를 content 로 덮어쓴다(원자적). path 는 루트 기준 상대경로다. 확인용 임시 파일은 `/tmp/…` 에 쓴다.
+        """Creates a file, or overwrites the whole of it with content (atomic). path is relative to the root. Temporary files for a check are written to `/tmp/…`.
 
-        기존 파일의 인코딩·줄바꿈 형식은 유지된다. 일부만 바꿀 때는 edit_file 을 써라.
+        The encoding and the line endings of an existing file are kept. To change only a part, use edit_file.
         """
         return editor.make(editor.write_file(path, content))
 
     @tool(response_format="content_and_artifact")
     def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> tuple[str, str]:
-        """파일에서 old 를 new 로 바꾼다(부분 수정, 원자적).
+        """Replaces old with new in a file (changes a part of it, atomic).
 
-        기본은 old 가 파일에 **정확히 1회** 나타나야 한다. replace_all=True 면 모든 일치를 바꾼다.
-        실패 시 근접 후보나 각 일치 위치를 안내하니 그 정보로 다시 시도하라.
+        By default old has to appear **exactly once** in the file. With replace_all=True every match is replaced.
+        When it fails, it names close candidates or the place of each match, so try again with that information.
         """
         return editor.make(editor.edit_file(path, old, new, replace_all))
 
     @tool(response_format="content_and_artifact")
     def multi_edit(path: str, edits: list) -> tuple[str, str]:
-        """한 파일에 여러 수정을 한 콜로 적용한다(원자적, 전부 성공해야 반영).
+        """Applies several edits to one file in one call (atomic, written only if all of them succeed).
 
-        edits: [{"old": ..., "new": ...}, ...]. 순서대로 적용하며 각 old 는 그 시점 텍스트에서
-        정확히 1회 일치해야 한다. 하나라도 실패하면 **전부 롤백**(부분 적용 없음).
+        edits: [{"old": ..., "new": ...}, ...]. They are applied in order, and each old has to match exactly once
+        in the text as it is at that point. If any one fails, **all are rolled back** (nothing is applied in part).
         """
         return editor.make(editor.multi_edit(path, edits))
 
     @tool(response_format="content_and_artifact")
     def patch_file(path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> tuple[str, str]:
-        """파일의 [start_line, end_line] 줄 범위를 replacement 로 교체한다(1-기반, end 포함, 원자적).
+        """Replaces the range of lines [start_line, end_line] of a file with replacement (counted from 1, end included, atomic).
 
-        줄번호는 read_file 이 붙여준 번호를 그대로 쓴다. 앞의 수정으로 줄 수가 달라지면 그 아래 번호는 밀린다.
-        - 삭제: replacement="" (범위 제거).
-        - 삽입: start_line = end_line + 1 (end 다음 앞 삽입). 파일 끝 삽입은 start=총줄수+1, end=총줄수.
-          빈 파일은 start=1, end=0.
-        - expected_head: 지금 start_line 에 있는 줄(삽입이면 그 자리에서 밀려날 줄, 파일 끝이면 ""). 파일의 줄이
-          이와 다르면 변경하지 않고 실제 줄을 돌려준다.
+        Use the line numbers just as read_file has put them. When an earlier edit changes the number of lines, the numbers below it shift.
+        - Delete: replacement="" (removes the range).
+        - Insert: start_line = end_line + 1 (goes in behind end, in front of the next line). At the end of the file start=total lines+1, end=total lines.
+          In an empty file start=1, end=0.
+        - expected_head: the line that is at start_line now (for an insert the line that will be pushed down from there, at the end of the file "").
+          If the line in the file is different, nothing is changed and the actual line is given back.
         """
         return editor.make(editor.patch_file(path, start_line, end_line, replacement, expected_head))
 
     @tool
     def delete_path(path: str) -> str:
-        """파일 또는 디렉토리를 삭제한다. 링크는 링크만 지운다. 워크스페이스 루트와 .git, .koda 는 지울 수 없다."""
+        """Deletes a file or a directory. Of a link only the link is deleted. The workspace root, .git and .koda cannot be deleted."""
         named = ws.place(path)
         # Only the folder it lies in is resolved. Resolving the name itself would delete what a link points to and leave the link.
         p = editor.target(path) if named.name in ("", "..") or named == ws.root else editor.guarded(ws.resolve(str(named.parent)) / named.name, path)
@@ -283,13 +283,13 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
             raise ToolException(section("files", "root"))
         if p.is_symlink():
             p.unlink()
-            return f"링크를 지움: {path} (가리키던 대상은 그대로다)"
+            return f"Deleted the link: {path} (its target is untouched)"
         if not p.exists():
-            return f"없음: {path}"
+            return f"Does not exist: {path}"
         if p.is_dir():
             shutil.rmtree(p)
         else:
             p.unlink()
-        return f"삭제함: {path}"
+        return f"Deleted: {path}"
 
     return [write_file, edit_file, multi_edit, patch_file, delete_path]

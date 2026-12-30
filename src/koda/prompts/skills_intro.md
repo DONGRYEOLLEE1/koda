@@ -1,3 +1,3 @@
-## 사용 가능한 스킬
+## Skills
 
-아래 스킬 중 현재 요청에 관련된 것이 있으면 `skill(name)` 을 호출해 전체 지침을 받아 그대로 따르라. 관련 없으면 무시한다.
+When one of the skills below has to do with the current request, call `skill(name)` for its full instructions and follow them as they are. Otherwise ignore them.
