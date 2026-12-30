@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -400,6 +401,24 @@ def test_a_file_in_a_folder_of_any_name_is_the_page_that_was_asked_for(page, tmp
     for name in ("landing (1)", "Q&A's + 더, 50%"):
         (tmp_path / name).mkdir()
         assert "The address has changed" not in page(target=f"{name}/a.html", files={f"{name}/a.html": "<h1>x</h1>"})
+
+
+@pytest.mark.parametrize("name", [unicodedata.normalize("NFC", "문서/앱"), unicodedata.normalize("NFD", "문서/앱"), unicodedata.normalize("NFC", "café 100%20 #1")])
+def test_a_workspace_in_a_folder_of_any_name_can_be_drawn(monkeypatch, tmp_path, name):
+    # macOS spells an accent or a Korean letter in parts where it makes an address of a path, and WebKit then takes the page for one outside of its folder.
+    root = tmp_path / name
+    root.mkdir(parents=True)
+    (root / "index.html").write_text("<!DOCTYPE html><meta charset=utf-8><link rel=stylesheet href=모양.css><h1 id=t>메모</h1><script src=../밖.js></script>", encoding="utf-8")
+    (root / "모양.css").write_text("h1 { width: 321px }", encoding="utf-8")
+    (root.parent / "밖.js").write_text("t.textContent = 'read from outside'", encoding="utf-8")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/nonexistent")
+    try:
+        drawn = R.render(Workspace(root), "index.html", "800x600", "a", False, "return t.offsetWidth + t.textContent")
+    except R.RenderError as e:
+        if "with the WebKit of macOS either" in str(e):
+            pytest.skip(str(e))         # no screen to render for, as over ssh
+        raise
+    assert drawn.played["value"] == "321메모" and drawn.blocked == 1 and not drawn.console_errors and not drawn.at
 
 
 @pytest.mark.parametrize("html, script, came_to", [
