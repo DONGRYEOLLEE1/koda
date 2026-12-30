@@ -20,7 +20,9 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 ## 도구
 
-세 도구 모두 `analyze_image` 처럼 승인 없이 돌고(localhost URL 의 `script` 는 빼고), 탐색 에이전트도 쓴다. 하지 못한 호출은 상태 `error` 와 그 이유로 돌아온다. 도구가 돌려주는 글은 에이전트가 읽는 것이라 화면의 언어와 상관없이 영어다.
+본 에이전트와 하위 에이전트가 모두 사용 가능한 화면 도구를 쓴다. localhost URL에서 `script`를 실행할 때만 승인을 묻는다. 실행할 수 없으면 `error` 상태와 이유를 모델에게 영어로 알린다.
+
+로컬 서버의 `/models`에서 선택한 모델의 `architecture.input_modalities`가 `["text"]`이고 별도의 `VISION_MODEL`이 없으면 `analyze_image`와 `parse_screen`은 도구 목록에서 빠진다. 페이지를 렌더하고 `screen_diff`로 DOM 박스, 바이트가 같은 이미지, 저장된 파싱 결과를 비교할 수는 있다. 새로 이미지를 파싱해야 하는 비교라면 필요한 설정을 알려 준다. 서버가 입력 형식을 알리지 않으면 기존 이미지 도구를 유지한다.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 
@@ -59,15 +61,15 @@ uv sync --extra tui --extra visual
 .venv/bin/python -m playwright install chromium
 ```
 
-둘 다 없으면 `render_page` 는 화면을 보지 않고 계속하라는 오류를 에이전트에게 돌려주고, `parse_screen` 과 `screen_diff` 는 이미지에 대해 그대로 동작한다. uv tool 로 설치했다면 extras 에 `visual` 을 더하고(`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium` 을 실행한다.
+브라우저가 없으면 `render_page`는 오류를 반환한다. 이미지 입력을 받는 모델은 기존 캡처를 분석하고 비교할 수 있다. uv tool 로 설치했다면 extras 에 `visual` 을 더하고(`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium` 을 실행한다.
 
 ## 설정
 
-이미지 호출(`parse_screen`, `analyze_image`)은 따로 비전 모델을 두지 않으면 주 모델이 사고를 끄고 받는다:
+별도 비전 모델을 설정하지 않으면 주 모델이 추론을 끄고 이미지를 처리한다.
 
 | 변수 | 기본값 | 의미 |
 |---|---|---|
-| `VISION_MODEL` | 비움 | 이미지 호출용 모델. 비우면 주 모델이 사고를 끄고 받는다. |
+| `VISION_MODEL` | 비움 | 이미지 처리에 별도 모델을 쓸 때 지정한다. |
 | `VISION_BASE_URL` | 비움 | 그 모델의 엔드포인트. 비우면 주 모델의 주소를 쓴다. 주 모델처럼 주소가 provider 를 정한다. |
 | `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 다른 호스트의 키는 보내지 않는다. |
 | `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 같은 호스트에서는 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |

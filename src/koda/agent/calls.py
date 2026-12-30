@@ -26,6 +26,7 @@ from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..threads import in_thread
 from ..tools.ask import reply
+from ..tools.edit import Written
 from ..toolnames import EDIT_TOOLS, OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS, SIDE_BY_SIDE
 from ..tools.filesystem import CUT_MARKS
 from ..tools.sandbox import can_seal
@@ -84,10 +85,14 @@ class Gate:
         return self._refuse(call, note_text("needs_a_person", reason=reason)) if tier and self._auto else None
 
     def asks(self, call: dict) -> bool:
+        return call["name"] not in self._mcp_auto and self.may_change(call)
+
+    def may_change(self, call: dict) -> bool:
+        """Even a preapproved server can change the workspace. Permission cannot recover its previous contents."""
         name, args = call["name"], call["args"]
         if name == "run_readonly_command":      # without a sandbox it is a shell like the other one
             return not is_read_only(command_text(args), self.root) and (not can_seal() or looks_into_home(command_text(args), self.root))
-        if (name in SAFE_TOOLS or name in self._mcp_auto) and not acts_on_a_server(name, args):
+        if name in SAFE_TOOLS and not acts_on_a_server(name, args):
             return False
         return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self.root)
 
@@ -253,7 +258,8 @@ class Output:
             with suppress(OSError, ValueError):
                 result.additional_kwargs["pictures"] = self._pictures(result)
         if result.name in EDIT_TOOLS and result.artifact:
-            result.additional_kwargs["diff"] = shortened(redact(printable(result.artifact))[0], _DIFF)         # masked before anything is cut, or half of a key would stay
+            diff = result.artifact.diff if isinstance(result.artifact, Written) else result.artifact
+            result.additional_kwargs["diff"] = shortened(redact(printable(diff))[0], _DIFF)         # masked before anything is cut, or half of a key would stay
         if not isinstance(content, str):
             content = "\n".join(b if isinstance(b, str) else b.get("text") or note_text("no_picture", kind=b.get("type")) for b in content)
         content = redact(printable(content))[0] or "(no output)"
@@ -349,12 +355,16 @@ class Calls:
         so that a test sees the edit in front of it. done(message) takes each result as soon as it may."""
         self.gate.new_reply()
         self.begun.clear()
-        for company, group in groupby(map(self._normal, calls), lambda call: _company(call["name"])):
+        # Later calls were planned without the answer. Close each one before the loop takes the user's words from its inbox.
+        stop = next((i + 1 for i, call in enumerate(calls) if call["name"] == "ask_user"), len(calls))
+        for company, group in groupby(map(self._normal, calls[:stop]), lambda call: _company(call["name"])):
             if company:
                 await self._side_by_side([*group], done)
             else:
                 for call in group:
                     done(await self.one(call))
+        for call in calls[stop:]:
+            done(tool_error(call, note_text("after_question")))
 
     @staticmethod
     def _normal(call: dict) -> dict:
@@ -393,7 +403,7 @@ class Calls:
                 return refused
         except ToolException as e:
             tool = _in_vain(tool, str(e))
-        if self._before_change and self.gate.asks(call):
+        if self._before_change and self.gate.may_change(call):
             await self._before_change()
         ROOM.set(self.output.most)
         CALL.set(call["id"])

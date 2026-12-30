@@ -5,7 +5,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-    <img src="assets/architecture-light.svg" alt="koda architecture, from top to bottom. koda, koda chat and koda run put a request into one conversation per session. The agent loop asks the model for a reply and runs the tools it calls. When a reply calls none, five checks look at the result: an empty answer, another language, a command that still runs, an answer without a single tool call, and a verifier that reads the diff of two snapshots, koda's own log of the tool calls and the earlier requests. The first that objects sends a note back into the same conversation. Every tool call passes limits, the deny gate, approval, the workspace sandbox and the masking of credentials. The prompt grows only at its end; when the window is nearly full, a memo, shortened old results or a summary of the oldest part make room. Conversations, snapshots and memory lie in the home folder, not in the workspace" width="860">
+    <img src="assets/architecture-light.svg" alt="koda runs tools in a single conversation. It checks the answer against the request and tool results, and checks changes against a pair of snapshots. A failed check can send the agent back to the same conversation." width="860">
   </picture>
 </p>
 
@@ -17,22 +17,23 @@ The sections follow the picture from top to bottom. Its second row, what every t
 
 ## A turn
 
-1. Your request joins the conversation.
+1. Your request joins the conversation. From the second request on, koda tells the model the request number. Questions count too. Messages you send while work is in progress belong to the same request. A summary keeps the number of the current request.
 2. The model replies. If the reply calls tools, koda runs them, adds the results to the conversation and asks for the next reply, as often as needed.
 3. A reply without a tool call means that the agent thinks it is done. koda then checks the result, in the order of the table below.
 4. The first check that objects adds a note to the same conversation, and the agent goes on with everything it has read, changed and run. When none objects any more, you get the answer and the turn is stored.
 
 | Check | Objects when | At most |
 |---|---|---|
+| reasoning limit | a local server reports a normal stop after using up the automatic reasoning budget. If calls remain, koda asks the agent to check for unfinished work, allowing more reasoning when space permits | once |
 | empty | the answer has no text. If the next one is empty too, the turn ends without an answer and shows what was run | once |
 | language | the answer has words in letters that neither you nor anything the agent has read uses, such as Chinese ones in an answer to a request in Korean. The agent decides whether they are meant | once |
 | job | a command that outlived its time limit still runs or has ended unread, or one started in the background has failed. The agent gets what is known of it (**Slow commands** [below](#components)) | once |
-| no work | not a single tool was called, and a model says that the request asked for work, or that the answer states facts of the workspace that nothing in the session has shown. Small models invent finished work that way | once |
+| unsupported answer | after no calls or only inspection, a model finds a missing action or a claim about the workspace that the session does not support. A failed read cannot establish file contents | once |
 | verifier | the turn has changed or run something, and the evidence shows a gap ([next section](#how-a-change-is-judged)) | once |
 
-The first three are plain code and compare facts: is there text, which letters does it use, what still runs. The last two ask a model in a call of its own, because what a request or an answer means no code can say. None of them looks for words of one language.
+Code handles the first four checks. Separate model calls judge what the request means and whether the evidence supports the answer. If the provider cuts off a reply with a content filter, koda records `unverified` and skips the checks so it does not request the filtered reply again.
 
-Neighbouring calls of read-only tools run side by side, and so do neighbouring `delegate` calls; every other call runs alone and in the order written. In the TUI, what you send while the agent works reaches it before its next reply and belongs to the same request. What comes while the final answer is written begins the next one.
+Adjacent reads can run in parallel, as can adjacent `delegate` calls. Other calls run in order. An `ask_user` call ends the batch. koda records any later calls in that reply as skipped and gives the model the user's answer before it chooses the next steps. Messages you send while the agent works join the same request. Messages sent during the final answer start the next one.
 
 A request may make 1,000 tool calls (`KODA_MAX_CALLS`), and each of its sub-agents as many. When ten calls in a row have brought back nothing but what was there before, no call that was already made runs again, and after ten more the agent is asked for its answer. So whoever waits for something outside, such as a CI run, waits in one command with `sleep`.
 
@@ -41,18 +42,18 @@ flowchart TD
     Q([request]) --> M["model<br/>system prompt + conversation"]
     M -- "tool calls" --> T["limits, deny gate, approval<br/>tool, sandbox<br/>output cut and masked"]
     T -- results --> M
-    M -- "no call" --> K{"checks, in order<br/>empty · language · job · no work · verifier"}
+    M -- "no call" --> K{"checks, in order<br/>reasoning · empty · language · job · evidence · verifier"}
     K -- "note into the same conversation" --> M
     K -- "no objection left" --> D([answer])
 ```
 
 ## How a change is judged
 
-koda takes a snapshot of the workspace before the first call of a turn that can change files, and another one when the agent stops. The verifier is a model call without tools that reads:
+Before the first call that can change the workspace, koda takes a snapshot. This includes approved MCP calls even when approval is automatic. A snapshot can only restore local files. When the agent stops, koda takes a second snapshot for the verifier. The verifier has no tools and reads the following evidence.
 
 - your request, what you have added during the work, and the answer it replies to,
 - the earlier requests of the session with what became of them, because the rules laid down there still hold and "that function" points to them,
-- the files the request names, as far as the agent has read them: "fix what is in BUGS.md" asks for what that file says,
+- the files the request names, as read during this turn. A file read in an earlier turn may have changed since then,
 - the agent's answer, as a claim and not as evidence,
 - every tool call as koda has recorded it: a line with its status and its exit code, and behind it, except for reads and edits, what was typed and what came back,
 - the changed files and the difference between the two snapshots, with ten lines around each change,
@@ -66,10 +67,12 @@ What a turn has changed is what differs between its two snapshots. The edit tool
 The verdict is `pass`, `fail` or `unverified`:
 
 - A `fail` has to name the unmet requirement and the evidence for it. It goes back to the agent once, and the agent may also show that the objection is wrong. In the TUI the first answer stays, with a line below it that says what was missing. After a person has declined a call of the turn it is not sent back.
-- `unverified` means that the evidence cannot settle the question or that the judge could not run. It blocks nothing.
-- A turn that has changed and run nothing has no verdict, with two exceptions: a call was refused, or the request asked for work and the first answer came without a tool call. The verifier then judges by what the agent has looked at. When no tool has run at all, facts alone decide: `unverified` after a refused call, else `fail`.
+- `unverified` means koda could not confirm the result. It keeps the answer and any changes. With a nonempty answer, `koda run` returns 3.
+- A supported answer after inspection, including an explanation that the requested state already holds, needs no verdict. If the agent still claims missing work after a second chance, the result is `fail`. A claim that still lacks factual support, a reported obstacle or a check that could not run gives `unverified`. If a tool was refused and no other work ran, the result is also `unverified`.
 
-An answer that has failed is marked in the conversation, so that the next request does not build on it. The results of the screen tools stand in the tool log, so they are evidence too ([visual.md](visual.md)). The verdict itself is a model call, not a guarantee. `KODA_VERIFY=false` leaves the verifier out. Tests such as `test_a_claim_without_any_tool_is_sent_back_once_then_fails` pin this behaviour.
+koda marks failed answers in the conversation. Screen tool results also count as evidence ([visual.md](visual.md)). `KODA_VERIFY=false` skips the change verifier. The checks for unsupported answers and interrupted replies still run. See [the turn tests](../tests/test_turn_integrity.py).
+
+If a turn stops before its check finishes, the saved answer is unverified even when no files changed. If all edits failed and no other command, server action or undo ran, koda reports `unverified` even with the change verifier off.
 
 ## The context window
 
@@ -77,7 +80,7 @@ A model can read only so much text at once, its context window, and every reques
 
 Each request is the system prompt, the tool schemas and the conversation. It only grows at its end, so a server with a prompt cache reads nothing but what is new. The system prompt is written once per conversation and sent unchanged, also after a restart. When the date, the project rules, the skills, the memory or the model change, a note says so.
 
-While the agent works, nothing is cut until the window is nearly full. At the default of 122,000 tokens that is at 96,000, because 26,000 stay free for a reply and what its calls bring, in small windows a third. Then koda makes room, in one way:
+koda normally reserves the smaller of 26,000 tokens and a third of the window for the next reply and tool results. In a 122,000-token cloud window it starts making room above 96,000 tokens. With `PRIMARY=local`, it caps that reserve at the larger of 8,192 tokens and one fifth of the window. A 65,536-token local window can hold a prompt of 52,429 tokens before compaction. As space runs low, koda asks for a shorter reply first.
 
 1. **Memo.** The agent gets one reply without tools to write down what it still needs: values, decisions, what is left to do. The question names the files that go out of sight and asks for a line on each, because a small model that was only asked for what it needs wrote down how it would judge them and not what it had found, and read them all again. What you have laid down is quoted letter by letter: in a memo of its own words a command `low` became `report low`, and from then on the agent followed the memo. Everything is still in the server's cache at that moment, so this costs the writing and nothing else. A new memo takes the place of the one before, unless the output limit has cut it: then the two stand side by side. A request can need more of a project than the window holds. It is read, cut away and read again then, so when nothing has changed since the last cut, the agent hears which files it has read once more, and that sub-agents read in windows of their own.
 2. **Old results.** All but the newest steps, up to 24,000 tokens of them, or 12,000 where that is not enough, lose their thoughts, and their tool results keep 1,000 characters, the two ends. That counts only when it frees half of the room for the conversation, because the server then has to read the rest again.
@@ -89,7 +92,7 @@ All shares are shares of what the system prompt and the tool schemas leave, beca
 
 Nothing is lost by this, because the conversation on disk stays whole. The `recall` tool searches it, shows an earlier step again and also finds requests and answers of past sessions in the same folder. What is not in the one place it looks for in the other, and says so. `/compact` makes the memo and the summary at once and keeps only the last answer beside them; a short conversation stays as it is.
 
-When a server refuses a prompt as too long, koda first asks for a shorter reply. Then it takes half of the refused size for the window of this request, and the refused size for those that follow until it exits. After the third refusal you get to read what the server says.
+When a server refuses a prompt as too long, koda first asks for a shorter reply. Then it takes half of the refused size for the window of this request, and the refused size for those that follow until it exits. After the third refusal you get to read what the server says. koda tracks window limits, stream behavior and token estimates by endpoint, protocol and model ID. Switching to another server with the same model name starts a separate estimate. After compaction koda measures the new system prompt before sizing the summary.
 
 ## What koda keeps
 

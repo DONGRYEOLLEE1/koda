@@ -28,6 +28,56 @@ def _cfg(**kw):
     return ModelSettings(_env_file=None, **{**_BASE, **kw})
 
 
+def test_a_smaller_window_follows_the_served_model_and_address_only():
+    first = _cfg(local_base_url="http://User:address-secret@HOST:8000/v1/?key=query-secret", local_model="same")
+    L.remember_window(build_model(first), 8000)
+    for address, name, limit in [
+        ("http://host:8000/v1", "same", 8000),
+        ("http://host:8001/v1", "same", 122000),
+        ("http://host:8000/v2", "same", 122000),
+        ("http://host:8000/v1", "another", 122000),
+        ("http://host:8000/v1/", "same", 8000),
+    ]:
+        other = _cfg(local_base_url=address, local_model="configured")
+        assert L.window_of(other, name) == limit
+    assert "secret" not in repr(L._windows)
+
+
+def test_different_protocols_at_one_address_have_separate_windows():
+    address = "http://gateway.example/v1"
+    chat = _cfg(primary="cloud", base_url=address, model="shared", use_responses_api=False)
+    responses = chat.model_copy(update={"use_responses_api": True})
+    claude = chat.model_copy(update={"anthropic_base_url": address})
+    for settings, limit in [(chat, 8000), (responses, 32000), (claude, 64000)]:
+        L.remember_window(build_model(settings), limit)
+    assert [L.window_of(s, "shared") for s in (chat, responses, claude)] == [8000, 32000, 64000]
+    assert L.window_of(claude.model_copy(update={"base_url": "http://gateway.example:80"}), "shared") == 64000
+
+
+def test_one_server_omitting_finish_reasons_does_not_hide_a_broken_stream_elsewhere(tmp_path, monkeypatch):
+    from harness import Run, says
+
+    class Server:
+        model_name = "shared"
+        count = 0
+
+        def __init__(self, port):
+            self.openai_api_base = f"http://host:{port}/v1"
+
+        async def astream(self, *args, **kwargs):
+            self.count += 1
+            yield says("first" if self.count == 1 else "second", finish=None)
+
+    async def no_wait(*args):
+        pass
+
+    loop = Run(tmp_path, []).agent.loop
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    for port, expected in [(8000, "second"), (8000, "first"), (8001, "second")]:
+        loop.model = Server(port)
+        assert asyncio.run(loop._ask(loop.model, [], None)).text == expected
+
+
 # --- the variants of a model ---
 
 LIMIT = {"thinking_budget_tokens": 4096, "thinking_token_budget": 4096}
@@ -202,6 +252,28 @@ def test_name_and_window_come_from_the_model_that_is_used(monkeypatch):
     assert settings.local_model == "gone" and "LOCAL_MODEL_NAME" in said and "chat" in said        # the user has to say which
     _serve(monkeypatch, {"id": "chat"})
     assert L.match_local_server(_cfg(local_model="gone"))[0].local_model == "chat"
+
+
+def test_only_an_explicit_text_only_model_loses_image_calls(monkeypatch):
+    _serve(monkeypatch, {"id": "messages", "architecture": {"input_modalities": ["text"]}},
+           {"id": "images", "architecture": {"input_modalities": ["text", "image"]}},
+           {"id": "unspecified"}, {"id": "empty", "architecture": {"input_modalities": []}},
+           {"id": "unexpected", "architecture": "model"}, {"id": "unknown", "architecture": {"input_modalities": "text"}})
+    for name in ("messages", "images", "unspecified", "empty", "unexpected", "unknown"):
+        settings, model, _ = L.match_local_server(_cfg(local_model=name))
+        assert model.id == name
+        assert model.can_read_images(settings) == (name != "messages")
+        assert model.can_read_images(settings.model_copy(update={"vision_model": "external"}))
+
+
+def test_a_busy_server_does_not_reuse_the_model_list_of_another_account(monkeypatch):
+    address = "http://user:address-secret@server/v1"
+    _serve(monkeypatch, {"id": "text", "architecture": {"input_modalities": ["text"]}})
+    first = L.probe(address, "account-secret")
+    _serve(monkeypatch, error=httpx.ReadTimeout("busy"))
+    assert L.probe(address, "account-secret") == first
+    assert L.probe(address, "other").models == ()
+    assert "secret" not in repr(L._probed)
 
 
 def test_a_server_without_a_model_list_is_up(monkeypatch):
@@ -415,6 +487,28 @@ def test_a_field_that_is_refused_goes_alone():
     assert without("thinking_budget_tokens")["extra_body"] == {"thinking_token_budget": 4096} and "extra_body" not in without(*LIMIT)
     assert without("temperature", "reasoning_effort", *LIMIT)["messages"][1]["reasoning_content"] == "생각"
     assert set(without(*L.BARE)) == {"model", "messages", "stream"}
+
+
+def test_optional_fields_and_refused_thoughts_are_scoped_to_the_protocol():
+    cfg = _cfg(primary="cloud", base_url="http://user:password@gateway.example/v1", model="shared", reasoning_effort="high",
+               extra_body={"metadata": {"tag": "private-option"}})
+    chat = build_model(cfg)
+    responses = build_model(cfg.model_copy(update={"use_responses_api": True}))
+    messages = [AIMessage([{"type": "reasoning", "id": "private-thought"}])]
+
+    async def refuse(left_out):
+        if "reasoning_effort" not in left_out or L.THOUGHTS not in left_out:
+            raise _refusal(400, "unsupported")
+        return left_out
+
+    async def accept(left_out):
+        return left_out
+
+    first = asyncio.run(chat._ask(refuse, messages, {}))
+    assert set(first) == {"reasoning_effort", L.THOUGHTS}
+    assert set(asyncio.run(chat._ask(accept, messages, {}))) == set(first)
+    assert asyncio.run(responses._ask(accept, messages, {})) == ()
+    assert all(secret not in repr((L._left_out, L._unread)) for secret in ("private-option", "password", "private-thought"))
 
 
 def test_what_is_no_reply_and_a_proxy_that_cannot_be_used_are_told_in_words(monkeypatch, tmp_path):

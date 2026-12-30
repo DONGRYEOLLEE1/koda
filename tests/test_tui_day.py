@@ -92,19 +92,20 @@ class _Shown(TurnEnd):
 
 @pytest.mark.parametrize("turn, seen", [
     ({"verdict": "pass", "why": "근거", "took": 80}, "▸ ✓ 완료 · 1m 20s · 검증 통과"),
-    ({"verdict": "unverified", "why": "실제 출력과 같은지 보지 못했다"}, "▸ ? 완료 · 확인하지 못함 | 실제 출력과 같은지 보지 못했다"),
+    ({"verdict": "unverified", "why": "실제 출력과 같은지 보지 못했다"}, "▸ ? 확인하지 못함 | 실제 출력과 같은지 보지 못했다"),
     ({"verdict": "fail", "why": "가 " * 300}, None),
-    ({"verdict": "unverified", "why": ["verdict_nothing_done", {}], "took": 4}, "⊘ 완료 · 4s · 바꾸거나 실행한 것 없음"),       # somebody has said no, and that is no alarm
+    ({"verdict": "fail", "why": ["verdict_nothing_done", {}]}, "▸ ✗ 검증을 통과하지 못함 | 이 요청에서 바뀌거나 실행된 것이 없습니다."),
+    ({"verdict": "unverified", "why": ["verdict_nothing_done", {}], "took": 4}, "⊘ 바꾸거나 실행한 것 없음 · 4s"),       # somebody has said no, and that is no alarm
     ({"took": 3}, "✓ 완료 · 3s"),
     ({"ended": ["end_stopped", {}], "took": 9}, "■ 중단함 · 9s · 실행한 것 없음"),
     ({"ended": ["end_stopped", {}], "did": "수정한 파일: a.py", "undo": {"record": "x"}}, "■ 중단함 · 수정한 파일: a.py | /undo 로 바뀐 파일을 되돌릴 수 있습니다"),
     ({"ended": ["end_failed", {"error": "TimeoutError"}], "why": "서버가 답하지 않습니다", "did": "실행한 명령 1개"}, "✗ 실패 | 서버가 답하지 않습니다 | 그때까지 한 일: 실행한 명령 1개"),
     ({"ended": ["end_stopped", {}], "left": True, "answer": ""}, '◌ 하던 일이 남아 있습니다 | "계속해줘" 라고 하면 이어서 합니다'),
-    ({"ended": ["end_stopped", {}], "left": True, "answer": "고쳤습니다", "verdict": "unverified"}, "? 완료 · 확인하지 못함"),           # it was only checked
-    ({"ended": ["end_killed", {}], "answer": "고쳤습니다", "verdict": "unverified"}, "? 완료 · 확인하지 못함"),
+    ({"ended": ["end_stopped", {}], "left": True, "answer": "고쳤습니다", "verdict": "unverified"}, "? 확인하지 못함"),           # it was only checked
+    ({"ended": ["end_killed", {}], "answer": "고쳤습니다", "verdict": "unverified"}, "? 확인하지 못함"),
     ({"ended": ["end_failed", {"error": "TimeoutError"}], "record": "수정한 파일: a.py"}, "✗ 실패 | 오류로 끝남: TimeoutError | 그때까지 한 일: 수정한 파일: a.py"),            # as koda 0.4.0 has kept it
     ({"ended": ["of a newer koda", {"why": 1}], "answer": "네"}, "✓ 완료"),
-    ({"verdict": "fail", "why": "파일 \x1b]52;c;ZXZpbA==\x07 가 없다"}, "▸ ✗ 완료 · 검증을 통과하지 못함 | 파일 \ufffd]52;c;ZXZpbA==\ufffd 가 없다"),
+    ({"verdict": "fail", "why": "파일 \x1b]52;c;ZXZpbA==\x07 가 없다"}, "▸ ✗ 검증을 통과하지 못함 | 파일 \ufffd]52;c;ZXZpbA==\ufffd 가 없다"),
     ({"elsewhere": True}, "◌ 다른 koda 창에서 작업 중입니다"),
     ({"verdict": "pass", "undone": True}, "↶ 되돌림 · 이 요청이 바꾼 파일은 전으로 돌아갔습니다"),
 ])
@@ -594,7 +595,7 @@ def test_the_mouse_takes_code_out_of_a_change_as_it_stands_in_the_file(tmp_path)
 
 @pytest.mark.parametrize("turn, copied", [
     ({"why": "404: model 'x' does not exist, see https://example.com/errors/404", "ended": ["end_failed", {"error": "NotFoundError"}]}, "✗ 실패\n404: model 'x' does not exist, see https://example.com/errors/404"),
-    ({"answer": "답", "verdict": "fail", "why": "12번째 줄이 다르다\n둘째 이유\n셋째 이유"}, "✗ 완료 · 검증을 통과하지 못함\n12번째 줄이 다르다\n둘째 이유\n셋째 이유"),
+    ({"answer": "답", "verdict": "fail", "why": "12번째 줄이 다르다\n둘째 이유\n셋째 이유"}, "✗ 검증을 통과하지 못함\n12번째 줄이 다르다\n둘째 이유\n셋째 이유"),
     ({"answer": "답", "verdict": "pass", "why": "테스트가 지나간다"}, "✓ 완료 · 검증 통과")])           # what is folded away is not copied unseen
 def test_the_end_of_a_request_can_be_copied(tmp_path, turn, copied):
     taken = []

@@ -20,6 +20,7 @@ from ..prompts import is_section, note_text
 from ..textfile import both_ends, printable
 from ..toolnames import DELETE_TOOLS, LOOK_TOOLS, OWN_TOOLS, SHELL_TOOLS, TALK_TOOLS
 from ..toolnames import EDIT_TOOLS as _EDITS
+from ..tools.edit import Written
 from ..transcript import text_of
 from ..workspace import Workspace
 
@@ -118,13 +119,21 @@ class ToolLog(BaseCallbackHandler):
         """Not a helper script in the temp folder, which changes nothing of the project."""
         return place.split(os.sep)[0] != ".."
 
-    def _done(self, run_id) -> None:
-        if look := self._looks.pop(str(run_id), None):
+    def _done(self, run_id, ok: bool, beside=None) -> None:
+        look = self._looks.pop(str(run_id), None)
+        if isinstance(beside, Written) and self.root:
+            path = os.path.relpath(beside.file, self.root)
+            if self._in_project(path):
+                self.was_at(path, beside.found, beside.left)
+        elif look and (ok or look[1] == "folder" and self._pending[str(run_id)][0] in DELETE_TOOLS):
+            # A recursive delete can fail halfway. An atomic edit that fails never owns a concurrent change.
             self.was_at(*look)
 
-    def was_at(self, path: str, found: str) -> None:
+    def was_at(self, path: str, found: str, left: str | None = None) -> None:
         """An edit tool, or the undo tool, has been at a file and has found this content there."""
-        if (left := content_id(self.root / path)) != found:
+        if left is None:
+            left = content_id(self.root / path)
+        if left != found:
             self._by_file.setdefault(path, []).append(edit := Edit(found, left))
             with suppress(OSError):         # a full disk costs the way back after a crash, not the turn
                 self.on_edit(path, edit)
@@ -140,7 +149,7 @@ class ToolLog(BaseCallbackHandler):
     def on_tool_end(self, output, *, run_id=None, **kwargs) -> None:
         """What a tool of koda's own has to tell beside its text stands in the artifact: see run_command, job and undo."""
         text, ok, beside = _text(output), getattr(output, "status", "") != "error", getattr(output, "artifact", None)
-        self._done(run_id)
+        self._done(run_id, ok, beside)
         if entry := self._pending.pop(str(run_id), None):
             (name, args), self._by[len(self.calls)] = entry, self._whose.pop(str(run_id), "")
             if beside and name == "job":
@@ -162,7 +171,7 @@ class ToolLog(BaseCallbackHandler):
     def on_tool_error(self, error, *, run_id=None, **kwargs) -> None:
         if isinstance(error, asyncio.CancelledError):
             return          # it stays among those that were stopped halfway. Older versions of langchain-core do not tell of it
-        self._done(run_id)
+        self._done(run_id, False)
         if entry := self._pending.pop(str(run_id), None):
             self._by[len(self.calls)] = self._whose.pop(str(run_id), "")
             self._record(*entry, False, f"{type(error).__name__}: {error}")
@@ -186,6 +195,12 @@ class ToolLog(BaseCallbackHandler):
     @property
     def only_talked(self) -> bool:
         return all(name in TALK_TOOLS for name, *_ in self.calls)
+
+    @property
+    def edits_all_failed(self) -> bool:
+        """A failed edit alone cannot stand for completed work, even with the optional verifier switched off."""
+        edits = [ok for name, _, ok, _ in self.calls if name in EDIT_TOOLS]
+        return bool(edits) and not any(edits) and not self.ran and not self._returns
 
     def _edits(self) -> list[int]:
         """Positions in calls of the edit tools that changed the project."""
@@ -221,13 +236,14 @@ class ToolLog(BaseCallbackHandler):
             halfway and fact("did_halfway", calls=", ".join(halfway)),
             others and fact("did_looked", n=others)]))
 
-    def evidence(self, room: int = 10**9) -> str:
+    def evidence(self, room: int = 10**9, *, include_reads: bool = False) -> str:
         """Every call in one line, in order. Behind it all that was typed and all that came back, as far as `room` characters reach, the newest first:
-        the last checks decide. What was only read keeps its line, see looked(), and so does an edit, which stands in the diff."""
+        the last checks decide. For verification the diff and looked() carry the edits and reads. A check without a diff needs the reads here."""
+        omit = EDIT_TOOLS if include_reads else LOOK_TOOLS | EDIT_TOOLS
         lines = [self._line(i) for i in range(len(self.calls))]
         left = room - sum(map(len, lines))
         for i in reversed(range(len(lines))):
-            longer = "" if self.calls[i][0] in LOOK_TOOLS | EDIT_TOOLS else self._line(i, whole=True)
+            longer = "" if self.calls[i][0] in omit else self._line(i, whole=True)
             if longer and len(longer) - len(lines[i]) <= left:
                 left -= len(longer) - len(lines[i])
                 lines[i] = longer

@@ -53,6 +53,8 @@ def items(*output):
 class Server:
     """replies: lists of chunks, or "silence" for a request that is taken and never answered. "drop" in a list breaks the connection there, an int as the reply is an HTTP error, with a text also what it says. refuses: a function of any request, the judges' too, with why it is answered 400."""
 
+    work = True
+
     def __init__(self, replies, refuses=lambda body: ""):
         self.replies, self.bodies, self.refused = list(replies), [], []
         server = self
@@ -80,7 +82,7 @@ class Server:
                     server.refused.append(why)
                     return self.send(400, {"error": {"message": why}})
                 if not body.get("stream"):         # the judges
-                    answer = {"work": True, "unseen": False} if '"unseen"' in json.dumps(body.get("response_format") or {}) else {"reasoning": "ok", "missing": "", "verdict": "pass"}
+                    answer = {"work": server.work, "unseen": False} if '"unseen"' in json.dumps(body.get("response_format") or {}) else {"reasoning": "ok", "missing": "", "verdict": "pass"}
                     said = {"role": "assistant", "content": json.dumps(answer)}
                     if isinstance(asked := body.get("tool_choice"), dict):        # for a call that has to be made
                         said = {"role": "assistant", "content": None, "tool_calls": [{"id": "j", "type": "function", "function": {"name": asked["function"]["name"], "arguments": json.dumps(answer)}}]}
@@ -139,6 +141,7 @@ def test_next_turn_does_not_begin_with_the_connections_of_the_last(tmp_path):
     # Every turn has an event loop of its own, and most servers keep a connection open for the next request.
     looks = [*call("list_files", '{"path": "."}'), chunk(finish="tool_calls")]
     server, seen = Server([looks, text("하나"), looks, text("둘"), looks, text("셋")]), []
+    server.work = False
     settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m", structured_method="json_schema")
     session = Session(tmp_path)         # without a title, which is a call without a stream: such a connection stays open
     try:
@@ -262,3 +265,72 @@ def test_a_service_that_takes_a_request_and_says_nothing_is_asked_again(play):
 def test_a_filtered_answer_to_a_request_for_work_is_not_sent_back(play):
     server, out, _ = play(text("그건 도울 수", "content_filter"))
     assert "내용 필터" in out["answer"] and len(server.bodies) == 1
+
+
+def reasoning_stop():
+    usage = {"prompt_tokens": 8000, "completion_tokens": 4130, "total_tokens": 12130,
+             "completion_tokens_details": {"reasoning_tokens": 4111}}
+    return [chunk({"reasoning_content": "planning"}), *text("I will check."), {**chunk(), "usage": usage, "choices": []}]
+
+
+def test_local_reasoning_cut_short_gets_one_followup_with_more_room(play):
+    edit = [*call("write_file", WRITE), chunk(finish="tool_calls")]
+    server, out, log = play(reasoning_stop(), edit, text("Done"))
+    assert out["verdict"] == "pass" and len(log.calls) == 1
+    assert [b.get("thinking_budget_tokens") for b in server.bodies] == [4096, 8192, 4096]
+    assert server.bodies[1]["thinking_token_budget"] == 8192
+
+
+def test_local_reasoning_retry_is_bounded_and_respects_explicit_limits(play):
+    edit = [*call("write_file", WRITE), chunk(finish="tool_calls")]
+    for options in ({"thinking_budget": 4096}, {"thinking_budget": 0}, {"extra_body": {"thinking_token_budget": 4096}}, {"reasoning_effort": "none"}):
+        server, _, _ = play(edit, reasoning_stop(), **options)
+        assert len(server.bodies) == 2
+    server, _, log = play(edit, reasoning_stop(), reasoning_stop())
+    assert len(server.bodies) == 3 and len(log.calls) == 1
+
+
+def test_a_refused_extension_does_not_change_the_normal_budget(play):
+    def refuses(body):
+        return "unsupported thinking_budget_tokens" if body.get("thinking_budget_tokens") == 8192 else ""
+
+    edit = [*call("write_file", WRITE), chunk(finish="tool_calls")]
+    server, _, _ = play(reasoning_stop(), edit, text("Done"), refuses=refuses)
+    assert len(server.refused) == 1
+    assert [r.get("thinking_budget_tokens") for r in server.bodies] == [4096, None, 4096]
+
+
+@pytest.mark.parametrize("kind,code,verdict", [("read", 0, None), ("unsupported", 1, "fail"), ("filtered", 3, "unverified")])
+def test_cli_exit_matches_stored_turn_for_read_only_and_incomplete_work(tmp_path, home, kind, code, verdict):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import koda
+
+    target = tmp_path / "a.py"
+    target.write_text("x=1")
+    reply = text("Done.") if kind == "unsupported" else text("One.")
+    replies = [[*call("read_file", '{"path": "a.py"}'), chunk(finish="tool_calls")], reply]
+    if kind == "unsupported":
+        replies.append(reply)
+    if kind == "filtered":
+        replies = [[*call("write_file", json.dumps({"path": "b.py", "content": "unfinished"})), chunk(finish="content_filter")]]
+    server = Server(replies)
+    server.work = kind != "read"
+    env = dict(PATH=os.environ["PATH"], HOME=str(home), PYTHONPATH=str(Path(koda.__file__).resolve().parents[1]),
+               PRIMARY="local", LOCAL_MODEL_NAME="m", LOCAL_OPENAI_BASE_URL=server.url, KODA_RETRY_S="0", KODA_LANG="en")
+    try:
+        task = "What is x?" if kind == "read" else "Set x to 3."
+        proc = subprocess.run([sys.executable, "-B", "-m", "koda", "run", task, "--no-mcp", "--yolo"], cwd=tmp_path,
+                              stdin=subprocess.DEVNULL, text=True, capture_output=True, env=env, timeout=45)
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
+    assert proc.returncode == code, (proc.stdout, proc.stderr)
+    assert not server.replies and target.read_text() == "x=1" and not (tmp_path / "b.py").exists()
+    stored = Session.load(tmp_path, Session.newest(tmp_path)).turns[-1]
+    assert stored["verdict"] == verdict
+    if verdict:
+        assert f"verdict: {verdict}" in proc.stdout

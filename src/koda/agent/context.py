@@ -53,21 +53,29 @@ def share(sizes: list[int], room: int) -> int:
     return room // len(left) if left else max(sizes, default=0)
 
 
-def full_from(window: int) -> int:
-    """Tokens of a prompt from which on room is made for the next step."""
-    return window - min(RESERVE, window // 3)
+def full_from(window: int, *, local: bool = False) -> int:
+    """Local servers can take a long time to reread the prompt. Limit the next reply to the remaining space before giving up the prefix."""
+    reserve = min(RESERVE, window // 3)
+    if local:
+        reserve = min(reserve, max(8192, window // 5))
+    return window - reserve
 
 
 class Context:
-    def __init__(self, transcript: Transcript, system: str, tools, window: int, max_output: int = MAX_OUTPUT_TOKENS):
+    def __init__(self, transcript: Transcript, system: str, tools, window: int, max_output: int = MAX_OUTPUT_TOKENS, *, meter: str = "", local: bool = False):
         """window: prompt and reply together."""
         self.transcript = transcript
         self.window, self.max_output = window, max_output
-        self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
-        self._ratio = transcript.ratio          # tokens the server counts for one that is estimated
+        self._schemas = schema_tokens(tools)
+        self.set_system(SystemMessage(system))
+        self.meter, self.local = meter, local
+        self._ratio = transcript.ratio_for(meter)          # tokens the server counts for one that is estimated
         self.request = 0            # entry of the running request
 
     # --- size ---
+
+    def set_system(self, system: SystemMessage) -> None:
+        self.fixed = self._schemas + count_tokens([system])
 
     @property
     def ratio(self) -> float:
@@ -76,17 +84,20 @@ class Context:
     def size(self) -> int:
         """Tokens of the next prompt: an estimate, put right by how far off it was for the newest prompt that the server has counted."""
         estimate, steps = self.fixed + count_tokens(self.transcript.view()), self.transcript.steps()
+        changed_at = self.transcript.changed_at
         for i in range(len(steps) - 1, -1, -1):
-            if steps[i].n <= self.transcript.changed_at:
+            if steps[i].n <= changed_at:
                 break
             if counted := (steps[i].data.get("usage") or {}).get("input_tokens"):
+                if not steps[i].measured_by(self.meter):
+                    break
                 self._ratio = counted / max(1, estimate - count_tokens([e.message for e in steps[i:]]))
                 break
         return int(estimate * self._ratio)
 
     @property
     def limit(self) -> int:
-        return full_from(self.window)
+        return full_from(self.window, local=self.local)
 
     @property
     def full(self) -> bool:

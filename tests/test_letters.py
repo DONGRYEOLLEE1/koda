@@ -39,5 +39,5 @@ def test_it_is_told_once_and_the_agent_decides(tmp_path):
 
 def test_what_was_seen_is_quoted(tmp_path):
     (tmp_path / "ja.json").write_text('{"hello": "こんにちは"}\n')
-    run = Run(tmp_path, [calls(("read_file", {"path": "ja.json"})), says("`hello` 는 こんにちは 로 되어 있습니다")], task="번역 파일을 보여줘")
+    run = Run(tmp_path, [calls(("read_file", {"path": "ja.json"})), says("`hello` 는 こんにちは 로 되어 있습니다")], task="번역 파일을 보여줘", work=False)
     assert "こんにちは" in run()["answer"] and not run.agent.loop.turn.objections

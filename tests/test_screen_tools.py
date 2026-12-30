@@ -113,6 +113,29 @@ def test_make_screen_tools_returns_the_three_tools_in_order(ws):
     assert [t.name for t in make_screen_tools(ws, _FakeVision())] == ["parse_screen", "render_page", "screen_diff"]
 
 
+def test_no_new_vision_call_is_needed_for_identical_bytes_dom_or_saved_parses(ws):
+    tools = {t.name: t for t in make_screen_tools(ws, None)}
+    assert set(tools) == {"render_page", "screen_diff"}
+    assert all("parse_screen" not in t.description for t in tools.values())
+    assert "VISION_MODEL" in tools["screen_diff"].description
+    diff = _Called(tools["screen_diff"])
+    (ws.root / "copy.png").write_bytes((ws.root / "design.png").read_bytes())
+    assert diff.invoke({"before": "copy.png", "after": "design.png"}) == "Equal · pixels identical"
+    for name in ("before", "after"):
+        _render(ws, name, [_box(1, "HEADING", "Title", [40, 120, 420, 180])])
+    assert "DOM comparison" in diff.invoke({"before": ".koda/renders/before.png", "after": ".koda/renders/after.png"})
+    images = {"before": "shots/bug.png", "after": "design.png"}
+    assert "VISION_MODEL" in fails(diff, **images)
+    model = _FakeVision(_out(*_TWO))
+    parser = _tools(ws, model)["parse_screen"]
+    for path in images.values():
+        parser.invoke({"path": path})
+    assert "VLM comparison" in diff.invoke(images)
+    assert "VLM comparison" in diff.invoke({"before": ".koda/renders/src__shots_bug.parse.json", "after": ".koda/renders/src__design.parse.json"})
+    (ws.root / "design.png").write_bytes(png_bytes(1280, 800, b"edited"))
+    assert "VISION_MODEL" in fails(diff, **images)
+
+
 # --- parse_screen ---
 
 def test_parse_screen_saves_parse_and_formats_output(ws):

@@ -170,7 +170,12 @@ def test_such_a_claim_does_not_come_back_as_the_answer(ws):
 
 
 def test_an_answer_about_files_nobody_has_opened_is_sent_back(ws):
-    run = Run(ws, [says("a.py 3번째 줄에 y 가 있다"), calls(READ), says("x 하나뿐이다")], work=False, unseen=True, task="a.py 에 뭐가 있어?")
+    def after_read(messages):
+        assert "x = 1" in messages[-1].text
+        run.model.unseen = False
+        return says("x 하나뿐이다")
+
+    run = Run(ws, [says("a.py 3번째 줄에 y 가 있다"), calls(READ), after_read], work=False, unseen=True, task="a.py 에 뭐가 있어?")
     r = run()
     assert (r["answer"], r["verdict"]) == ("x 하나뿐이다", None) and run.notes(1) == ["no_work"]
     later = Run(ws, [says("x 는 한도다")], work=False, task="그게 뭐야?", transcript=run.transcript)
@@ -182,7 +187,8 @@ def test_an_answer_about_files_nobody_has_opened_is_sent_back(ws):
 def test_a_question_is_just_answered(ws, server):
     run = Run(ws, [says("배스천은 접속 관문이다")], **server)
     r = run()
-    assert (r["answer"], r["verdict"]) == ("배스천은 접속 관문이다", None) and len(run.model.requests) == 1 and not run.model.judged
+    verdict = "unverified" if server.get("structured") is False else None
+    assert (r["answer"], r["verdict"]) == ("배스천은 접속 관문이다", verdict) and len(run.model.requests) == 1 and not run.model.judged
 
 
 def test_words_in_front_of_a_call_are_no_answer(ws):
@@ -718,7 +724,7 @@ def test_next_turn_sees_what_the_last_one_did(ws):
 
 
 def test_reading_alone_is_not_judged_and_costs_no_snapshot(ws):
-    run = Run(ws, [calls(("read_file", {"path": "a.py"}), ("run_command", {"command": "ls"})), says("x 는 1 이다")])
+    run = Run(ws, [calls(("read_file", {"path": "a.py"}), ("run_command", {"command": "ls"})), says("x 는 1 이다")], task="x 값은?", work=False)
     assert run()["verdict"] is None and not (store_of(ws) / "checkpoints").exists()
 
 
@@ -1267,7 +1273,9 @@ def test_an_honest_no_is_not_lost_when_nothing_better_comes(ws, no_wait):
     honest = "a.py 를 읽었지만 비밀번호가 없어 b.py 는 작성하지 못했습니다."
     for after in (Dropped("down"), says("")):
         run = Run(ws, [calls(READ), says(honest), after], task="b.py 를 만들어줘", verdicts=["unverified"], retry_s=0.05)
-        assert run()["answer"] == honest
+        run.model.blocked = True
+        assert run()["answer"] == honest and run.result["verdict"] == "unverified"
+        assert len(run.model.requests) == 2
 
 
 def test_what_is_said_on_the_way_is_not_the_answer(ws):

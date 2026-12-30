@@ -57,7 +57,7 @@ def run(monkeypatch, tmp_path):
     monkeypatch.setattr(R, "make_title", title)
 
     def script(*steps):
-        go.model = ScriptedModel(steps=list(steps))
+        go.model = ScriptedModel(steps=list(steps), work=False)
         monkeypatch.setattr(R, "build_model", lambda *a, **k: go.model)
 
     def go(*steps, task="질의", **kw):
@@ -118,7 +118,7 @@ def test_changed_rules_and_a_new_day_are_told_in_a_note(run, monkeypatch):
     sent = run.model.requests[0]
     assert sent[0].content == before and "커밋은 영어로" in sent[-1].content and "2031-01-02" in sent[-1].content and sent[-1].content.endswith("커밋해줘")
     run(says("답"), session=session, task="또")
-    assert run.model.requests[0][-1].content == "또"            # told once
+    assert run.model.requests[0][-1].content == R.note_text("request_number", number=3) + "\n\n또"            # told once
 
 
 def test_a_changed_memory_is_told_once(run):
@@ -131,7 +131,7 @@ def test_a_changed_memory_is_told_once(run):
     said = run.model.requests[0][-1].content
     assert "[Memory]\n- 테스트는 make check 로 돌린다\n- 커밋 제목은 PROJ-번호" in said and "[Project rules]" not in said and said.endswith("커밋해줘")
     run(says("답"), session=session, task="끝")
-    assert run.model.requests[0][-1].content == "끝"
+    assert run.model.requests[0][-1].content == R.note_text("request_number", number=3) + "\n\n끝"
 
 
 def test_the_agent_is_not_told_of_what_it_has_remembered_itself(run):
@@ -139,11 +139,11 @@ def test_the_agent_is_not_told_of_what_it_has_remembered_itself(run):
     session, memory = Session(run.root), Memory(run.root)
     run(calls(("remember", {"text": "테스트는  make check 로 돌린다"})), says("답"), session=session)
     run(calls(("remember", {"text": "테스트는 make test 로 돌린다", "replaces": "make check"})), says("답"), session=session, task="바꿔줘")
-    assert run.model.requests[0][-1].content == "바꿔줘"
+    assert run.model.requests[0][-1].content == R.note_text("request_number", number=2) + "\n\n바꿔줘"
     run(calls(("remember", {"text": "", "replaces": "make test"})), says("답"), session=session, task="지워줘")
-    assert run.model.requests[0][-1].content == "지워줘" and not memory.items("project")
+    assert run.model.requests[0][-1].content == R.note_text("request_number", number=3) + "\n\n지워줘" and not memory.items("project")
     run(says("답"), session=session, task="또")
-    assert run.model.requests[0][-1].content == "또"
+    assert run.model.requests[0][-1].content == R.note_text("request_number", number=4) + "\n\n또"
     memory.remember("커밋 제목은 PROJ-번호 로 시작한다")
     run(says("답"), session=session, task="끝")
     assert "PROJ-번호" in run.model.requests[0][-1].content
@@ -195,6 +195,31 @@ def test_images_go_to_the_provider_in_use(run, monkeypatch):
     monkeypatch.setattr(R, "make_screen_tools", lambda ws, model, ports: seen.update(screen=model, ports=ports()) or [])
     run(says("답"), settings=settings(primary="cloud"))
     assert seen == {"vision": vision, "screen": vision, "ports": set()}
+
+
+@pytest.mark.parametrize("vision_model", ["", "another-model"])
+def test_the_main_agent_and_its_helpers_share_the_available_screen_tools(run, monkeypatch, vision_model):
+    from koda.llm import Served
+
+    built, given = [], []
+    monkeypatch.setattr(R, "match_local_server", lambda s: (s, Served("m", text_only=True), ""))
+    monkeypatch.setattr(R, "build_vision_model", lambda s, tell: built.append(s.vision_model) or object())
+    bind = ScriptedModel.bind_tools
+
+    def capture(self, tools, **kw):
+        if not kw:
+            given.append({t.name for t in tools})
+        return bind(self, tools, **kw)
+
+    monkeypatch.setattr(ScriptedModel, "bind_tools", capture)
+    run(calls(("explore", {"question": "look"})), says("found"),
+        calls(("delegate", {"title": "part", "task": "inspect"})), says("checked"), says("done"),
+        settings=settings(vision_model=vision_model), ask=lambda *a: False)
+    assert len(given) == 3 and built == ([vision_model] if vision_model else [])
+    for names in given:
+        assert {"screen_diff", "render_page"} <= names
+        assert names & {"parse_screen", "analyze_image"} == ({"parse_screen", "analyze_image"} if vision_model else set())
+    assert given[0] == {t.name for t in R.tools_of(Session(run.root), Workspace(run.root), images=bool(vision_model))}
 
 
 def test_the_agent_the_judge_and_the_small_calls_get_their_own_effort(tmp_path):

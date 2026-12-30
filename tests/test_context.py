@@ -71,6 +71,59 @@ def test_size_is_what_the_server_counted_plus_what_came_after():
     assert abs(c.size() - 3 * (guess + 1000)) < 100         # what has come since is counted as the server counts
 
 
+@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("measured", [False, True])
+def test_one_size_calculation_looks_up_the_last_cut_once(monkeypatch, cut, measured):
+    t = filled(80, chars=80)
+    if cut:
+        t.add("short", limits={2: 60})
+    c = Context(t, "system", [], 100_000)
+    expected = c.fixed + count_tokens(t.view())
+    if measured:
+        t.ai(AIMessage("text", usage_metadata={"input_tokens": 4000, "output_tokens": 10, "total_tokens": 4010}))
+        expected = int((expected + count_tokens([t.last("ai").message])) * (4000 / expected))
+    marker, lookups = Transcript.changed_at, []
+    monkeypatch.setattr(Transcript, "changed_at", property(lambda log: lookups.append(1) or marker.fget(log)))
+    assert c.size() == expected and len(lookups) == 1
+
+
+def test_new_system_prompt_after_compaction_updates_the_budget(tmp_path):
+    from harness import Run
+
+    loop = Run(tmp_path, []).agent.loop
+    before, schemas = loop.context.fixed, loop.context.fixed - count_tokens([loop.system])
+    loop.transcript.user("Please continue")
+    longer = loop.system.content + "x" * 16000
+    loop._new_head = lambda: longer
+    loop.start_over(1)
+    assert loop.context.fixed == before + 4000 == schemas + count_tokens([loop.system])
+    assert loop.context.size() == loop.context.fixed + count_tokens(loop.transcript.view())
+
+
+def test_token_counts_and_summary_calibration_follow_the_model_after_resume(tmp_path):
+    t = Transcript(tmp_path / "session.jsonl")
+    t.user("message")
+    guess = Context(t, "system", [], 100_000).size()
+    usage = {"input_tokens": 3 * guess, "output_tokens": 20, "total_tokens": 3 * guess + 20}
+    t.ai(AIMessage("answer", usage_metadata=usage), meter="a")
+    t = Transcript.load(t.path)
+    assert t.counted_by("a") == t.counted == usage["total_tokens"] and t.counted_by("b") == 0
+
+    def sized(meter):
+        context = Context(t, "system", [], 100_000, meter=meter)
+        return context.size(), context.fixed + count_tokens(t.view())
+
+    for meter, ratio in (("a", 3), ("b", 1)):
+        size, estimate = sized(meter)
+        assert size == estimate * ratio
+    t.add(SUMMARY, text="summary", keep=1, ratio=3, meter="a")
+    t = Transcript.load(t.path)
+    assert t.counted_by("a") == 0
+    for meter, ratio in (("a", 3), ("b", 1)):
+        size, estimate = sized(meter)
+        assert size == estimate * ratio
+
+
 def test_nothing_is_touched_while_there_is_room():
     t = filled(5)
     c = Context(t, "system", [], 100_000)
@@ -230,3 +283,24 @@ def test_shares_are_of_what_the_tools_leave():
     small, large = Context(t, "system", [], 48_000), Context(t, "규칙 " * 12_000, [], 48_000)
     assert large.space < small.space / 2 and large.recent() > small.recent()
     assert large.summary_room < small.summary_room / 2 and large.memo_room < small.memo_room
+
+
+def test_a_medium_local_window_has_space_for_more_history_before_compacting():
+    t = Transcript()
+    t.user("a" * 190_000)
+    local = Context(t, "system", [], 65_536, local=True)
+    assert not local.full and Context(t, "system", [], 65_536).full
+    assert 12_000 < local.reply_limit() < 19_000
+    assert local.limit == 52_429
+    assert Context(t, "system", [], 16_384, local=True).limit == 16_384 - 16_384 // 3
+    assert Context(t, "system", [], 122_000).limit == 96_000
+
+
+def test_a_legacy_measurement_does_not_override_a_known_servers_budget():
+    t = Transcript()
+    t.user("original request")
+    t.ai(AIMessage("answer", usage_metadata={"input_tokens": 9000, "output_tokens": 500, "total_tokens": 9500}))
+    assert t.counted == 9500 and t.counted_by("new server") == 0
+    t.add(SUMMARY, text="before", keep=1, ratio=5)
+    assert t.ratio == 5 and t.ratio_for("new server") == 1
+    assert "answer" in t.view()[-1].text

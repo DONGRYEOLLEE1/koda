@@ -32,7 +32,7 @@ def test_a_request_that_was_cut_off_says_where_its_words_stand(tmp_path):
     session.transcript.user("나눠줘")
     session.transcript.ai(AIMessage("다 했습니다."))
     turn = session.so_far()[-1]
-    assert (turn["request"], turn["answer"], turn.get("verdict"), turn.get("ended")) == (0, "다 했습니다.", None, None) and not session.left
+    assert (turn["request"], turn["answer"], turn.get("verdict"), turn.get("ended")) == (0, "다 했습니다.", "unverified", None) and not session.left
     session.transcript.entries.insert(1, session.transcript.entries[0].__class__(1, "snapshot", {"checkpoint": "x"}, 0.0))
     assert session.so_far()[-1]["verdict"] == "unverified"          # nobody has checked it
 
@@ -249,7 +249,7 @@ def test_what_the_user_has_read_before_koda_was_killed_is_kept(tmp_path):
             return s.turns[-1]["answer"], s.turns[-1]["verdict"]
 
     changed = [("user", "2 로"), ("snapshot", ""), ("ai", "바꿨다")]
-    assert shown(("user", "뭐야?"), ("ai", "설정이다")) == ("설정이다", None)
+    assert shown(("user", "뭐야?"), ("ai", "설정이다")) == ("설정이다", "unverified")
     assert shown(*changed) == shown(*changed, ("verify", "there is no test")) == ("바꿨다", "unverified")        # also when koda was repairing it
     halves = ("ai", "파일을 바꿨고 테스트도 통"), ("cut", "go on writing"), ("ai", "과했습니다.")
     assert shown(*changed[:2], *halves, ("verify", "not so")) == ("파일을 바꿨고 테스트도 통과했습니다.", "unverified")

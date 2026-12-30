@@ -18,6 +18,18 @@ Files with a similar name: {files}
 ## behind_the_end
 offset {offset} is beyond the end of the file (lines in all: {total}).
 
+## past_column
+Column {column} is beyond line {line}. Read that line from column 1.
+
+## more_columns
+{total} characters in all. Next: column={next} or `cut -c{next}-`)
+
+## next_line
+Next line: offset={next}
+
+## more_lines
+…(lines {start}-{end} of {total} shown. To see more, call again with offset={next})
+
 ## in_git
 '{path}' is part of the internals of the git repository, so it is not changed
 
@@ -37,13 +49,16 @@ The workspace root cannot be deleted
 {mark} is not part of the file but koda's mark for {what}. Leave that line out of your edit.
 
 ## not_seen
-{path} exists already, and there is no record that you have seen all of it (nothing was written).{missing} First look at all of its lines with read_file (go on with offset when it is long). If you still want to replace the whole file, call write_file again. To change only a part, use edit_file.
+{path} exists already, and there is no record that you have seen all of it (nothing was written).{missing} Read all lines with read_file. To continue a cut line, pass its line number as offset and the next column as column. To change only a part or preserve a masked value, use edit_file.
 
 ## lines_not_seen
 Lines you have not seen yet: {lines}.
 
 ## changed_since
 {path} has changed since you last saw it (nothing was written). The user or another program may have edited it, so look at all of its lines again with read_file, and write it so that those changes are kept.
+
+## busy
+{path} is being changed by another edit (nothing was written). Read it again before editing it.
 
 ## changed_while_asked
 {path} changed while the user was looking at this edit. Made now, it would be a different edit from the one the user has allowed (nothing was written). Look at it again with read_file, and make the edit so that those changes are kept.

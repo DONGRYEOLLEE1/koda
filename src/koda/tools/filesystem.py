@@ -4,9 +4,11 @@ import os
 
 from langchain_core.tools import ToolException, tool
 
-from ..artifacts import fitting
-from ..files import content_id
+from ..artifacts import ROOM, fitting
+from ..credentials import redact
+from ..files import blob_id
 from ..prompts import section
+from ..seen import Portion
 from ..textfile import NotTextError, decode, printable
 from ..workspace import Workspace
 from .sandbox import find_file
@@ -17,26 +19,54 @@ CUT_MARK = "…(long line cut: "
 CUT_MARKS = CUT_MARK, section("korean", "cut_line")         # what an old session has shown can still be copied out of it
 
 
+def _portion(line: str, number: int, start: int, room: int) -> tuple[str, Portion | None]:
+    """A column page of one line. Redact before splitting a credential across two pages."""
+    line = printable(line)
+    masked = 0
+    if start or len(line) > min(MAX_LINE_CHARS, room):
+        line, masked = redact(line)
+    if start and start >= len(line):
+        raise ToolException(section("files", "past_column", line=number, column=start + 1))
+    end, more = len(line), ""
+    if end - start > min(MAX_LINE_CHARS, room):
+        def mark(at: int) -> str:
+            return CUT_MARK + section("files", "more_columns", total=len(line), next=at)
+
+        end = start + max(1, min(MAX_LINE_CHARS, room - len(mark(len(line)))))
+        more = mark(end + 1)
+    return line[start:end] + more, None if masked else Portion(number, start, end, len(line))
+
+
 def as_shown(line: str) -> str:
     """A line as read_file shows it."""
-    line = printable(line)
-    return line if len(line) <= MAX_LINE_CHARS else f"{line[:MAX_LINE_CHARS]}{CUT_MARK}{len(line)} characters in all. Rest: `cut -c{MAX_LINE_CHARS + 1}-` or search_text)"
+    return _portion(line, 1, 0, ROOM.get())[0]
 
 
-def _page(text: str, path: str, offset: int, limit: int) -> tuple[str, range, int]:
-    """(lines of a file with their numbers, which they are, how many the file has)"""
+def _page(text: str, path: str, offset: int, limit: int, column: int, prefix: str) -> tuple[str, list[Portion], int]:
+    """(the numbered lines, which characters were shown, how many lines the file has)"""
     lines, start = text.splitlines(), max(1, offset)
     total = len(lines)
     if total == 0:
-        return f"(empty file: {path}, 0 lines)", range(0), 0
+        return prefix + f"(empty file: {path}, 0 lines)", [], 0
     if start > total:
         raise ToolException(section("files", "behind_the_end", offset=offset, total=total))
-    wanted = lines[start - 1:][:max(1, limit)]
+    wanted = lines[start - 1:start - 1 + (1 if column > 1 else max(1, limit))]
     width = len(str(start + len(wanted) - 1))
-    shown = fitting([f"{number:>{width}}| {as_shown(line)}" for number, line in enumerate(wanted, start)])
+
+    def footer(end: int) -> str:
+        if end == total:
+            return ""
+        if ROOM.get() < 300:
+            return "\n" + section("files", "next_line", next=end + 1)
+        return "\n" + section("files", "more_lines", start=start, end=end, total=total, next=end + 1)
+
+    # fitting() always keeps at least one row. In a small window even that row must leave room for the next offset.
+    room = ROOM.get() - len(prefix) - width - 2 - len(footer(start))
+    pages = [_portion(line, n, max(0, column - 1), room) for n, line in enumerate(wanted, start)]
+    shown = fitting([f"{number:>{width}}| {line}" for number, (line, _) in enumerate(pages, start)])
     end = start + len(shown) - 1
-    more = f"\n…(lines {start}-{end} of {total} shown. To see more, call again with offset={end + 1})" if end < total else ""
-    return "\n".join(shown) + more, range(start, end + 1), total
+    page = prefix + "\n".join(shown) + footer(end)
+    return page, [part for _, part in pages[:len(shown)] if part is not None], total
 
 
 def not_found(ws: Workspace, path: str) -> ToolException:
@@ -48,10 +78,11 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
     """The tools that only read. seen: where it is noted what the agent has read."""
 
     @tool
-    def read_file(path: str, offset: int = 1, limit: int = _LINES, encoding: str = "") -> str:
+    def read_file(path: str, offset: int = 1, limit: int = _LINES, encoding: str = "", column: int = 1) -> str:
         """Reads a text file with line numbers. path is relative to the workspace root, or `/tmp/…`.
 
         Of a large file take only the range you need, with offset (the first line, counted from 1) and limit (the number of lines). When it is cut, the end tells you the total number of lines and the offset to read on from.
+        To continue a long line, give its line number as offset and the next column (counted from 1) as column. This reads just that line.
         The encoding of a file that is not UTF-8 is a guess. If the characters make no sense, read the file again with encoding set to the right one (for example gb18030).
         Later edits are written in that encoding as well.
         """
@@ -59,7 +90,6 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             file = find_file(ws, path)
             if file.exists() and not file.is_file() and not file.is_dir():      # nothing may ever come out of it
                 raise ToolException(section("files", "device", path=path))
-            content = content_id(file) if seen else ""
             data = file.read_bytes()
         except IsADirectoryError as e:
             raise ToolException(section("files", "folder", path=path)) from e
@@ -71,11 +101,10 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             raise ToolException(section("files", "no_text", why=e)) from e
         if encoding:
             ws.encodings[file] = encoding
-        shown, lines, total = _page(text, path, offset, limit)
-        if str(fmt):        # the text comes without its BOM and with LF, so nobody could see it
-            shown = f"(format: {fmt})\n{shown}"
-        if seen:
-            seen.note_lines(file, content, lines, total)
+        prefix = f"(format: {fmt})\n" if str(fmt) else ""
+        shown, portions, total = _page(text, path, offset, limit, column, prefix)
+        if seen and not fmt.stray and len(shown) <= ROOM.get() and not redact(shown)[1]:
+            seen.note_lines(file, blob_id(data), fmt.encoding, portions, total)
         return shown
 
     @tool

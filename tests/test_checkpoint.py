@@ -596,6 +596,41 @@ def test_undo_leaves_files_changed_since(tmp_path):
     assert _tree(tmp_path) == _as_bytes({"a.py": "1\n", "b.py": "the user's own edit\n", "new.py": "the user's own edit\n"})
 
 
+def test_an_edit_and_an_undo_cannot_both_replace_the_same_version(tmp_path, monkeypatch):
+    from langchain_core.tools import ToolException
+    from koda.tools.edit import Editor
+
+    _write(tmp_path, {"a.py": "1\n"})
+    turn = Turn(tmp_path).edit("a.py", "2\n").end()
+    editor = Editor(Workspace(tmp_path))
+    plan = editor.edit_file("a.py", "2", "3")
+    write = checkpoint.write_atomic
+
+    def race(target, data, mode):
+        with pytest.raises(ToolException, match="another edit"):
+            editor.make(plan)
+        write(target, data, mode)
+
+    monkeypatch.setattr(checkpoint, "write_atomic", race)
+    assert turn.undo() == (["a.py"], {})
+    assert (tmp_path / "a.py").read_text() == "1\n"
+    editor.make(editor.edit_file("a.py", "1", "3"))
+    assert (tmp_path / "a.py").read_text() == "3\n"
+
+
+def test_undo_leaves_the_file_being_edited_and_restores_the_others(tmp_path):
+    from koda.editlock import writing
+
+    _write(tmp_path, {"a.py": "1\n", "b.py": "1\n"})
+    turn = Turn(tmp_path).edit("a.py", "2\n").edit("b.py", "2\n").end()
+    record = turn.record()
+    with writing(tmp_path, tmp_path / "a.py"):
+        restored, left, _ = turn.store.undo(record)
+        assert [c.path for c in restored] == ["b.py"] and left == {"a.py": ""}
+        assert _tree(tmp_path) == {"a.py": b"2\n", "b.py": b"1\n"}
+    assert [c.path for c in turn.store.undo(record)[0]] == ["a.py"]
+
+
 def test_undo_says_why_when_nothing_can_go_back(tmp_path):
     _write(tmp_path, {"src/a.py": "1\n"})
     turn = Turn(tmp_path).edit("src/a.py", "2\n").end()

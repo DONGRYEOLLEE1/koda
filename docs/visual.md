@@ -20,7 +20,9 @@ How the verifier reads this evidence: [architecture.md](architecture.md#how-a-ch
 
 ## Tools
 
-All three run without approval, like `analyze_image`, except a `script` on a localhost URL, and the explorer has them too. A call that cannot do its work comes back with the status `error` and the reason.
+The main agent and sub-agents can use the available screen tools. Only a `script` on a localhost URL requires approval. A tool that cannot run reports `error` and the reason.
+
+If the selected local model advertises `architecture.input_modalities` as `["text"]` in `/models`, koda omits `analyze_image` and `parse_screen` unless you set `VISION_MODEL`. You can still render pages and use `screen_diff` to compare DOM boxes, identical images or existing screen parses. A comparison that needs a new image parse explains which setting to use. If the server omits its input types, the image tools remain available.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 
@@ -59,15 +61,15 @@ uv sync --extra tui --extra visual
 .venv/bin/python -m playwright install chromium
 ```
 
-Without either, `render_page` returns an error that tells the agent to go on without seeing the screen; `parse_screen` and `screen_diff` still work on images. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium`.
+Without a browser, `render_page` reports an error. A model with image input can still analyze and compare existing screenshots. For a uv tool install, add `visual` to the extras (`"koda[tui,visual] @ git+https://github.com/DONGRYEOLLEE1/koda"`) and run `"$(uv tool dir)/koda/bin/python" -m playwright install --with-deps chromium`.
 
 ## Settings
 
-Image calls (`parse_screen`, `analyze_image`) go to the main model with thinking off unless a separate vision model is set:
+Image calls use the main model with thinking off unless you set a separate vision model.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VISION_MODEL` | empty | Model for image calls. Empty means the main model takes them, without thinking. |
+| `VISION_MODEL` | empty | Model for image calls. Set this to use a different model for images. |
 | `VISION_BASE_URL` | empty | Endpoint for that model; empty uses that of the main model. As with the main model, the address says who serves it. |
 | `VISION_API_KEY` | empty | Key for that endpoint; empty uses the one koda has for that address, such as `OPENAI_API_KEY` at OpenAI, and never the key of another host. |
 | `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` on the host of the main model, and the provider elsewhere. |

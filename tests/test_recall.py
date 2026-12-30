@@ -212,6 +212,20 @@ def test_recall_looks_into_earlier_sessions(tmp_path):
     assert "로그인 수정" in found and "30분" in found and "verification failed" in found and "(stopped by the user)" in found and len(found.splitlines()) == 3       # not the running session
 
 
+def test_recall_shows_how_much_of_an_earlier_change_was_undone(tmp_path):
+    old = Session(tmp_path, "old")
+    old.add_turn("Update settings", "Done")
+    old.turns[-1]["undo_result"] = {"restored": ["a.py"], "remaining": ["b.py"]}
+    old.add_turn("Update package", "Done")
+    old.turns[-1]["undone"] = True        # an older session with only the flag
+    old.save()
+    s = conversation(tmp_path)
+    [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
+    result = tool.invoke({"query": "Update", "past_sessions": True})
+    assert "(undone)" in result and "partially undone" in result
+    assert "restored: a.py" in result and "remaining: b.py" in result
+
+
 def test_recall_says_where_else_something_is(tmp_path):
     # An agent looked for the minutes the user had pasted into this conversation among the earlier sessions, heard "not there", and asked the user for them.
     old = Session(tmp_path, "old")

@@ -146,6 +146,28 @@ def test_undo_leaves_later_edits_of_the_user_alone(session):
     assert back(Undo(session).run(others=True)) == ([], {"a.py": ""}) and "mine" in (session.root / "a.py").read_text() and not session.turns[0].get("undone")
 
 
+def test_partial_undo_keeps_the_user_edit_and_the_scope_after_reload(session):
+    from koda.agent.summary import compose
+
+    put(session, {"b.py": "y = 1\n"})
+    play(session, "First edit", [calls(edit("x = 1", "x = 2")), says("Done")])
+    play(session, "Update both", [calls(edit("x = 2", "x = 3"), edit("y = 1", "y = 2", "b.py")), says("Done")])
+    put(session, {"b.py": "y = 2\n# mine\n"})
+    assert back(Undo(session).run()) == (["a.py"], {"b.py": ""})
+    reopened = Session.load(session.root, session.id)
+    assert tree(reopened) == {"a.py": "x = 2\n", "b.py": "y = 2\n# mine\n"}
+    assert not reopened.turns[1].get("undone") and Undo(reopened).words == "First edit"
+    assert reopened.turns[1]["undo_result"] == {"restored": ["a.py"], "remaining": ["b.py"]}
+    note = reopened.transcript.last("note").data
+    assert note["files"] == ["a.py"] and note["remaining"] == ["b.py"]
+    listing = UndoTool(reopened).run("")[0]
+    run = play(reopened, "Next edit", [calls(edit("x = 2", "x = 4")), says("Done")])
+    summary = compose(reopened.transcript, run.agent.loop.turn.start, run.agent.loop.turn.start, run.agent._did(), "", 2000)
+    for text in (note["text"], listing, summary, run.model.judged[0]):
+        assert "partially undone" in text and "restored: a.py" in text and "remaining: b.py" in text
+        assert "(undone)" not in text and "(undone by the user" not in text
+
+
 def test_what_others_changed_while_the_turn_ran_is_marked_and_needs_a_yes_of_its_own(session):
     put(session, {"notes.md": "before\n", "shared.py": "s = 1\n"})
 
@@ -319,12 +341,83 @@ def test_the_agent_takes_back_what_commands_have_changed_when_it_says_so(session
     play(session, "이름 바꿔줘", [calls(edit("x = 1", "x = 2"), shell("echo 2 > b.txt; mv gen.txt out.txt")), says("했다")])
     asked, approver = [], lambda name, args: asked.append(args["about"]) or True
     run = undoing(session, "이름 바꿔줘", approver=approver)
+    assert "partially undone" in run.texts(2)[-1] and "partially undone" in run.model.judged[0]
+    assert not session.turns[0]["undone"]
     assert "a.py (not changed by the edit tools alone: b.txt, gen.txt, out.txt)" in run.texts(1)[-1]
     assert all(part in run.texts(2)[-1] for part in ("a.py (back to its earlier state)", "b.txt (removed)", "gen.txt (restored)", "`echo 2 > b.txt; mv gen.txt out.txt`", "everything=true"))
     assert tree(session) == {"a.py": "x = 1\n", "b.txt": "2\n", "out.txt": "1\n"}
     run = undoing(session, "이름 바꿔줘", task="명령으로 한 것도 전부", more={"everything": True}, approver=approver)
     assert tree(session) == {"a.py": "x = 1\n", "gen.txt": "1\n"} and "D b.txt\n" in run.model.judged[0]         # it is the turn's own doing
     assert "그대로 두는 파일: b.txt" in asked[0] and phrase("undo.others") in asked[1] and "b.txt (없앰)" in asked[1] and "a.py" not in asked[1]
+    assert session.turns[0]["undone"]
+    assert session.turns[0]["undo_result"]["restored"] == ["a.py", "b.txt", "gen.txt", "out.txt"]
+    Undo(session).run()
+    reopened = Session.load(session.root, session.id)
+    assert not reopened.turns[0]["undone"]
+    assert reopened.turns[0]["undo_result"] == {"restored": ["a.py"], "remaining": ["b.txt", "gen.txt", "out.txt"]}
+    assert "partially undone" in UndoTool(reopened).run("")[0]
+    Undo(reopened).run()
+    assert not reopened.turns[0]["undone"] and not reopened.turns[0]["undo_result"]["restored"]
+    assert tree(reopened) == {"a.py": "x = 2\n", "b.txt": "2\n", "out.txt": "1\n"}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_undo_of_an_undo_only_reactivates_the_paths_that_actually_went_back(session, legacy):
+    put(session, {"b.py": "y = 1\n"})
+    play(session, "Both", [calls(edit("x = 1", "x = 2"), edit("y = 1", "y = 2", "b.py")), says("Done")])
+    undoing(session, "Both", task="Put both back")
+    assert session.turns[0]["undone"]
+    if legacy:
+        del session.turns[0]["undo_result"]
+        session.turns[1]["took_back"] = list(session.turns[1]["took_back"])
+        session.save()
+        session = Session.load(session.root, session.id)
+    put(session, {"b.py": "y = 1\n# mine\n"})
+    assert back(Undo(session).run()) == (["a.py"], {"b.py": ""})
+    reopened = Session.load(session.root, session.id)
+    assert tree(reopened) == {"a.py": "x = 2\n", "b.py": "y = 1\n# mine\n"}
+    assert not reopened.turns[0]["undone"] and not reopened.turns[1]["undone"]
+    assert reopened.turns[0]["undo_result"] == {"restored": ["b.py"], "remaining": ["a.py"]}
+    assert reopened.turns[1]["undo_result"] == {"restored": ["a.py"], "remaining": ["b.py"]}
+
+
+def test_undo_records_its_own_write_even_if_another_edit_follows(session, monkeypatch):
+    from koda.checkpoint import Checkpoints
+    from koda.files import blob_id
+
+    play(session, "Change x", [calls(edit("x = 1", "x = 2")), says("Done")])
+    undo = Checkpoints.undo
+
+    def then_write(*args):
+        result = undo(*args)
+        put(session, {"a.py": "x = 3\n"})
+        return result
+
+    monkeypatch.setattr(Checkpoints, "undo", then_write)
+    run = undoing(session, "Change x")
+    assert run.log.edits == {"a.py": [(blob_id(b"x = 2\n"), blob_id(b"x = 1\n"))]}
+    assert tree(session) == {"a.py": "x = 3\n"}
+
+
+def test_partial_undo_survives_a_crash_before_the_turn_ends(session):
+    put(session, {"b.py": "y = 1\n"})
+    play(session, "Both", [calls(edit("x = 1", "x = 2"), edit("y = 1", "y = 2", "b.py")), says("Done")])
+    put(session, {"b.py": "y = 2\n# mine\n"})
+    with session.working():
+        turn = SessionTurn(session, "Undo both")
+        turn.begin()
+        tool = UndoTool(session, turn.log)
+        steps = [calls(("undo", {"request": next(iter(tool._turns()))})), ValueError("connection lost")]
+        run = Run(session.root, steps, task=turn.task, session=session, log=turn.log, own_tools=tool.tools())
+        with pytest.raises(ValueError, match="connection lost"):
+            run()
+        # No finish() or interrupted() to save the session.
+    reopened = Session.load(session.root, session.id)
+    with reopened.working():
+        assert reopened.turns[0]["undo_result"] == {"restored": ["a.py"], "remaining": ["b.py"]}
+    assert back(Undo(reopened).run()) == (["a.py"], {})
+    assert tree(reopened) == {"a.py": "x = 2\n", "b.py": "y = 2\n# mine\n"}
+    assert not reopened.turns[0]["undo_result"]["restored"]
 
 
 def test_a_request_that_has_only_run_commands_is_no_failure_and_no_question(session):
@@ -638,3 +731,25 @@ def test_going_on_after_a_crash_keeps_the_two_halves_apart(tmp_path):
     again = Session.load(tmp_path, session.id)
     assert back(Undo(again).run()) == (["b.py"], {}) and (tmp_path / "a.py").read_text() == "x = 2\n"
     assert back(Undo(again).run()) == (["a.py"], {}) and (tmp_path / "a.py").read_text() == "x = 1\n"
+
+
+def test_partial_undo_never_suggests_that_skipped_files_were_backed_up(session):
+    put(session, {"b.py": "y = 1\n"})
+    play(session, "Both", [calls(edit("x = 1", "x = 2"), edit("y = 1", "y = 2", "b.py")), says("Done")])
+    put(session, {"b.py": "y = 2\n# user\n"})
+    tool = UndoTool(session)
+    id = next(iter(tool._turns()))
+    result, _ = tool.run(id)
+    assert "left untouched: b.py" in result
+    assert "this undo: a.py. Location:" in result and "Skipped files were not copied there" in result
+    assert (session.root / "b.py").read_text() == "y = 2\n# user\n"
+
+
+def test_prior_file_content_is_not_presented_as_current_evidence(session):
+    put(session, {"b.py": "earlier value\n"})
+    play(session, "Read b.py", [calls(("read_file", {"path": "b.py"})), says("Reviewed.")], work=False)
+    put(session, {"b.py": "user change\n"})
+    checked = play(session, "Change x to 2, leave b.py untouched", [calls(edit("x = 1", "x = 2")), says("Done.")])
+    assert "earlier value" not in checked.model.judged[0]
+    assert "Files that the request names" not in checked.model.judged[0]
+    assert "Files that changed again" in UndoTool(session).run("")[0]

@@ -116,3 +116,11 @@ def test_what_the_agent_was_sent_back_for_stays_until_the_request_is_done():
     now = t.user("둘 다 고쳐줘").n
     t.note("verify", "(b.py is missing)")
     assert "b.py is missing" in summary(t, now) and "b.py is missing" not in summary(t)
+
+
+def test_a_summary_preserves_the_request_number_separately_from_step_ids():
+    t = session_of(3)
+    current = t.user("Do it.").n
+    t.user("One more thing.")
+    text = summary(t, current)
+    assert "Request 4 in this session" in text and f"[{current}] User: Do it." in text

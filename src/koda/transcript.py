@@ -53,6 +53,10 @@ class Entry:
     at: float = field(default_factory=time.time)
     _message: BaseMessage | None = None
 
+    def measured_by(self, meter: str) -> bool:
+        """A count belongs to one model at one address. Earlier versions did not record which."""
+        return not meter or self.data.get("meter") == meter
+
     @property
     def message(self) -> BaseMessage:
         """The message this entry stands for. The same whether the entry was just made or read back from disk, or the prompt cache would miss after a resume."""
@@ -199,12 +203,12 @@ class Transcript:
     def note(self, kind: str, text: str, **more) -> Entry:
         return self.add("note", note=kind, text=text, **more)
 
-    def ai(self, m: AIMessage) -> Entry:
+    def ai(self, m: AIMessage, meter: str = "") -> Entry:
         self.writing = ""
         meta = {k: v for k, v in (m.response_metadata or {}).items() if k in ("finish_reason", "status", "model_name", "id")}
         return self.add("ai", content=_sendable(m.content), thinking=_sendable((m.additional_kwargs or {}).get("reasoning_content") or ""),
                         calls=[{"name": c["name"], "args": _sendable(c["args"]), "id": c["id"]} for c in m.tool_calls],
-                        usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta)
+                        usage=dict(m.usage_metadata) if m.usage_metadata else None, meta=meta, **({"meter": meter} if meter and m.usage_metadata else {}))
 
     def tool(self, m: ToolMessage) -> Entry:
         """For whoever opens the session again: pictures, their files among its artifacts, fate, "never" for a call that has not run, "cut" for one whose end
@@ -356,14 +360,22 @@ class Transcript:
 
     @property
     def ratio(self) -> float:
+        return self.ratio_for("")
+
+    def ratio_for(self, meter: str) -> float:
         """Tokens a server counts for one that koda estimates, as they were known when the view was cut last. Until the next reply there is nothing better."""
-        return (e := self.last(SUMMARY)) and e.data.get("ratio") or 1.0
+        return (e := self.last(SUMMARY)) and e.measured_by(meter) and e.data.get("ratio") or 1.0
 
     @property
     def counted(self) -> int:
+        return self.counted_by("")
+
+    def counted_by(self, meter: str) -> int:
         """Tokens the server counted for the newest reply and its prompt. 0 before the first reply and right after the view was cut."""
         for e in reversed(self.entries[self.changed_at + 1:]):
             if e.kind == "ai" and (usage := e.data.get("usage")):
+                if not e.measured_by(meter):
+                    return 0
                 return (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
         return 0
 

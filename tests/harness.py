@@ -72,6 +72,7 @@ class ScriptedModel(BaseChatModel):
 
     steps: list
     work: bool = True           # what the judge of an answer without a tool call says: the request asks for work ...
+    blocked: bool = False
     unseen: bool = False        # ... or the answer names facts nobody has looked at
     verdicts: list = ["pass"]
     structured: bool = True     # False: a server without structured output
@@ -108,7 +109,7 @@ class ScriptedModel(BaseChatModel):
                 raise ValueError("response_format is not supported")
             if schema is Grounds:
                 self._asked.append(messages[-1].content)
-                return Grounds(work=self.work, unseen=self.unseen)
+                return Grounds(work=self.work, unseen=self.unseen, blocked=self.blocked)
             self._judged.append(messages[-1].content)
             v = self.verdicts[min(len(self._judged), len(self.verdicts)) - 1]
             if isinstance(v, Exception):
