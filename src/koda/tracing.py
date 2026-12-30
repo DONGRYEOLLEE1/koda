@@ -3,10 +3,17 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, suppress
 
+import langsmith
+from langchain_core.callbacks import manager
 from langchain_core.messages import ToolMessage
 
 from .artifacts import redact
 from .config import load_langfuse_settings
+
+# LangChain sends whole conversations to LangSmith wherever LANGSMITH_TRACING is set, and there it is meant for an app that the user writes.
+langsmith.configure(enabled=False)
+# And with LANGCHAIN_TRACING, the name of this variable in older versions, it refuses every request.
+manager.env_var_is_set = lambda name: False
 
 
 def _masked(data, **_):

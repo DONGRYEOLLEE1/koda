@@ -112,7 +112,7 @@ def test_changed_rules_and_a_new_day_are_told_in_a_note(run, monkeypatch):
     session = Session(run.root)
     run(says("답"), session=session)
     before = run.model.requests[0][0].content
-    (run.root / "AGENTS.md").write_text("커밋은 영어로")
+    (run.root / "AGENTS.md").write_bytes("커밋은 영어로".encode("cp949"))          # as an editor of Windows leaves it
     monkeypatch.setattr(R, "_today", lambda: "2031-01-02 (목요일, KST)")
     run(says("답"), session=session, task="커밋해줘")
     sent = run.model.requests[0]

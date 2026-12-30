@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from langchain_core.tools import ToolException, tool
 
 from ..artifacts import fitting
@@ -116,6 +118,12 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             deeper = ws.list_files(path)
             if deeper:
                 return f"(깊이 {max_depth} 안에는 파일이 없다. 더 아래에 {len(deeper)}개가 있다. 예: {', '.join(deeper[:5])})"
+            try:
+                os.scandir(ws.resolve(path)).close()
+            except PermissionError as e:        # as macOS keeps a terminal out of ~/Documents until its user has agreed
+                raise ToolException(f"PermissionError: {e}") from e
+            except OSError:
+                pass
             return f"(비어 있거나 없는 경로: {path})"
         total = len(files)
         body = "\n".join(files[:max_entries])

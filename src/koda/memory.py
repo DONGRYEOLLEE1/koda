@@ -18,7 +18,7 @@ from .config import koda_home, load_model_settings, mark, store_of
 from .facts import fact, said
 from .files import _ask_git
 from .prompts import load_prompt
-from .textfile import tame
+from .textfile import as_written, tame
 from .words import phrase
 
 SCOPES = ("user", "project")
@@ -71,9 +71,9 @@ def quoted(proof: str, words: str) -> bool:
 def project_of(root: Path) -> Path:
     """The folder that stands for the project: all worktrees of a repository are one. The common directory of a submodule or a bare clone is not called .git and stands for itself, because the folder above it holds others too."""
     with suppress(TimeoutError):
-        if not (r := _ask_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+        if not (r := _ask_git(root, "rev-parse", "--git-common-dir")):
             return root
-        common = Path(os.fsdecode(r.stdout).strip())
+        common = (root / os.fsdecode(r.stdout).strip()).resolve()           # git can say absolute paths by itself only since 2.31
         if common != root and _ask_git(root, "check-ignore", "-q", "."):       # inside a home folder that is itself a repository, with everything ignored
             return root
         return common.parent if common.name == ".git" else common
@@ -87,7 +87,7 @@ def left_in(root: Path) -> list[str]:
     """What a koda before 0.2 has remembered in the folder itself. This and take_over() go with 0.4."""
     lines = []
     for path in (root / ".koda" / name for name in _OLD_FILES):
-        if path.is_file():
+        if os.path.isfile(path):
             with suppress(OSError):
                 lines += [m.group(2).strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if (m := _LINE.fullmatch(line.strip()))]
     return lines
@@ -124,7 +124,7 @@ class Memory:
         """[(day it was written, text)], oldest first."""
         path = self._file(scope)
         try:
-            lines = path.read_text(encoding="utf-8").splitlines() if path else []
+            lines = as_written(path.read_bytes()).splitlines() if path else []
         except OSError:
             lines = []
         return [(m.group(1) or "", m.group(2).strip()) for line in lines if (m := _LINE.fullmatch(line.strip()))]

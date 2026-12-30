@@ -156,6 +156,14 @@ def decode(data: bytes, encoding: str = "") -> tuple[str, TextFormat]:
     return (text.replace("\r\n", "\n") if crlf else text), TextFormat(encoding, bom, crlf, stray)
 
 
+def as_written(data: bytes) -> str:
+    """What a person has written, whatever editor of whatever system they use. A part that is no text in any encoding stays as far as it can be read."""
+    try:
+        return printable(decode(data)[0])
+    except NotTextError:
+        return data.decode("utf-8", "replace").replace("\0", "")
+
+
 def encode(text: str, fmt: TextFormat) -> bytes:
     if fmt.crlf:
         text = text.replace("\r\n", "\n").replace("\n", "\r\n")
@@ -166,7 +174,11 @@ def write_atomic(target: Path, data: bytes, mode: int = 0o666) -> None:
     """Replace target in one step. A new file gets this mode, as far as the umask allows it, an existing one keeps its own."""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".koda-tmp-{uuid4().hex[:8]}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    except OSError as e:
+        e.filename = str(target)        # nobody has heard of the other name
+        raise
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)

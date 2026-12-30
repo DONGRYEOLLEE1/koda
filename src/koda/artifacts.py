@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from contextvars import ContextVar
 from itertools import accumulate
@@ -44,7 +45,7 @@ class ArtifactStore:
         self.dir = store_of(ws_root) / "artifacts" / run_id
         # 같은 세션의 다음 턴이 같은 디렉터리를 이어 쓴다 — 기존 최대 번호+1 로 이어 충돌 방지.
         nums = [int(n) for p in self.dir.glob("*.txt") if (n := p.name.partition("-")[0]).isdecimal()] \
-            if self.dir.is_dir() else []
+            if os.path.isdir(self.dir) else []
         self._seq = max(nums, default=0)
         self._saved: dict[tuple[str, str], dict] = {}
 
@@ -68,7 +69,7 @@ class ArtifactStore:
             raise ValueError("no picture")
         name = "".join("_" if c in "/\\:" or not c.isprintable() else c for c in name)[:60].strip(". ")       # a person reads it, in any language
         path = self.dir / hashlib.sha256(data).hexdigest()[:8] / f"{name or 'image'}.{kind}"
-        if not path.exists():
+        if not os.path.exists(path):
             write_atomic(path, data)
         return path
 

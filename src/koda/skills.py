@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from .textfile import as_written
+
 
 @dataclass
 class Skill:
@@ -36,7 +38,7 @@ def load_skills(ws_root: str) -> list[Skill]:
     for path in (Path(ws_root) / "skills").glob("*/SKILL.md"):
         try:
             if path.is_file() and path.resolve().is_relative_to(Path(ws_root).resolve()):      # no device without an end, and no link to a private file
-                fields = _fields(_split(path.read_text(encoding="utf-8"))[0])
+                fields = _fields(_split(as_written(path.read_bytes()))[0])
                 found.append(Skill(fields.get("name") or path.parent.name, fields.get("description", ""), str(path)))
         except (OSError, ValueError):
             continue
@@ -44,4 +46,4 @@ def load_skills(ws_root: str) -> list[Skill]:
 
 
 def skill_body(skill: Skill) -> str:
-    return _split(Path(skill.path).read_text(encoding="utf-8"))[1]
+    return _split(as_written(Path(skill.path).read_bytes()))[1]

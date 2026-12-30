@@ -4,6 +4,9 @@
 [start]      # what keeps koda from beginning, and what to do about it
 no_folder = """작업할 폴더가 없습니다: {path}
   --workspace 에 있는 폴더를 적으세요. 새 폴더라면 먼저 만드세요."""
+closed_folder = "작업할 폴더를 열 수 없습니다: {why}"
+python_path = "PYTHONPATH({path})에 있는 패키지가 koda 가 쓰는 것을 가립니다: {why}. 이 변수 없이 실행하세요: env -u PYTHONPATH koda"
+no_current_folder = "지금 터미널이 있는 폴더를 열 수 없습니다: {why}. 지웠다가 다시 만든 폴더라면 cd 로 다시 들어가세요."
 no_terminal = 'koda 의 화면에는 터미널이 필요합니다(ssh -t …, docker run -it …). 터미널 없이 쓰려면: koda run "할 일"'
 no_textual = "textual 미설치. TUI extra 로 설치: {command}  (개발: uv sync --extra tui)"
 no_model_server = "로컬 모델 서버가 응답하지 않습니다: {address}"
@@ -20,6 +23,7 @@ local_server = "로컬 서버(llama.cpp, vLLM 등)를 쓰려면: PRIMARY=local L
 [setting]      # of .env, of the environment or of /model
 wrong = "설정값이 잘못됐습니다: {name}={value} ({why})"
 wrong_together = "설정값이 잘못됐습니다: ({why})"       # no single one is to blame
+unread_line = "설정 파일 {path} 의 {line}번째 줄을 읽을 수 없습니다. 따옴표가 닫혔는지 확인하세요."
 read_in = "읽은 곳: {place}"       # below one that is wrong. {place}: one of the next two
 in_environment = "환경변수 {name}"
 in_file = "{path} 의 {name}"
@@ -28,6 +32,7 @@ not_http = "http:// 또는 https:// 로 시작해야 합니다"
 no_address = "주소로 읽을 수 없습니다. 대괄호의 짝을 확인하세요"
 unknown_model = "MODEL={model} 을(를) 어디에 물어야 하는지 알 수 없습니다. OPENAI_BASE_URL 에 그 주소를 적으세요"
 no_json = "JSON 이 아닙니다: {error}"
+no_key = "키에 쓸 수 없는 글자가 있습니다. 둥근 따옴표나 예시의 글자가 섞이지 않았는지 확인하세요"
 no_home = "홈 폴더가 없습니다"      # a setting is kept there
 not_saved = "저장하지 못했습니다: {error}"
 schema_or_function_calling = "'json_schema' 나 'function_calling' 이어야 합니다"
@@ -65,7 +70,7 @@ past_memories = "예전 버전의 koda 가 남긴 기억 {n}개를 이어서 씀
 past_both = "예전 버전의 koda 가 남긴 {sessions}와 {memories}를 이어서 씀"       # {sessions} and {memories}: the next two
 sessions = "세션 {n}개"
 memories = "기억 {n}개"
-unreadable = "읽지 못했습니다({kind}: {error})"       # {kind}: a name from the program, such as OSError
+unreadable = "읽지 못했습니다({why})"
 
 [trust.means]      # what comes of a setting, behind it
 conversation = "대화와 코드, 키가 이 주소로 갑니다"
@@ -75,9 +80,11 @@ unasked = "이 MCP 도구들은 묻지 않고 실행합니다"
 unguarded = "off 면 셸 명령을 OS 샌드박스 없이 실행합니다"
 writable = "셸 명령이 워크스페이스 밖의 이 폴더에도 쓸 수 있습니다"
 
-[folder]      # one that had another name when koda last worked in it
+[folder]      # one that had another name when koda last worked in it, and that of koda itself
 was_it_renamed = "이 폴더의 예전 이름이 {path} 인가요? 그러면 거기서 쓰던 세션과 기억을 이어서 씁니다."
 if_it_was_renamed = "이 폴더의 예전 이름이 {path} 라면, 거기서 쓰던 세션과 기억은 터미널에서 koda 를 열어 이어받을 수 있습니다. 여기서 세션을 시작하기 전에 하세요."
+not_taken_over = "그 세션과 기억을 옮기지 못했습니다: {error}"
+closed = "koda 가 자기 것을 열지 못해 없는 것으로 치고 시작합니다: {why}. sudo 로 실행한 뒤라면: sudo chown -R $(whoami) ~/.koda"
 
 [help]      # koda --help. In what it says of a command or an option a percent sign is written %%, or koda does not start
 koda = "로컬 LLM 기반 coding-agent koda"
@@ -139,6 +146,8 @@ name = "명령 찾기"       # in the line at the bottom of the window
 search = "명령 찾기…"
 screenshot = "화면 저장"
 screenshot_about = "지금 화면을 SVG 파일로 저장합니다"
+screen_saved = "화면을 저장했습니다: {path}"
+screen_not_saved = "화면을 저장하지 못했습니다: {why}"
 
 [key]      # what the keys do, below the commands in /help
 send = "Enter"
@@ -191,7 +200,7 @@ edit = "검증에서 걸린 것을 고치는 중"
 "note:shortened" = "오래된 도구 결과를 줄임"
 "note:summary" = "앞부분을 요약으로 줄임"
 "note:cut" = "한 번에 받은 결과가 많아 줄임"
-"note:no_undo" = "git 이 없거나 폴더가 너무 커서 이 요청이 바꾼 것은 /undo 로 되돌릴 수 없음"
+"note:no_undo" = "이 요청이 바꾼 것은 /undo 로 되돌릴 수 없음. git 이 없거나, 폴더가 너무 크거나, ~/.koda 에 쓸 수 없음"
 "note:no_tracing" = "Langfuse 의 키만 있고 LANGFUSE_HOST 가 없어 추적하지 않음. docker compose 로 띄운 것이면 http://localhost:28900 을 적으세요"
 "note:fell_back" = "이어서 진행하지 못해 앞의 답을 씀"
 "lost:silent" = "모델 서버가 답하지 않아 다시 시도하는 중"
@@ -242,7 +251,7 @@ tools = "일부 도구"
 title = "명령과 키  (Esc 닫기)"
 unknown = "알 수 없는 명령: {command} (/help 로 목록 확인)"
 not_now = "{command} 는 답변이 끝난 뒤에 쓸 수 있습니다."
-failed = "{command} 을(를) 끝내지 못했습니다: {kind}: {error}"
+failed = "{command} 을(를) 끝내지 못했습니다: {why}"
 takes_no_words = "{command} 는 뒤에 적은 말을 쓰지 않습니다. 실행하지 않았습니다. 부탁하는 말이면 / 없이 보내세요."
 
 [command.does]      # beside its name, in /help and in the list above the prompt
@@ -328,7 +337,7 @@ no_settings = "설정을 읽지 못해 전환할 수 없습니다(.env 확인)."
 no_key = "{address} 의 키가 없어 바꾸지 않았습니다. key=… 를 함께 주세요. 다른 회사의 키는 보내지 않습니다."
 switched = "모델 전환: {model} · {address}"
 not_switched = "전환 실패: {error}"
-not_checked = "모델 서버를 확인하지 못했습니다: {kind}: {error}"
+not_checked = "모델 서버를 확인하지 못했습니다: {why}"
 title = "모델 전환  (Enter 선택 · Esc 닫기)"
 now = "현재: {model}"
 settings = "{provider} 설정"
@@ -366,11 +375,26 @@ esc_again = "한 번 더 Esc: 중단"
 stopped = "중단됨"       # with Ctrl-C: an answer, or koda itself
 ended_too = "koda 와 함께 껐습니다: {command}"       # a command that the agent had left running
 
+[broke]      # koda itself, or what it has come upon that nobody has foreseen. In the place of a traceback
+off = "koda 가 오류로 멈췄습니다: {why}"       # {why}: one of [os] with its path, or a name from the program with its message
+kept_in = "자세한 기록: {path}"       # the next two stand below it when it may be a fault of koda
+report = "koda 의 결함일 수 있습니다. 이 파일과 함께 알려 주세요: {address}"
+
+[os]      # why a file or a folder cannot be read or written. Its path stands behind in brackets
+denied = "권한 없음"
+read_only = "읽기 전용 디스크"
+full = "디스크가 가득 참"
+not_there = "없는 파일이나 폴더"
+no_folder = "폴더가 아님"
+a_folder = "파일이 아니라 폴더임"
+in_the_way = "같은 이름이 이미 있음"
+long_name = "너무 긴 이름"
+
 [session]      # a conversation, and the list of them beside it
 busy_not_deleted = "세션 {session} 은(는) 다른 koda 창에서 작업 중이라 지우지 않았습니다"
 not_found = "세션 없음: {session} (목록: {sessions})"
 no_sessions = "세션 없음: {session} (목록: 없음)"
-unreadable = "세션 파일을 읽지 못했습니다: {session} ({kind}: {error})"
+unreadable = "세션 {session} 의 파일을 읽지 못했습니다: {why}"
 no_other = "열 수 있는 다른 세션이 없습니다."
 name_is = "현재 세션 이름: {name}. /rename <이름> 으로 바꿉니다."
 no_name = "현재 세션 이름: (없음). /rename <이름> 으로 바꿉니다."
@@ -448,9 +472,9 @@ empty_no_room = "답을 쓸 자리가 남지 않았습니다. 다시 요청해 �
 tools_kept = "실행한 도구는 대화에 남아 있습니다"       # behind one of the two above, like the next one
 nothing_kept = "대화에는 남기지 않았습니다"
 cannot_store = "세션을 저장할 곳에 쓸 수 없습니다: {error}"
-answer_not_stored = "답은 나왔지만 세션에 저장하지 못했습니다({kind}: {error})"
+no_folder = "작업하던 폴더가 없습니다: {path}. 이름을 바꾸거나 옮겼다면 그 폴더에서 koda 를 다시 시작하세요."
+answer_not_stored = "답은 나왔지만 세션에 저장하지 못했습니다: {why}"
 not_recorded = "세션에 기록하지 못했습니다: {error}"
-answer_not_saved = "답은 나왔지만 세션에 저장하지 못했습니다: {kind}: {error}"
 
 [turn.fails]      # {why}: a sentence such as turn.cannot_store
 run = "실행 실패: {why}"       # `koda run`
@@ -714,9 +738,9 @@ done = "모델이 보는 대화의 앞부분을 요약으로 줄였습니다"   
 tokens = "약 {before:,} → {after:,} 토큰"
 nothing_old = "줄일 만큼 긴 앞부분이 없습니다."
 stopped = "줄이기를 중단했습니다. 대화는 그대로입니다."
-failed = "대화를 줄이지 못했습니다({kind}): {error}"
+failed = "대화를 줄이지 못했습니다: {why}"
 now = "대화를 줄였습니다: 약 {before:,} → {after:,} 토큰"
-not_done = "대화를 줄이지 못했습니다({kind}). 대화는 그대로입니다."
+not_done = "대화를 줄이지 못했습니다. 대화는 그대로입니다: {why}"
 
 [memory]      # what koda remembers for later sessions
 or = " 또는 "
@@ -745,7 +769,8 @@ left_behind = "예전 기억 {all}개 중 {n}개는 길거나 자리가 없어 �
 [mcp]      # servers of tools
 not_loaded = "MCP '{server}' 로드 실패(건너뜀): {why}"
 loaded = "MCP '{server}': 도구 {n}개"
-failed = "MCP 작업을 끝내지 못했습니다: {kind}: {error}"
+left_out = "MCP '{server}' 의 도구 가운데 인자의 형식을 읽을 수 없어 뺀 것: {tools}"
+failed = "MCP 작업을 끝내지 못했습니다: {why}"
 unavailable = "MCP 사용 불가: {error}"
 not_connected = "MCP 연결 실패: {servers} (/mcp 로 확인)"
 reconnecting = "MCP '{server}' 재연결 중…"
@@ -807,11 +832,12 @@ none = "등록된 MCP 서버가 없습니다. `koda mcp add --help` 를 보세�
 unknown = "등록되지 않은 서버입니다: {server}"
 reached = "연결 확인: 성공 · 도구 {n}개"
 not_reached = "연결 확인: 실패 · {error}"
+last_words = "이 프로그램이 마지막으로 한 말 ({path}):"       # the lines follow
 saved = "저장됨: {server} → {path}"
 not_added = "추가하지 않았습니다: {why}"
 not_saved = "저장하지 않았습니다. 그래도 저장하려면 --force 를 주세요."
 not_saved_unreadable = "{path} 를 읽지 못해 저장하지 않았습니다: {error}"
-not_changed = "설정 파일을 읽지 못해 바꾸지 않았습니다: {error}"
+not_changed = "설정 파일을 읽지 못해 바꾸지 않았습니다: {error} ({path})"
 removed = "삭제됨: {server} ({path})"
 turned_on = "켬: {server} ({path})"
 turned_off = "끔: {server} ({path})"
@@ -824,6 +850,10 @@ left_out = "서버가 받지 않아 요청에서 뺍니다: {what}. 서버의 �
 silent = "모델 서버가 정해진 시간 동안 아무것도 보내지 않았습니다. 더 오래 걸리는 서버라면 MODEL_SILENCE_S(초)를 늘리세요."
 not_reached = "모델 서버에 연결하지 못했습니다{where}. 네트워크와 주소를 확인하세요."
 not_reached_local = "모델 서버에 연결하지 못했습니다{where}. 서버가 떠 있는지 확인하세요."
+no_reply = "모델의 답이 아닌 것이 돌아왔습니다. 주소를 확인하세요. 대개 /v1 로 끝납니다: {where}"
+no_socks = "SOCKS 프록시를 쓰는 데 필요한 socksio 가 없습니다. ALL_PROXY 같은 프록시 설정을 지우거나, uv tool install 에 --with socksio 를 붙여 koda 를 다시 설치하세요."
+odd_proxy = "프록시 설정 {setting} 은(는) 쓸 수 없는 종류입니다. 이 환경변수를 http:// 로 시작하는 주소로 고치거나 지우세요."
+no_certificates = "인증서가 있어야 할 곳에 없습니다: {setting}. 이 환경변수를 지우거나 고치세요."
 of_the_model = "MODEL 의 서버"
 later = "서버가 {at} 뒤에 다시 물으라고 합니다. 그때 이어서 하세요."
 answered = "모델 서버의 답 {status}: {answer}"
@@ -836,7 +866,7 @@ no_anthropic = """Claude 를 쓰려면 anthropic 패키지가 필요합니다. k
 
 [server.advice]      # by the number the server has answered with
 400 = "모델 이름과 주소({where})가 맞는지 확인하세요."
-401 = "키가 틀렸거나 이 주소({where})의 키가 아닙니다. API 키를 확인하세요."
+401 = "키가 틀렸거나 이 주소({where})의 키가 아닙니다. API 키를 확인하세요. 켜 둔 koda 는 다시 시작해야 새 키를 씁니다."
 402 = "계정의 잔액이 모자랍니다. 충전한 뒤 이어서 하세요."
 403 = "이 키로는, 또는 이 지역에서는 쓸 수 없는 모델입니다."
 404 = "모델 이름과 주소({where})를 확인하세요. chat completions 만 있는 서버라면 OPENAI_USE_RESPONSES_API=false 가 필요합니다."
@@ -875,7 +905,7 @@ undo_more = "외 {n}개"
 undo_stays = "그대로 두는 파일: {files}"
 few = "{names} 외 {n}개"
 moved = "{path} (원래 {old})"
-no_way_back_start = "git 이 없거나 폴더가 너무 커서, 요청을 시작할 때의 파일을 기록하지 못했습니다"
+no_way_back_start = "요청을 시작할 때의 파일을 기록하지 못했습니다. git 이 없거나, 폴더가 너무 크거나, ~/.koda 에 쓸 수 없습니다"
 no_way_back_end = "요청이 끝난 뒤의 파일을 기록하지 못했습니다: {why}"
 no_way_back_after = "작업 뒤의 상태를 기록하지 못했습니다"
 no_way_back_gone = "이 요청의 기록이 더는 남아 있지 않습니다"
@@ -891,6 +921,9 @@ memory_empty = "저장할 내용이 비어 있습니다"
 server_off = "사용자가 껐습니다"
 server_no_tool = "이 도구가 없어졌습니다"
 server_not_found = "찾을 수 없습니다: {path}"
+server_not_reached = "서버에 연결하지 못했습니다({why})"
+server_unknown = "서버가 이 주소나 세션을 모릅니다(404)"
+server_ended = "서버가 답하지 않고 끝났습니다"
 server_slow = "{seconds}초 안에 준비되지 않았습니다. 설정의 startup_timeout 으로 바꿀 수 있습니다"
 server_no_variables = "환경변수 미설정: {names}"
 server_not_allowed = "허용 필요: 이 폴더가 정한 서버라 묻기 전에는 시작하지 않습니다. 터미널에서 `koda trust` 로 보고 허용하세요"
@@ -899,6 +932,8 @@ server_bad_file = "형식 오류: {why}"
 server_bad_name = "형식 오류: {file} 의 이 서버 이름에 쓸 수 없는 문자가 있습니다"
 server_bad_entry = "형식 오류: {file} 의 이 서버 설정을 읽지 못했습니다({why})"
 server_no_object = "{{…}} 꼴이 아닙니다"
+server_bad_value = "{name} 의 값은 {example} 꼴이어야 합니다"
+server_no_target = "형식 오류: 시작할 명령(command)도 접속할 주소(url)도 없습니다"
 server_no_file = "파일이 아닙니다"
 server_no_servers = "mcpServers 항목이 없습니다"
 server_wrong_shape = "mcpServers 는 {{\"서버 이름\": {{…}}}} 꼴이어야 합니다"

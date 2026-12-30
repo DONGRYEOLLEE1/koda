@@ -107,6 +107,8 @@ What koda keeps about a workspace lies in `~/.koda/projects/<name>-<hash>/`, a f
 
 When nobody has worked in a folder for 90 days, its `artifacts/`, `agents/` and `checkpoints/` go. The sessions, the memory and `undone/` stay.
 
+When koda itself breaks, you read one line that says why. The traceback goes into `~/.koda/logs/error.log`, with credentials masked, and replaces the one before.
+
 Only rendered screens stay in the workspace, in `.koda/renders/`. Sessions that an older koda left in `<workspace>/.koda/sessions/` move to that folder once you have agreed to them ([safety.md](safety.md#what-a-folder-brings)). When a folder was renamed or moved on the same disk, koda knows it by the number the disk has given it, and asks whether to go on with its sessions and its memory.
 
 **A session** can go on after koda was killed, because every step is on disk before the next one begins. A call without a result gets one that says it was interrupted. `/undo` takes such a turn back too: what the edit tools had changed, and with a yes of its own whatever else has changed since the turn began. One koda at a time works in a session, and a second window is told so.

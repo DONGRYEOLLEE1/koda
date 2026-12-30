@@ -76,6 +76,15 @@ def test_list_files_tool_and_truncation(make_workspace):
     assert "5개 중 2개 표시" in tools["list_files"].invoke({"path": ".", "max_entries": 2})
 
 
+def test_a_folder_that_is_closed_is_not_called_empty(make_workspace, tmp_path):
+    tools = {t.name: t for t in make_filesystem_tools(make_workspace({"private/a.txt": "x"}))}
+    (tmp_path / "private").chmod(0o300)
+    try:
+        assert "PermissionError" in fails(tools["list_files"], path="private")
+    finally:
+        (tmp_path / "private").chmod(0o700)
+
+
 def test_read_tool_sandbox_escape_blocked(make_workspace):
     # 샌드박스 위반은 실행되지 않고, 에이전트가 경로를 고칠 수 있게 오류 메시지로 반환된다
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"a.txt": "x"}))}

@@ -191,7 +191,9 @@ def _groups_below(*pids: int) -> set[int]:
 
 
 def _reap() -> None:
-    """koda ends, and with it everything it has started: a server that ignores the first signal would keep its port."""
+    """koda ends, and with it everything it has started: a server that ignores the first signal would keep its port. Nor does another Ctrl+C keep koda from that."""
+    with suppress(ValueError):          # not the main thread
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     commands = list(_left_running)
     groups = _groups_below(*(c.pid for c in commands if c.running)) | {c.pid for c in commands}
     alive = {g for g in groups if _signal(g, signal.SIGTERM)}
@@ -208,10 +210,20 @@ def _reap() -> None:
         _signal(group, signal.SIGKILL)
 
 
+_on_a_signal: list[Callable[[], None]] = []         # what else has to be done before one ends koda
+
+
+def before_a_signal(do: Callable[[], None]) -> None:
+    """It may not wait for long. A terminal that has been cut off, for example, takes nothing any more."""
+    _on_a_signal.append(do)
+
+
 def _end(sig: int, frame) -> None:
     """A closed terminal and a plain kill end a program without its atexit handlers."""
     try:
-        _reap()
+        for do in (_reap, *_on_a_signal):
+            with suppress(Exception):
+                do()
     finally:
         _clear()
         signal.signal(sig, signal.SIG_DFL)

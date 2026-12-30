@@ -26,6 +26,9 @@ def test_load_skills_parses_frontmatter(tmp_path):
     assert skills[0].name == "frontend-design"
     assert skills[0].description == "뚜렷한 시각 디자인 지침"
     assert skills[0].path.endswith("frontend-design/SKILL.md")
+    file = tmp_path / "skills/frontend-design/SKILL.md"
+    file.write_bytes(file.read_text().encode("cp949"))
+    assert [s.description for s in load_skills(str(tmp_path))] == ["뚜렷한 시각 디자인 지침"]
 
 
 def test_load_skills_missing_dir_is_empty(tmp_path):

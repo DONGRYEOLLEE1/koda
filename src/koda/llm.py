@@ -20,13 +20,18 @@ from langchain_openai.chat_models._client_utils import _default_socket_options
 
 from . import claude
 from .claude import ClaudeChat, is_json
-from .config import ModelSettings, host_of, provider_of, switch_model
-from .words import known, phrase
+from .config import ModelSettings, WrongSettings, host_of, in_the_way, provider_of, switch_model, unsendable
+from .credentials import redact
+from .words import known, phrase, unforeseen
 
 
 def _thinking_of(piece) -> str:
     """The thinking in a reply or a piece of one. vLLM renamed the field to `reasoning`."""
     return piece.get("reasoning_content") or piece.get("reasoning") or ""
+
+
+class NoReply(Exception):
+    """What has come with a 200 holds nothing of a model: another program is at the address, or the end of it is missing."""
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
@@ -69,6 +74,8 @@ class ReasoningChatOpenAI(ChatOpenAI):
             return stream, await anext(stream, None)
 
         stream, generation = await self._ask(opened, args[0], kwargs)
+        if generation is None:
+            raise NoReply
         raw: list = []
         async with aclosing(stream):
             while generation is not None:
@@ -183,7 +190,8 @@ _TOO_LONG = re.compile("|".join((
     r"request too large",       # for the tokens an account may use in a minute. Waiting never helps
 )), re.I)
 # Errors with these names stay the same however often one asks, whatever their status is.
-_FINAL_CODES = {"insufficient_quota", "billing_hard_limit_reached", "credit_balance_exhausted", "invalid_prompt", "content_policy_violation"}
+_NO_CREDIT = {"insufficient_quota", "billing_hard_limit_reached", "credit_balance_exhausted"}
+_FINAL_CODES = _NO_CREDIT | {"invalid_prompt", "content_policy_violation"}
 
 
 def _kinds(exc: BaseException) -> set[str]:
@@ -250,13 +258,14 @@ def is_transient(exc: BaseException) -> bool:
 
 
 def how_lost(exc: BaseException) -> str:
-    """What has become of a call that is tried again, for the event `lost`: silent, unreached, cut, or the status the server has answered with."""
+    """What has become of a call that is tried again, for the event `lost`: silent, unreached, cut, or the status the server has answered with and what it says."""
     kinds = _kinds(exc)
     if kinds & {"APITimeoutError", "StreamChunkTimeoutError", "TimeoutError"}:
         return "silent"
     if kinds & {"APIConnectionError", "ConnectError"}:
         return "unreached"
-    return str(_status(exc) or "cut")
+    said = redact(" ".join(str(_error(exc).get("message") or "").split())[:200])[0]
+    return ", ".join(filter(None, [str(status), said])) if (status := _status(exc)) else "cut"
 
 
 def asked_to_wait(exc: BaseException) -> float:
@@ -270,16 +279,26 @@ def asked_to_wait(exc: BaseException) -> float:
 
 def explain(exc: BaseException, settings: ModelSettings | None = None) -> str:
     """The line the user reads when a turn fails."""
-    kinds, where = _kinds(exc), settings.in_use[1] if settings else ""
+    kinds, where = _kinds(exc), redact(settings.in_use[1])[0] if settings else ""
+    if isinstance(exc, WrongSettings):         # somebody has changed them while koda was open
+        return str(exc)
+    if isinstance(exc, NoReply):
+        return phrase("server.no_reply", where=where or phrase("server.of_the_model"))
+    if settings and (wrong := unsendable(settings)):
+        return wrong
+    if wrong := in_the_way(exc):
+        return wrong
     if kinds & {"APITimeoutError", "StreamChunkTimeoutError"}:
         return phrase("server.silent")
     if kinds & {"APIConnectionError", "ConnectError"}:
         local = settings is not None and settings.primary == "local"
         return phrase("server.not_reached_local" if local else "server.not_reached", where=f" ({where})" if where else "")
-    status, said = _status(exc), " ".join(_message(exc).split())[:600]
+    status, said = _status(exc), redact(" ".join(_message(exc).split())[:600])[0]           # a service can repeat the key it refuses
     if status is None:
-        return f"{type(exc).__name__}: {said}"
-    advice = phrase(f"server.advice.{status}", where=where or phrase("server.of_the_model")) if known(f"server.advice.{status}") else ""
+        return unforeseen(exc) if isinstance(exc, OSError) else f"{type(exc).__name__}: {said}"
+    number = 402 if _codes(exc) & _NO_CREDIT else status
+    named = status == 400 and _error(exc).get("message")            # it can have many causes, and the server has just said which
+    advice = phrase(f"server.advice.{number}", where=where or phrase("server.of_the_model")) if known(f"server.advice.{number}") and not named else ""
     if wait := asked_to_wait(exc):
         advice = phrase("server.later", at=f"{datetime.now() + timedelta(seconds=wait):%H:%M}")
     return phrase("server.answered", status=status, answer=said) + (f"\n{advice}" if advice else "")

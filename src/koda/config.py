@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -7,16 +8,20 @@ import re
 import shutil
 import time
 import unicodedata
+from collections.abc import Iterator
 from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
+from urllib.request import getproxies
 
-from pydantic import AliasChoices, Field, ValidationInfo, field_validator
+from pydantic import AliasChoices, Field, ValidationError, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from .envfile import read_env
+from .credentials import redact
+from .envfile import read_env, unread
+from .textfile import decode
 from .words import phrase
 
 
@@ -82,26 +87,50 @@ def mark(root: Path) -> None:
             (store / _FOLDER).write_text(json.dumps({"root": str(root), "number": root.stat().st_ino}))
 
 
+def _marks(stores: Path) -> dict[str, tuple[Path, int]]:
+    """{path of a folder: (its store, the number it had)}."""
+    found = {}
+    for path in stores.glob(f"*/{_FOLDER}"):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            said = json.loads(path.read_text())
+            found[said["root"]] = path.parent, said["number"]
+    return found
+
+
 def known_as(root: Path) -> str:
     """The path under which koda may know a folder without sessions. A disk gives the number of a deleted folder to a new one, so a person has to say."""
     own, number = store_of(root), root.stat().st_ino
-    if own.is_relative_to(root) or any((own / name).exists() for name in ("sessions", "memory.md")):
+    if own.is_relative_to(root) or any(os.path.exists(own / name) for name in ("sessions", "memory.md")):
         return ""
-    for path in own.parent.glob(f"*/{_FOLDER}"):
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            was = json.loads(path.read_text())
-            gone = not os.path.isdir(was["root"]) or os.path.samefile(was["root"], root)          # on a Mac MyApp and myapp are one folder
-            if was["number"] == number and gone:
-                return was["root"]
-    return ""
+    gone = lambda was: not os.path.isdir(was) or os.path.samefile(was, root)          # on a Mac MyApp and myapp are one folder
+    return next((was for was, (_, its) in _marks(own.parent).items() if its == number and gone(was)), "")
 
 
 def take_store(was: str, root: Path) -> None:
     """Gives a folder what koda has kept of it under its old name."""
     own = store_of(root)
-    shutil.rmtree(own, ignore_errors=True)          # a log or the like, but nothing the user has said
-    store_of(was).rename(own)
-    mark(root)
+    if old := _marks(own.parent).get(was):          # not store_of(was): a link to the new place can stand at the old one
+        shutil.rmtree(own, ignore_errors=True)          # a log or the like, but nothing the user has said
+        old[0].rename(own)
+        mark(root)
+
+
+def _closed(path: Path, writes: bool) -> bool:
+    try:
+        whose = path.stat().st_uid
+    except OSError as e:
+        return isinstance(e, PermissionError)           # a link can also lead to nothing
+    return not os.access(path, os.R_OK) or writes and whose != os.getuid() and not os.access(path, os.W_OK | os.X_OK)           # one of the user's own that is read-only is meant to be
+
+
+def closed_to_koda(root: Path) -> Iterator[OSError]:
+    """What of koda's own is there and cannot be used, as after one `sudo koda`. It would go on as if there were nothing."""
+    if home := koda_home():
+        for path in (home, home / "projects", home / ".env", home / "memory" / "user.md", store_of(root) / "memory.md"):
+            if _closed(path, writes=path.name == "projects"):
+                yield PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                if path == home:
+                    return
 
 
 _UNUSED_S = 90 * 86400          # after which the bulk of a store goes
@@ -135,9 +164,10 @@ def _env_files(env_file: str | None = None) -> tuple[str, ...]:
         return (env_file,)
     files = []
     home = koda_home()
-    if home and (glob := home / ".env").is_file():
+    # Not Path.is_file(), here and elsewhere: before Python 3.14 it raises where the folder is closed.
+    if home and os.path.isfile(glob := home / ".env"):
         files.append(str(glob))
-    if Path(".env").is_file() and trust.answer(Path.cwd()):
+    if os.path.isfile(".env") and trust.answer(Path.cwd()):
         files.append(".env")
     return tuple(files)
 
@@ -149,7 +179,8 @@ def keep_setting(name: str, value: str) -> None:
     if (home := koda_home()) is None:
         raise OSError(phrase("setting.no_home"))
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    set_key((home / ".env").resolve(), name, value)         # resolved, or a link into somebody's dotfiles would become a file
+    path = (home / ".env").resolve()         # resolved, or a link into somebody's dotfiles would become a file
+    set_key(path, name, value, encoding=decode(path.read_bytes())[1].encoding if path.is_file() else "utf-8")         # an editor of Windows can have written a comment in it
 
 
 # --- providers ---
@@ -209,7 +240,8 @@ class _Settings(BaseSettings):
 
 
 class ModelSettings(_Settings):
-    model_config = SettingsConfigDict(extra="ignore", env_ignore_empty=True, populate_by_name=True)         # `NAME=` in the .env of a project means "not set"
+    # `NAME=` in the .env of a project means "not set". A wrong value can be a key in the wrong line.
+    model_config = SettingsConfigDict(extra="ignore", env_ignore_empty=True, populate_by_name=True, hide_input_in_errors=True)
 
     # cloud or local. It alone decides where the conversation goes: koda never moves to the other side by itself.
     primary: str = Field(default="cloud", alias="PRIMARY")
@@ -240,7 +272,7 @@ class ModelSettings(_Settings):
     # Fields that go with every request to the main model as they are, as JSON: what only its server knows.
     extra_body: Annotated[dict, NoDecode] = Field(default={}, alias="EXTRA_BODY")
     # A server that says nothing for so long is taken to be gone.
-    silence_s: float = Field(default=900, alias="MODEL_SILENCE_S")
+    silence_s: float = Field(default=900, alias="MODEL_SILENCE_S", gt=0)
 
     # How a verdict and other answers in a given form are asked for: json_schema or function_calling. Unset, as the provider's row says.
     structured_method: str = Field(default="", alias="STRUCTURED_METHOD")
@@ -272,7 +304,7 @@ class ModelSettings(_Settings):
     koda_max_calls: int = 1000
 
     # Sub-agents that work side by side. Unset: 4, and 1 on a local server, where two requests at once would each run at half the speed.
-    koda_agents_at_once: int | None = None
+    koda_agents_at_once: int | None = Field(default=None, ge=1)
 
     # Characters of a tool result that reach the model, at most a tenth of the window in tokens. The whole stays readable with read_artifact.
     koda_max_tool_output: int = MAX_TOOL_OUTPUT
@@ -295,6 +327,14 @@ class ModelSettings(_Settings):
     @property
     def mcp_auto_approve_set(self) -> frozenset[str]:
         return frozenset(x.strip() for x in self.mcp_auto_approve.split(",") if x.strip())
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _bare(cls, v, info: ValidationInfo):
+        """Without a line end of Windows or a blank that was copied along. A key with one is refused, and by nobody who says why. Where nothing else is given, nothing is."""
+        if not v or not isinstance(v, str):
+            return v
+        return v.strip() or cls.model_fields[info.field_name].get_default(call_default_factory=True)
 
     @field_validator("primary")
     @classmethod
@@ -448,11 +488,27 @@ def switch_model(settings: ModelSettings, model: str, provider: str = "", base_u
     new = ModelSettings(_env_file=None, **values)  # type: ignore[call-arg]
     if api_key and target != "local":
         new = new.model_copy(update={new.key_field: api_key} | ({"api_key_host": host_of(address)} if new.key_field == "api_key" else {}))
+    if wrong := unsendable(new):
+        raise ValueError(wrong)
     return new
 
 
+class WrongSettings(ValueError):
+    """Settings that koda cannot work with, in words for the person."""
+
+
 def load_model_settings(env_file: str | None = None) -> ModelSettings:
-    return ModelSettings.from_files(env_file)
+    try:
+        return ModelSettings.from_files(env_file)
+    except ValidationError as e:
+        raise WrongSettings(_wrong(e)) from None
+
+
+def unread_settings() -> Iterator[tuple[Path, int]]:
+    """(file, line) of each setting of koda's that is lost because its line cannot be read."""
+    names = {name for settings in (ModelSettings, LangfuseSettings) for given in settings.names().values() for name in given}
+    for path in _env_files():
+        yield from ((Path(path).resolve(), line) for line, name in unread(path) if name.upper() in names)
 
 
 # Settings of koda 0.2 that are gone. The list goes with 0.4.
@@ -490,3 +546,41 @@ def origin(name: str) -> str:
         return phrase("setting.in_environment", name=name)
     found = ((path, n) for path in reversed(_env_files()) for n, value in read_env(path).items() if n.upper() in names and value)
     return next((phrase("setting.in_file", path=Path(path).resolve(), name=n) for path, n in found), "")
+
+
+def unsendable(settings: ModelSettings) -> str:
+    """What is wrong with the key of the model that is used: typographic quotes, or the words of an example. One that is not used may hold what it likes."""
+    if settings.in_use[2].isascii():
+        return ""
+    return phrase("setting.wrong", name=settings.names()["local_api_key" if settings.primary == "local" else settings.key_field][0], value="…", why=phrase("setting.no_key"))
+
+
+def in_the_way(e: BaseException) -> str:
+    """What in the environment keeps koda from making any connection, a proxy or the certificates. "" when it is something else."""
+    if isinstance(e, ImportError) and "socksio" in str(e):
+        return phrase("server.no_socks")
+    if isinstance(e, FileNotFoundError) and not e.filename:
+        gone = next((f"{name}={path}" for name in ("SSL_CERT_FILE", "SSL_CERT_DIR") if (path := os.environ.get(name)) and not os.path.exists(path)), "")
+        return phrase("server.no_certificates", setting=gone) if gone else ""
+    kinds = {name: address.partition("://")[0] for name, address in getproxies().items() if "://" in address}
+    odd = next((f"{name}_proxy={kind}://…" for name, kind in kinds.items() if kind not in ("http", "https", "socks5", "socks5h")), "")          # GNOME writes socks://
+    return phrase("server.odd_proxy", setting=odd) if odd and isinstance(e, ValueError) else ""
+
+
+def reasons(e: ValidationError) -> str:
+    """Without the values, among which there can be a key, and without the address of a documentation."""
+    return "; ".join(wrong["msg"].removeprefix("Value error, ") for wrong in e.errors())
+
+
+def _wrong(e: ValidationError) -> str:
+    """Each wrong setting with the place it was read in. No key is shown."""
+    lines = []
+    for wrong in e.errors():
+        at, why = str(wrong["loc"][0]) if wrong["loc"] else "", wrong["msg"].removeprefix("Value error, ")
+        field, names = next(((field, names) for field, names in ModelSettings.names().items() if at in (field, *names)), ("", (at,)))
+        shown = field and ModelSettings.model_fields[field].repr
+        # Of no single one the value would be all settings, with the keys.
+        lines.append(phrase("setting.wrong", name=names[0], value=redact(str(wrong["input"]))[0] if shown else "…", why=why) if at else phrase("setting.wrong_together", why=why))
+        if where := origin(names[0]):
+            lines.append("  " + phrase("setting.read_in", place=where))
+    return "\n".join(lines)

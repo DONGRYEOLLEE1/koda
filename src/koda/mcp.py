@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import errno
 import hashlib
 import json
-import logging
 import os
 import re
 import shlex
+import shutil
+import socket
+import ssl
 import threading
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -15,15 +18,18 @@ from datetime import timedelta
 from pathlib import Path
 from typing import NamedTuple
 
+import httpx
 from langchain_core.tools import ToolException
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
 from . import trust
 from .artifacts import redact
-from .config import _env_files, koda_home, read_env, store_of
-from .facts import Fact, fact
+from .config import _env_files, in_the_way, koda_home, read_env, store_of
+from .facts import Fact, fact, in_words
+from .proc import before_a_signal
 from .prompts import load_prompt
-from .textfile import tame
+from .textfile import tame, write_atomic
 from .transcript import _sendable
 from .words import phrase
 
@@ -37,12 +43,19 @@ _STARTUP_S = 30
 _TOOL_S = 15 * 60       # a build or another agent behind a server takes its time, and an answer can get lost without a sign
 _SESSION_UNKNOWN = 32600        # the code of the SDK, and of nobody else, where an HTTP server no longer knows the session
 _NAME_CHARS = 64        # of a tool. OpenAI and Gemini refuse the whole request when one is longer
-logging.getLogger("mcp").addHandler(logging.NullHandler())      # or the SDK writes whole answers and addresses with keys on the terminal
 
 
 def child_log_path(cwd: str | Path | None) -> Path:
     """Where the stderr of the stdio servers goes, one file for each folder they work in."""
     return store_of(cwd or Path.home()) / "logs" / "mcp.log"
+
+
+def log_size(path: Path) -> int:
+    """0 also for one that is not there, or where koda may not look."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _env_values(project: bool = True) -> dict:
@@ -66,6 +79,11 @@ def _expand(spec, values: dict):
 
 
 _HTTP = {"http", "streamable-http", "streamable_http"}      # the names programs have for one way to a server
+# What a value has to be, and an example. Another kind would only come out when the server is started, in the words of a library.
+_KINDS = {
+    "command": (str, '"…"'), "args": (list, '["…"]'), "env": (dict, '{"…": "…"}'), "cwd": (str, '"…"'), "url": (str, '"…"'), "headers": (dict, '{"…": "…"}'),
+    "type": (str, '"…"'), "transport": (str, '"…"'), "enabled": (int, "true"), "disabled": (int, "true"), "startup_timeout": ((int, float), "30"), "tool_timeout": ((int, float), "30"),
+}
 
 
 def filled(spec, values: dict | None = None) -> dict:
@@ -73,15 +91,22 @@ def filled(spec, values: dict | None = None) -> dict:
     Other programs say `type` for the transport and `disabled` for what koda calls enabled."""
     if not isinstance(spec, dict):
         raise ValueError(fact("server_no_object"))
-    spec = _expand(spec, _env_values() if values is None else values)
+    spec = {k: v for k, v in _expand(spec, _env_values() if values is None else values).items() if v is not None}
+    for name, (kind, example) in _KINDS.items():
+        if name in spec and not isinstance(spec[name], kind):
+            if spec[name]:
+                raise ValueError(fact("server_bad_value", name=name, example=example))
+            del spec[name]          # `"env": []` or `"args": ""`, where a program had nothing to write
+    if (url := spec.get("url")) and "://" not in url and not url.startswith("${"):
+        raise ValueError(fact("server_bad_value", name="url", example='"https://…"'))
     kind = spec.pop("type", "") or ("http" if "url" in spec else "stdio" if "command" in spec else "")
     if kind := spec.get("transport", kind):
         spec["transport"] = "streamable_http" if kind in _HTTP else kind
     if "disabled" in spec:
         off = spec.pop("disabled")
         spec.setdefault("enabled", not off)
-    if spec.get("transport") == "stdio" and isinstance(spec.get("command"), str) and not spec.get("args"):
-        spec["command"], *spec["args"] = shlex.split(spec["command"]) or [""]
+    if spec.get("transport") == "stdio" and (command := spec.get("command")) and not spec.get("args"):
+        spec["command"], *spec["args"] = [command] if shutil.which(command) else shlex.split(command) or [""]            # which is there: a program with a blank in its path
     return spec
 
 
@@ -106,13 +131,18 @@ def _data(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))         # some editors on Windows put a mark in front
 
 
+def _files(folder: Path) -> list[Path]:
+    """Those with definitions. The later ones win."""
+    return sorted(folder / name for name in os.listdir(folder) if name.endswith(".json"))
+
+
 def read_servers(path: Path) -> dict:
     """{name: definition} as the file has them. ValueError with the reason when it has none."""
     if not path.is_file():
         raise ValueError(fact("server_no_file"))         # whoever opens a pipe waits without end
     data = _data(path)
     servers = data.get("mcpServers") if isinstance(data, dict) else None
-    if not servers:
+    if servers is None:
         raise ValueError(fact("server_no_servers"))
     if not isinstance(servers, dict):
         raise ValueError(fact("server_wrong_shape"))
@@ -124,12 +154,17 @@ def definitions_in(folder: Path, values: dict | None = None) -> tuple[dict[str, 
     if values is None:          # and not when it is empty: _env_values() asks trust.py, and that asks here
         values = _env_values()
     found: dict[str, dict] = {}
+    try:
+        files = _files(folder)
+    except OSError as e:
+        other = isinstance(e, NotADirectoryError) and folder.name == "mcps" and folder != _user_dir()         # a program of the project, as `go build` leaves one
+        return {}, {} if other or isinstance(e, FileNotFoundError) else {folder.name: in_words(e)}
     wrong = {f.name: fact("server_only_json") for f in folder.glob("*.y*ml")}         # koda 0.2 read them too. This goes with 0.4
-    for f in sorted(folder.glob("*.json")):
+    for f in files:
         try:
             servers = read_servers(f)
         except Exception as e:
-            wrong[f.name] = fact("server_bad_file", why=e)
+            wrong[f.name] = in_words(e) if isinstance(e, OSError) else fact("server_bad_file", why=e)
             continue
         for name, spec in servers.items():
             if tame(name) != name:
@@ -139,61 +174,87 @@ def definitions_in(folder: Path, values: dict | None = None) -> tuple[dict[str, 
             try:
                 found[name] = merged(found.get(name, {}), filled(spec, values))
             except ValueError as e:         # also a command with a quote that is not closed
-                wrong[name] = fact("server_bad_entry", file=f.name, why=e)
+                if isinstance(spec, dict) and (spec.get("disabled") or not spec.get("enabled", True)):          # nobody has to hear of one that is not used
+                    found[name] = {**found.get(name, {}), "enabled": False}
+                else:
+                    wrong[name] = fact("server_bad_entry", file=f.name, why=e)
     return found, wrong
 
 
+def _defines(folder: Path, name: str) -> Path | None:
+    """The file of a folder whose definition of a server counts."""
+    with suppress(OSError):
+        for f in reversed(_files(folder)):
+            with suppress(OSError, ValueError):
+                if name in read_servers(f):
+                    return f
+    return None
+
+
 def config_path(name: str, scope: str = "user", workspace: str | Path = ".", mcps_dir: str | None = None) -> Path:
-    """The file for a new server. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
+    """The file for a server: the one that has it already, or a new one. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
     dirs = mcp_dirs(workspace, mcps_dir)
     folder = dirs[0] if scope == "user" and len(dirs) > 1 else dirs[-1]
-    return folder / f"{re.sub(r'[^\w.@-]+', '-', name)}.json"
+    return _defines(folder, name) or folder / f"{re.sub(r'[^\w.@-]+', '-', name)}.json"
 
 
 def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
     """The file that defines a server, that of the project first."""
-    for folder in reversed(mcp_dirs(workspace, mcps_dir)):
-        for f in sorted(folder.glob("*.json")):
-            try:
-                if name in read_servers(f):
-                    return f
-            except Exception:
-                continue
-    return None
+    return next(filter(None, (_defines(folder, name) for folder in reversed(mcp_dirs(workspace, mcps_dir)))), None)
 
 
 def _save(path: Path, data: dict) -> None:
-    """Writes a file with definitions, or takes it away when no server is left in it."""
+    """Writes a file with definitions, or takes it away when nothing is left in it. Whole or not at all, because other servers stand in it too."""
     with trust.by_the_user(path.parent.parent):
-        if data["mcpServers"]:
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            path.chmod(0o600)       # headers and variables with keys
-        else:
+        if data.keys() == {"mcpServers"} and not data["mcpServers"]:
             path.unlink()
+            return
+        text = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")         # a path with a byte that is no UTF-8, as JSON writes it
+        if old := path.is_file():
+            path.open("r+b").close()        # one that the user has closed is not replaced either
+        try:
+            write_atomic(path.resolve(), text, mode=0o600)
+        except OSError as e:
+            if not old or e.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS):
+                raise
+            path.write_bytes(text)      # its folder is closed, or it is mounted by itself into a container
+        with suppress(OSError):         # it can belong to somebody else
+            path.chmod(0o600)       # headers and variables with keys
+
+
+def _to_change(path: Path) -> tuple[dict, dict]:
+    """(what stands in a file, its servers). ValueError when it cannot be read, or the others would be gone."""
+    data = _data(path) if path.is_file() else {}
+    servers = data.get("mcpServers") or {} if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise ValueError(fact("server_wrong_shape"))
+    return data, servers
 
 
 def write_config(path: Path, name: str, spec: dict) -> Path:
-    """Puts a server beside those that the file has. ValueError when it cannot be read, or the others would be gone."""
-    data = _data(path) if path.is_file() else {}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _save(path, {**data, "mcpServers": {**(data.get("mcpServers") or {}), name: spec}})
+    """Puts a server beside those that the file has."""
+    data, servers = _to_change(path)
+    _save(path, {**data, "mcpServers": {**servers, name: spec}})
     return path
 
 
 def set_enabled(path: Path, name: str, on: bool) -> Path:
-    """Switches a server on or off for good, in the file that defines it."""
-    return write_config(path, name, {**read_servers(path)[name], "enabled": on})
+    """Switches a server on or off for good. Where its definition stands in another file, this one gets no more than the switch. ValueError when what stands there is no definition."""
+    spec = _to_change(path)[1].get(name, {})
+    if not isinstance(spec, dict):
+        raise ValueError(fact("server_no_object"))
+    return write_config(path, name, {**{k: v for k, v in spec.items() if k != "disabled"}, "enabled": on})
 
 
 def remove_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
-    """Takes a server out of the file that defines it. None when no file does."""
+    """Takes a server out of the folder that defines it. None when none does."""
     path = find_config(name, workspace, mcps_dir)
     if path is None:
         return None
     data = _data(path)
     was = data["mcpServers"].pop(name)
     _save(path, data)
-    if was.keys() <= {"enabled"}:       # this file has only switched it off here
+    if isinstance(was, dict) and was.keys() <= {"enabled"} or _defines(path.parent, name):       # this file has only switched it off here, or one beside it has the server too
         return remove_config(name, workspace, mcps_dir) or path
     return path
 
@@ -215,9 +276,11 @@ class McpServer:
     scope: str                          # "user" or "project": whose folder defines it
     spec: dict = field(repr=False)      # its definition with everything filled in. It can hold keys
     tools: list = field(default_factory=list)
+    left_out: list = field(default_factory=list)        # names of tools whose arguments cannot be read
     error: str = ""
     broken: bool = False                # the definition cannot be used, so there is nothing to connect to
     enabled: bool = True                # as the settings have it, until /mcp switches it for this session
+    log: Path | None = None             # for the stderr of its program. None: the one that all servers of its folder share
     _session: _Session | None = field(default=None, repr=False)
 
     @property
@@ -241,7 +304,8 @@ class McpServer:
     @property
     def target(self) -> str:
         """Its address or its command line, for the user."""
-        words = [self.conn["url"]] if self.conn.get("url") else [self.conn.get("command", ""), *(self.conn.get("args") or [])]
+        args = self.conn.get("args") or []
+        words = [self.conn["url"]] if self.conn.get("url") else [self.conn.get("command", ""), *(args if isinstance(args, list) else [args])]
         return tame(_without_keys(" ".join(map(str, words))))
 
     @property
@@ -253,9 +317,9 @@ def server_of(name: str, spec: dict, cwd: str | Path | None = None, scope: str =
     """cwd: where a stdio server runs that does not say, so that its files get into the workspace."""
     if cwd and spec.get("transport") == "stdio":
         spec = {"cwd": str(cwd), **spec}
-    missing = sorted(set(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False))))
-    error = fact("server_no_variables", names=", ".join(missing)) if missing else ""
-    return McpServer(name, scope, spec, error=error, broken=bool(missing), enabled=bool(spec.get("enabled", True)))
+    missing, enabled = sorted(set(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False)))), spec.get("enabled", True)
+    error = fact("server_no_variables", names=", ".join(missing)) if missing else fact("server_no_target") if enabled and not (spec.get("url") or spec.get("command")) else ""
+    return McpServer(name, scope, spec, error=error, broken=bool(error), enabled=enabled)
 
 
 def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
@@ -298,6 +362,7 @@ class _Host:
                 self._loop = asyncio.new_event_loop()
                 threading.Thread(target=self._loop.run_forever, name="koda-mcp", daemon=True).start()
                 atexit.register(self.close_all)
+                before_a_signal(self.close_all)
         return self._loop
 
     async def run(self, coro):
@@ -315,7 +380,7 @@ class _Host:
                 await asyncio.wait(self.tasks)
 
         if self._loop:
-            with suppress(Exception):       # a server that does not end gets no more time
+            with suppress(Exception, KeyboardInterrupt):       # a server that does not end gets no more time
                 asyncio.run_coroutine_threadsafe(close(), self._loop).result(timeout=5)
 
 
@@ -329,6 +394,36 @@ class ServerGone(ToolException):
         super().__init__(load_prompt("server_gone").format(name=server.name, why=why))
 
 
+def _log(path: Path):
+    """The log of the servers, open for what they have to say. One that cannot be written keeps none of them from its work."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if log_size(path) > _LOG_BYTES:
+            path.write_text("")         # the others who write into it go on behind this
+        return open(path, "a", encoding="utf-8", errors="replace")
+    except OSError:
+        return open(os.devnull, "w")
+
+
+_LAST, _WIDE = 10, 300          # lines of what a program has said that are shown, and letters of each
+
+
+def last_words(spec: dict, path: Path) -> list[str]:
+    """What a program has written into its log, without the keys that its definition names. One that stands in a single line prints all of itself with its error."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, log_size(path) - 65_536))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    values = _env_values()
+    for name in _ENV_REF.findall(json.dumps(spec)):
+        if len(values.get(name, "")) > 7:           # a shorter one is no key, and other words can have it in them
+            text = text.replace(values[name], f"${{{name}}}")
+    lines = [line for line in _without_keys(text).splitlines() if line.strip()]
+    return [line[:_WIDE] + "…" * (len(line) > _WIDE) for line in lines[-_LAST:]]
+
+
 @asynccontextmanager
 async def _connected(server: McpServer, **options):
     """A client session. koda starts a stdio server itself: the adapter leaves its stderr on the terminal, where Textual draws."""
@@ -337,18 +432,16 @@ async def _connected(server: McpServer, **options):
     from mcp.client.stdio import stdio_client
 
     conn = server.conn
-    if conn.get("transport") != "stdio":
+    if not conn.get("transport"):
+        raise ValueError(fact("server_no_target"))
+    if conn["transport"] != "stdio":
         # Without a time of its own five minutes of silence end the connection.
         conn = {"sse_read_timeout": server.tool_timeout, **conn, "session_kwargs": options}
         takes = {"sse": sessions.SSEConnection, "websocket": sessions.WebsocketConnection}.get(conn["transport"], sessions.StreamableHttpConnection)
         async with sessions.create_session({k: v for k, v in conn.items() if k in takes.__annotations__}) as session:
             yield session
         return
-    path = child_log_path(conn.get("cwd"))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file() and path.stat().st_size > _LOG_BYTES:
-        path.write_text("")
-    with open(path, "a", encoding="utf-8", errors="replace") as log:
+    with _log(server.log or child_log_path(conn.get("cwd"))) as log:
         async with stdio_client(StdioServerParameters(**conn), errlog=log) as (read, write), ClientSession(read, write, **options) as session:
             yield session
 
@@ -386,7 +479,13 @@ async def _open(server: McpServer) -> None:
         if not opened.done():
             raise task.done() and task.result() or TimeoutError(fact("server_slow", seconds=server.startup_timeout))
         client, tools = opened.result()
-        named = {name_of(server.name, t.name): t for t in tools}
+        named, server.left_out = {}, []
+        for t in tools:
+            try:
+                convert_to_openai_tool(t)           # as every request does with it, and one that cannot be read would fail them all
+                named[name_of(server.name, t.name)] = t
+            except Exception:
+                server.left_out.append(tame(t.name))
         server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop), ""
         server.tools = [_hop(server, name, t) for name, t in named.items()]
     except Exception as e:
@@ -458,7 +557,7 @@ async def _answer(session: _Session, request):
         await asyncio.wait({asked, session.task}, return_when=asyncio.FIRST_COMPLETED)
         if asked.done():
             return asked.result()
-        raise ConnectionError("Connection closed")
+        raise ConnectionError(fact("server_ended"))
     finally:
         asked.cancel()
 
@@ -487,12 +586,28 @@ def _describe(e: BaseException) -> str:
     """An error for the user and for the agent."""
     while isinstance(e, BaseExceptionGroup):        # of anyio, around the error that began it all
         e = e.exceptions[0]
+    from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+    from mcp import McpError
+    from mcp.types import CONNECTION_CLOSED
     if e.args and isinstance(e.args[0], Fact):
         return e.args[0]
+    if isinstance(e, (BrokenResourceError, ClosedResourceError, EndOfStream, BrokenPipeError)):
+        return fact("server_ended")
+    if isinstance(e, McpError):
+        if e.error.code == _SESSION_UNKNOWN:
+            return fact("server_unknown")
+        # Servers give this code to failures of their own too, and these they put into words.
+        return fact("server_ended") if (e.error.code, e.error.message) == (CONNECTION_CLOSED, "Connection closed") else _without_keys(e.error.message)
     if isinstance(e, ValidationError):          # its own text repeats the values
         return "; ".join(f"{'.'.join(map(str, p['loc']))}: {p['msg']}" for p in e.errors())
     if isinstance(e, FileNotFoundError) and e.filename:         # its command, or the folder it shall run in
         return fact("server_not_found", path=e.filename)
+    if isinstance(e, (httpx.ConnectError, ConnectionError, ssl.SSLError, socket.gaierror)):
+        return fact("server_not_reached", why=_without_keys(re.sub(r"^\[Errno -?\d+\] ", "", str(e))))
+    if words := in_the_way(e):
+        return in_words(e, words)
+    if isinstance(e, OSError) and e.strerror:
+        return in_words(e)
     response = getattr(e, "response", None)     # of httpx
     if hasattr(response, "status_code"):
         return f"{response.status_code} {response.reason_phrase}".strip()
@@ -549,4 +664,6 @@ async def load_mcp_tools(dirs, on_log=None, cwd: str | Path | None = None) -> li
         tools += s.tools
         if on_log:
             on_log(phrase("mcp.not_loaded", server=s.name, why=s.error) if s.error else phrase("mcp.loaded", server=s.name, n=len(s.tools)))
+            if s.left_out:
+                on_log(phrase("mcp.left_out", server=s.name, tools=", ".join(s.left_out)))
     return tools

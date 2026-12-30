@@ -10,6 +10,7 @@ from functools import partial
 from itertools import chain
 from pathlib import Path
 
+from pydantic import ValidationError
 from rich.cells import cell_len
 from rich.table import Table
 from rich.text import Text
@@ -20,24 +21,26 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.css.query import NoMatches
-from textual.events import Click, Key, MouseDown, MouseUp, Paste, Resize
+from textual.events import Click, DeliveryComplete, DeliveryFailed, Key, MouseDown, MouseUp, Paste, Resize
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widget import MountError, Widget
 from textual.widgets import Collapsible, Footer, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from textual.widgets.text_area import Selection
+from textual.worker import WorkerFailed
 
+from ..broke import told
 from ..cli import _err, farewell, open_session
 from .. import claude
 from ..commands import unusable
-from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, switch_model
+from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, reasons, switch_model
 from ..facts import fact, stored
 from ..gitinfo import git_ref
-from ..proc import still_up
+from ..proc import before_a_signal, still_up
 from ..llm import match_local_server, window_of
 from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
-                   mcp_dirs, remove_config, set_enabled, write_config)
+                   log_size, mcp_dirs, remove_config, set_enabled, write_config)
 from ..memory import SCOPES, Memory, parse_remember
 from ..says import says
 from ..session import Session, SessionBusy
@@ -46,7 +49,7 @@ from ..toolnames import EDIT_TOOLS
 from ..tools.ask import reply
 from ..tools.sandbox import guard
 from ..tools.undo import Undo, few, listed, places
-from ..words import LANGUAGES, SETTING, asked_for, language, one_of_ours, phrase, said
+from ..words import LANGUAGES, SETTING, asked_for, language, one_of_ours, phrase, said, unforeseen
 from ..workspace import Workspace
 from .keys import driver
 from .past import cut_step, finish_step, question, traces_behind, way_of
@@ -572,6 +575,8 @@ class KodaTui(App):
             self._active.conv.anchor()          # near the prompt, where one looks
         if self._notice:
             self.notify(self._notice, severity="warning")
+        if chosen and chosen not in self.available_themes:
+            self.notify(phrase("theme.unknown", theme=chosen), severity="warning")
         if self._mcp_dirs:
             self._mcp_work(self._connect_all_mcp)
 
@@ -876,7 +881,7 @@ class KodaTui(App):
         try:
             new = switch_model(self._settings, model, provider=provider, base_url=base_url, api_key=api_key)
         except Exception as e:
-            self.notify(phrase("model.not_switched", error=e), severity="error")
+            self.notify(phrase("model.not_switched", error=reasons(e) if isinstance(e, ValidationError) else e), severity="error")
             return
         if new.provider not in ("local", "custom") and not new.cloud_key:
             self.notify(phrase("model.no_key", address=new.base_url), severity="warning")
@@ -910,7 +915,7 @@ class KodaTui(App):
             fitted, served, text = match_local_server(settings)
         except Exception as e:      # an address that is none, for one
             if switched:
-                tell(phrase("model.not_checked", kind=type(e).__name__, error=e), severity="error")
+                tell(phrase("model.not_checked", why=unforeseen(e)), severity="error")
             return
         if settings.primary == "local" and not served.id and not switched:         # it is away, and what is known of it stays
             return
@@ -932,7 +937,7 @@ class KodaTui(App):
             try:
                 await work(*args)
             except Exception as e:
-                self.notify(phrase("mcp.failed", kind=type(e).__name__, error=e), severity="error")
+                self.notify(phrase("mcp.failed", why=unforeseen(e)), severity="error")
 
         self.run_worker(go(), group="mcp")
 
@@ -974,6 +979,9 @@ class KodaTui(App):
         windows = [screen for screen in self.screen_stack if isinstance(screen, McpScreen)]         # also below the dialog that adds a server
         if failed and not windows:          # there it is seen
             self.notify(phrase("mcp.not_connected", servers=", ".join(failed)), severity="warning")
+        for server in self._mcp:
+            if server.left_out and server.enabled:
+                self.notify(phrase("mcp.left_out", server=server.name, tools=", ".join(server.left_out)), severity="warning")
         for screen in windows:
             screen.refresh_servers(connecting=False, servers=self._mcp)
 
@@ -985,6 +993,9 @@ class KodaTui(App):
 
     async def _cmd_mcp(self, arg: str) -> None:
         def reconnect(server) -> None:
+            if server.broken:           # its settings may have been put right meanwhile
+                self._mcp_work(self._reload_mcp, phrase("mcp.reconnecting", server=server.name))
+                return
             server.enabled = True
             self.notify(phrase("mcp.reconnecting", server=server.name))
             self._mcp_work(self._reconnect_mcp, server)
@@ -1032,6 +1043,10 @@ class KodaTui(App):
             return
         await self._reload_mcp(phrase("mcp.added", server=name, path=path))
 
+    def _no_file(self, server) -> None:
+        """One that cannot be read stands in the list by its own name, with the reason."""
+        self.notify(phrase("mcp.not_saved", error=server.error) if server.broken else phrase("mcp.no_file", server=server.name), severity="warning")
+
     async def _delete_mcp(self, server) -> None:
         try:
             path = remove_config(server.name, self._ws.root)
@@ -1039,7 +1054,7 @@ class KodaTui(App):
             self.notify(phrase("mcp.not_deleted", error=e), severity="error")
             return
         if path is None:
-            self.notify(phrase("mcp.no_file", server=server.name), severity="warning")
+            self._no_file(server)
             return
         await self._reload_mcp(phrase("mcp.deleted", server=server.name))
 
@@ -1047,7 +1062,7 @@ class KodaTui(App):
         """On or off in the settings file, for later runs too. d only switches this session."""
         path = find_config(server.name, self._ws.root)
         if path is None:
-            self.notify(phrase("mcp.no_file", server=server.name), severity="warning")
+            self._no_file(server)
             return
         on = not server.enabled
         try:
@@ -1166,7 +1181,7 @@ class KodaTui(App):
                 self.notify(text, severity="warning")
                 return
             except Exception as e:      # a file that is broken or not koda's
-                self.notify(phrase("session.unreadable", session=session_id, kind=type(e).__name__, error=e), severity="error")
+                self.notify(phrase("session.unreadable", session=session_id, why=unforeseen(e)), severity="error")
                 return
             run = await self._mount_run(session)
         await self._activate(run)
@@ -1335,7 +1350,7 @@ class KodaTui(App):
         if token := prompt.at_token():
             typed, start = token
             paths = match_paths(typed, self._paths())
-            return typed, [Option(p, id=f"@{p}" if p.endswith("/") else f"@{p} ") for p in paths], start
+            return typed, [Option(Content(p), id=f"@{p}" if p.endswith("/") else f"@{p} ") for p in paths], start
         if token := prompt.slash_token():
             typed, start = token
             width = max(map(len, self._commands))
@@ -1427,7 +1442,7 @@ class KodaTui(App):
                 try:
                     await entry[1]("".join(arg))
                 except Exception as e:      # a full disk or an odd file must not end koda, and with it the turns of all sessions
-                    self.notify(phrase("command.failed", command=name, kind=type(e).__name__, error=e), severity="error")
+                    self.notify(phrase("command.failed", command=name, why=unforeseen(e)), severity="error")
                     self._put_back(run, event.value)
             return
         question = run.question if event.reply else None
@@ -1577,7 +1592,7 @@ class KodaTui(App):
                 if s.turns:
                     s.save()
         except (OSError, SessionBusy) as e:
-            self.notify(said(e), severity="warning")
+            self.notify(phrase("command.failed", command="/rename", why=said(e)), severity="warning")
             return
         self.refresh_panel()
         self.notify(phrase("session.renamed", name=s.title))
@@ -1633,7 +1648,7 @@ class KodaTui(App):
         """For the next koda."""
         try:
             keep_setting(name, value)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.notify(phrase("setting.not_saved", error=e), severity="error")
             return False
         return True
@@ -2573,6 +2588,49 @@ class KodaTui(App):
             if self.is_running and not self._close_requested:
                 raise
 
+    # --- when koda itself breaks: Textual would print a traceback with the values of all variables, keys among them. run_tui() tells of it instead ---
+
+    @property
+    def broke(self) -> Exception | None:
+        """What has ended the screen, if it has not been closed by the person."""
+        return self._exception.error if isinstance(self._exception, WorkerFailed) else self._exception
+
+    def panic(self, *renderables) -> None:
+        """Also without an error of the app, when the thread that reads the keys breaks. There is only a picture of it then."""
+        drawn = next((stack for r in renderables for stack in getattr(getattr(r, "trace", None), "stacks", ())), None)
+        e = RuntimeError(f"{drawn.exc_type}: {drawn.exc_value}" if drawn else "panic")
+        for frame in drawn.frames if drawn else ():
+            e.add_note(f"{frame.filename}:{frame.lineno} {frame.name}")
+        self._exception = self._exception or e
+        self._close_messages_no_wait()
+
+    def give_back_terminal(self) -> None:
+        """When a signal ends koda. Else it would stay as the screen has set it: no echo, no cursor, and the mouse would write into the command line."""
+        if not (driver := self._driver):
+            return
+        said: list[str] = []
+        write, driver.write = driver.write, said.append
+
+        def hand_over() -> None:        # behind what still waits to be drawn
+            write("".join(said))
+            driver.close()
+
+        driver.stop_application_mode()
+        (last := threading.Thread(target=hand_over, daemon=True)).start()
+        last.join(1)            # no longer: one that has been cut off takes nothing any more
+
+    def _on_delivery_complete(self, event: DeliveryComplete) -> None:
+        """Textual would say it in English, with the marks of its markup."""
+        event.prevent_default()
+        self.notify(phrase("palette.screen_saved", path=event.path))
+
+    def _on_delivery_failed(self, event: DeliveryFailed) -> None:
+        event.prevent_default()
+        self.notify(phrase("palette.screen_not_saved", why=unforeseen(event.exception)), severity="error")
+
+    def _fatal_error(self) -> None:
+        self._close_messages_no_wait()
+
     def _leave(self) -> None:
         """Closes koda. on_unmount stops what is still running, and a turn that is stopped writes itself down."""
         self._close_requested = True
@@ -2583,7 +2641,8 @@ class KodaTui(App):
         self.exit(any(r.session.turns for r in self._runs.values()))
 
 
-def run_tui(args) -> int:
+def run_tui(args, before: Sequence[str] = ()) -> int:
+    """before: what was said in the terminal, which the screen covers."""
     ws = Workspace(args.workspace)
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
@@ -2599,17 +2658,24 @@ def run_tui(args) -> int:
 
     app = KodaTui(
         ws, session, Memory(ws.root), None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), auto_yes=args.yolo, settings=settings,
-        model_name=model_name, window=window, notice="\n".join(filter(None, [text, gone_settings()])),
+        model_name=model_name, window=window, notice="\n".join(filter(None, [*before, text, gone_settings()])),
     )
     log = child_log_path(ws.root)       # of the servers, whose stderr would end up in the middle of the screen
-    before = log.stat().st_size if log.is_file() else 0
-    app.run()
+    size = log_size(log)
+    before_a_signal(app.give_back_terminal)
+    try:
+        app.run()
+        broke = app.broke
+    except Exception as e:      # it could not even close, mostly because of what has broken it before
+        broke = app.broke or e
+    if broke:
+        _err(told(broke))
     final = app.runner.session      # the one on the screen at the end, not the one koda started with
     if app.runner.unsaved:
         _err(phrase("session.not_saved", session=final.id))
     elif final.turns:
         _err(phrase("session.saved", session=final.id))
     farewell()
-    if log.is_file() and log.stat().st_size > before:
+    if log_size(log) > size:
         _err(phrase("mcp.log", path=log))
-    return 0
+    return 2 if broke else 0

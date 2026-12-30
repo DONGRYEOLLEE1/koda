@@ -596,6 +596,19 @@ def test_undo_leaves_files_changed_since(tmp_path):
     assert _tree(tmp_path) == _as_bytes({"a.py": "1\n", "b.py": "the user's own edit\n", "new.py": "the user's own edit\n"})
 
 
+def test_undo_says_why_when_nothing_can_go_back(tmp_path):
+    _write(tmp_path, {"src/a.py": "1\n"})
+    turn = Turn(tmp_path).edit("src/a.py", "2\n").end()
+    record = turn.record()
+    (tmp_path / "src").chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            turn.store.undo(record)
+    finally:
+        (tmp_path / "src").chmod(0o700)
+    assert (tmp_path / "src/a.py").read_text() == "2\n" and [c.path for c in turn.store.undo(record)[0]] == ["src/a.py"]
+
+
 @pytest.mark.parametrize("what", ["large", "ignored", "behind a link", "unreadable", "same as before"])
 def test_undo_puts_nothing_over_what_was_made_in_the_place_since(tmp_path, what):
     # The next snapshot would not show any of these.

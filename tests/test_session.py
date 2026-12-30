@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import suppress
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -429,6 +430,31 @@ def test_a_renamed_folder_can_be_given_what_koda_knows_of_it(tmp_path):
     take_store(str(old), new)
     assert Session.newest(new) == "s" and Memory(new).items("project") == ["포트는 5000 이다"] and not store_of(old).exists()
     assert known_as(new) == ""
+
+
+@pytest.mark.parametrize("damage", [{"updated_at": None, "created_at": None}, {"turns": None}, {"turns": [None, {"task": "b", "answer": "c"}]}, {"turns": [{"task": "a"}, {"task": "b", "answer": "c"}]}], ids=["no times", "no turns", "no turn", "no answer"])
+def test_a_damaged_session_keeps_no_other_from_the_list(tmp_path, damage):
+    for id in ("good", "bad"):
+        s = Session(tmp_path, id)
+        s.add_turn("질문", "답")
+        s.save()
+    s.path.write_text(json.dumps(json.loads(s.path.read_text()) | damage))
+    assert "good" in [row["id"] for row in Session.summaries(tmp_path)]
+    with suppress(AttributeError):          # as every caller does with an error of a damaged one
+        assert all("answer" in turn for turn in Session.load(tmp_path, "bad").turns)
+
+
+def test_a_folder_that_has_left_a_link_behind_is_known_too(tmp_path):
+    old, new = tmp_path / "app", tmp_path / "shop"
+    old.mkdir()
+    s = Session(old, "s")
+    s.add_turn("질문", "답")
+    s.save()
+    old.rename(new)
+    old.symlink_to(new)
+    assert known_as(new) == str(old)
+    take_store(str(old), new)
+    assert Session.newest(new) == "s"
 
 
 @pytest.mark.parametrize("content", ["[]", "null", '{"turns": [1]}', '{"turns": 3}', "{", ""])

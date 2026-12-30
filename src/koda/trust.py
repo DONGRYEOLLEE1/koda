@@ -17,7 +17,7 @@ from pathlib import Path
 from .config import LangfuseSettings, ModelSettings, koda_home, read_env, store_of
 from .credentials import redact
 from .textfile import visible, write_atomic
-from .words import phrase
+from .words import phrase, unforeseen
 
 _ENV_REF = re.compile(r"\$\{(\w+)")
 _MEANS = {
@@ -126,7 +126,7 @@ def brought(folder: Path) -> list[Item]:
         try:
             items += look()
         except Exception as e:
-            items.append((where, phrase("trust.brings.unreadable", kind=type(e).__name__, error=e), repr(e)))
+            items.append((where, phrase("trust.brings.unreadable", why=unforeseen(e)), repr(e)))
     return items
 
 
@@ -139,7 +139,7 @@ def _known() -> dict:
         found = json.loads(path.read_text(encoding="utf-8")) if (path := _file()) else {}
     except (OSError, ValueError):
         return {}
-    return found if isinstance(found, dict) else {}
+    return {folder: said for folder, said in found.items() if isinstance(said, list) and len(said) == 2} if isinstance(found, dict) else {}         # somebody can have written in it
 
 
 def _hash(items: list[Item]) -> str:

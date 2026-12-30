@@ -232,7 +232,7 @@ def test_questions_on_the_terminal(monkeypatch, capsys, typed, answer):
     got = C.TerminalAsk()("run_command", {"command": "pytest -q"}, offers, threading.Event())
     assert got == {"first": offers[0], "second": offers[1]}.get(answer, answer)
     asked = capsys.readouterr().err
-    assert "$ pytest -q" in asked and "a 이번 세션 동안 `pytest …` 명령 허용" in asked
+    assert "$ pytest -q" in asked and "a 이번 세션 동안 `pytest …` 명령 허용" in asked and ("--yolo 없이" in asked) == (typed == "")          # nobody can answer
 
 
 def test_dead_local_server_is_named_before_anything_runs(monkeypatch, capsys):
@@ -280,6 +280,7 @@ def test_input_typed_before_a_question_does_not_answer_it():
             t.start()
             time.sleep(0.5)
             assert got == []                        # it still waits for an answer
+            assert "touch x" in os.read(master, 4096).decode()          # and stands where they type: what koda says goes into a file here
             os.write(master, b"\n")
             t.join(5)
         finally:

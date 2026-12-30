@@ -328,7 +328,7 @@ def _run(folder: Path, job: dict, running: list) -> tuple[dict, bytes]:
     if None in running:
         raise RuntimeError("stopped")
     try:
-        with subprocess.Popen([_OSASCRIPT, "-l", "JavaScript", "-", str(folder / "job.json")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+        with subprocess.Popen([_OSASCRIPT, "-l", "JavaScript", "-", str(folder / "job.json")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as p:
             running.append(p)
             if None in running:
                 p.kill()
