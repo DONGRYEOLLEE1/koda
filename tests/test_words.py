@@ -80,7 +80,8 @@ def test_the_model_and_the_person_hear_of_the_same_things(file, part):
 def test_a_fact_is_read_again_in_any_language():
     why = fact("no_way_back_end", why=TimeoutError(fact("git_slow", command="add", seconds=30)))
     assert again(json.loads(json.dumps(stored(why)))) == why == "턴이 끝난 뒤의 파일을 기록하지 못했다: git add 이(가) 30초 안에 끝나지 않았다"
-    assert again(stored("그냥 말")) == "그냥 말" and said(OSError(28, "No space left")) == "[Errno 28] No space left" and said(OSError(why)) == why.said and joined(" · ", [why, "x"]).said == f"{why.said} · x"
+    assert again(json.loads(json.dumps(stored(fact("no_way_back_end", why=OSError(28, "No space left on device")))))).said == "요청이 끝난 뒤의 파일을 기록하지 못했습니다: 디스크가 가득 참"
+    assert again(stored("그냥 말")) == "그냥 말" and said(OSError(why)) == why.said and joined(" · ", [why, "x"]).said == f"{why.said} · x"
 
 
 @pytest.mark.parametrize("path", FOR_THE_PERSON, ids=lambda p: str(p.relative_to(SRC)))

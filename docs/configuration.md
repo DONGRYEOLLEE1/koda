@@ -2,7 +2,7 @@
 
 **English** · [한국어](configuration.ko.md) · back to the [README](../README.md)
 
-Settings come from shell variables, then `.env` in the current directory, then `~/.koda/.env`; the first one that sets a value wins, and an empty value sets nothing. The `.env` of a folder counts only after you have agreed to what it sets, see [safety.md](safety.md#what-a-folder-brings). Full list: [`.env.example`](../.env.example).
+Settings come from shell variables, then `.env` in the current directory, then `~/.koda/.env`; the first one that sets a value wins, and an empty value sets nothing. koda does not start with a line for one of its settings that it cannot read, such as one with a quote that is not closed. The `.env` of a folder counts only after you have agreed to what it sets, see [safety.md](safety.md#what-a-folder-brings). Full list: [`.env.example`](../.env.example).
 
 ## Providers
 

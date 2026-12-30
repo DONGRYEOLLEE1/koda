@@ -6,7 +6,9 @@ https://sw.kovidgoyal.net/kitty/keyboard-protocol/#report-alternates
 """
 from __future__ import annotations
 
+import codecs
 import re
+from functools import partial
 
 from textual import _xterm_parser
 from textual.driver import Driver
@@ -63,6 +65,11 @@ class _Driver(linux_driver.LinuxDriver):
         super().write(data)
 
 
+def _forgiving(encoding: str):
+    """A byte that is none of UTF-8, as from a terminal that is set to something else, would end the thread that reads the keys, and koda with it."""
+    return partial(codecs.getincrementaldecoder(encoding), "replace")
+
+
 def driver(chosen: type[Driver]) -> type[Driver]:
     """The driver Textual has chosen, with such shortcuts. In a test or a browser there are no keys of a terminal, and a Textual that reads them in another
     way than this one knows keeps its own."""
@@ -70,4 +77,5 @@ def driver(chosen: type[Driver]) -> type[Driver]:
     if chosen is not linux_driver.LinuxDriver or linux_driver.XTermParser not in (own, _Parser) or not hasattr(own, "_sequence_to_key_events"):
         return chosen
     linux_driver.XTermParser = _Parser
+    linux_driver.getincrementaldecoder = _forgiving
     return _Driver

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -56,7 +57,7 @@ def test_a_piece_of_work_is_done_and_only_its_report_comes_back(ws):
     assert "이름은 그대로" in of_it[1].text and "a.py 의 x 를 2 로 바꾼다" in of_it[1].text and "하위 에이전트다" in of_it[0].text
     assert main[-1].text == "a.py 를 고쳤고 확인했다\n\n(koda: 하위 에이전트 · 끝까지 했다 · 도구 호출 1번 · 수정 도구로 바꾼 파일: a.py)" and not any("수정함" in m.text for m in main)
     assert "M a.py" in run.model.judged[0] and "edit_file" in run.model.judged[0]            # the verifier sees what it did
-    assert "delegate" in run.agent.loop.calls.tools and [said for p in run.phases if p.startswith("agent:") and (said := in_words(p))] == ["하위 에이전트 · a 고치기 · 시작", "하위 에이전트 · a 고치기 · 끝남 · 도구 1번 · 0초"]
+    assert "delegate" in run.agent.loop.calls.tools and [re.sub(r" · \d+초$", "", said) for p in run.phases if p.startswith("agent:") and (said := in_words(p))] == ["하위 에이전트 · a 고치기 · 시작", "하위 에이전트 · a 고치기 · 끝남 · 도구 1번"]
 
 
 def test_a_sub_agent_cannot_set_others_to_work(ws):

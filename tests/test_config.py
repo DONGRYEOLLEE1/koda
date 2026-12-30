@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from koda import trust
-from koda.config import ModelSettings, clear_out, gone_settings, store_of, switch_model
+from koda.config import ModelSettings, clear_out, closed_to_koda, gone_settings, load_model_settings, store_of, switch_model
 
 _FULL = {
     "primary": "local", "local_api_key": "nothing",
@@ -19,7 +19,7 @@ def test_a_wrong_address_is_named_and_no_key_with_it(monkeypatch, tmp_path, caps
     monkeypatch.setattr("koda.config._env_files", lambda env_file=None: (str(tmp_path / ".env"),))
     said = _preflight_config() == 2 and capsys.readouterr().err
     assert "OPENAI_BASE_URL=https://[my-gateway/v1" in said and "sk-of-the-gateway" not in said
-    with pytest.raises(ValidationError) as e:
+    with pytest.raises(ValueError) as e:
         switch_model(ModelSettings(_env_file=None, api_key="sk-secret"), "m", "custom", "https://[x")
     assert "sk-secret" not in str(e.value)
 
@@ -343,3 +343,78 @@ def test_the_bulk_of_folders_nobody_has_worked_in_for_months_goes(tmp_path, home
     os.utime(stores["old"], (long_ago, long_ago))
     clear_out(tmp_path / "here")
     assert "artifacts" in left("old")           # once a day is enough
+
+
+def test_what_was_copied_along_with_a_value_is_no_part_of_it(monkeypatch):
+    for name, value in {"PRIMARY": "local\r", "LOCAL_OPENAI_BASE_URL": " http://h/v1\r\n", "OPENAI_API_KEY": "key-1\n", "KODA_SANDBOX": "off\r"}.items():
+        monkeypatch.setenv(name, value)
+    s = ModelSettings(_env_file=None)
+    assert (s.primary, s.local_base_url, s.api_key, s.koda_sandbox) == ("local", "http://h/v1", "key-1", False)
+
+
+def test_a_key_that_cannot_be_sent_is_named_and_not_shown(monkeypatch, capsys):
+    from koda.cli import _preflight_config
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "\u201csecret-1234\u201d")
+    said = _preflight_config(), capsys.readouterr().err
+    assert said[0] == 2 and "OPENAI_API_KEY=…" in said[1] and "둥근 따옴표" in said[1] and "secret" not in said[1]
+
+    monkeypatch.setenv("OPENAI_API_KEY", "key-1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "여기에 키")         # as an example has it, and nobody uses it
+    assert _preflight_config() is None
+
+
+def test_a_model_is_not_switched_to_with_a_key_that_cannot_be_sent():
+    s = ModelSettings(_env_file=None)
+    with pytest.raises(ValueError, match="둥근 따옴표"):
+        switch_model(s, "m", "custom", "http://h/v1", "\u201cabc\u201d")
+    assert switch_model(s, "m", "custom", "http://h/v1", "abc").cloud_key == "abc"
+
+
+def test_a_key_in_the_line_of_the_address_is_not_shown(monkeypatch, capsys):
+    from koda.cli import _preflight_config
+    monkeypatch.setenv("OPENAI_BASE_URL", "sk-proj-" + "a1B2" * 12)
+    assert _preflight_config() == 2 and "a1B2" not in (said := capsys.readouterr().err) and "http://" in said
+
+
+def test_a_value_that_is_only_a_line_end_is_not_given(monkeypatch):
+    monkeypatch.setenv("LOCAL_OPENAI_BASE_URL", "\r")         # as `docker run --env-file` has it from an empty line of Windows
+    monkeypatch.setenv("KODA_MAX_CALLS", " ")
+    s = ModelSettings(_env_file=None)
+    assert (s.local_base_url, s.koda_max_calls) == ("http://localhost:8080/v1", 1000)
+
+
+def test_a_setting_whose_quote_is_not_closed_is_named_with_its_line(home, capsys):
+    """Without it the conversation could go to another address than the one it is meant for."""
+    from koda.cli import _preflight_config
+    (home / ".koda").mkdir()
+    (home / ".koda/.env").write_text('MODEL=gpt-6-luna\nPORT 8080\nOPENAI_API_KEY=k\nexport OPENAI_BASE_URL="https://gateway.example/v1\n')
+    assert _preflight_config() == 2 and capsys.readouterr().err == f"설정 파일 {(home / '.koda/.env').resolve()} 의 4번째 줄을 읽을 수 없습니다. 따옴표가 닫혔는지 확인하세요.\n"
+
+
+def test_wrong_settings_repeat_no_key(home):
+    """str() of them can reach the model, the log of a session and the screen."""
+    (home / ".koda").mkdir()
+    (home / ".koda/.env").write_text("KODA_MAX_CALLS=company-gateway-7f3k\nOPENAI_BASE_URL=sk-proj-" + "a1B2" * 12)
+    with pytest.raises(ValueError) as e:
+        load_model_settings()
+    assert "KODA_MAX_CALLS=company-gateway-7f3k (" in str(e.value) and "a1B2" not in str(e.value) and "pydantic" not in str(e.value)
+
+
+def test_what_koda_cannot_open_of_its_own_is_named(home, tmp_path):
+    own = home / ".koda"
+    assert list(closed_to_koda(tmp_path)) == []
+    store_of(tmp_path)
+    (own / ".env").write_text("MODEL=x\n")
+    (own / ".env").chmod(0)
+    assert [e.filename for e in closed_to_koda(tmp_path)] == [str(own / ".env")]
+    (own / ".env").unlink()
+    (own / ".env").symlink_to(tmp_path / "dotfiles" / "env")            # which is not there
+    (own / "projects").chmod(0o500)          # by the user
+    assert list(closed_to_koda(tmp_path)) == []
+    (own / "projects").chmod(0o700)
+    own.chmod(0)
+    try:
+        assert [e.filename for e in closed_to_koda(tmp_path)] == [str(own)]
+    finally:
+        own.chmod(0o700)

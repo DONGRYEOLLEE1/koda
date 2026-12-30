@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from functools import partial
 
 from ..agent import compact, review_session, run_task
 from ..approvals import SessionApprover
 from ..cli import _auto_approver
-from ..credentials import redact
 from ..facts import Fact, fact
 from ..files import readable
 from ..gitinfo import git_ref
@@ -16,7 +16,7 @@ from ..notes import TITLE
 from ..session import SessionBusy
 from ..session_turn import SessionTurn
 from ..tools.undo import few, places
-from ..words import phrase, said
+from ..words import phrase, said, unforeseen
 from .model import (
     ApprovalRequest,
     CompactDone,
@@ -138,6 +138,9 @@ class TuiTurnRunner:
     # --- what a worker runs in a thread of its own ---
 
     def run_turn(self, task: str) -> None:
+        if not os.path.isdir(self._ws.root):            # renamed or ejected since koda was started
+            self.post(TurnFailed(phrase("turn.no_folder", path=self._ws.root), "", [task]))
+            return
         try:
             with self.session.working():        # until it is stored. In between another window would take it for one that was cut off
                 self._play(task)
@@ -172,11 +175,11 @@ class TuiTurnRunner:
         except Exception as e:      # one that left the worker would end the app
             if result is None:
                 left = self._unanswered(task)
-                why = redact(explain(e, self.settings))[0]          # it is kept, and a service can repeat the key it refuses
+                why = explain(e, self.settings)
                 post(TurnFailed(why, self._keep(turn, fact("end_failed", error=type(e).__name__), why), left))
             else:                   # the work is done, so the request must not come back to be sent again
                 self.unsaved = True
-                post(TurnFailed(phrase("turn.answer_not_stored", kind=type(e).__name__, error=e), turn.log.digest() or phrase("turn.answer")))
+                post(TurnFailed(phrase("turn.answer_not_stored", why=unforeseen(e)), turn.log.digest() or phrase("turn.answer")))
             return
         post(TurnDone(result))
 
@@ -260,6 +263,6 @@ class TuiTurnRunner:
             post(CompactDone(note=said(e)))
             return
         except Exception as e:
-            post(CompactDone(note=phrase("compact.failed", kind=type(e).__name__, error=e)))
+            post(CompactDone(note=phrase("compact.failed", why=explain(e, self.settings))))
             return
         post(CompactDone(before, after) if after < before else CompactDone(note=phrase("compact.nothing_old")))

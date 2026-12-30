@@ -275,6 +275,7 @@ def test_errors_are_known_by_the_classes_they_are_built_on():
     assert not L.is_transient(OpenAIInvalidRequestError("no such field", response=answer(400), body=None)) and not L.is_transient(ValueError("x"))
     cut = OpenAIStreamServerError("The server had an error", request=request, body=None)
     assert [L.how_lost(e) for e in (lost, OpenAITimeoutError(request), busy, cut, ConnectionError("x"), TimeoutError())] == ["unreached", "silent", "429", "cut", "cut", "silent"]
+    assert L.how_lost(_refusal(500, "model requires more\n memory")) == "500, model requires more memory"           # which waiting may not mend
     assert "연결하지 못했습니다" in L.explain(lost) and "연결하지 못했습니다" not in L.explain(busy)
     assert L.is_overflow(OpenAIStreamServerError("This model's maximum context length is 32768 tokens", request=request, body=None)) and not L.is_overflow(lost)
 
@@ -324,7 +325,10 @@ def test_a_server_that_names_a_time_is_asked_again_then():
 
 
 def test_errors_are_told_in_a_line_and_with_what_to_do():
-    assert L.explain(_refusal(400, "no such model"), _cfg(primary="cloud")).startswith("모델 서버의 답 400: no such model\n모델 이름과 주소(https://api.openai.com/v1)")
+    assert L.explain(_refusal(400, "no such model"), _cfg(primary="cloud")) == "모델 서버의 답 400: no such model"
+    assert "모델 이름과 주소(https://api.openai.com/v1)" in L.explain(_refusal(404, "not found"), _cfg(primary="cloud"))
+    assert "잔액" in L.explain(_refusal(429, "You exceeded your current quota", code="insufficient_quota"))
+    assert "s3cret" not in L.explain(_refusal(401, "no"), _cfg(primary="local", local_base_url="http://me:s3cret-word@h/v1"))
     assert "API 키를 확인하세요" in L.explain(_refusal(401, "invalid key"), _cfg(primary="cloud")) and "잔액" in L.explain(_refusal(402, "no credit"))
     assert len(L.explain(_refusal(502, "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>" + "<p>x</p>" * 2000))) < 700
 
@@ -411,3 +415,19 @@ def test_a_field_that_is_refused_goes_alone():
     assert without("thinking_budget_tokens")["extra_body"] == {"thinking_token_budget": 4096} and "extra_body" not in without(*LIMIT)
     assert without("temperature", "reasoning_effort", *LIMIT)["messages"][1]["reasoning_content"] == "생각"
     assert set(without(*L.BARE)) == {"model", "messages", "stream"}
+
+
+def test_what_is_no_reply_and_a_proxy_that_cannot_be_used_are_told_in_words(monkeypatch, tmp_path):
+    async def nothing(self, *args, left_out=(), **kwargs):
+        return
+        yield
+    monkeypatch.setattr(L.ChatOpenAI, "_astream", nothing)
+    model = build_model(_cfg(primary="local", local_base_url="http://h"))
+    with pytest.raises(L.NoReply) as e:
+        asyncio.run(model.ainvoke([HumanMessage("x")], stream=True))
+    assert "/v1" in L.explain(e.value, _cfg(primary="local", local_base_url="http://h")) and "http://h" in L.explain(e.value, _cfg(primary="local", local_base_url="http://h"))
+    assert "--with socksio" in L.explain(ImportError("Using SOCKS proxy, but the 'socksio' package is not installed."))
+    monkeypatch.setenv("all_proxy", "socks://me:secret@127.0.0.1:1080/")
+    assert L.explain(ValueError("Unknown scheme for proxy URL")).startswith("프록시 설정 all_proxy=socks://… 은(는)")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "gone.pem"))
+    assert "SSL_CERT_FILE=" in L.explain(FileNotFoundError(2, "No such file or directory"))

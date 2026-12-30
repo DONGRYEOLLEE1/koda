@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import select
 import signal
@@ -9,12 +10,13 @@ import sys
 import termios
 import threading
 import time
-import warnings
-from contextlib import contextmanager, suppress
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
-# with_structured_output makes pydantic say this, and nothing is wrong.
-warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
+# What libraries have to say for themselves is for programmers. It would stand in the middle of the screen, with whole answers and addresses with keys in it.
+logging.getLogger().addHandler(logging.NullHandler())
+logging.captureWarnings(True)
 
 from langchain_core.callbacks import BaseCallbackHandler
 
@@ -23,8 +25,7 @@ from .agent import compact, review_session, run_task
 from .approvals import SessionApprover, preview
 from . import claude
 from .commands import unusable
-from .config import ModelSettings, clear_out, gone_settings, known_as, load_model_settings, move_old_home, origin, take_store
-from .credentials import redact
+from .config import WrongSettings, clear_out, closed_to_koda, gone_settings, known_as, load_model_settings, move_old_home, origin, take_store, unread_settings, unsendable
 from .facts import fact
 from .files import readable
 from .llm import explain
@@ -36,7 +37,7 @@ from .says import says
 from .session_turn import SessionTurn
 from .textfile import printable, tame, visible
 from .tools.undo import Undo, few, listed, places
-from .words import phrase, said
+from .words import phrase, said, unforeseen
 from .workspace import Workspace
 
 _SIGNS = {"agent": "◆", "todo": "☐", "memory": "+", "think": "· 🤔"}
@@ -78,6 +79,13 @@ def _say(text: str) -> None:
     with suppress(BrokenPipeError):
         sys.stdout.write(tame(text))
         sys.stdout.flush()
+
+
+def _err(msg: str) -> None:
+    """While somebody reads it: with `2>&1 | tee` Ctrl+C ends that for stderr too, and the turn still has to be stored."""
+    with suppress(OSError):
+        sys.stderr.write(tame(msg) + "\n")
+        sys.stderr.flush()
 
 
 class PlainRenderer:
@@ -257,6 +265,14 @@ def _agrees(question: str) -> bool:
         sys.stderr.write(f"{_NO_ANSWER} (y/N): ")
 
 
+def _in_front():
+    """Where a question can be seen. With `2>log` the person sits at the terminal all the same, and would not know that koda waits for them."""
+    if sys.stdin.isatty() and not sys.stderr.isatty():
+        with suppress(OSError):
+            return open(os.open(os.ttyname(sys.stdin.fileno()), os.O_WRONLY | os.O_NOCTTY), "w", errors="replace")
+    return nullcontext(sys.stderr)
+
+
 class TerminalAsk:
     """Approval questions on the terminal: y once, a or s for the session, anything else is a no."""
 
@@ -291,15 +307,20 @@ class TerminalAsk:
         for_the_session = [phrase("approval.terminal.session", key=key, what=scope.label) for key, scope in scopes.items()]
         choices = " · ".join([phrase("approval.terminal.once"), *for_the_session, phrase("approval.terminal.no")])
         self._set_aside()
-        sys.stderr.write(f"\n{phrase('approval.terminal.title', tool=name)}\n{preview(name, args, why, TITLE.get())}\n  {choices}: ")
-        while True:
-            sys.stderr.flush()
-            answer = self._read(stop).strip().lower()
-            if answer in _YES or answer in scopes:
-                return scopes.get(answer, True)
-            if answer in _NO or not sys.stdin.isatty():
-                return False
-            sys.stderr.write(f"  {_NO_ANSWER} {choices}: ")
+        with _in_front() as out:
+            out.write(f"\n{phrase('approval.terminal.title', tool=name)}\n{preview(name, args, why, TITLE.get())}\n  {choices}: ")
+            while True:
+                out.flush()
+                line = self._read(stop)
+                if not line and not sys.stdin.isatty():         # in a CI or under cron, and a script has said nothing to it in advance
+                    out.write(f"\n{phrase('approval.terminal.refused', tool=name)}\n")
+                    return False
+                answer = line.strip().lower()
+                if answer in _YES or answer in scopes:
+                    return scopes.get(answer, True)
+                if answer in _NO or not sys.stdin.isatty():
+                    return False
+                out.write(f"  {_NO_ANSWER} {choices}: ")
 
     def _set_aside(self) -> None:
         """What was typed before the question appeared does not answer it. An answer among it was for an older question, any other line is the next request."""
@@ -357,16 +378,21 @@ async def _run_with_heartbeat(coro, on_phase, approver=None, interval: float = 3
             on_phase(f"heartbeat:{int(time.monotonic() - start)}s")
 
 
-def _look_around(ws: Workspace, trusted: bool = False) -> None:
+def _look_around(ws: Workspace, trusted: bool = False, tell: Callable[[str], None] = _err) -> None:
     """What a folder has settled for koda is asked about before it counts, and one that was renamed gets back what koda has kept of it. trusted: --trust."""
+    for why in closed_to_koda(ws.root):
+        tell(phrase("folder.closed", why=why))
     for folder in dict.fromkeys((ws.root, project_of(ws.root))):
         if not (was := known_as(folder)):
             continue
         if not _can_ask():
-            _err(phrase("folder.if_it_was_renamed", path=was))
+            tell(phrase("folder.if_it_was_renamed", path=was))
         elif _agrees(phrase("folder.was_it_renamed", path=visible(was))):
-            take_store(was, folder)
-            trust.moved(was, folder)
+            try:
+                take_store(was, folder)
+                trust.moved(was, folder)
+            except OSError as e:
+                tell(phrase("folder.not_taken_over", error=e))
     threading.Thread(target=clear_out, args=(ws.root,), daemon=True).start()
     for folder in _folders(ws.root):
         if trusted:
@@ -374,12 +400,12 @@ def _look_around(ws: Workspace, trusted: bool = False) -> None:
             continue
         said = trust.answer(folder)
         if said is None and _can_ask():
-            said = _ask_to_trust(folder)
+            said = _ask_to_trust(folder, tell)
         elif said and Session.take_over(folder):        # agreed to before koda moved them
             trust.settle(folder, True)
         if not said:
             left_out = ", ".join(dict.fromkeys(what.split()[0] for what, *_ in trust.brought(folder)))
-            _err(phrase("trust.not_used", files=left_out))
+            tell(phrase("trust.not_used", files=left_out))
 
 
 def _folders(root: Path) -> list[Path]:
@@ -387,28 +413,28 @@ def _folders(root: Path) -> list[Path]:
     return list(dict.fromkeys((Path.cwd().resolve(), root)))
 
 
-def _ask_to_trust(folder: Path) -> bool:
+def _ask_to_trust(folder: Path, tell: Callable[[str], None] = _err) -> bool:
     items = trust.brought(folder)
     _err(f"\n{phrase('trust.found', folder=visible(str(folder)))}\n{trust.shown(items)}\n{phrase('trust.careful', n=len(items))}")
     yes = _agrees(phrase("trust.allow"))
-    _settle(folder, yes, items)
+    _settle(folder, yes, items, tell)
     return yes and bool(trust.answer(folder))       # it can have changed while the question stood there
 
 
-def _settle(folder: Path, yes: bool, items: list) -> bool:
+def _settle(folder: Path, yes: bool, items: list, tell: Callable[[str], None] = _err) -> bool:
     """items: what the user was shown. False when the answer holds only as long as this koda."""
     if yes and trust.left_by_older(folder):
         try:
             here, left = Memory(folder).take_over()
         except OSError as e:
-            _err(phrase("memory.not_moved", error=e))
+            tell(phrase("memory.not_moved", error=e))
         else:
             if left:
-                _err(phrase("memory.left_behind", all=here + left, n=left, path=folder / ".koda"))
+                tell(phrase("memory.left_behind", all=here + left, n=left, path=folder / ".koda"))
         if Session.take_over(folder):       # they are not there any more, and that is no change to ask about
             items = [i for i in items if i[0] != ".koda"] + [i for i in trust.brought(folder) if i[0] == ".koda"]
     if not (kept := trust.settle(folder, yes, items)):
-        _err(phrase("trust.not_kept"))
+        tell(phrase("trust.not_kept"))
     return kept
 
 
@@ -428,7 +454,7 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
         _err(phrase("session.not_found", session=session_id, sessions=ids) if ids else phrase("session.no_sessions", session=session_id))
         return None
     except Exception as e:      # a file that is broken or not koda's
-        _err(phrase("session.unreadable", session=session_id, kind=type(e).__name__, error=e))
+        _err(phrase("session.unreadable", session=session_id, why=unforeseen(e)))
         return None
     _err(phrase("session.goes_on", session=session.id, n=len(session.turns)))
     return session
@@ -481,7 +507,7 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
             if stopped and log.unfinished >= 0:
                 asyncio.run(turn.session.jobs.stop_slow())
             try:
-                did = turn.interrupted(fact("end_stopped") if stopped else fact("end_failed", error=type(e).__name__), error="" if stopped else redact(explain(e, mcp["settings"]))[0])
+                did = turn.interrupted(fact("end_stopped") if stopped else fact("end_failed", error=type(e).__name__), error="" if stopped else explain(e, mcp["settings"]))
                 saved = True if did else None
             except OSError as full:         # the disk may be why the turn broke off
                 did, saved = turn.log.digest(), False
@@ -494,7 +520,7 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
             saved = turn.finish(result) or None
         except Exception as e:      # the work is done and its answer on the screen, so only the record is missing
             saved = False
-            _err("\n" + phrase("turn.answer_not_saved", kind=type(e).__name__, error=e))
+            _err("\n" + phrase("turn.answer_not_stored", why=unforeseen(e)))
     return result, bool(result.get("stopped")), saved
 
 
@@ -563,13 +589,6 @@ def farewell() -> None:
         _err(phrase("leave.ended_too", command=command))
 
 
-def _err(msg: str) -> None:
-    """While somebody reads it: with `2>&1 | tee` Ctrl+C ends that for stderr too, and the turn still has to be stored."""
-    with suppress(OSError):
-        sys.stderr.write(tame(msg) + "\n")
-        sys.stderr.flush()
-
-
 def _drop_unread() -> None:
     """What a reader who is gone has not taken goes nowhere. Python would try to write it once more when it ends, and make 120 of koda's exit code."""
     for out in filter(None, (sys.stdout, sys.stderr)):
@@ -581,21 +600,17 @@ def _drop_unread() -> None:
 
 def _preflight_config(need_server: bool = False) -> int | None:
     """Says what is missing before the first call would fail with a bare 401, None when all is well. need_server: koda cannot wait for a local one."""
-    from pydantic import ValidationError
     from .llm import probe
     try:
         settings = load_model_settings()
-    except ValidationError as e:
-        for wrong in e.errors():
-            field = str(wrong["loc"][0]) if wrong["loc"] else ""
-            field = ModelSettings.names().get(field, (field,))[0]
-            why = wrong["msg"].removeprefix("Value error, ")
-            if field:
-                _err(phrase("setting.wrong", name=field, value=wrong["input"], why=why))
-            else:           # the value would be all settings, with the keys
-                _err(phrase("setting.wrong_together", why=why))
-            if where := origin(field):
-                _err("  " + phrase("setting.read_in", place=where))
+    except WrongSettings as e:
+        _err(str(e))
+        return 2
+    if lost := list(unread_settings()):         # going on without one could send the conversation to another address
+        _err("\n".join(phrase("setting.unread_line", path=path, line=line) for path, line in lost))
+        return 2
+    if wrong := unsendable(settings):
+        _err(wrong)
         return 2
     if settings.primary == "cloud" and not settings.cloud_key:
         key_env = settings.names()[settings.key_field][0]
@@ -611,7 +626,12 @@ def _preflight_config(need_server: bool = False) -> int | None:
     if settings.provider == "anthropic" and (said := claude.missing()):
         _err(said)
         return 2
-    if settings.primary == "local" and not probe(settings.local_base_url, settings.local_api_key).up:
+    try:
+        away = settings.primary == "local" and not probe(settings.local_base_url, settings.local_api_key).up
+    except Exception as e:      # a proxy that cannot be used, for one
+        _err(phrase("turn.fails.run", why=explain(e, settings)))
+        return 2
+    if away:
         _err(phrase("start.no_model_server", address=settings.local_base_url))
         _err("  " + phrase("start.check_model_server"))
         return 2 if need_server else None
@@ -677,11 +697,11 @@ def _chat_command(line: str, session: Session, ws: Workspace, memory: Memory, se
     elif name == "/compact":
         try:
             before, after = asyncio.run(compact(session, ws, settings, mcp_tools=mcp_tools))
-            _err(phrase("compact.now", before=before, after=after))
+            _err(phrase("compact.now", before=before, after=after) if after < before else phrase("compact.nothing_old"))
         except SessionBusy as e:
             _err(said(e))
         except (Exception, KeyboardInterrupt) as e:
-            _err(phrase("compact.not_done", kind=type(e).__name__))
+            _err(phrase("compact.not_done", why=phrase("leave.stopped") if isinstance(e, KeyboardInterrupt) else explain(e, settings)))
     elif name == "/remember":
         scope, note = parse_remember(arg)
         try:
@@ -794,17 +814,17 @@ def _cmd_trust(args) -> int:
     code = 0
     for folder in _folders(Workspace(args.workspace).root):
         if not (what := trust.shown(items := trust.brought(folder))):
-            print(phrase("trust.nothing", folder=folder))
+            _say(phrase("trust.nothing", folder=folder) + "\n")
         elif args.yes or args.no:
             kept = _settle(folder, args.yes, items)
             said = phrase("trust.now_allowed" if args.yes else "trust.now_refused", folder=folder) if kept else phrase("trust.not_saved", folder=folder)
-            print(f"{said}\n{what}")
+            _say(f"{said}\n{what}\n")
             code = code if kept else 1
         elif sys.stdin.isatty():
             _ask_to_trust(folder)
         else:
             states = {True: phrase("trust.allowed", folder=folder), False: phrase("trust.refused", folder=folder), None: phrase("trust.undecided", folder=folder)}
-            print(f"{states[trust.answer(folder)]}\n{what}")
+            _say(f"{states[trust.answer(folder)]}\n{what}\n")
             code = 0 if trust.answer(folder) else 1
     return code
 
@@ -825,14 +845,43 @@ def _cmd_tui(args) -> int:
             _err(phrase("start.no_textual", command=_INSTALL))
             return 2
         raise
-    _look_around(Workspace(args.workspace), args.trust)
+    told: list[str] = []            # and once more on the screen, which covers it
+
+    def tell(text: str) -> None:
+        _err(text)
+        told.append(text)
+
+    _look_around(Workspace(args.workspace), args.trust, tell)
     if (rc := _preflight_config()) is not None:
         return rc
-    return run_tui(args)
+    sys.__stderr__.reconfigure(encoding="utf-8", errors="backslashreplace")         # the screen is drawn there, with signs that an older locale lacks
+    return run_tui(args, told)
+
+
+def _open_streams() -> None:
+    """Whoever starts koda can have closed them (`2>&-`). Python has None in their place, and the next file that is opened gets the number."""
+    for name, mode in (("stdin", "r"), ("stdout", "w"), ("stderr", "w")):
+        if getattr(sys, name) is None:
+            nothing = open(os.devnull, mode, encoding="utf-8")
+            setattr(sys, name, nothing)
+            setattr(sys, f"__{name}__", nothing)
+
+
+def _show_cursor() -> None:
+    """Rich hides it while an answer is written, and a signal ends koda in the middle of that."""
+    for out in (sys.__stdout__, sys.__stderr__):          # Rich puts something of its own in the place of sys.stdout
+        if out and out.isatty() and select.select([], [out], [], 0)[1]:
+            os.write(out.fileno(), b"\x1b[?25h")
 
 
 def main(argv=None) -> int:
+    _open_streams()
+    # Half a character, as Backspace leaves it on some terminals, is no reason to end, nor is one the terminal's encoding lacks.
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     proc.clean_up_at_exit()
+    proc.before_a_signal(_show_cursor)
 
     def options(**again) -> argparse.ArgumentParser:
         """In front of the subcommand and behind it. again: for behind, where an option nobody gave must not undo the one in front."""
@@ -877,18 +926,22 @@ def main(argv=None) -> int:
     if "--" in raw and "mcp" in raw[:raw.index("--")]:
         i = raw.index("--")
         raw, after = raw[:i], raw[i + 1:]
-    args = p.parse_args(raw)
+    try:
+        args = p.parse_args(raw)
+    finally:            # --help and --version end here
+        _drop_unread()
     if after:
         args.command = after
-    # Half a character, as Backspace leaves it on some terminals, is no reason to end, nor is one the terminal's encoding lacks.
-    for stream in (sys.stdin, sys.stdout):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="replace")
     for stream in (sys.stdout, sys.stderr):     # a program that starts koda can have set them not to wait for a reader who is slow
         with suppress(OSError, ValueError, AttributeError):
             os.set_blocking(stream.fileno(), True)
-    if not os.path.isdir(args.workspace):       # a slip must not make a new project of that name
+    try:
+        os.scandir(args.workspace).close()
+    except (FileNotFoundError, NotADirectoryError):       # a slip must not make a new project of that name
         _err(phrase("start.no_folder", path=args.workspace))
+        return 2
+    except OSError as e:
+        _err(phrase("start.closed_folder", why=e))
         return 2
     try:
         return args.func(args)

@@ -68,3 +68,21 @@ def test_another_version_of_langfuse_does_not_fail_a_turn(without):
     assert (("end",) in log) is (without != "start_as_current_observation")
     with pytest.raises(KeyError, match="of the turn"), tracer.turn("제목", "질의"):
         raise KeyError("of the turn")
+
+
+def test_no_conversation_goes_to_langsmith_because_of_the_environment(monkeypatch):
+    """The variables are there for an app that the user writes."""
+    from langchain_core.tracers.context import _tracing_v2_is_enabled
+
+    import koda.tracing  # noqa: F401
+    for name in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"):
+        monkeypatch.setenv(name, "true")
+    assert not _tracing_v2_is_enabled()
+
+
+def test_the_older_variable_of_langchain_ends_no_request(monkeypatch):
+    from langchain_core.callbacks import CallbackManager
+
+    import koda.tracing  # noqa: F401
+    monkeypatch.setenv("LANGCHAIN_TRACING", "true")
+    assert CallbackManager.configure() is not None

@@ -159,3 +159,14 @@ def test_projects_in_a_home_folder_that_is_a_repository_are_kept_apart(tmp_path)
     for name in ("shop", "bank"):
         (tmp_path / "work" / name).mkdir(parents=True)
     assert M.project_of(tmp_path / "work/shop") == tmp_path / "work/shop" != M.project_of(tmp_path / "work/bank")
+
+
+def test_a_memory_that_was_written_in_with_another_editor_can_be_read(memory, home):
+    memory.remember("답은 짧게", "user")
+    path = home / ".koda/memory/user.md"
+    path.write_bytes(path.read_text(encoding="utf-8").encode("cp949"))
+    assert memory.items("user") == ["답은 짧게"] and memory.remember("표로 정리한다", "user") and memory.items("user") == ["답은 짧게", "표로 정리한다"]
+    path.write_bytes(path.read_bytes() + "- a line of PowerShell\r\n".encode("utf-16-le") + b"- one \xc7 byte\n")
+    assert memory.remember("끝", "user")          # and loses nothing
+    assert memory.items("user") == ["답은 짧게", "표로 정리한다", "a line of PowerShell", "one \ufffd byte", "끝"]
+    path.read_text(encoding="utf-8").encode()

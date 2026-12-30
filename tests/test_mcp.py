@@ -18,7 +18,7 @@ from langchain_core.tools import StructuredTool
 import koda.mcp as M
 from koda import trust
 from koda.config import store_of
-from koda.facts import Fact
+from koda.facts import Fact, said
 from koda.mcp import connect_mcp, mcp_dirs, mcp_servers
 
 
@@ -121,12 +121,12 @@ def test_a_server_that_fails_leaves_the_others_alone(tmp_path, monkeypatch):
     _fake_adapters(monkeypatch, [])
     by = {s.name: s for s in asyncio.run(M.connect_mcp(tmp_path))}
     assert [t.name for t in by["ok"].tools] == ["mcp__ok__echo"] and not by["ok"].error
-    assert by["bad"].tools == by["late"].tools == by["odd"].tools == [] and by["bad"].error == "ConnectionError: refused"
-    assert "0.1초 안에" in by["late"].error and "startup_timeout" in by["late"].error and by["odd"].error.startswith("TypeError")
+    assert by["bad"].tools == by["late"].tools == by["odd"].tools == [] and by["bad"].error == "서버에 연결하지 못했다(refused)"
+    assert "0.1초 안에" in by["late"].error and "startup_timeout" in by["late"].error and "startup_timeout 의 값은 30 꼴이어야 한다" in by["odd"].error
     assert isinstance(by["late"].error, Fact)           # so that the person hears it in a language of their own
     said = []
     assert [t.name for t in asyncio.run(M.load_mcp_tools(tmp_path, on_log=said.append))] == ["mcp__ok__echo"]
-    assert "MCP 'bad' 로드 실패(건너뜀): ConnectionError: refused" in said
+    assert "MCP 'bad' 로드 실패(건너뜀): 서버에 연결하지 못했습니다(refused)" in said
     M.close_mcp()
 
 
@@ -226,7 +226,7 @@ def test_a_server_that_has_ended_is_named_and_the_next_call_starts_it_again(proc
         assert await asyncio.gather(_says(ping), _says(ping)) == ["pong"] * 2             # two at once start it once
         assert len(process.started()) == 2 and server.error == ""
         for _ in range(2):
-            with pytest.raises(M.ServerGone, match="Connection closed"):
+            with pytest.raises(M.ServerGone, match="서버가 답하지 않고 끝났다"):
                 await die.ainvoke({})
         assert await _says(ping) == "pong" and len(process.started()) == 4
 
@@ -295,7 +295,7 @@ def test_an_http_server_that_refuses_a_call_is_named_with_its_status(monkeypatch
         spec = {"url": "http://web.invalid/mcp", "transport": "streamable_http", "httpx_client_factory": client}
         server = await M.connect_server(M.McpServer("web", "user", spec))
         [find] = server.tools
-        for why in ("429 Too Many Requests", "401 Unauthorized", "Session terminated"):
+        for why in ("429 Too Many Requests", "401 Unauthorized", "404"):
             with pytest.raises(M.ServerGone, match=why):
                 await find.ainvoke({})
             assert why in server.error
@@ -359,13 +359,50 @@ def test_a_call_ends_when_its_session_breaks(monkeypatch):
     M.close_mcp()
 
 
+def test_a_tool_whose_arguments_cannot_be_read_is_left_out(tmp_path, monkeypatch):
+    """Every request takes all tools along, so this one would fail them all."""
+    _write(tmp_path, "s.json", {"mcpServers": {"web": {"url": "http://web"}}})
+    _fake_adapters(monkeypatch, [])
+
+    async def load_mcp_tools(session):
+        async def look(**kw) -> str:
+            return ""
+        broken = {"type": "object", "properties": {"q": {"$ref": "#/components/schemas/Filter"}}}
+        return [StructuredTool.from_function(coroutine=look, name=name, description="x", args_schema=schema) for name, schema in (("good", {"type": "object", "properties": {}}), ("odd\x1b]52;c;x", broken))]
+
+    monkeypatch.setattr("langchain_mcp_adapters.tools.load_mcp_tools", load_mcp_tools)
+    said = []
+    tools = asyncio.run(M.load_mcp_tools(tmp_path, said.append))
+    assert [t.name for t in tools] == ["mcp__web__good"] and said[-1].endswith("뺀 것: odd\ufffd]52;c;x")          # nor does its name reach the clipboard
+    M.close_mcp()
+
+
+def test_what_a_server_says_itself_is_passed_on():
+    from mcp import McpError
+    from mcp.types import CONNECTION_CLOSED, ErrorData
+    told = lambda code, message: said(M._describe(McpError(ErrorData(code=code, message=message))))
+    assert told(CONNECTION_CLOSED, "API key is missing") == "API key is missing" and told(CONNECTION_CLOSED, "Connection closed") == "서버가 답하지 않고 끝났습니다"
+    assert told(32600, "Session terminated") == "서버가 이 주소나 세션을 모릅니다(404)"
+    assert said(M._describe(httpx.ConnectError("[Errno 8] nodename nor servname provided"))) == "서버에 연결하지 못했습니다(nodename nor servname provided)"
+
+
+def test_a_log_that_is_closed_keeps_no_server_from_its_work(tmp_path):
+    path = tmp_path / "logs" / "mcp.log"
+    path.parent.mkdir()
+    path.write_text("x")
+    path.chmod(0o400)
+    with M._log(path) as log:
+        log.write("lost")
+    assert path.read_text() == "x"
+
+
 def test_nothing_the_sdk_logs_reaches_the_terminal(tmp_path):
     # It goes to stderr by itself where nobody listens, with `koda run` into the log of a CI.
-    script = f"""import asyncio, koda.mcp as M
+    script = f"""import asyncio, koda.cli, koda.mcp as M
 spec = {{"command": {sys.executable!r}, "args": ["-c", "print('no message')"], "transport": "stdio"}}
 print(asyncio.run(M.connect_server(M.server_of("x", spec))).error)"""
     ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
-    assert (ended.stdout, ended.stderr) == ("McpError: Connection closed\n", "")
+    assert (ended.stdout, ended.stderr) == ("서버가 답하지 않고 끝났다\n", "")
 
 
 @pytest.mark.parametrize("error, said", [

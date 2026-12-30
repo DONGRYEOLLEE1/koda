@@ -206,8 +206,8 @@ class Checkpoints:
     def _project_objects(self) -> dict:
         """The objects of the project's own repository, for reading, so that the first snapshot does not store every file again."""
         with suppress(TimeoutError):
-            if r := _ask_git(self.root, "rev-parse", "--path-format=absolute", "--git-path", "objects"):
-                return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": os.fsdecode(r.stdout).rstrip("\n")}
+            if r := _ask_git(self.root, "rev-parse", "--git-path", "objects"):
+                return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str((self.root / os.fsdecode(r.stdout).rstrip("\n")).resolve())}
         return {}
 
     def _git(self, *args: str, stdin=None, stdout=subprocess.PIPE, borrow: bool = True) -> bytes:
@@ -476,6 +476,7 @@ class Checkpoints:
 
     def _kept(self, record: str) -> dict:
         """What record() has written."""
+        os.stat(self.root)          # one that was renamed is not the fault of the record
         try:
             kept = json.loads(self._git("cat-file", "blob", record))
         except TimeoutError:
@@ -532,7 +533,7 @@ class Checkpoints:
         kept, plan = self._kept(record), self.plan(record)
         todo = sorted(plan.own + plan.others * others, key=lambda c: c.old != "")       # what was added goes first: the old file may need its place
         closed = kept["modes"] if "files" in kept else self._about(kept["before"])["closed"]
-        restored, stays = [], dict(plan.stays if others else plan.without_others)
+        restored, stays, why = [], dict(plan.stays if others else plan.without_others), None
         aside = self.dir.parent / "undone" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:4]}"
         with tempfile.TemporaryFile() as contents:
             if ids := [c.old for c in todo if c.old]:
@@ -546,8 +547,11 @@ class Checkpoints:
                 try:
                     self._put_back(c, data, aside, closed.get(c.path) or (0o777 if c.old_mode == "100755" else 0o666))
                     restored.append(c)
-                except (OSError, ValueError):       # the others can still go back
+                except (OSError, ValueError) as e:       # the others can still go back
                     stays[c.path] = ""
+                    why = why or getattr(e, "errno", None) and e
+        if why and not restored:        # a folder that cannot be written, or a full disk
+            raise why
         for folder in self._about(kept["before"]).get("empty", ()) if restored and "files" not in kept else ():
             if not behind_link(self.root, folder):
                 with suppress(OSError):         # something else is there now

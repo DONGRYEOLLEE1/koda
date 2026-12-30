@@ -92,7 +92,7 @@ Provider table and tuning variables: [configuration.md](configuration.md). Per-p
 
 ## Tracing (Langfuse)
 
-- Traces go to Langfuse, not to local files: to the address in `LANGFUSE_HOST`, when both keys are given too. There is no default address. With the keys alone, which may belong to your own app, koda traces nothing and says so.
+- Traces go to Langfuse, not to local files: to the address in `LANGFUSE_HOST`, when both keys are given too. There is no default address. With the keys alone, which may belong to your own app, koda traces nothing and says so. For the same reason nothing goes to LangSmith, whatever `LANGSMITH_TRACING` says.
 - One trace per turn, named after the session title, with the request and final answer as input and output. `session_id` groups a conversation in the Langfuse Sessions view.
 - Child observations hold tool I/O and token usage per model call.
 - Without keys, or if the auth check fails, tracing turns off quietly and never fails a turn. `docker compose up -d` starts a local stack at `http://localhost:28900`.

@@ -6,7 +6,7 @@ import shutil
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
@@ -212,7 +212,7 @@ class Session:
             "turns": len(turns),
             "first_task": turns[0]["task"] if turns else "",
             "branch": data["branch"],
-            "updated": data["updated_at"] or data["created_at"],
+            "updated": float(data["updated_at"] or data["created_at"] or 0),
         }
 
     # --- on disk ---
@@ -257,10 +257,12 @@ class Session:
         self._set(data, Transcript.load(log) if log.is_file() else Transcript(log))
 
     def _set(self, data: dict, transcript: Transcript) -> None:
-        self.turns, self.transcript = data.get("turns", []), transcript
+        self.turns, self.transcript = data.get("turns") or [], transcript
+        for turn in self.turns[:-1]:        # only the last can be without an answer. Another program may have written in the file
+            turn.setdefault("answer", "")
         self.title, self.title_manual = tame(data.get("title", "")), data.get("title_manual", False)
         self.created_at = data.get("created_at") or (transcript.entries[0].at if transcript.entries else self.created_at)
-        self.updated_at, self.branch, self.reviewed = data.get("updated_at", 0.0), data.get("branch", ""), data.get("reviewed", 0)
+        self.updated_at, self.branch, self.reviewed = data.get("updated_at") or 0.0, data.get("branch", ""), data.get("reviewed", 0)
         self.seen = Seen(data.get("seen") if transcript.entries else None)      # the agent has seen nothing without the conversation
         self._add_missing()
 
@@ -303,7 +305,8 @@ class Session:
             except _DAMAGED:
                 continue
             for name in (path, log, old / f"{id}.lock"):
-                name.unlink(missing_ok=True)
+                with suppress(OSError):         # a koda in a container has left them as root
+                    name.unlink()
             moved = True
         return moved
 

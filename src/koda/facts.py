@@ -26,6 +26,11 @@ def fact(name: str, /, **fields) -> Fact:
     return _with(section(file or "facts", key, **fields), phrase(name if file else f"fact.{name}", **fields), [name, {field: stored(value) for field, value in fields.items()}])
 
 
+def in_words(e: Exception, words: str = "") -> Fact:
+    """The model gets an error as Python tells it, the person in these words, or in those for what the system has against a file or a program."""
+    return _with(f"{type(e).__name__}: {e}", words or said(e))
+
+
 def joined(by: str, parts: Iterable[str]) -> Fact:
     parts = list(parts)
     return _with(by.join(parts), by.join(map(said, parts)), [by, [stored(part) for part in parts]])
@@ -34,7 +39,7 @@ def joined(by: str, parts: Iterable[str]) -> Fact:
 def stored(what: object) -> object:
     """For a file: what again() makes a fact of."""
     carried = what.args[0] if isinstance(what, Exception) and what.args else what
-    return getattr(carried, "known_as", None) or (what if isinstance(what, (int, float)) else str(what))
+    return getattr(carried, "known_as", None) or (what if isinstance(what, (int, float)) else said(what))
 
 
 def names(kept: object) -> set[str]:

@@ -90,7 +90,7 @@ What koda has to tell both the model and the person, as the model reads it. The 
 {path} (원래 {old})
 
 ## no_way_back_start
-git 이 없거나 폴더가 너무 커서, 턴을 시작할 때의 파일을 기록하지 못했다
+턴을 시작할 때의 파일을 기록하지 못했다. git 이 없거나, 폴더가 너무 크거나, ~/.koda 에 쓸 수 없다
 
 ## no_way_back_end
 턴이 끝난 뒤의 파일을 기록하지 못했다: {why}
@@ -137,6 +137,15 @@ git {command} 이(가) {seconds}초 안에 끝나지 않았다
 ## server_slow
 {seconds}초 안에 준비되지 않았다. 설정의 startup_timeout 으로 바꿀 수 있다
 
+## server_not_reached
+서버에 연결하지 못했다({why})
+
+## server_unknown
+서버가 이 주소나 세션을 모른다(404)
+
+## server_ended
+서버가 답하지 않고 끝났다
+
 ## server_not_found
 {path} 을(를) 찾을 수 없다
 
@@ -160,6 +169,12 @@ git {command} 이(가) {seconds}초 안에 끝나지 않았다
 
 ## server_no_object
 {{…}} 꼴이 아니다
+
+## server_bad_value
+{name} 의 값은 {example} 꼴이어야 한다
+
+## server_no_target
+형식 오류: 시작할 명령(command)도 접속할 주소(url)도 없다
 
 ## server_no_file
 파일이 아니다

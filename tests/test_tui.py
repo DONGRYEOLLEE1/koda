@@ -2638,7 +2638,7 @@ def test_mcp_add_rejects_garbage(tmp_path, monkeypatch):
             assert await _wait(pilot, lambda: isinstance(app.screen, McpAddScreen))
             app.screen.query_one("#mcp_add_input").value = "{망가진 json"
             await pilot.press("enter")
-            assert await _wait(pilot, lambda: _said(app, "추가하지 못했습니다: Expecting property name"))
+            assert await _wait(pilot, lambda: _said(app, "추가하지 못했습니다: JSON 이 아닙니다: Expecting property name"))
             assert not list(g.glob("*.json"))                          # 아무 파일도 만들지 않는다
     asyncio.run(go())
 
@@ -2760,7 +2760,7 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
             assert await _wait(pilot, lambda: _said(app, "저장 실패"))
             await pilot.press("escape")
             await _submit(pilot, "/remember 테스트는 make check")
-            assert await _wait(pilot, lambda: _said(app, "Permission denied") and app.query_one("#prompt").text.startswith("/remember"))
+            assert await _wait(pilot, lambda: _said(app, "권한 없음") and app.query_one("#prompt").text.startswith("/remember"))
             await _submit(pilot, "/model m provider=local base_url=http://xn--")
             assert await _wait(pilot, lambda: _said(app, "Invalid IDNA hostname"))
             for theme in app.available_themes:                      # /theme lists them all
@@ -2770,7 +2770,7 @@ def test_slips_do_not_end_koda_and_the_turn_at_work(tmp_path, monkeypatch, home)
                 await pilot.pause()
             for name in ("5168b737 2", "broken"):
                 await _submit(pilot, f"/resume {name}")
-                assert await _wait(pilot, lambda: app._active_id == "5168b737 2" and (name != "broken" or _said(app, "읽지 못했습니다: broken")))
+                assert await _wait(pilot, lambda: app._active_id == "5168b737 2" and (name != "broken" or _said(app, "세션 broken 의 파일을 읽지 못했습니다: ")))
             go_on["go"] = True
             assert await _wait(pilot, lambda: not at_work.busy) and [t["task"] for t in at_work.session.turns] == ["긴 일"]
     asyncio.run(go())
@@ -4017,3 +4017,78 @@ def test_no_control_sequence_of_a_file_or_an_answer_reaches_the_terminal(tmp_pat
             assert await _wait(pilot, lambda: "질문" in drawn() and "제목" in drawn()) and not re.search("[\x1b\x07]", drawn())
 
     asyncio.run(go())
+
+
+def test_a_path_with_brackets_is_no_markup(tmp_path):
+    """As the routes of Next.js have them. One with a sign Textual reads as markup would end koda."""
+    for name in ("app/[id]/page.tsx", "data/sales[date=2026-12-30].csv"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x")
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.press("@")
+            assert await _wait(pilot, lambda: app.query_one("#path_picker").option_count >= 4)
+            shown = [str(app.query_one("#path_picker").get_option_at_index(n).prompt) for n in range(app.query_one("#path_picker").option_count)]
+            assert {"app/[id]/page.tsx", "data/sales[date=2026-12-30].csv"} <= set(shown)
+    asyncio.run(go())
+
+
+def test_what_cannot_be_done_is_said_with_what_it_was(tmp_path, home, monkeypatch):
+    """The folder is gone, the name cannot be kept, there is no such theme, and Textual cannot save the screen."""
+    from textual.events import DeliveryFailed
+    from koda.config import ModelSettings
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    def closed(self):
+        raise PermissionError(13, "Permission denied", "/a")
+
+    async def go():
+        app = _make_app(ws, None)
+        app._settings = ModelSettings(_env_file=None, koda_theme="solarized")
+        async with app.run_test(size=(120, 35)) as pilot:
+            told = lambda: " | ".join(str(n.message) for n in app._notifications)
+            assert "알 수 없는 테마: solarized" in told()
+            app.post_message(DeliveryFailed("k", FileNotFoundError(2, "No such file or directory", "/h/Downloads/a.svg"), "screenshot"))
+            assert await _wait(pilot, lambda: "화면을 저장하지 못했습니다: 없는 파일이나 폴더 (/h/Downloads/a.svg)" in told()) and "Failed" not in told()
+            monkeypatch.setattr(Session, "working", closed)
+            await app._cmd_rename("이름")
+            assert await _wait(pilot, lambda: "/rename 을(를) 끝내지 못했습니다: 권한 없음 (/a)" in told())
+            monkeypatch.undo()
+            ws.rename(tmp_path / "moved")
+            await _submit(pilot, "안녕")
+            assert await _wait(pilot, lambda: _footers(app))
+            assert "작업하던 폴더가 없습니다: " in _footers(app)[0] and app.query_one("#prompt").text == "안녕"
+    asyncio.run(go())
+
+
+def test_a_terminal_that_is_cut_off_does_not_keep_koda_alive(tmp_path):
+    class CutOff:
+        def write(self, text=""):
+            threading.Event().wait()
+
+        close = write
+
+        def stop_application_mode(self):
+            self.write("\x1b[?25h")
+
+    app = _make_app(tmp_path, None)
+    app._driver = CutOff()
+    ending = threading.Thread(target=app.give_back_terminal, daemon=True)
+    ending.start()
+    ending.join(10)
+    assert not ending.is_alive()
+
+
+def test_a_setting_is_kept_in_a_file_that_is_no_utf8(tmp_path, home):
+    (home / ".koda").mkdir()
+    (home / ".koda/.env").write_bytes("# 내 설정\nMODEL=m\n".encode("cp949"))
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test(size=(120, 35)):
+            assert app._keeps("KODA_THEME", "dracula")
+    asyncio.run(go())
+    assert (home / ".koda/.env").read_bytes().decode("cp949").splitlines() == ["# 내 설정", "MODEL=m", "KODA_THEME='dracula'"]

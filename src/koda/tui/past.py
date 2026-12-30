@@ -1,6 +1,7 @@
 """A turn that is over, drawn again from the log of its session: what was said on the way to the answer, a line for the steps in between, and the pictures."""
 from __future__ import annotations
 
+import os
 from functools import cache, partial
 from itertools import takewhile
 from typing import NamedTuple
@@ -183,7 +184,7 @@ def way_of(session: Session, turn: dict) -> Way:
         if now.calls:
             out.append(ProcessGroup.of(now.calls, int(now.ended - now.began), partial(drawn, now.calls)))
             calls.extend(now.calls)
-        if pictures := [files / name for name in now.pictures if is_new(name, pictured) and (files / name).is_file()]:
+        if pictures := [files / name for name in now.pictures if is_new(name, pictured) and os.path.isfile(files / name)]:
             out.append(Pictures(pictures))
         lines += 2
         now = _Stretch(at)

@@ -6,14 +6,19 @@ import asyncio
 import json
 import shlex
 import sys
+from contextlib import suppress
 
+from .cli import _err, _say
 from .mcp import (
     McpServer,
+    child_log_path,
     close_mcp,
     config_path,
     connect_server,
+    definitions_in,
     filled,
     find_config,
+    last_words,
     mcp_dirs,
     mcp_servers,
     remove_config,
@@ -26,21 +31,19 @@ from .words import phrase, said
 SCOPES = {"user": phrase("mcp.scope.user"), "project": phrase("mcp.scope.project")}
 
 
-def _err(msg: str) -> None:
-    sys.stderr.write(msg + "\n")
-
-
 def _from_snippet(text: str, name: str) -> tuple[str, dict]:
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise ValueError(phrase("setting.no_json", error=e)) from None
     servers = data.get("mcpServers", data) if isinstance(data, dict) else None
     if not servers or not isinstance(servers, dict) or not all(isinstance(spec, dict) for spec in servers.values()):
         raise ValueError(phrase("mcp.wrong.no_servers"))
-    if len(servers) == 1:
-        [(own, spec)] = servers.items()
-        return name or own, spec
-    if name not in servers:
+    if len(servers) > 1 and name not in servers:
         raise ValueError(phrase("mcp.wrong.several", servers=", ".join(servers)))
-    return name, servers[name]
+    own = name if len(servers) > 1 else next(iter(servers))
+    filled(servers[own], {})        # a value of another kind than it has to be
+    return name or own, servers[own]
 
 
 def spec_from_text(text: str, name: str = "") -> tuple[str, dict]:
@@ -63,7 +66,7 @@ def _spec_from_args(args) -> tuple[str, dict]:
         raise ValueError(phrase("mcp.wrong.no_name_typed"))
     elif args.url:
         name, spec = args.name, {"url": args.url}
-    elif args.command:
+    elif any(args.command):
         name, spec = args.name, {"command": args.command[0], "args": args.command[1:]}
     else:
         raise ValueError(phrase("mcp.wrong.nothing_to_add"))
@@ -71,34 +74,44 @@ def _spec_from_args(args) -> tuple[str, dict]:
         key, _, value = h.partition(":")
         if not value:
             raise ValueError(phrase("mcp.wrong.not_a_header", header=h))
-        spec.setdefault("headers", {})[key.strip()] = value.strip()
+        spec["headers"] = {**(spec.get("headers") or {}), key.strip(): value.strip()}
     for e in args.env or []:
-        key, _, value = e.partition("=")
-        if not key:
+        key, given, value = e.partition("=")
+        if not (key and given):
             raise ValueError(phrase("mcp.wrong.not_a_variable", variable=e))
-        spec.setdefault("env", {})[key.strip()] = value
+        spec["env"] = {**(spec.get("env") or {}), key.strip(): value}
     if args.timeout:
         spec["startup_timeout"] = args.timeout
     return name, spec
 
 
-def _probe(name: str, spec: dict, workspace: str) -> McpServer:
-    """Connects a server once, before it is saved."""
+def _probe(name: str, spec: dict, workspace: str) -> tuple[McpServer, str]:
+    """(the server, connected once before it is saved, what its program has said when it could not be)."""
+    server = server_of(name, filled(spec), workspace)
+    server.log = child_log_path(workspace).with_name("mcp-add.log")          # not the one into which the servers of another koda write
+    with suppress(OSError):
+        server.log.unlink()
     try:
-        return asyncio.run(connect_server(server_of(name, filled(spec), workspace)))
+        asyncio.run(connect_server(server))
     finally:
         close_mcp()
+    heard = last_words(spec, server.log) if server.error else []
+    return server, "\n".join([phrase("mcp.terminal.last_words", path=server.log), *(f"  {line}" for line in heard)]) if heard else ""
 
 
 def cmd_add(args) -> int:
     try:
         name, spec = _spec_from_args(args)
-        server = None if args.no_probe else _probe(name, spec, args.workspace)
+        server, heard = (None, "") if args.no_probe else _probe(name, spec, args.workspace)
     except ValueError as e:
         _err(phrase("mcp.terminal.not_added", why=e))
         return 2
     if server:
-        print(phrase("mcp.terminal.not_reached", error=server.error) if server.error else phrase("mcp.terminal.reached", n=len(server.tools)))
+        _say((phrase("mcp.terminal.not_reached", error=server.error) if server.error else phrase("mcp.terminal.reached", n=len(server.tools))) + "\n")
+        if heard:
+            _err(heard)
+        if server.left_out:
+            _err(phrase("mcp.left_out", server=name, tools=", ".join(server.left_out)))
         if server.error and not args.force:
             _err(phrase("mcp.terminal.not_saved"))
             return 1
@@ -108,46 +121,61 @@ def cmd_add(args) -> int:
     except ValueError as e:
         _err(phrase("mcp.terminal.not_saved_unreadable", path=path, error=e))
         return 1
-    print(phrase("mcp.terminal.saved", server=name, path=path))
+    except OSError as e:
+        _err(phrase("mcp.not_added", error=e))
+        return 1
+    _say(phrase("mcp.terminal.saved", server=name, path=path) + "\n")
     return 0
 
 
 def cmd_list(args) -> int:
     servers = mcp_servers(mcp_dirs(args.workspace, args.mcps_dir), cwd=args.workspace)
     if not servers:
-        print(phrase("mcp.terminal.none"))
+        _say(phrase("mcp.terminal.none") + "\n")
         return 0
     states = {name: phrase(f"mcp.state.{name}") for name in ("on", "off", "broken")}
     wide, scope = max(8, *map(len, states.values())), max(5, *map(len, SCOPES.values()))
     for s in servers:
         state = states["off" if not s.enabled else "broken" if s.error else "on"]
-        print(f"{s.name:<18} {state:<{wide}} {SCOPES[s.scope]:<{scope}} {s.transport:<6} {s.target}" + (f"\n    {said(s.error)}" if s.error else ""))
+        _say(f"{s.name:<18} {state:<{wide}} {SCOPES[s.scope]:<{scope}} {s.transport:<6} {s.target}\n" + (f"    {said(s.error)}\n" if s.error else ""))
     return 0
 
 
+def _unknown(args) -> int:
+    """No file that can be read has this server. One that cannot be read may have it."""
+    _err(phrase("mcp.terminal.unknown", server=args.name))
+    for name, why in {name: why for folder in mcp_dirs(args.workspace, args.mcps_dir) for name, why in definitions_in(folder, {})[1].items()}.items():
+        _err(f"  {name}: {said(why)}")
+    return 1
+
+
 def cmd_remove(args) -> int:
-    path = remove_config(args.name, args.workspace, args.mcps_dir)
-    if path is None:
-        _err(phrase("mcp.terminal.unknown", server=args.name))
+    try:
+        path = remove_config(args.name, args.workspace, args.mcps_dir)
+    except OSError as e:
+        _err(phrase("mcp.not_deleted", error=e))
         return 1
-    print(phrase("mcp.terminal.removed", server=args.name, path=path))
+    if path is None:
+        return _unknown(args)
+    _say(phrase("mcp.terminal.removed", server=args.name, path=path) + "\n")
     return 0
 
 
 def _set_enabled(args, enabled: bool) -> int:
     path = find_config(args.name, args.workspace, args.mcps_dir)
     if path is None:
-        _err(phrase("mcp.terminal.unknown", server=args.name))
-        return 1
+        return _unknown(args)
     try:
-        if args.here:       # one line on top of the definition, which stays where it is
-            path = write_config(config_path(args.name, "project", args.workspace, args.mcps_dir), args.name, {"enabled": enabled})
-        else:
-            set_enabled(path, args.name, enabled)
+        if args.here:
+            path = config_path(args.name, "project", args.workspace, args.mcps_dir)
+        set_enabled(path, args.name, enabled)
     except ValueError as e:
-        _err(phrase("mcp.terminal.not_changed", error=e))
+        _err(phrase("mcp.terminal.not_changed", error=e, path=path))
         return 1
-    print(phrase("mcp.terminal.turned_on" if enabled else "mcp.terminal.turned_off", server=args.name, path=path))
+    except OSError as e:
+        _err(phrase("mcp.not_saved", error=e))
+        return 1
+    _say(phrase("mcp.terminal.turned_on" if enabled else "mcp.terminal.turned_off", server=args.name, path=path) + "\n")
     return 0
 
 

@@ -92,7 +92,7 @@ provider 표와 튜닝 항목은 [configuration.ko.md](configuration.ko.md), pro
 
 ## 추적 (Langfuse)
 
-- 로컬 파일로 저장하지 않고 Langfuse 에 기록한다. `LANGFUSE_HOST` 와 두 키를 모두 주었을 때만 그 주소로 보낸다. 기본 주소는 없다. 키만 있으면 사용자가 만드는 앱의 것일 수 있어 추적하지 않고 그렇다고 알린다.
+- 로컬 파일로 저장하지 않고 Langfuse 에 기록한다. `LANGFUSE_HOST` 와 두 키를 모두 주었을 때만 그 주소로 보낸다. 기본 주소는 없다. 키만 있으면 사용자가 만드는 앱의 것일 수 있어 추적하지 않고 그렇다고 알린다. 같은 까닭으로 `LANGSMITH_TRACING` 이 켜져 있어도 LangSmith 로는 아무것도 보내지 않는다.
 - 턴 하나가 trace 하나다. 이름은 세션 제목이고, 입력·출력은 질의와 최종 답변 원문이다. `session_id` 로 묶여 Langfuse Sessions 뷰에서 한 대화로 보인다.
 - 그 아래에 도구 입출력과 모델 호출별 토큰이 남는다.
 - 키가 없거나 인증 확인에 실패하면 조용히 꺼지고, 추적 실패가 턴을 실패시키지 않는다. `docker compose up -d` 로 로컬 스택(`http://localhost:28900`)을 띄운다.
