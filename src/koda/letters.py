@@ -1,5 +1,4 @@
-"""Words in letters that the user does not write. Models slip them into an answer, above all those of the language koda's prompts are in.
-Whether they are meant only the model can say, so it is told."""
+"""Words in letters that the user does not write. Models slip them into an answer. Whether they are meant only the model can say, so it is told."""
 from __future__ import annotations
 
 import re
@@ -27,9 +26,11 @@ def _known(said: str) -> set[str]:
 
 
 def foreign(text: str, said: str) -> bool:
-    """Whether most of `text`, outside of code, is in a script of which `said` has no letter. A name in it is not enough, and neither is a user who has not written a letter."""
-    known, scripts = _known(said), [script for c in _CODE.sub(" ", text) if (script := _script(c))]
-    return any(map(_script, said)) and 2 * sum(script not in known for script in scripts) > len(scripts)
+    """Whether a text is in another language than what the user has said, as far as letters tell: most of the one, outside of code, is in a script of which the other has no letter.
+    The letters of English are known to everybody, so English for somebody who writes Korean shows only in what the user has said."""
+    ours, theirs = ([script for c in _CODE.sub(" ", t) if (script := _script(c))] for t in (text, said))
+    lacks = lambda scripts, known: 2 * sum(script not in known for script in scripts) > len(scripts)
+    return bool(ours and theirs) and (lacks(ours, _known(said)) or lacks(theirs, _known(text)))
 
 
 def strange(text: str, said: str) -> list[str]:

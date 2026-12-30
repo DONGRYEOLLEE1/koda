@@ -11,7 +11,7 @@ from textual.widgets import Static
 
 from ..artifacts import ArtifactStore
 from ..facts import again
-from ..prompts import note_text
+from ..prompts import section
 from ..session import Session
 from ..textfile import tame
 from ..tools import ask, todo
@@ -96,13 +96,17 @@ class Call:
             finish_step(self.line, self.id, shown(tame(self.output)), self.ok, tame(self.diff))
 
 
+_FAILED = FAILED, section("korean", "failed") + " "       # the second in a log of koda 0.5
+
+
 class _Past(Call):
     def __init__(self, number: int, name: str, args: dict, result: Entry | None) -> None:
         super().__init__(str(number), name)
         self._args = args
         if result:
             said, ok = result.data["content"], result.data.get("ok", True)
-            self.ends(said if ok or not said.startswith(FAILED) else phrase("tool.error", text=said.removeprefix(FAILED)), ok, result.data.get("diff") or "")
+            sign = "" if ok else next(filter(said.startswith, _FAILED), "")
+            self.ends(phrase("tool.error", text=said.removeprefix(sign)) if sign else said, ok, result.data.get("diff") or "")
 
     def start(self) -> ToolStart:
         return ToolStart(self.id, self.name, about(self.name, self._args), shown(str(self._args.get("command") or "")))
@@ -134,7 +138,7 @@ class _Stretch:
 @cache
 def _cut_before_04() -> str:
     """What stands in place of the result where nobody has seen the end of a call. A log of koda 0.3 tells it by these words alone."""
-    return FAILED + note_text("interrupted")
+    return section("korean", "cut_before_04")
 
 
 def _fate(result: Entry | None) -> str:

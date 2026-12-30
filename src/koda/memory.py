@@ -145,7 +145,7 @@ class Memory:
     def read(self) -> str:
         """The text for a prompt, "" when nothing is remembered."""
         kept = {scope: _lines(self.entries(scope)) for scope in SCOPES}
-        return load_prompt("memory").format(**{place: text or "(없음)" for place, text in kept.items()}) if any(kept.values()) else ""
+        return load_prompt("memory").format(**{place: text or "(none)" for place, text in kept.items()}) if any(kept.values()) else ""
 
     def told(self) -> str:
         """The same for the person."""
@@ -170,12 +170,12 @@ class Memory:
             part, hits = _find(entries, replaces)
             if part:
                 if len(hits) != 1:
-                    raise ValueError(f"'{replaces}' 이(가) 들어 있는 항목이 {len(hits)}개다. 하나만 가리키게 적어라. 지금 항목:\n" + _lines(entries))
+                    raise ValueError(f"Entries with '{replaces}' in them: {len(hits)}. Write it so that it points to only one. The entries now:\n" + _lines(entries))
                 day, old = entries.pop(hits[0])
                 text = text.removeprefix(f"{day} ")         # copied along from the list
                 if _loses(old, part, text):
-                    raise WouldLose("항목은 통째로 바뀐다. 이 항목에서 text 에 없는 내용도 함께 사라지니, 남길 것은 text 에 같이 적어 다시 불러라. "
-                                    f"모두 버릴 것이면 replaces 에 항목 전체를 적는다. 지금 항목:\n- {old}")
+                    raise WouldLose("An entry is replaced as a whole. What is in this entry and not in text goes away with it, so write what is to stay into text as well and call again. "
+                                    f"If all of it is to go, write the whole entry into replaces. The entry now:\n- {old}")
             elif not text:
                 raise ValueError(fact("memory_empty"))
             known = text.casefold() in [t.casefold() for _, t in entries]
@@ -184,7 +184,7 @@ class Memory:
             if text and not known:
                 entries.append((date.today().isoformat(), text))
                 if len(_lines(entries)) > (room := load_model_settings().koda_memory_max_chars):
-                    raise MemoryFull(f"기억이 가득 찼다({room}자). 낡거나 덜 중요한 항목 하나를 replaces 로 가리켜 바꾸어라. 지금 항목:\n" + _lines(entries[:-1]))
+                    raise MemoryFull(f"The memory is full ({room} characters). Point with replaces to one entry that is outdated or matters less, and replace it. The entries now:\n" + _lines(entries[:-1]))
             if path.is_file():
                 path.with_suffix(".bak").write_bytes(path.read_bytes())
             tmp = path.with_suffix(".tmp")

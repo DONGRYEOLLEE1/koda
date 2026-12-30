@@ -34,14 +34,14 @@ SETTLE_MS = 300
 MOVING_S = 6            # a second and a half of the page's own time, on a slow machine
 DOC_HEIGHT_JS = "Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"
 MAX_CONSOLE_ERRORS = 50
-MAX_CONSOLE_CHARS = 300
+MAX_CONSOLE_CHARS = 400
 HTML_EXTENSIONS = frozenset({".html", ".htm"})
 
 PLAYWRIGHT_MISSING = (
-    "이 koda 에는 그릴 브라우저가 없다. 설치하지 말고 다른 확인만 한 뒤 화면은 보지 못했다고 답에 적어라. "
-    "사용자가 화면 도구를 쓰고 싶어 하면 koda 저장소의 docs/visual.md 에 설치 방법이 있다"
+    "This koda has no browser to draw with. Do not install one. Do only the other checks, and then say in the answer that you have not seen the screen. "
+    "If the user wants to use the screen tools, docs/visual.md in the repository of koda tells how to install one"
 )
-NOT_LOCAL = "로컬 파일과 localhost 만 렌더한다"
+NOT_LOCAL = "Only local files and localhost are rendered"
 
 # Pages that roll dice render the same bytes every time ...
 _DICE = """(() => {
@@ -84,14 +84,14 @@ PLAY_MS = 10_000
 def _played(script: str) -> str:
     """An expression that runs a script in the page and leaves in __koda_played what it came to. Dialogs would wait for somebody: they are answered with yes, and what they said is kept. A second window is only said to be open."""
     return f"""(async () => {{
-  const __koda = {{ dialogs: [], own: [window.alert, window.confirm, window.prompt, window.open], tab: (e) => {{ const a = e.target.closest && e.target.closest("a[target=_blank]"); if (a) __koda.dialogs.push("새 창: " + a.href); }}, hint: (e) => __koda.dialogs.push("입력란이 비었거나 맞지 않다(" + (e.target.id || e.target.name || e.target.type) + "): " + e.target.validationMessage) }};
+  const __koda = {{ dialogs: [], own: [window.alert, window.confirm, window.prompt, window.open], tab: (e) => {{ const a = e.target.closest && e.target.closest("a[target=_blank]"); if (a) __koda.dialogs.push("new window: " + a.href); }}, hint: (e) => __koda.dialogs.push("a field is empty or not valid (" + (e.target.id || e.target.name || e.target.type) + "): " + e.target.validationMessage) }};
   window.alert = (m) => {{ __koda.dialogs.push(String(m)); }};
   window.confirm = (m) => {{ __koda.dialogs.push(String(m)); return true; }};
   window.prompt = (m, given) => {{ __koda.dialogs.push(String(m)); return given === undefined ? "" : String(given); }};
   addEventListener("invalid", __koda.hint, true);
   addEventListener("click", __koda.tab, true);
   window.open = (where) => {{
-    __koda.dialogs.push("새 창: " + (where || "빈 창"));
+    __koda.dialogs.push("new window: " + (where || "an empty window"));
     const nothing = () => {{}};
     return {{ closed: false, close() {{ this.closed = true; }}, focus: nothing, blur: nothing, print: nothing, postMessage: nothing, addEventListener: nothing,
       location: {{ href: String(where || "") }}, document: {{ write: nothing, writeln: nothing, open: nothing, close: nothing, title: "", head: document.createElement("head"), body: document.createElement("body") }} }};
@@ -101,7 +101,7 @@ def _played(script: str) -> str:
     __koda.work = (async () => {{
 {script}
     }})();
-    __koda.value = await Promise.race([__koda.work, new Promise((_, no) => setTimeout(() => no(new Error("{PLAY_MS // 1000}초 안에 끝나지 않았다")), {PLAY_MS}))]);
+    __koda.value = await Promise.race([__koda.work, new Promise((_, no) => setTimeout(() => no(new Error("did not end within {PLAY_MS // 1000} seconds")), {PLAY_MS}))]);
     __koda.done = {{ value: __koda.value === undefined ? null : typeof __koda.value === "string" ? __koda.value : JSON.stringify(__koda.value) }};
   }} catch (e) {{
     __koda.done = {{ error: (e && e.name ? e.name + ": " : "") + (e && e.message || e) }};
@@ -167,11 +167,11 @@ class RenderResult:
 def parse_viewport(viewport: str) -> tuple[int, int]:
     m = re.fullmatch(r"\s*(\d+)\s*[xX×]\s*(\d+)\s*", viewport or "")
     if not m:
-        raise RenderError(f"뷰포트 형식이 잘못됐다(WxH, 예: {DEFAULT_VIEWPORT}): {viewport}")
+        raise RenderError(f"The viewport has the wrong form (WxH, for example {DEFAULT_VIEWPORT}): {viewport}")
     w, h = int(m.group(1)), int(m.group(2))
     if not (MIN_SIDE <= w <= MAX_SIDE and MIN_SIDE <= h <= MAX_SIDE) or w * h > MAX_AREA:
         raise RenderError(
-            f"뷰포트는 가로·세로 각 {MIN_SIDE}~{MAX_SIDE}, 면적 {MAX_AREA:,}px 이하여야 한다: {w}x{h}"
+            f"The viewport has to be {MIN_SIDE} to {MAX_SIDE} in width and in height, with an area of at most {MAX_AREA:,}px: {w}x{h}"
         )
     return w, h
 
@@ -192,7 +192,7 @@ def check_target(ws: Workspace, target: str) -> RenderTarget:
     """A workspace HTML file (opened as file://) or an http URL on 127.0.0.1 or localhost."""
     target = (target or "").strip()
     if not target:
-        raise RenderError("렌더 대상이 비어 있다")
+        raise RenderError("The target to render is empty")
     if "://" in target:
         u = urlparse(target)
         if u.scheme != "http" or (u.hostname or "").lower() not in LOCAL_HOSTS:
@@ -203,9 +203,9 @@ def check_target(ws: Workspace, target: str) -> RenderTarget:
     except SandboxError as e:
         raise RenderError(str(e)) from e
     if path.suffix.lower() not in HTML_EXTENSIONS:
-        raise RenderError(f"HTML 파일이 아니다(.html 또는 .htm): {target}")
+        raise RenderError(f"Not an HTML file (.html or .htm): {target}")
     if not path.is_file():
-        raise RenderError(f"파일이 없다: {target}")
+        raise RenderError(f"There is no such file: {target}")
     return RenderTarget(kind="file", target=target, url=path.as_uri(), path=path)
 
 
@@ -336,7 +336,7 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
             browser = p.chromium.launch(headless=True, timeout=LAUNCH_TIMEOUT_MS)
         except Exception as e:      # not installed, or on a Linux without the libraries it needs
             detail, _absent = " ".join(str(e).split()), Path(str(e).split("\n")[0].partition(" doesn't exist at ")[2].strip())
-            raise _NoBrowser(PLAYWRIGHT_MISSING if re.search("xecutable|install|missing", detail, re.I) else f"브라우저를 띄우지 못했다({detail[:MAX_CONSOLE_CHARS]}). {PLAYWRIGHT_MISSING}") from e
+            raise _NoBrowser(PLAYWRIGHT_MISSING if re.search("xecutable|install|missing", detail, re.I) else f"The browser could not be started ({detail[:MAX_CONSOLE_CHARS]}). {PLAYWRIGHT_MISSING}") from e
         try:
             context = browser.new_context(
                 viewport={"width": vw, "height": vh}, device_scale_factor=1, timezone_id="UTC", locale="en-US",
@@ -354,9 +354,9 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
                 response = page.goto(target.url, wait_until="load", timeout=GOTO_TIMEOUT_MS)
             except Exception as e:
                 if "Download is starting" in str(e):
-                    raise RenderError("브라우저가 대상을 다운로드로 처리했다. HTML 문서가 아니거나 서버가 "
-                                      "Content-Disposition: attachment 를 보낸다") from e
-                raise RenderError(f"페이지를 열 수 없다({type(e).__name__}): {_first_line(e)}") from e
+                    raise RenderError("The browser took the target for a download. It is not an HTML document, or the server sends "
+                                      "Content-Disposition: attachment") from e
+                raise RenderError(f"The page cannot be opened ({type(e).__name__}): {_first_line(e)}") from e
             if "original" in document_type:
                 content_type = document_type["original"].strip()
             else:
@@ -391,11 +391,11 @@ def _with_chromium(ws: Workspace, target: RenderTarget, viewport: tuple[int, int
             try:
                 png = page.screenshot(**shot)
             except Exception as e:
-                raise RenderError(f"스크린샷 실패({type(e).__name__}): {_first_line(e)}") from e
+                raise RenderError(f"The screenshot has failed ({type(e).__name__}): {_first_line(e)}") from e
             try:
                 boxes = extract_dom_boxes(page, store.png_size(png) or (vw, vh), EVALUATE_TIMEOUT_MS)
             except Exception as e:
-                raise RenderError(f"DOM 추출 실패({type(e).__name__}): {_first_line(e)}") from e
+                raise RenderError(f"Extracting the DOM has failed ({type(e).__name__}): {_first_line(e)}") from e
             at = "" if webkit._same(page.url, target.url) else page.url
         finally:
             browser.close()
@@ -418,11 +418,11 @@ def _with_webkit(ws: Workspace, target: RenderTarget, viewport: tuple[int, int],
         shot.boxes = boxes_from_raw(shot.boxes, store.png_size(shot.png) or viewport)
         return shot
     except webkit.Hung as e:
-        raise RenderError(f"페이지가 멈춰 그리지 못했다: {'script 나 그것이 부른 코드' if str(e) == 'script' else '페이지의 스크립트'}가 끝나지 않는 반복에 빠졌다. 사용자의 브라우저도 멈출 결함이니 반복이 끝나는 조건을 보라") from e
+        raise RenderError(f"The page hangs and could not be drawn: {'script, or code that it has called,' if str(e) == 'script' else 'a script of the page'} is caught in a loop that does not end. This fault would hang the user's browser too, so look at the condition that ends the loop") from e
     except ConnectionError as e:
-        raise RenderError(f"페이지를 열 수 없다: {target.url}" + (f" ({e})" if str(e) else "")) from e
+        raise RenderError(f"The page cannot be opened: {target.url}" + (f" ({e})" if str(e) else "")) from e
     except RuntimeError as e:
-        raise RenderError(f"macOS 의 WebKit 으로도 그리지 못했다({e}). {PLAYWRIGHT_MISSING}") from e
+        raise RenderError(f"It could not be drawn with the WebKit of macOS either ({e}). {PLAYWRIGHT_MISSING}") from e
 
 
 def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int, int], full_page: bool, script: str = "", running: list | None = None) -> RenderResult:
@@ -434,14 +434,14 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
             raise
         shot = _with_webkit(ws, target, viewport, full_page, script, running)
     if running and None in running:         # stopped: nothing is written for somebody who has gone
-        raise RenderError("중단됐다")
+        raise RenderError("Stopped")
     size, boxes, often = store.png_size(shot.png) or viewport, shot.boxes, Counter(_first_line(e) for e in shot.errors)
-    errors = [text + (f" ({n}번)" if n > 1 else "") for text, n in often.items()][:MAX_CONSOLE_ERRORS]
+    errors = [text + (f" ({n} times)" if n > 1 else "") for text, n in often.items()][:MAX_CONSOLE_ERRORS]
     if len(shot.png) > MAX_PNG_BYTES:
         for path in (store.png_path(ws, name), store.dom_path(ws, name), store.meta_path(ws, name),
                      store.render_path(ws, name, store.PARSE_SUFFIX)):
             path.unlink(missing_ok=True)
-        raise RenderError(f"렌더 결과가 5MB 를 넘는다({size[0]}x{size[1]}). 뷰포트를 줄여라")
+        raise RenderError(f"The render is larger than 5MB ({size[0]}x{size[1]}). Make the viewport smaller")
 
     png_file = store.save_png(ws, name, shot.png)
     dom_file = store.save_dom(ws, name, boxes, size)
@@ -465,7 +465,7 @@ def _evaluate(page, expression: str):
     try:
         return evaluate_isolated(page, expression, EVALUATE_TIMEOUT_MS)
     except Exception as e:
-        raise RenderError(f"페이지 평가 실패({type(e).__name__}): {_first_line(e)}") from e
+        raise RenderError(f"Evaluating in the page has failed ({type(e).__name__}): {_first_line(e)}") from e
 
 
 def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "", running: list | None = None, ports=set) -> RenderResult:
@@ -492,5 +492,5 @@ def render(ws: Workspace, target: str, viewport: str = DEFAULT_VIEWPORT, name: s
     for url in webkit.unheard(out.blocked_urls, late):        # nothing there was kept from the page
         dead.setdefault(urlparse(url).netloc, []).append(url)
     out.blocked_urls = [url for url in out.blocked_urls if url not in sum(dead.values(), [])]
-    out.console_errors = [*(f"불러오지 못함: {urls[0]}" + f" 외 {len(urls) - 1}개" * (len(urls) > 1) + " (그 포트에서 듣는 서버가 없었다. 떠 있는지, 포트가 맞는지 보라)" for urls in dead.values()), *out.console_errors][:MAX_CONSOLE_ERRORS]
+    out.console_errors = [*(f"not loaded: {urls[0]}" + f" and {len(urls) - 1} more" * (len(urls) > 1) + " (no server was listening at that port. See whether it is up and whether the port is right)" for urls in dead.values()), *out.console_errors][:MAX_CONSOLE_ERRORS]
     return out

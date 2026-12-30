@@ -56,7 +56,7 @@ class SessionTurn:
             self.session.forget()
         if did or log.unfinished >= 0:          # else it failed before the agent had it, and a note would speak of the request before
             seen = both_ends(log.writing.strip(), 3000)
-            self._tell("stopped", note_text("stopped", why=why, done=did or "(없음)", seen=seen or "(없음)"))
+            self._tell("stopped", note_text("stopped", why=why, done=did or "(none)", seen=seen or "(none)"))
         return said(did) or answer and phrase("turn.answer")
 
     def _tell(self, kind: str, text: str) -> None:

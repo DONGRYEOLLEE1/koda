@@ -166,7 +166,7 @@ def test_half_a_call_is_never_run_whatever_the_server_says(play, tmp_path, finis
     if finish is None:          # for a reply that broke off, so the same is asked again
         assert told == server.bodies[0]["messages"]
         return
-    assert "잘려" in told[-1]["content"] and json.loads(told[-2]["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"      # what goes back is valid JSON
+    assert "was cut off at the output limit" in told[-1]["content"] and json.loads(told[-2]["tool_calls"][0]["function"]["arguments"])["path"] == "a.py"      # what goes back is valid JSON
 
 
 def test_broken_connection_repeats_the_reply_and_runs_nothing_twice(play, tmp_path):

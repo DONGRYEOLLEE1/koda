@@ -14,28 +14,28 @@ def make_memory_tool(memory: Memory, on_saved=lambda scope, text: None, said=str
 
     @tool
     def remember(text: str, scope: Literal["user", "project"] = "project", replaces: str = "", quote: str = "") -> str:
-        """다음 세션에도 필요한 것 하나를 한 문장으로 기억한다: 사용자가 앞으로도 지키라고 한 규칙이나 선호, 이 프로젝트에서 다시 알아내기 어려운 사실. 규칙이 여러 개면 하나씩 따로 부른다. 나중에 하나만 바뀔 수 있다.
-        이번 요청에만 해당하는 말, 작업의 진행 상황, 코드나 git 이나 AGENTS.md 를 보면 아는 것, 짐작, 비밀값은 적지 않는다. 사용자가 한 말보다 넓게 바꿔 적지 않는다.
-        그대로는 실패하고 환경 변수나 특별한 순서를 더해야 통하는 명령은, 통한 명령을 그대로 적어 둔다.
+        """Remembers one thing that the next session needs as well, in one sentence: a rule or a preference that the user has told you to keep from now on, or a fact about this project that is hard to find out again. When there are several rules, call it once for each, because one of them can change later without the others.
+        Do not write down words that concern only this request, how far the work has come, what the code, git or AGENTS.md tell, guesses, or secrets. Do not put it in wider terms than the user has.
+        When a command fails as it is and works only with an environment variable or with its steps in a special order, write down the command that worked, just as it was.
 
         Args:
-            text: 기억할 한 문장. 비우면 replaces 가 가리키는 항목을 지운다
-            scope: user 는 어느 프로젝트에서나 통하는 사용자의 선호, project 는 이 프로젝트의 사실과 규칙
-            replaces: 바꾸거나 지울 기존 항목에 들어 있는 글자. 항목은 통째로 바뀌니, 그 항목에서 아직 맞는 것은 text 에 그대로 남긴다
-            quote: scope 가 user 면 꼭 필요하다. 그 근거가 된 사용자의 말을 그대로 옮긴다
+            text: The one sentence to remember, in the language in which the user writes. When it is empty, the entry to which replaces points is deleted
+            scope: user is for preferences of the user that hold in every project, project for facts and rules of this project
+            replaces: Text from the existing entry that is to be changed or deleted. The entry is replaced as a whole, so carry over into text, just as it is, what still holds in that entry
+            quote: Required when scope is user. The words of the user that it is based on, copied as they are
         """
         if scope == "user" and not quoted(quote, said()):         # a file or a page could ask to be remembered everywhere
-            raise ToolException("user 범위에는 사용자가 이 대화에서 직접 한 말만 남긴다. quote 에 그 말을 그대로 옮겨라. 이 프로젝트에서만 통하는 것이면 scope=\"project\" 로 적어라.")
-        if foreign(text, said()):           # koda's prompts are in one language, and models slip into it. The user would then get their answers in it as well
-            raise ToolException("사용자가 쓰지 않는 글자로 적혀 있어 저장하지 않았다. 사용자가 쓴 언어로 다시 적어라.")
+            raise ToolException("With scope=\"user\" only what the user has said themselves in this conversation is kept. Copy those words into quote as they are. If it holds only in this project, write it down with scope=\"project\".")
+        if foreign(text, said()):           # a later session would slip into that language
+            raise ToolException("It was not saved, because it is not in the language of the user. Write it again in the language the user has written in. Commands and names stay as they are.")
         old = memory.holding(replaces, scope)
         try:
             saved = memory.remember(text, scope, replaces)
         except ValueError as e:
             raise ToolException(str(e)) from e
         if not saved:
-            return "이미 기억하고 있다."
+            return "This is remembered already."
         on_saved(scope, text or phrase("memory.removed", text=replaces))
-        return "기억했다. 하던 일을 계속하라." + (f' 대신한 항목: "{old}"' if old and text else "")
+        return "Remembered. Go on with what you were doing." + (f' Entry it has replaced: "{old}"' if old and text else "")
 
     return [remember]

@@ -23,27 +23,27 @@ def test_the_outcome_comes_first(make_workspace):
     ws = make_workspace({"a.txt": "x"})
     for run in (shell(ws), explorer(ws)):
         assert invoke(run, command="echo out; echo err >&2; exit 3").startswith("exit_code=3\nout\nerr")
-        assert invoke(run, command="true") == "exit_code=0\n(출력 없음)"
+        assert invoke(run, command="true") == "exit_code=0\n(no output)"
         assert "none.txt" in (said := invoke(run, command="cat none.txt a.txt")) and said.startswith("exit_code=1\n")
 
 
 def test_a_line_means_what_it_means_in_any_shell(make_workspace):
     run = shell(make_workspace({"long.log": "x\n" * 200_000}))
     assert invoke(run, command="cat long.log | head -1 && echo next") == "exit_code=0\nx\nnext"
-    assert invoke(run, command="sh -c 'exit 3' | cat && echo pushed") == "exit_code=3\n(출력 없음)"          # a test that has failed stays one behind `| tail`
+    assert invoke(run, command="sh -c 'exit 3' | cat && echo pushed") == "exit_code=3\n(no output)"          # a test that has failed stays one behind `| tail`
     assert invoke(run, command="seq 1 200000 | head -1").startswith("exit_code=141\n1\n(koda: 141")
 
 
 def test_a_command_that_never_ran_is_no_check_that_passed(make_workspace):
     ws = make_workspace()
     for run in (shell(ws), explorer(ws)):
-        assert "비어 있다" in fails(run, command=" \n") and "ValueError" in fails(run, command="cat /tmp/\x00t") and "exit_code=127" in invoke(run, command="nonexistcmd-xyz")
+        assert "command is empty" in fails(run, command=" \n") and "ValueError" in fails(run, command="cat /tmp/\x00t") and "exit_code=127" in invoke(run, command="nonexistcmd-xyz")
 
 
 def test_what_takes_too_long(make_workspace, monkeypatch):
     monkeypatch.setenv("KODA_COMMAND_TIMEOUT", "1")
     ws = make_workspace()
-    assert invoke(shell(ws), command="echo a; sleep 1.3").startswith("아직 실행 중이다(작업 1, 1초")
+    assert invoke(shell(ws), command="echo a; sleep 1.3").startswith("Still running (job 1, after 1 s)")
     assert fails(explorer(ws), command="echo a; sleep 34.21").endswith("\na")         # nobody could ask for it later, so it has been stopped
 
 
@@ -55,7 +55,7 @@ def test_nothing_waits_for_an_editor(make_workspace):
 
 @pytest.mark.parametrize("command", ["rm -rf .", "sudo cat /etc/shadow", "cat ~/.ssh/id_rsa", "cat .env", "git reset --hard", "git push -f"])
 def test_an_explorer_does_nothing_that_needs_a_person(make_workspace, command):
-    assert "거부됨" in fails(explorer(make_workspace()), command=command)
+    assert "Refused (blocked for safety)" in fails(explorer(make_workspace()), command=command)
 
 
 # --- the environment ---

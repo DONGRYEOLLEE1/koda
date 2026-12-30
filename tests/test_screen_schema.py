@@ -170,7 +170,7 @@ def test_lone_out_of_range_normalized_coordinate_does_not_rescale_the_rest():
     assert parse.elements[0].bbox == [40, 120, 420, 180]
     assert parse.elements[1].bbox == [0, 980, 1000, 1000]
     assert [(i.kind, i.elements) for i in parse.issues] == [("out_of_bounds", ["e2"])]
-    assert "0~1000" in parse.issues[0].detail
+    assert "0 to 1000" in parse.issues[0].detail
 
     # Both axes at most 1000px: 1200 is not a pixel value under any reading.
     parse = normalize_parse(
@@ -260,4 +260,4 @@ def test_parse_carries_image_hash_and_source():
 
 def test_bbox_description_states_the_normalized_space():
     desc = ElementOut.model_json_schema()["properties"]["bbox"]["description"]
-    assert "0~1000" in desc and "정규화" in desc
+    assert "0 to 1000" in desc and "normalized" in desc

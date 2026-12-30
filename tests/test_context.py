@@ -116,9 +116,9 @@ def test_thoughts_of_old_steps_go_and_the_newest_stay():
 def test_a_summary_stands_for_what_it_replaces():
     t = filled(20)
     c = Context(t, "system", [], 32_000)
-    t.add(SUMMARY, text="요약: 0부터 읽었다", keep=c.recent())
+    t.add(SUMMARY, text="Summary: read from 0 on", keep=c.recent())
     view = t.view()
-    assert view[0].content == "요약: 0부터 읽었다" and pairs_hold(view) and len(view) < 12 and not c.full
+    assert view[0].content == "Summary: read from 0 on" and pairs_hold(view) and len(view) < 12 and not c.full
     t.user("다음")
     assert t.view()[-1].content == "다음"
 
@@ -155,7 +155,7 @@ def lengths(t: Transcript) -> list[int]:
 
 @pytest.mark.parametrize("sizes, whole", [
     ([30_000] * 6 + [400], [6]),                    # not one of the large ones fits, so they share the room
-    ([6_000] * 8 + [400], [0, 1, 2, 3, 8]),         # as many as there is room for, in their order
+    ([6_600] * 8 + [400], [0, 1, 2, 3, 8]),         # as many as there is room for, in their order
     ([90_000, 6_000, 6_000, 400], [1, 2, 3]),       # one that fits nowhere takes nothing from the others, and has what they leave
 ])
 def test_files_read_at_once_stay_whole_as_far_as_there_is_room(sizes, whole):
@@ -175,7 +175,7 @@ def test_what_came_before_a_burst_of_results_stays_word_for_word():
     c = Context(t, "system", [], 32_000)
     assert c.full and c.burst() and not c.full and lengths(t)[0] == 1_400 and t.last(SUMMARY) is None
     small = filled(6, chars=8_000)
-    small.add(SUMMARY, text="요약 " * 5_000, keep=1)
+    small.add(SUMMARY, text="summary " * 5_000, keep=1)
     for more in (read_at_once(*[6_000] * 12, before=12_000), filled(20), small):          # there is something to win in front of them, or they are not what is too much
         c = Context(more, "system", [], 32_000)
         assert c.full and not c.burst() and more.last("short") is None
@@ -188,7 +188,7 @@ def test_unread_results_wait_while_the_agent_writes_its_memo():
     with c.room_for_a_memo():
         assert c.reply_limit() > c.memo_room and max(lengths(t)[1:]) <= 100 and lengths(t)[0] == 12_000
         assert c.reply_limit(beside=1000) == c.reply_limit() - 1000
-        t.note("memo", "적어 둔 것")
+        t.note("memo", "what it has written down")
     assert lengths(t) == [12_000] + [6_000] * 40 and t.last("short") is None         # nor does a koda that is killed meanwhile find them cut
     small = read_at_once(6_000, before=60_000)
     with Context(small, "system", [], 80_000).room_for_a_memo():        # there is room for a memo as it is
@@ -198,7 +198,7 @@ def test_unread_results_wait_while_the_agent_writes_its_memo():
 def test_results_nobody_has_read_outlive_the_request_that_was_stopped():
     t = read_at_once(*[6_000] * 3, before=30_000)
     read = t.last("ai").n
-    t.note("stopped", "멈췄다")
+    t.note("stopped", "stopped")
     c = Context(t, "system", [], 32_000)
     c.request = t.user("계속해").n
     assert c.recent() == read
@@ -216,7 +216,7 @@ def test_reply_gets_what_the_prompt_leaves():
 @pytest.mark.parametrize("ended", ["answer", "stop"])
 def test_a_step_of_an_older_request_holds_nothing_back(ended):
     t = filled(1)
-    t.ai(AIMessage("읽었다")) if ended == "answer" else t.note("stopped", "멈췄다")
+    t.ai(AIMessage("읽었다")) if ended == "answer" else t.note("stopped", "stopped")
     for i in range(30):
         t.user(f"질문 {i}")
         t.ai(AIMessage("의견 " * 1500))

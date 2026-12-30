@@ -33,11 +33,11 @@ MAX_LISTED_ELEMENTS = 80
 MAX_CONSOLE_LINES = 10
 MAX_PLAY_CHARS = 3000        # of what a script in the page has returned
 
-NO_STRUCTURED_OUTPUT = "이 엔드포인트는 구조화 출력을 지원하지 않는다"
-EXTERNALLY_MODIFIED = ".koda/renders 의 파일이 koda 가 만든 것과 다르다(외부 수정)"
-DOM_ONLY_BETWEEN_RENDERS = "dom.json 은 렌더끼리만 비교한다. 렌더 PNG 경로를 넘겨라"
-CACHED_NOTE = "참고: 같은 이미지의 기존 파싱을 재사용"
-STALE_NOTE = f"참고: {STALE_INPUTS_NOTE}"
+NO_STRUCTURED_OUTPUT = "This endpoint does not support structured output"
+EXTERNALLY_MODIFIED = "The file in .koda/renders is not as koda has made it (changed from outside)"
+DOM_ONLY_BETWEEN_RENDERS = "A dom.json is compared only between renders. Pass the path of the render PNG"
+CACHED_NOTE = "Note: reuses the existing parse of the same image"
+STALE_NOTE = f"Note: {STALE_INPUTS_NOTE}"
 
 _PERCENT = re.compile(r"(\d+)%")
 def _first_line(text: object) -> str:
@@ -48,8 +48,8 @@ def _issue_line(issue: Issue) -> str:
     ids = "·".join(issue.elements)
     if issue.kind == "overlap":
         m = _PERCENT.search(issue.detail)
-        return f"이슈: overlap {ids} ({m.group(0) if m else issue.detail})"
-    return f"이슈: {issue.kind} {ids} ({issue.detail})"
+        return f"Issue: overlap {ids} ({m.group(0) if m else issue.detail})"
+    return f"Issue: {issue.kind} {ids} ({issue.detail})"
 
 
 @dataclass
@@ -80,18 +80,18 @@ def _play_lines(r) -> list[str]:
     lines, played = [], r.played or {}
     pushed_out = r.saved and played.get("gone") and not r.at
     if r.saved:
-        lines.append(f"내려받는 파일이다: {r.saved}. 브라우저에서는 저장되고 페이지는 그대로 남는다" + (". 여기서는 이 파일이 페이지를 밀어냈으니 화면과 DOM 은 보지 마라" if pushed_out else ""))
+        lines.append(f"It is a file to download: {r.saved}. A browser saves it, and the page stays as it is" + (". Here this file has pushed the page out, so do not look at the screen and the DOM" if pushed_out else ""))
     if played.get("gone") and not pushed_out:
-        lines.append("스크립트 결과: (페이지가 새로 열려 script 의 나머지와 돌려줄 값은 사라졌다. 화면과 DOM 은 새로 열린 페이지의 것이다. 값이 필요하면 다음 render_page 에서 읽어라)")
+        lines.append("Script result: (the page was opened anew, so the rest of script and the value to return are gone. The screen and the DOM are those of the newly opened page. If you need the value, read it in the next render_page)")
     elif played and not pushed_out:
-        said = f"스크립트 오류: {played['error']}" if played.get("error") else f"스크립트 결과: {played.get('value') if played.get('value') is not None else '(돌려준 값 없음)'}"
+        said = f"Script error: {played['error']}" if played.get("error") else f"Script result: {played.get('value') if played.get('value') is not None else '(no value returned)'}"
         lines.append(said[:MAX_PLAY_CHARS] + ("…" if len(said) > MAX_PLAY_CHARS else ""))
     if dialogs := played.get("dialogs"):
-        lines.append(f"뜬 대화 상자: {' / '.join(dialogs[:5])}"[:400])
+        lines.append(f"Dialogs that came up: {' / '.join(dialogs[:5])}"[:400])
     if r.at:
-        lines.append(f"주소가 바뀌었다: {r.at}. 화면과 DOM 은 이 주소의 것이다"[:400])
+        lines.append(f"The address has changed: {r.at}. The screen and the DOM are those of this address"[:400])
     if r.apps:
-        lines.append(f"다른 앱이 여는 주소라 열지 않았다: {', '.join(r.apps[:5])}"[:400])
+        lines.append(f"Not opened, because another app opens such addresses: {', '.join(r.apps[:5])}"[:400])
     return lines
 
 
@@ -104,15 +104,15 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         source = "render" if store.is_render_path(ws, image) else "image"
         instruction = load_prompt("screen_parse")
         if focus.strip():
-            instruction += f"\n이 영역 또는 주제를 우선해 빠짐없이: {focus.strip()}"
+            instruction += f"\nThis area or topic first, and with nothing of it left out: {focus.strip()}"
         try:
             content = [{"type": "text", "text": instruction}, picture(image, image.read_bytes())]
         except OSError as e:
-            raise ToolException(f"이미지 파일을 읽을 수 없다({type(e).__name__}).") from e
+            raise ToolException(f"The image file cannot be read ({type(e).__name__}).") from e
         try:
             out = await vision_model.with_structured_output(ScreenParseOut).ainvoke([HumanMessage(content=content)])
         except Exception as e:
-            raise ToolException(why_not(e, "화면 파싱")) from e
+            raise ToolException(why_not(e, "Parsing the screen")) from e
         if out is None:
             raise ToolException(NO_STRUCTURED_OUTPUT)
         parse = normalize_parse(out, rel, store.image_size(image), image_sha256=sha, source=source)
@@ -146,8 +146,8 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         rel_parse = f"{store.RENDERS_DIR}/{store.parse_name(parse.image)}"
         n, m = len(parse.elements), len(parse.issues)
         lines = [
-            f"요소 {n}개 · 이슈 {m}개 · 크기 {parse.size.w}x{parse.size.h} · 저장 {rel_parse}",
-            f"장면: {parse.scene.summary}",
+            f"Elements: {n} · issues: {m} · size {parse.size.w}x{parse.size.h} · saved in {rel_parse}",
+            f"Scene: {parse.scene.summary}",
         ]
         if cached:
             lines.append(CACHED_NOTE)
@@ -156,17 +156,17 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         for e in parse.elements[:MAX_LISTED_ELEMENTS]:
             lines.append(f'{e.id} {e.type} "{normalize_text(e.text)}" [{",".join(map(str, e.bbox))}]')
         if n > MAX_LISTED_ELEMENTS:
-            lines.append(f"... 외 {n - MAX_LISTED_ELEMENTS}개")
+            lines.append(f"... and {n - MAX_LISTED_ELEMENTS} more")
         lines += [_issue_line(i) for i in parse.issues]
         return "\n".join(lines)
 
     @tool
     async def parse_screen(path: str, focus: str = "") -> str:
-        """워크스페이스 안 이미지(png, jpg, jpeg, webp)나 .koda/renders/ 의 렌더 PNG 를 비전 모델로 파싱해
-        UI 요소 목록(타입·보이는 글자·0~1000 정규화 bbox)과 코드가 계산한 겹침·범위 이슈를 돌려준다.
-        결과는 .koda/renders/<이름>.parse.json 에 저장되며 그 경로나 이미지 경로를 screen_diff 에 넘길 수 있다.
-        같은 이미지를 다시 파싱하면 저장된 결과를 재사용한다. focus 를 주면 그 영역이나 주제를 우선해 빠짐없이 적는다.
-        깨진 화면의 캡처면 이슈에 걸린 요소의 글자로 소스를 찾고, 고친 뒤의 렌더를 다시 파싱해 그 이슈가 사라졌는지 본다."""
+        """Parses an image in the workspace (png, jpg, jpeg, webp) or a render PNG in .koda/renders/ with a vision model, and returns
+        the list of UI elements (type, visible text, bbox normalized to 0 to 1000) and the issues of overlap and bounds that code has computed.
+        The result is saved in .koda/renders/<name>.parse.json, and that path or the path of the image can be passed to screen_diff.
+        When the same image is parsed again, the saved result is reused. With focus, that area or topic comes first and nothing of it is left out.
+        When it is a capture of a broken screen, find the source by the text of the elements that have an issue, and after the change parse the new render to see whether that issue is gone."""
         store.next_ordinal()
         try:
             image = store.resolve_image(ws, path)
@@ -182,13 +182,13 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
 
     @tool(response_format="content_and_artifact")
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> tuple[str, Drawn]:
-        """워크스페이스 안 HTML 파일(file:// 로 연다)이나 http://localhost, http://127.0.0.1 URL 을 창 없이
-        렌더해 .koda/renders/<name>.png 와 DOM 박스(<name>.dom.json)를 저장하고, 실행 중에 난 콘솔 오류를 알려 준다. 사용자의 브라우저는
-        쓰지 않는다. CDN 같은 외부 네트워크와 워크스페이스 밖 파일은 차단되고, 다른 포트의 서버는 네가 띄웠거나 작업 폴더 안에서 도는 것만 통한다(파일로 연 페이지에 script 를 주면 그것도 막힌다. 그때는 페이지도 서버로 띄운다). 첫 줄의 PNG 경로를 parse_screen 이나 screen_diff 에 넘겨라.
-        viewport 는 WxH(각 200~2000), full_page 는 문서 전체(높이 4000px 상한). name 을 비우면 대상 경로에서 만들고, 같은 name 은 앞의 렌더를 덮어쓴다.
-        script 는 찍기 전에 페이지 안에서 실행할 JavaScript 다. 버튼을 누르고 글자를 넣어 실제로 되는지 볼 때 쓴다. 가짜 DOM 을 만들지 말고 이것으로 확인한다.
-        await 를 쓸 수 있고(10초까지) return 한 값이 돌아온다. 예: `document.querySelector('#title').value = '우유'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
-        렌더마다 저장소(localStorage)는 비어 있고, confirm 은 확인을 누른 것으로 친다. script 를 주면 진짜 시계가 흐르고, 주지 않으면 늘 오늘 정오에서 시작해 두 렌더를 비교할 수 있다."""
+        """Renders an HTML file in the workspace (opened as file://) or a URL at http://localhost or http://127.0.0.1 without a window,
+        saves .koda/renders/<name>.png and the DOM boxes (<name>.dom.json), and reports the console errors that came up while it ran. The user's browser
+        is not used. Outside networks such as a CDN and files outside the workspace are blocked. Of servers at other ports only those get through that you have started or that run in the working folder (when script is given for a page that is opened as a file, they are blocked too. Then serve the page from a server as well). Pass the PNG path in the first line to parse_screen or screen_diff.
+        viewport is WxH (200 to 2000 each), full_page is the whole document (up to a height of 4000px). When name is empty, it is made from the path of the target, and the same name overwrites the render before.
+        script is JavaScript that runs in the page before the picture is taken. Use it to press buttons and type text and see whether it really works. Do not build a fake DOM, check with this.
+        await can be used (up to 10 seconds), and the value that you return comes back. Example: `document.querySelector('#title').value = 'milk'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
+        For every render the storage (localStorage) is empty, and confirm counts as answered with OK. With script the real clock runs. Without it the clock always starts at noon today, so that two renders can be compared."""
         running: list = []
         try:
             r = await in_thread(lambda: render(ws, target, viewport, name, full_page, script, running, ports))
@@ -200,27 +200,27 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         except ToolException:
             raise
         except Exception as e:
-            raise ToolException(f"렌더 실패({type(e).__name__}: {_first_line(e)})") from e
+            raise ToolException(f"Rendering has failed ({type(e).__name__}: {_first_line(e)})") from e
         # The DOM box count sits on the first line because the tool log keeps only that line for the
         # verifier: 25 boxes against 1 is what tells a rendered page from a blank or a text blob.
-        head = (f"렌더 완료 · {r.rel_png} · {r.width}x{r.height} · 콘솔 에러 {len(r.console_errors)}건"
-                f" · 외부 차단 {r.blocked}건 · DOM 요소 {len(r.boxes)}개")
+        head = (f"Rendered · {r.rel_png} · {r.width}x{r.height} · console errors: {len(r.console_errors)}"
+                f" · outside requests blocked: {r.blocked} · DOM elements: {len(r.boxes)}")
         if r.height_capped:
-            head += " · 높이 상한 적용"
-        lines = [head, *_play_lines(r), f"파일: {r.png.as_uri()}", f"DOM 요소 {len(r.boxes)}개 · {r.rel_dom}"]
+            head += " · height limit applied"
+        lines = [head, *_play_lines(r), f"File: {r.png.as_uri()}", f"DOM elements: {len(r.boxes)} · {r.rel_dom}"]
         if r.content_type_overridden:
-            lines.append(f"경고: 서버가 문서를 content-type {r.content_type or '(없음)'} 으로 보내 text/html 로 간주해 "
-                         "렌더했다. 서버 설정을 확인하거나 HTML 파일 경로를 직접 넘겨라")
+            lines.append(f"Warning: the server sends the document as content-type {r.content_type or '(none)'}, so it was rendered as if it were "
+                         "text/html. Check the settings of the server, or pass the path of the HTML file itself")
         elif target.strip().startswith("http") and r.content_type and "html" not in r.content_type.lower():
-            lines.append(f"경고: 서버가 문서를 content-type {r.content_type} 으로 보낸다. 사용자의 브라우저에서도 페이지로 보이지 않는다")
+            lines.append(f"Warning: the server sends the document as content-type {r.content_type}. It does not show as a page in the user's browser either")
         if r.blocked:
             here = {urlparse(u).scheme for u in r.blocked_urls if urlparse(u).hostname in LOCAL_HOSTS}
-            lines.append("차단한 주소: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES]))
-                         + ("" if not here else ". 파일로 연 페이지에 script 를 주면 서버에 요청하지 못한다. 이 페이지도 서버로 띄워 그 주소로 열어라" if script and not target.strip().startswith("http")
-                            else ". 이 컴퓨터의 서버라도 https 로는 렌더에서 통하지 않는다" if here <= {"https", "wss"} else ". 네가 띄운 것도 작업 폴더 안에서 도는 것도 아니라서 막았다"))
-        lines += [f"콘솔: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
+            lines.append("Blocked addresses: " + ", ".join(dict.fromkeys(u[:120] for u in r.blocked_urls[:MAX_CONSOLE_LINES]))
+                         + ("" if not here else ". When script is given for a page that is opened as a file, it can ask no server. Serve this page from a server as well and open it at that address" if script and not target.strip().startswith("http")
+                            else ". Over https not even a server on this computer gets through in a render" if here <= {"https", "wss"} else ". Blocked because you have not started it and it does not run in the working folder either"))
+        lines += [f"Console: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
-            lines.append(f"... 외 {len(r.console_errors) - MAX_CONSOLE_LINES}건")
+            lines.append(f"... and {len(r.console_errors) - MAX_CONSOLE_LINES} more")
         return "\n".join(lines), Drawn(r.png.read_bytes(), r.png.stem)
 
     def _classify(rel: str) -> _Input:
@@ -247,7 +247,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
             try:
                 inp.parse = store.load_parse(p)
             except (ValueError, OSError) as e:
-                raise ToolException(f"파싱 파일을 읽을 수 없다({type(e).__name__}): {rel}") from e
+                raise ToolException(f"The parse file cannot be read ({type(e).__name__}): {rel}") from e
         return inp
 
     def _load_sidecars(inp: _Input) -> None:
@@ -272,7 +272,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
             except (ValueError, OSError):
                 doc = None
             if attr == "dom_doc" and doc is not None and len(doc.boxes) > MAX_DOM_BOXES:
-                raise ToolException(f"DOM 박스가 너무 많다({len(doc.boxes)}개). 최대 {MAX_DOM_BOXES}개.")
+                raise ToolException(f"Too many DOM boxes ({len(doc.boxes)}). At most {MAX_DOM_BOXES}.")
             setattr(inp, attr, doc)
 
     async def _parse_for(inp: _Input) -> ScreenParse:
@@ -284,16 +284,16 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
 
     @tool
     async def screen_diff(before: str, after: str, tolerance: int = 0) -> str:
-        """두 화면을 비교한다. 입력은 렌더 PNG(.koda/renders/<name>.png), 워크스페이스 이미지, .koda/renders/ 의 .parse.json 경로다.
-        픽셀이 같으면 바로 동등이다. 둘 다 렌더면 DOM 박스로 px 단위 비교(tolerance 는 px, 0 이면 2px),
-        하나라도 워크스페이스 이미지면 비전 파싱으로 비교한다(tolerance 는 0~1000 좌표의 중심 거리, 0 이면 30).
-        첫 줄이 결론이며 결과는 .koda/renders/<before>__<after>.diff.json 에 저장된다.
-        화면이 그대로여야 하는 변경이면 before 는 고치기 전에 찍은 렌더여야 한다. 시안과 비교할 때는 시안과 같은 크기를 viewport 로 준 렌더를 쓴다(full_page 없이).
-        비전 파싱 비교의 이동·type 변경에는 좌표 오차가 섞이니 누락과 글자 변경을 먼저 본다."""
+        """Compares two screens. The inputs are paths of a render PNG (.koda/renders/<name>.png), of an image in the workspace or of a .parse.json in .koda/renders/.
+        When the pixels are the same, they are equal at once. When both are renders, they are compared in px by their DOM boxes (tolerance is in px, 0 means 2px).
+        When at least one is an image of the workspace, they are compared by vision parses (tolerance is the distance of the centers in coordinates of 0 to 1000, 0 means 30).
+        The first line is the conclusion, and the result is saved in .koda/renders/<before>__<after>.diff.json.
+        For a change that must leave the screen as it is, before has to be a render taken before the change. To compare with a design, use a render whose viewport is the size of the design (without full_page).
+        In a comparison by vision parses, moves and type changes include errors of the coordinates, so look first at what is missing and at changed text."""
         store.next_ordinal()
         b, a = _classify(before), _classify(after)
         if b.rel == a.rel:
-            raise ToolException(f"before 와 after 가 같은 파일이다({b.rel}). 고치기 전과 후를 서로 다른 name 으로 렌더해 넘겨라. 같은 name 은 앞의 렌더를 덮어쓴다")
+            raise ToolException(f"before and after are the same file ({b.rel}). Render the state before and after the change under different names and pass those. The same name overwrites the render before")
         source_identical = bool(
             b.meta and a.meta and b.meta.source_digest and b.meta.source_digest == a.meta.source_digest
         )
@@ -315,7 +315,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
                 raise ToolException(DOM_ONLY_BETWEEN_RENDERS)
             pb, pa = await _parse_for(b), await _parse_for(a)
             if (pb.size.w, pb.size.h) != (pa.size.w, pa.size.h):
-                raise ToolException(f"이미지 크기가 다르다({pb.size.w}x{pb.size.h} vs {pa.size.w}x{pa.size.h}). 같은 viewport·full_page 로 렌더하라")
+                raise ToolException(f"The images differ in size ({pb.size.w}x{pb.size.h} vs {pa.size.w}x{pa.size.h}). Render them with the same viewport and full_page")
             result = diff_parses(pb, pa, tol or DEFAULT_TOLERANCE, source_identical=source_identical,
                                  stale_inputs=b.stale or a.stale)
         store.save_diff(ws, result)

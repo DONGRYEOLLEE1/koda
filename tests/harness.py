@@ -118,7 +118,7 @@ class ScriptedModel(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kw) -> ChatResult:
         check_request(messages)
-        if self.memo is not None and "적어 둬라" in messages[-1].text:
+        if self.memo is not None and "the memo that you write now" in messages[-1].text:
             return ChatResult(generations=[ChatGeneration(message=says(self.memo))])
         self._requests.append(list(messages))
         self._options.append(kw)

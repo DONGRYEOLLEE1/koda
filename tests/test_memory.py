@@ -20,7 +20,7 @@ def test_two_scopes_outside_the_workspace(memory, tmp_path):
     assert memory.remember("답변은 표로", "user") and memory.remember("테스트는   make check")
     assert memory.items("project") == ["테스트는 make check"] and not list((tmp_path / "ws").iterdir())
     text = memory.read()
-    assert text.index("### 사용자") < text.index("답변은 표로") < text.index("### 이 프로젝트")
+    assert text.index("### The user") < text.index("답변은 표로") < text.index("### This project")
     (tmp_path / "other").mkdir()
     other = Memory(tmp_path / "other")
     assert other.items("user") == ["답변은 표로"] and other.items("project") == []
@@ -36,11 +36,11 @@ def test_entry_is_replaced_and_removed(memory):
     assert memory.remember("테스트는 make check", replaces="pytest -q")
     assert memory.items("project") == ["커밋은 영어로", "테스트는 make check"]
     assert memory.remember("", replaces="영어") and memory.items("project") == ["테스트는 make check"]
-    with pytest.raises(ValueError, match="0개"):
+    with pytest.raises(ValueError, match="Entries with '없는 것' in them: 0\\."):
         memory.remember("x", replaces="없는 것")
 
 
-@pytest.mark.parametrize("text, why", [("", "비어"), ("토큰은 ghp_" + "a1" * 12, "비밀값")])
+@pytest.mark.parametrize("text, why", [("", "there is no content to save"), ("토큰은 ghp_" + "a1" * 12, "looks like a secret")])
 def test_what_is_not_kept(memory, text, why):
     with pytest.raises(ValueError, match=why):
         memory.remember(text)
@@ -55,7 +55,7 @@ def test_what_is_not_kept(memory, text, why):
 ])
 def test_what_else_an_entry_holds_does_not_go_unasked(memory, entry, part, text):
     memory.remember(entry)
-    with pytest.raises(ValueError, match="남길 것은 text 에"):
+    with pytest.raises(ValueError, match="write what is to stay into text as well"):
         memory.remember(text, replaces=part)
     assert memory.items("project") == [entry]
     memory.remember(text, replaces=entry)           # all of it was named, so all of it is meant
@@ -75,11 +75,11 @@ def test_full_memory_asks_what_goes(memory, monkeypatch):
     monkeypatch.setenv("KODA_MEMORY_MAX_CHARS", "60")
     memory.remember("첫째 사실은 이것이다")
     memory.remember("둘째 사실은 저것이다")
-    with pytest.raises(ValueError, match="가득 찼다[^가-힣]*60자.*\n[^첫]*첫째 사실은"):
+    with pytest.raises(ValueError, match="The memory is full \\(60 characters\\).*\n[^첫]*첫째 사실은"):
         memory.remember("셋째 사실은 그것이다")
     assert memory.remember("셋째 사실은 그것이다", replaces="첫째") and memory.items("project") == ["둘째 사실은 저것이다", "셋째 사실은 그것이다"]
     monkeypatch.setenv("KODA_MEMORY_MAX_CHARS", "10")          # there is more already than may be: nothing new, but something can go
-    with pytest.raises(ValueError, match="가득 찼다"):
+    with pytest.raises(ValueError, match="The memory is full"):
         memory.remember("넷째", replaces="둘째")
     assert memory.remember("", replaces="둘째") and memory.items("project") == ["셋째 사실은 그것이다"]
 

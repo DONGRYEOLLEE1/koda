@@ -34,9 +34,9 @@ def _fast_model(settings):
 
 async def make_title(task: str, answer: str = "", settings=None, model=None) -> str:
     """A title for the session, made of a request and its answer. "" when there is too little to go by or the call fails: then the list shows the first words of the request.
-    A small model slips into the language of koda's prompts, or thinks aloud. Told of it, it mends that."""
+    A small model slips into another language, or thinks aloud. Told of it, it mends that."""
     try:
-        talk, model = [SystemMessage(load_prompt("session_title")), HumanMessage(f"[질의]\n{task[:4000]}\n\n[답변]\n{answer[:500]}")], model or _fast_model(settings)
+        talk, model = [SystemMessage(load_prompt("session_title")), HumanMessage(f"[request]\n{task[:4000]}\n\n[answer]\n{answer[:500]}")], model or _fast_model(settings)
         for _ in range(2):
             said = text_of((await model.ainvoke(talk)).content)
             title = _clean_title(said)
@@ -53,15 +53,15 @@ _LABEL = re.compile(r"\s*\[[^\]\n]{1,20}\]\s*")       # what a model has made of
 class _Found(BaseModel):
     """The proof and the reason come first, so that what neither speaks for is not kept."""
 
-    evidence: str = Field(description=f"근거가 된 사용자의 말. {_USER} 뒤의 글에서 그 문장만 글자 그대로 옮긴다")
-    why: str = Field(description="이번 요청이 끝난 뒤 전혀 다른 일을 할 때도 이것이 필요한 까닭. 댈 수 없으면 이 항목은 내지 않는다")
-    text: str = Field(description="기억할 한 문장. evidence 와 같은 언어로")
-    scope: Literal["user", "project"] = Field(description="user: 어느 프로젝트에서나 통하는 사용자의 선호, project: 이 프로젝트의 사실이나 규칙")
-    replaces: str = Field(default="", json_schema_extra=no_default, description="이미 기억한 것 중 이것으로 바뀌어야 하는 항목에 들어 있는 글자. 없으면 빈 문자열")
+    evidence: str = Field(description=f"The words of the user that this rests on. Copy only that sentence, letter for letter, from the text after {_USER}")
+    why: str = Field(description="Why this is needed even in entirely different work after this request is over. If you cannot say why, leave this entry out")
+    text: str = Field(description="One sentence to remember. In the same language as evidence")
+    scope: Literal["user", "project"] = Field(description="user: a preference of the user that holds in every project, project: a fact or a rule of this project")
+    replaces: str = Field(default="", json_schema_extra=no_default, description="Text from the already remembered entry that this one has to replace. An empty string when there is none")
 
 
 class _Review(BaseModel):
-    found: list[_Found] = Field(default_factory=list, description="기억할 것. 대부분의 세션에는 없다")
+    found: list[_Found] = Field(default_factory=list, description="What to remember. Most sessions have nothing")
 
 
 def _kept(memory: Memory, text: str, f: _Found) -> bool:
@@ -81,7 +81,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
         lines.append(f"{_USER} {t['task']}")
         if t.get("verdict") not in ("fail", "unverified"):
             lines.append(f"[koda] {both_ends(t.get('answer') or '', _ANSWER)}")
-    text = f"[이미 기억한 것]\n{memory.read() or '(없음)'}\n\n" + "\n".join(lines)[-_REVIEW:]
+    text = f"[Already remembered]\n{memory.read() or '(none)'}\n\n" + "\n".join(lines)[-_REVIEW:]
     try:
         review = await astructured(_fast_model(settings), _Review, [SystemMessage(load_prompt("memory_review")), HumanMessage(text)])
     finally:
@@ -92,7 +92,7 @@ async def review_session(session: Session, memory: Memory, settings=None) -> lis
     said, saved = "\n".join(t["task"] for t in turns), []
     for f in review.found:
         proof = f.evidence[label.end() if (label := _LABEL.match(f.evidence)) else 0:].replace(_USER, "").strip()
-        text = proof if foreign(f.text, said) else f.text       # koda's prompts are in one language, and models slip into it
+        text = proof if foreign(f.text, proof) else f.text      # a later session would slip into that language
         try:
             if quoted(proof, said) and _kept(memory, text, f):
                 saved.append((f.scope, text))

@@ -1,9 +1,9 @@
-화면 이미지를 보고 UI 요소를 스키마에 맞게 구조화하라.
+Look at the image of a screen and put its UI elements into the structure of the schema.
 
-- type 은 BUTTON, LINK, TEXT, HEADING, INPUT, CHECKBOX, RADIO, SWITCH, DROPDOWN, IMAGE, ICON, CARD, LIST_ITEM, NAV, DIALOG, OTHER 16종 중 하나만 쓴다. 다른 이름을 만들지 않는다.
-- bbox 는 [x0, y0, x1, y1] 이고, 좌표는 이미지 전체를 가로·세로 각각 0~1000 으로 본 정규화 값이다. 픽셀 좌표를 쓰지 않는다. x0 < x1, y0 < y1 이어야 한다.
-- 컨테이너(CARD, NAV, DIALOG, LIST_ITEM) 안의 글자 요소(메뉴 항목, 카드 제목·가격·버튼)는 컨테이너와 별도로 각각 따로 낸다. 컨테이너의 text 는 빈 문자열로 두어도 된다.
-- 요소는 큰 것부터 작은 것 순으로 최대 80개까지만 낸다.
-- text 는 보이는 글자를 그대로 적는다. 줄이거나 번역하거나 고치지 않는다. 글자가 없으면 빈 문자열이다.
-- 보이지 않는 것은 추측해서 넣지 않는다. 가려지거나 잘린 요소는 보이는 부분만 적는다.
-- summary 는 화면 전체를 한 문장으로 쓰고, kind 는 page, dialog, form, list, card_grid, error, other 중 하나다.
+- type is only one of these 16: BUTTON, LINK, TEXT, HEADING, INPUT, CHECKBOX, RADIO, SWITCH, DROPDOWN, IMAGE, ICON, CARD, LIST_ITEM, NAV, DIALOG, OTHER. Do not make up other names.
+- bbox is [x0, y0, x1, y1], and the coordinates are normalized: the whole image counts as 0 to 1000 in width and 0 to 1000 in height. Do not use pixel coordinates. It has to be x0 < x1 and y0 < y1.
+- Elements with text inside a container (CARD, NAV, DIALOG, LIST_ITEM), such as menu items or the title, price and button of a card, are given each by itself, apart from the container. The text of the container may stay an empty string.
+- Give the elements from the largest to the smallest, and no more than 80.
+- text is the visible text just as it is. Do not shorten, translate or correct it. When there is no text, it is an empty string.
+- Do not guess at what cannot be seen and put it in. Of an element that is covered or cut off, write only the part that can be seen.
+- summary tells the whole screen in one sentence, and kind is one of page, dialog, form, list, card_grid, error, other.

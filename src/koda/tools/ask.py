@@ -17,9 +17,9 @@ NAME = "ask_user"
 
 
 class Option(BaseModel):
-    label: str = Field(description="선택지의 이름, 몇 낱말")
-    description: str = Field(default="", description="고르면 어떻게 되는지 한 줄로")
-    picture: str = Field(default="", description="모양을 고르게 할 때 보여 줄 이미지 파일. render_page 가 만든 것을 쓴다")
+    label: str = Field(description="The name of the option, a few words in the language of the user's request")
+    description: str = Field(default="", description="What happens when it is chosen, in one line and in the same language")
+    picture: str = Field(default="", description="An image file to show when the user is to choose how something looks. Use one that render_page has made")
 
 
 def reply(question: str, answer: str) -> str:
@@ -45,11 +45,6 @@ def make_ask_tool(ask, ws: Workspace) -> list:
 
     @tool(description=load_prompt("tools/ask_user"))
     async def ask_user(question: str, options: list[Option]) -> str:
-        """
-        Args:
-            question: 무엇을 정해야 하는지 한두 문장으로
-            options: 서로 다른 선택지 2~4개. 권하는 것을 맨 앞에 둔다
-        """
         shown = [(o.label, o.description, found(o.picture.strip())) for o in options if o.label.strip()]
         try:
             answered = await in_thread(ask, question, shown)

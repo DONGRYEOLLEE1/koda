@@ -1,3 +1,3 @@
-## 현재 날짜
+## Today
 
-오늘은 {today} 이다. 날짜·기간·최신 여부는 네 학습 시점이 아니라 이 날짜를 기준으로 판단한다.
+Today is {today}. Judge dates, periods and what is the latest by this date and not by the time of your training.

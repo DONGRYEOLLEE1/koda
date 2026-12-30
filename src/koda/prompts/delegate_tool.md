@@ -1,7 +1,7 @@
-일 한 덩어리를 하위 에이전트에게 맡긴다. 하위 에이전트는 자기 대화에서 파일을 읽고, 고치고, 확인한 뒤 보고만 돌려준다. 그 과정이 이 대화의 자리를 차지하지 않는다.
-서로 독립인 일이 여러 덩어리일 때 쓴다(버그 목록, 모듈마다 같은 작업, 따로 만들 수 있는 부분들). 같은 파일을 건드리는 것은 한 덩어리로 묶고, 덩어리마다 한 응답에서 한 번씩 호출한다. 그러면 될 수 있는 한 동시에 돈다.
-몇 단계로 끝나는 일, 순서대로 해야 하는 일은 맡기지 말고 직접 한다. 보고를 받으면 결과를 확인하고 합치는 것, 목록이나 표에 적는 것, 커밋은 네가 한다.
+Gives one piece of work to a sub-agent. The sub-agent reads, changes and checks files in a conversation of its own and gives back only a report. What it does on the way takes up no room in this conversation.
+Use it when there are several pieces of work that do not depend on each other (a list of bugs, the same work in every module, parts that can be built separately). Put what touches the same file into one piece, and call it once for each piece, all in one reply. They then run at the same time as far as possible.
+Do not hand over work that is done in a few steps or has to be done in order, do it yourself. When you get the reports, it is you who checks the results and puts them together, writes them into a list or a table, and commits.
 
 Args:
-    title: 사용자의 화면에 보일 스무 자 안팎의 짧은 이름. 사용자가 요청에 쓴 언어로 적는다
-    task: 맡길 일. 하위 에이전트는 이 대화를 모르고 사용자의 요청 원문만 본다. 무엇을 어디서 어떻게 해야 하는지, 끝난 것을 무엇으로 확인하는지, 건드리면 안 되는 것까지 빠짐없이 적는다
+    title: A short name of about twenty characters that shows on the user's screen. Write it in the language of the user's request
+    task: The work to hand over. The sub-agent does not know this conversation and sees only the user's request in their own words. Write everything down: what has to be done, where and how, how to check that it is finished, and what must not be touched. The user can open it on the screen, so write it in the language of their request

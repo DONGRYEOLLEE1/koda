@@ -119,7 +119,7 @@ class Undo:
             restored, left = self.take_back(others)
             if restored:
                 files = few(readable(c.path) for c in restored)
-                note = note_text("undone", task=self.words, files=files, aside=self.aside or "(없음)")
+                note = note_text("undone", task=self.words, files=files, aside=self.aside or "(none)")
                 with suppress(OSError):         # the files are back, whatever a full disk says. This goes with the next save
                     self.session.transcript.note("undone", note, files=[readable(c.path) for c in restored], aside=str(self.aside))         # for the screen, also when the session is opened again
                     self.session.save()
@@ -172,14 +172,14 @@ class UndoTool:
                 own, others = store.files(_record_of(turn))
                 files = few(map(readable, own))
                 if others:
-                    files += f" (수정 도구만으로 바뀐 것이 아닌 것: {few(map(readable, others))})"
+                    files += f" (not changed by the edit tools alone: {few(map(readable, others))})"
             except (OSError, ValueError) as e:
                 files = str(e)
-            lines.append(f"- {id} \"{Undo(self._session, turn).words}\"{' (되돌림)' if turn.get('undone') else ''}: {files}")
+            lines.append(f"- {id} \"{Undo(self._session, turn).words}\"{' (undone)' if turn.get('undone') else ''}: {files}")
         if not lines:
-            raise ToolException("되돌릴 것이 없다. 이 세션의 앞 요청 중에 파일을 바꾸고 그 기록이 남은 것이 없다.")
-        return ("파일을 바꾼 앞 요청을 새것부터 적었다. 사용자의 말에 맞는 것을 골라 그 id 로 다시 불러라. "
-                "여러 개를 되돌릴 때는 새것부터 하나씩 한다.\n" + "\n".join(lines))
+            raise ToolException("There is nothing to undo. No earlier request of this session has changed files and left a record of it.")
+        return ("These are the earlier requests that have changed files, the newest first. Pick the one that fits the user's words and call this again with its id. "
+                "To undo several, take them one by one, the newest first.\n" + "\n".join(lines))
 
     def run(self, id: str, everything: bool = False) -> tuple[str, tuple[Fact, ...]]:
         """(report, with what the record of the turn says of it when files went back)"""
@@ -190,37 +190,37 @@ class UndoTool:
             plan = undo.plan()
             restored, left = undo.take_back(everything, self._log)
         except (OSError, ValueError) as e:
-            raise ToolException(f"요청 \"{undo.words}\" 은 이 도구로 되돌릴 수 없다({e}). 사용자가 원하면 직접 고쳐서 되돌려라.") from None
+            raise ToolException(f"The request \"{undo.words}\" cannot be undone with this tool ({e}). If the user wants it, take its changes back yourself by editing the files.") from None
         others = [] if everything else plan.others
         first = fact("undone" if restored else "undone_nothing", request=undo.words)
         report = [first, *listed(restored, {})]
         if others:
-            report += ["다음은 아직 그대로다. 수정 도구만으로 바뀐 것이 아니라, 그 요청의 명령이 바꿨거나 그 사이에 다른 곳에서 바뀌었다. 괄호는 되돌리면 될 일이다.",
+            report += ["The following are still as they are. They were not changed by the edit tools alone: a command of that request has changed them, or they have changed elsewhere in the meantime. The brackets say what would happen if they were undone.",
                        *listed(others, {})]
             if plan.ran:
-                report.append("그 요청이 실행한 것: " + few(f"`{text}`" for text in plan.ran))
-            report.append("사용자의 말이 그 요청 전체를 뜻하면 everything=true 로 다시 불러 이것까지 되돌려라. "
-                          "그 요청의 명령이 바꾼 것으로 보이지 않는 파일이 섞여 있으면 사용자의 것일 수 있으니 먼저 물어라.")
+                report.append("What that request has run: " + few(f"`{text}`" for text in plan.ran))
+            report.append("If the user's words mean that request as a whole, call this again with everything=true to undo these too. "
+                          "If there are files among them that do not look as if a command of that request has changed them, they may be the user's own, so ask first.")
         if stays := {path: old for path, old in left.items() if path not in {c.path for c in others}}:
-            report.append(f"되돌릴 수 없는 것: {few(places(stays))}. 그 뒤에 또 바뀌었거나, 내용이 기록되지 않았다.")
+            report.append(f"What cannot be undone: {few(places(stays))}. It was changed again afterwards, or its content was not recorded.")
         if not restored and not others:
             raise ToolException("\n".join(report))
         if undo.aside:
-            report.append(f"되돌리기 직전의 파일은 {undo.aside} 에 있다.")
+            report.append(f"The files as they were right before the undo are in {undo.aside}.")
         return "\n".join(report), (first,) if restored else ()
 
     def tools(self) -> list:
         @tool(response_format="content_and_artifact")
         def undo(request: str = "", everything: bool = False) -> tuple[str, tuple[Fact, ...]]:
-            """사용자가 앞 요청에서 한 변경을 되돌려 달라고 할 때 쓴다("방금 거 취소해줘", "그 전이 나았어", "아니다 다시 살려줘").
-            기억을 더듬어 손으로 고치지 말고 이것을 쓴다. 인자 없이 부르면 파일을 바꾼 앞 요청의 목록을 보여 준다.
-            거기 적힌 id 로 다시 부르면, 그 요청에서 수정 도구로 바꾼 파일을 모두 그 전의 내용으로 돌린다.
-            명령이 바꿨거나 그 사이에 다른 곳에서 바뀐 파일은 이름만 알려 주니, 사용자의 말이 그 요청 전체를 뜻하면 everything=true 로 함께 되돌린다.
-            한 요청에서 한 일의 일부만 뺄 때는 쓰지 말고 직접 고친다.
+            """Use it when the user asks for the changes of an earlier request to be undone ("undo what you just did", "it was better before", "no, bring it back").
+            Use this and do not repair things by hand from memory. Called without arguments, it shows the list of earlier requests that have changed files.
+            Called again with an id from that list, it puts all files that the edit tools have changed in that request back to what was in them before.
+            Files that a command has changed, or that have changed elsewhere in the meantime, are only named. If the user's words mean that request as a whole, undo them as well with everything=true.
+            To take out only a part of what was done in one request, do not use it, make the edit yourself.
 
             Args:
-                request: 되돌릴 요청의 id. 목록을 보기 전에는 비운다
-                everything: 수정 도구만으로 바뀐 것이 아닌 파일까지 되돌린다
+                request: The id of the request to undo. Leave it empty until you have seen the list
+                everything: Also undoes files that were not changed by the edit tools alone
             """
             return self.run(request, everything)
         return [undo]

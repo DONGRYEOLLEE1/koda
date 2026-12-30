@@ -60,7 +60,7 @@ def test_overlap_at_iou_boundary():
     assert find_issues([a, below]) == []
     issues = find_issues([a, above])
     assert [(i.kind, i.elements) for i in issues] == [("overlap", ["e1", "e3"])]
-    assert issues[0].detail == "TEXT 과 TEXT 가 겹침 (IoU 33%, 작은 쪽 50% 덮임)"
+    assert issues[0].detail == "TEXT and TEXT overlap (IoU 33%, 50% of the smaller one is covered)"
 
 
 def test_overlap_exactly_point_two_counts():
@@ -78,7 +78,7 @@ def test_overlap_by_containment_when_iou_is_low():
     heading = _el("e1", "HEADING", [0, 50, 400, 150])
     link = _el("e2", "LINK", [300, 0, 400, 100])          # inter 5000 of 10000: containment 0.5, IoU 0.11
     assert iou(heading.bbox, link.bbox) < OVERLAP_IOU
-    assert [(i.elements, i.detail) for i in find_issues([heading, link])] == [(["e1", "e2"], "HEADING 과 LINK 가 겹침 (IoU 11%, 작은 쪽 50% 덮임)")]
+    assert [(i.elements, i.detail) for i in find_issues([heading, link])] == [(["e1", "e2"], "HEADING and LINK overlap (IoU 11%, 50% of the smaller one is covered)")]
 
     # The 0.9 nesting limit applies to pairs where nesting is legitimate (here a NAV holding links).
     big = _el("e3", "NAV", [0, 0, 1000, 100])             # 100000, so IoU stays tiny for every case below
@@ -99,7 +99,7 @@ def test_leaf_fully_covered_by_another_leaf_is_overlap():
     link = _el("e2", "LINK", [420, 50, 460, 70])
     assert containment(heading.bbox, link.bbox) == 1.0
     assert [(i.elements, i.detail) for i in find_issues([heading, link])] == [
-        (["e1", "e2"], "HEADING 과 LINK 가 겹침 (IoU 3%, 작은 쪽 100% 덮임)"),
+        (["e1", "e2"], "HEADING and LINK overlap (IoU 3%, 100% of the smaller one is covered)"),
     ]
     a = _el("e3", "BUTTON", [0, 0, 100, 100])
     b = _el("e4", "LINK", [0, 0, 100, 500])         # IoU 0.2 and a sits entirely inside b
@@ -159,8 +159,8 @@ def test_leaf_colliding_with_nav_or_dialog_is_reported():
     issues = find_issues([nav, heading, dialog, button, text])
 
     assert [(i.elements, i.detail) for i in issues] == [
-        (["e1", "e2"], "NAV 과 HEADING 가 겹침 (IoU 30%, 작은 쪽 50% 덮임)"),
-        (["e3", "e5"], "DIALOG 과 TEXT 가 겹침 (IoU 31%, 작은 쪽 50% 덮임)"),
+        (["e1", "e2"], "NAV and HEADING overlap (IoU 30%, 50% of the smaller one is covered)"),
+        (["e3", "e5"], "DIALOG and TEXT overlap (IoU 31%, 50% of the smaller one is covered)"),
     ]
 
     # A menu item fully inside its NAV is containment, not overlap, and two containers never pair.

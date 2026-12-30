@@ -88,10 +88,10 @@ class Workspace:
     def resolve(self, rel: str) -> Path:
         p = self._as_on_disk(self.place(rel)).resolve()
         if p != self.root and self.root not in p.parents:
-            raise SandboxError(f"경로가 워크스페이스 밖입니다: {rel}")
+            raise SandboxError(f"The path is outside the workspace: {rel}")
         parts = p.relative_to(self.root).parts if p != self.root else ()
         if parts and parts[0].lower() == ".koda":           # koda's own sessions, memory and outputs
-            raise SandboxError("'.koda' 는 koda 내부 저장소다 — artifact 는 read_artifact 로 조회하라")
+            raise SandboxError("'.koda' is koda's internal store. Look up artifacts with read_artifact")
         return p
 
     def list_files(self, rel: str = ".", max_depth: int | None = None) -> list[str]:
@@ -157,4 +157,4 @@ class Workspace:
         if git := shutil.which("git"):
             return [git, "grep", "--no-index", *["--exclude-standard"] * (base.is_dir() and not ignored), "-I", "--perl-regexp", *words, "--",
                     *([f":(glob){p}" for p in wanted] or [f":(literal){at}"] * bool(at)), *(f":(exclude,glob){p}/**" for p in left_out)]
-        raise SandboxError("검색에는 rg 나 git 이 필요하다")
+        raise SandboxError("Searching needs rg or git")

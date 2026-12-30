@@ -112,6 +112,6 @@ def find_issues(elements: Sequence[Element], size_issues: Sequence[Issue] = ()) 
                 issues.append(Issue(
                     kind="overlap",
                     elements=[a.id, b.id],
-                    detail=f"{a.type} 과 {b.type} 가 겹침 (IoU {pct}%, 작은 쪽 {covered}% 덮임)",
+                    detail=f"{a.type} and {b.type} overlap (IoU {pct}%, {covered}% of the smaller one is covered)",
                 ))
     return issues

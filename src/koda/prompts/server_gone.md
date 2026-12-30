@@ -1,1 +1,1 @@
-MCP 서버 '{name}' 와 연결되어 있지 않아 이 호출은 답을 받지 못했다({why}). 서버가 들고 있던 것(열어 둔 페이지, 로그인)은 없어졌고, 이 호출이 어디까지 됐는지는 모른다. 사용자가 끈 것이 아니면 다음 호출 때 다시 연결한다. 그래도 안 되면 이 서버 없이 이어서 하라.
+There is no connection to the MCP server '{name}', so this call got no answer ({why}). What the server was holding (open pages, logins) is gone, and it is not known how far this call got. Unless the user has turned the server off, it is connected again at the next call. If it still does not work, go on without this server.

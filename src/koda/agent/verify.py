@@ -23,9 +23,9 @@ _ALL = 10**9
 class Verdict(BaseModel):
     """The reasoning comes first, so that the verdict follows from it."""
 
-    reasoning: str = Field(description=f"판정 근거. 사용자가 요청에 쓴 언어나 {screen()} 로 두세 문장")
-    missing: str = Field(default="", json_schema_extra=no_default, description="fail 이나 unverified 일 때만. fail: 이루어지지 않은 요구와, 그것을 보여 주는 diff 줄이나 출력. unverified: 확인되지 않은 것과, 무엇을 보면 확인되는지. 근거와 같은 언어로")
-    verdict: Literal["pass", "fail", "unverified"] = Field(description="요청이 이루어졌으면 pass, 이루어지지 않은 것을 증거로 보일 수 있으면 fail, 둘 다 아니면 unverified")
+    reasoning: str = Field(description=f"What the verdict rests on. Two or three sentences in {screen()}")
+    missing: str = Field(default="", json_schema_extra=no_default, description="Only for fail or unverified. fail: the requirement that is not met, and the lines of the diff or the output that show it. unverified: what is not confirmed, and what to look at to confirm it. In the same language as the reasoning")
+    verdict: Literal["pass", "fail", "unverified"] = Field(description="pass when what was asked for is done, fail when you can show by evidence that it is not, unverified when neither holds")
 
 
 async def judge(model, text: str, config=None) -> tuple[str, str]:
@@ -70,35 +70,35 @@ async def verify(model, window: int, config=None, *, asked: list[str], answer: s
     named: the files it speaks of. looked: what the agent has read. noted: what koda remembers from one conversation to the next."""
     first, *later = asked
     parts = [
-        ("앞선 요청", earlier),
-        ("직전 답변", before),
-        ("지금 요청", first),
-        ("일하는 도중에 사용자가 덧붙인 말. 앞의 말과 엇갈리면 이 말이 맞다. 하지 말라거나 빼라고 한 것은 요청에서 빠졌으니, 되어 있지 않은 것이 맞는 결과다",
+        ("Earlier requests", earlier),
+        ("Previous answer", before),
+        ("Current request", first),
+        ("What the user has added during the work. Where it conflicts with what was said before, this holds. What they said not to do or to leave out is no longer part of the request, so the right result is that it is not done",
          "\n".join(f"- {text}" for text in later)),
-        ("요청이 이름을 댄 파일", named),
-        ("에이전트의 답. 주장이지 증거가 아니다", answer),
-        ("지금 요청에서 koda 가 기록한 도구 실행. 길이 때문에 뺀 것은 적혀 있고, 그 밖에 없는 것은 이 요청에서 일어나지 않았다", calls),
-        ("지금 요청을 시작할 때와 달라진 파일. A 생김, M 바뀜, D 없어짐, R 이름 바뀜", "\n".join(changed) or "(없음)"),
+        ("Files that the request names", named),
+        ("The agent's answer. A claim and not evidence", answer),
+        ("Tool runs that koda has recorded in the current request. What was left out for length is noted, and whatever else is not here has not happened in this request", calls),
+        ("Files that are different from when the current request began. A new, M changed, D gone, R renamed", "\n".join(changed) or "(none)"),
         ("diff", diff),
-        ("프로젝트 규칙", rules),
-        ("기억해 둔 것. 다음 세션도 이것은 안다", noted or "(없음)"),
+        ("Project rules", rules),
+        ("Memory. The next session knows this as well", noted or "(none)"),
     ]
     text = case_file(parts, room := min(_MOST, window // 2))
     # Last, and only in what the others leave: no diff becomes shorter for a page that was read.
-    read = case_file([("읽은 것. 위에서 첫 줄만 보인 출력을 자리가 남는 만큼 실었다", looked)], room - text_tokens(text))
+    read = case_file([("What was read. Output of which only the first line is shown above, as much of it as there is room for", looked)], room - text_tokens(text))
     return await judge(model, "\n\n".join(filter(None, [text, read])), config)
 
 
 class Grounds(BaseModel):
     """What speaks against an answer that came without a single tool call."""
 
-    work: bool = Field(description="요청이 파일을 바꾸거나 명령을 실행하라는 것이면 true")
-    unseen: bool = Field(description="답이 이 세션에서 본 적 없는 워크스페이스의 사실을 말하면 true")
+    work: bool = Field(description="true when the request is to change files or to run commands")
+    unseen: bool = Field(description="true when the answer states facts of the workspace that were never seen in this session")
 
 
 async def lacks_grounds(model, config=None, *, asked: list[str], before: str, answer: str, seen: str) -> Grounds:
     """seen: the calls of the session before this request. A judge that could not run has found no fault."""
-    parts = [("앞서 한 도구 호출", seen or "(없음)"), ("직전 답변", before), ("요청", "\n".join(asked)), ("답", answer)]
+    parts = [("Earlier tool calls", seen or "(none)"), ("Previous answer", before), ("Request", "\n".join(asked)), ("Answer", answer)]
     try:
         found = await astructured(model, Grounds, [SystemMessage(load_prompt("grounds")), HumanMessage(case_file(parts, _GLANCE))], config)
     except Exception:

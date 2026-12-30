@@ -10,5 +10,5 @@ def make_readonly_tools(ws: Workspace) -> list:
 
 
 def make_all_tools(ws: Workspace, jobs=None, seen=None) -> list:
-    """읽기 + 셸 + 편집 도구 전체."""
+    """The tools that read, run commands and edit."""
     return make_filesystem_tools(ws, seen) + make_shell_tools(ws, jobs) + make_editor_tools(ws, seen)

@@ -10,18 +10,19 @@ from ..artifacts import Drawn
 from ..prompts import load_prompt
 from ..screen import store
 from ..transcript import text_of
+from ..words import screen
 from ..workspace import SandboxError, Workspace
 from .sandbox import temp_file
 
 _EXTENSIONS = store.IMAGE_EXTENSIONS | {"gif"}
 _MIME = {"jpg": "jpeg"}
-OUTSIDE_WORKSPACE = "워크스페이스 안으로 복사한 뒤 그 경로를 넘겨라"
-_TO_TMP = "`/tmp` 로 복사한 뒤 그 경로를 넘겨라"
+OUTSIDE_WORKSPACE = "Copy it into the workspace and pass that path"
+_TO_TMP = "Copy it to `/tmp` and pass that path"
 
 
-def why_not(exc: Exception, doing: str = "이미지 분석") -> str:
+def why_not(exc: Exception, doing: str = "Analyzing the image") -> str:
     """What the agent reads of a request with an image that failed: the words of the server."""
-    return f"{doing} 실패({type(exc).__name__}: {' '.join(str(exc).split())[:300]}). 모델이 이미지를 받지 않으면 VISION_MODEL 로 다른 모델을 정할 수 있다"
+    return f"{doing} has failed ({type(exc).__name__}: {' '.join(str(exc).split())[:300]}). If the model takes no images, another model can be set with VISION_MODEL"
 
 
 def no_picture(ws: Workspace, path: str, why: Exception, outside: str = OUTSIDE_WORKSPACE) -> ToolException:
@@ -44,20 +45,20 @@ def find_picture(ws: Workspace, path: str) -> Path:
 def make_vision_tools(ws: Workspace, model) -> list:
     @tool(response_format="content_and_artifact")
     async def analyze_image(path: str, question: str = "") -> tuple[str, Drawn]:
-        """이미지를 보고 질문에 글로 답한다. 워크스페이스 안의 이미지, `/tmp/…` 의 이미지, render_page 가 만든 화면(.koda/renders/<이름>.png)을 볼 수 있다.
-        색, 모양, 분위기, 사진, 도표처럼 눈으로 봐야 아는 것에 쓴다. 화면 요소의 글자, 위치, 겹침은 parse_screen 이 더 정확하다."""
+        """Looks at an image and answers a question about it in words. It can see images in the workspace, images in `/tmp/…`, and screens that render_page has made (.koda/renders/<name>.png).
+        Use it for what only a look can tell, such as colors, shapes, mood, photos and charts. For the text, the position and the overlap of elements on a screen, parse_screen is more exact."""
         try:
             found = find_picture(ws, path)
             data = found.read_bytes()
         except (SandboxError, ValueError, OSError) as e:
             raise no_picture(ws, path, e, _TO_TMP) from e
-        words = {"type": "text", "text": load_prompt("vision_analyze").format(question=question)}
+        words = {"type": "text", "text": load_prompt("vision_analyze").format(question=question, language=screen())}
         try:
             reply = await model.ainvoke([HumanMessage(content=[words, picture(found, data)])])
         except Exception as e:
             raise ToolException(why_not(e)) from e
         if said := text_of(reply.content).strip():
             return said, Drawn(data, found.stem)
-        raise ToolException("이미지에 대한 답이 비어 있다")
+        raise ToolException("The answer about the image is empty")
 
     return [analyze_image]

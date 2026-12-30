@@ -169,7 +169,7 @@ def test_turn_that_koda_did_not_survive_gets_its_end_from_whoever_goes_on(tmp_pa
     once_more = Session.load(tmp_path, "early")
     [turn] = once_more.turns
     assert "took" not in turn           # nobody knows it, and until now is a day perhaps
-    assert names(once_more.so_far()[-1]["ended"]) == {"end_killed"} and once_more.left and turn["undo"] is None and "koda 가 꺼졌다" in once_more.transcript.view()[-1].content
+    assert names(once_more.so_far()[-1]["ended"]) == {"end_killed"} and once_more.left and turn["undo"] is None and "koda was closed" in once_more.transcript.view()[-1].content
     assert Session.unfinished(tmp_path) == ""
 
 
@@ -219,7 +219,7 @@ def test_two_windows_on_one_session(tmp_path):
         one.transcript.end()
     two = Session.load(tmp_path, "s")
     with one.working():
-        with pytest.raises(SessionBusy, match="다른 koda 창"):
+        with pytest.raises(SessionBusy, match="in another koda window"):
             with two.working():
                 pass
         one.transcript.user("둘")
@@ -250,9 +250,9 @@ def test_what_the_user_has_read_before_koda_was_killed_is_kept(tmp_path):
 
     changed = [("user", "2 로"), ("snapshot", ""), ("ai", "바꿨다")]
     assert shown(("user", "뭐야?"), ("ai", "설정이다")) == ("설정이다", None)
-    assert shown(*changed) == shown(*changed, ("verify", "테스트가 없다")) == ("바꿨다", "unverified")        # also when koda was repairing it
-    halves = ("ai", "파일을 바꿨고 테스트도 통"), ("cut", "이어서 써라"), ("ai", "과했습니다.")
-    assert shown(*changed[:2], *halves, ("verify", "아니다")) == ("파일을 바꿨고 테스트도 통과했습니다.", "unverified")
+    assert shown(*changed) == shown(*changed, ("verify", "there is no test")) == ("바꿨다", "unverified")        # also when koda was repairing it
+    halves = ("ai", "파일을 바꿨고 테스트도 통"), ("cut", "go on writing"), ("ai", "과했습니다.")
+    assert shown(*changed[:2], *halves, ("verify", "not so")) == ("파일을 바꿨고 테스트도 통과했습니다.", "unverified")
 
 
 def test_only_the_user_may_look_into_the_store(tmp_path, home):
@@ -293,14 +293,14 @@ def test_session_made_without_a_home_folder_goes_on_with_one(tmp_path, home):
         s.add_turn(f"질문 {i}", f"답 {i}")
         inside(s.save)
         s.transcript.end()
-    s.transcript.add("record", text="기록", keep=4)
+    s.transcript.add("record", text="a summary", keep=4)
     inside(lambda: Session.take_over(tmp_path))
     with s.working():           # it is at work there
         Session.take_over(tmp_path)
     assert Session.list_ids(tmp_path) == [] and s.path.is_file()
     Session.take_over(tmp_path)
     again = Session.load(tmp_path, "s")
-    assert [m.text for m in again.transcript.view()] == ["기록\n\n질문 1", "답 1", "질문 2", "답 2"] and again.transcript.last("head") is None
+    assert [m.text for m in again.transcript.view()] == ["a summary\n\n질문 1", "답 1", "질문 2", "답 2"] and again.transcript.last("head") is None
     assert [t["answer"] for t in again.turns] == ["답 0", "답 1", "답 2"] and again.path.parent == store_of(tmp_path) / "sessions" and not s.path.exists()
 
 

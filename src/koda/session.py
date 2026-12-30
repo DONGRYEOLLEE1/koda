@@ -321,7 +321,7 @@ class Session:
 
     @classmethod
     def delete(cls, ws_root: str | Path, session_id: str) -> bool:
-        """저장된 세션 파일을 삭제한다. 있었으면 True. SessionBusy: another koda is at work in it."""
+        """Whether there was one to delete. SessionBusy: another koda is at work in it."""
         s = cls(ws_root, session_id)
         if _in_use(s._lock):
             raise SessionBusy(phrase("session.busy_not_deleted", session=session_id))

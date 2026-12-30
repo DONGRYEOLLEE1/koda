@@ -1,7 +1,7 @@
-워크스페이스에서 셸 명령을 실행한다(`bash -c`, 파이프·리다이렉트 사용 가능). 파이프로 이은 명령은 하나라도 실패하면 실패다(pipefail). 결과 첫 줄의 `exit_code=N` 이 종료 코드이니 `echo $?` 를 뒤에 붙이지 마라. 붙이면 첫 줄은 그 echo 의 0 이 되어, 실패한 명령이 성공으로 기록된다.
+Runs a shell command in the workspace (`bash -c`, pipes and redirects can be used). Commands joined by pipes have failed when any one of them fails (pipefail). The `exit_code=N` in the first line of the result is the exit code, so do not put `echo $?` behind the command. If you do, the first line is the 0 of that echo, and a failed command is recorded as a success.
 
-테스트·린트·타입체크·빌드·진단 실행과 파일 구조 파악(`ls`·`find`)에 쓴다. **질의에 맞춘 최소 출력** 명령을 짜라. 큰 덤프 대신 파이프와 플래그로 좁혀라(예: `grep -rn X src | head -50`, `find . -maxdepth 2 -name '*.py'`). 승인이 필요한 명령이면 koda 가 사용자에게 묻는다. 입력을 기다리는 명령은 쓰지 마라(stdin 이 닫혀 있다).
+Use it to run tests, linters, type checks, builds and diagnostics, and to see the file structure (`ls`, `find`). Write commands with **the least output that answers the question**. Narrow them down with pipes and flags instead of large dumps (for example `grep -rn X src | head -50`, `find . -maxdepth 2 -name '*.py'`). When a command needs approval, koda asks the user. Do not use commands that wait for input (stdin is closed).
 
-timeout 초 안에 끝나지 않으면 명령은 멈추지 않고 뒤에서 계속 돌며 작업 번호를 돌려준다. `job` 으로 기다리거나 멈춘다. 개발 서버·`--watch` 처럼 **끝나지 않는 프로세스는 `background=True`** 로 띄워라. 바로 작업 번호를 돌려주니, 기동 여부는 포트를 두드리거나 `job(action="read")` 로 확인한다.
+A command that does not end within timeout seconds is not stopped. It goes on in the background and gives back a job number. Wait for it or stop it with `job`. A development server, `--watch` or any other **process that does not end is started with `background=True`**. That gives back a job number at once, so check whether it is up by knocking at its port or with `job(action="read")`.
 
-description 에는 이 명령이 하는 일을 사용자가 알아볼 한 구절로 적는다. 화면에 명령 대신 보이니 사용자가 요청에 쓴 언어로 적는다.
+In description, say what this command does in one phrase that the user understands. It shows on the screen in place of the command, so write it in the language of the user's request.

@@ -531,7 +531,6 @@ error = "Error: {text}"
 running = "Running…"
 no_output = "(no output)"
 for_the_model = "What the agent was told:"
-for_the_model_in = "What the agent was told, in {language}:"
 not_run = "not run"
 not_deleted = "not deleted"
 not_made = "not made"
@@ -551,6 +550,8 @@ nothing = "nothing there"
 goes_on = "goes on in the background"
 stopped = "stopped"
 hits = ["{n} hit", "{n} hits"]
+equal = "equal"
+differs = ["{n} difference", "{n} differences"]
 
 [came_of.not_done]
 no_file = "no such file"

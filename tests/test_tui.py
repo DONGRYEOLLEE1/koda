@@ -685,7 +685,7 @@ def test_tool_step_mounts_in_group_and_finishes(tmp_path):
             assert await _wait(pilot, lambda: app.query_one(StepLine).has_class("-ok"))
             assert "⎿ 3 passed" in step.title.plain and "3 passed" in _static_text(step._body)
             assert gist("exit_code=0\n..      [100%]\n") == ".. [100%]"   # 공백 정규화
-            assert gist("exit_code=1\ncollected 2 items\n\n1 failed, 1 passed\n(koda: 위의 수정보다 먼저 시작한 명령이다)") == "exit_code=1 · 1 failed, 1 passed"        # a program says at its end how it went
+            assert gist("exit_code=1\ncollected 2 items\n\n1 failed, 1 passed\n(koda: this command was started before the edits above)") == "exit_code=1 · 1 failed, 1 passed"        # a program says at its end how it went
             assert gist("exit_code=0\n# Tips\n```\nsplit\n```\n") == "split"
             assert app._active.turn.steps == {}                  # 매칭 후 dict 에서 pop
     asyncio.run(go())
@@ -1027,7 +1027,7 @@ def test_tool_diff_render_branch_and_name(tmp_path):
         async with app.run_test() as pilot:
             b = StepLine("수정 · a.py", "edit_file")           # as below the line of a sub-agent
             await app._active.conv.mount(b)
-            b.finish("수정함: a.py (+1/-1)", True, "@@ -1 +1 @@\n-x = 1\n+x = 10")
+            b.finish("Edited: a.py (+1/-1)", True, "@@ -1 +1 @@\n-x = 1\n+x = 10")
             assert type(_body_content(b)).__name__ == "Diff" and "⎿ +1 -1" in b.title.plain
 
             # 비편집 도구: 내용에 @@ 가 있어도 이름으로 차단 → 평문(false positive 방지)
@@ -1040,7 +1040,7 @@ def test_tool_diff_render_branch_and_name(tmp_path):
 
             # 편집 도구지만 실패 메시지(비diff) → 평문
             app.post_message(ToolStart("r3", "edit_file", "b"))
-            app.post_message(ToolEnd("r3", "오류: old 를 찾지 못했다\n비슷한 줄:", ok=False, name="edit_file"))
+            app.post_message(ToolEnd("r3", "오류: old was not found in b.\nMost similar lines:", ok=False, name="edit_file"))
             assert await _wait(pilot, lambda: len(app.query(StepLine)) == 3)
             b3 = app.query(StepLine)[2]
             assert isinstance(_body_content(b3), str)
@@ -1207,12 +1207,12 @@ def test_explore_merge_and_split_rules(tmp_path):
             assert "--- 읽기 · b.py\nr2 출력" in _static_text(ex._body)
 
             app.post_message(ToolStart("r5", "edit_file", "a.py"))          # 편집은 병합을 끊는다
-            app.post_message(ToolEnd("r5", "수정함", ok=True, name="edit_file"))
+            app.post_message(ToolEnd("r5", "Edited: a.py", ok=True, name="edit_file"))
             app.post_message(ToolStart("r6", "read_file", "c.py"))
             assert await _wait(pilot, lambda: len(app.query(StepLine)) == 3)
             steps = list(app.query(StepLine))
             assert [type(s).__name__ for s in steps] == ["ExploreStep", "StepLine", "ExploreStep"]
-            app.post_message(ToolEnd("r6", "오류: 없음", ok=False))                 # a look that failed is counted, and nothing else
+            app.post_message(ToolEnd("r6", "오류: No such file: c.py.", ok=False))                 # a look that failed is counted, and nothing else
             assert await _wait(pilot, lambda: steps[2].has_class("-ok")) and steps[2].failures == 1
             app.post_message(ReasoningEnd("다음 라운드"))                  # 사고(새 LLM 라운드)도 병합을 끊는다
             app.post_message(ToolStart("r8", "read_file", "e.py"))
@@ -1425,7 +1425,7 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
             assert "deepseek-v4-flash (deepseek)" in body
             assert "세션" in body and "모델" in body and "환경" in body      # 구획으로 나뉜다
             # 컨텍스트·압축은 /context 로 옮겼다
-            assert "19k / 20k 토큰" not in body and "압축까지" not in body
+            assert "19k / 20k 토큰" not in body and "줄이기까지" not in body
             assert "/context" in body                                        # 안내가 남는다
             await pilot.press("escape")
             assert await _wait(pilot, lambda: type(app.screen).__name__ != "InfoScreen")
@@ -1732,7 +1732,7 @@ def test_what_was_said_on_the_way_stays_until_somebody_folds_it(tmp_path):
         post(ToolEnd("1", "1| x", name="read_file"))
         on_token("a.py 를 고치겠습니다.")
         post(ToolStart("2", "edit_file", "a.py"))
-        post(ToolEnd("2", "수정함: a.py", name="edit_file", diff="@@ -1 +1 @@\n-x\n+y"))
+        post(ToolEnd("2", "Edited: a.py", name="edit_file", diff="@@ -1 +1 @@\n-x\n+y"))
         post(ToolStart("3", "delegate", "화면 고치기", starts="3"))
         post(ToolEnd("3", "고쳤다", name="delegate"))
         on_token("모두 고쳤습니다.")
@@ -1766,7 +1766,7 @@ def test_a_long_change_folds_when_its_answer_has_been_read(tmp_path):
         post = kw["extra_callbacks"][0]._post
         for n, lines in enumerate([3, 40]) if task == "고쳐줘" else ():
             post(ToolStart(str(n), "edit_file", "a.py"))
-            post(ToolEnd(str(n), "수정함: a.py", name="edit_file", diff="@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(lines))))
+            post(ToolEnd(str(n), "Edited: a.py", name="edit_file", diff="@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(lines))))
         return _result(final="답")
 
     async def go():
@@ -1827,7 +1827,7 @@ def test_pictures_stand_below_the_steps_that_made_them(tmp_path):
             on_token(words)
             for n in made:
                 post(ToolStart(f"{words}{n}", "render_page", "a.html"))
-                post(ToolEnd(f"{words}{n}", "렌더 완료", name="render_page"))
+                post(ToolEnd(f"{words}{n}", "Rendered", name="render_page"))
                 on_phase(f"picture:{drawn[n]}")
         on_token("좋습니다.")
         return _result(final="좋습니다.")
@@ -1891,7 +1891,7 @@ def test_a_session_is_opened_again_with_what_was_said_and_done_on_the_way(tmp_pa
         log.end()
 
     turn("화면 고쳐줘", ("먼저 읽겠습니다.", "read_file", {"path": "a.py"}, "1| x", {}), ("", "read_file", {"path": "b.py"}, "1| y", {}),
-         ("", "todo_write", {"todos": []}, "적었다", {}), ("고쳤고, 그려 봅니다.", "render_page", {"target": "a.html"}, "렌더 완료", {"pictures": [str(kept)]}), answer="고쳤습니다.")
+         ("", "todo_write", {"todos": []}, "List cleared.", {}), ("고쳤고, 그려 봅니다.", "render_page", {"target": "a.html"}, "Rendered", {"pictures": [str(kept)]}), answer="고쳤습니다.")
     turn("고마워", answer="네.")
     session.turns.append({"task": "옛 koda 의 요청", "answer": "옛 답"})        # it kept no log
     session.save()
@@ -1904,7 +1904,7 @@ def test_a_session_is_opened_again_with_what_was_said_and_done_on_the_way(tmp_pa
             assert "작업 과정 · 읽기 2 · 페이지 그리기 1" in _static_text(app.query_one(WorkLine))
             assert [w.source for w in app.query(".answer")] == ["먼저 읽겠습니다.", "고쳤고, 그려 봅니다.", "고쳤습니다.", "네.", "옛 답"]
             groups = app.query(ProcessGroup)
-            assert [str(g.title) for g in groups] == ["읽기 2 · 0s", "⏺ 페이지 그리기 · a.html  ⎿ 렌더 완료 · 0s"] and not app.query(StepLine)
+            assert [str(g.title) for g in groups] == ["읽기 2 · 0s", "⏺ 페이지 그리기 · a.html  ⎿ 됨 · 0s"] and not app.query(StepLine)
             assert app.query_one(Pictures).shown[0].path == kept
             groups[0].collapsed = False         # what is folded is drawn when somebody opens it
             assert await _wait(pilot, lambda: "읽기 a.py, b.py" in "".join(str(s.title) for s in app.query(StepLine)))
@@ -1966,7 +1966,7 @@ def test_the_list_of_things_to_do_stands_there_while_the_agent_works(tmp_path):
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         handler = kw["extra_callbacks"][0]
         handler.on_tool_start({"name": "todo_write"}, "", run_id="1", inputs={"todos": [{"content": "읽기", "status": "completed"}, {"content": "고치기", "status": "in_progress"}, {"content": "확인", "status": "pending"}]})
-        handler.on_tool_end("목록을 고쳤다", run_id="1")
+        handler.on_tool_end("List updated", run_id="1")
         await asyncio.to_thread(go_on.wait)
         return _result(final="끝")
 
@@ -2536,7 +2536,7 @@ def test_edit_diff_is_shown_in_conversation_not_folded(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 40)) as pilot:
             app.post_message(ToolStart("r1", "edit_file", "calc.py"))
-            app.post_message(ToolEnd("r1", "수정함: calc.py (+1/-1)", name="edit_file", diff="@@ -1 +1 @@\n-x = 1\n+x = 10"))
+            app.post_message(ToolEnd("r1", "Edited: calc.py (+1/-1)", name="edit_file", diff="@@ -1 +1 @@\n-x = 1\n+x = 10"))
             assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock"])             # which says what the line of a step would say
             block = app.query_one(DiffBlock)
             # 다음 도구는 diff 아래 새 그룹으로 (시간순 유지)
@@ -2559,7 +2559,7 @@ def test_non_diff_edit_output_stays_in_step(tmp_path):
         app = _make_app(tmp_path, None)
         async with app.run_test(size=(120, 30)) as pilot:
             app.post_message(ToolStart("r1", "edit_file", "b.py"))
-            app.post_message(ToolEnd("r1", "오류: old 를 찾지 못했다\n비슷한 줄:", ok=False, name="edit_file"))
+            app.post_message(ToolEnd("r1", "오류: old was not found in b.py.\nMost similar lines:", ok=False, name="edit_file"))
             assert await _wait(pilot, lambda: bool(app.query(StepLine)) and app.query_one(StepLine).failures == 1) and not app.query(DiffBlock)
     asyncio.run(go())
 
@@ -2864,7 +2864,7 @@ def test_failed_turn_in_the_background_keeps_the_text_of_its_prompt(tmp_path, di
 
     def end(task, kw):
         if did:
-            kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함: a.py"))
+            kw["tool_log"].calls.append(("edit_file", "a.py", True, "Edited: a.py"))
         raise RuntimeError("서버 끊김")
 
     async def go():
@@ -2990,7 +2990,7 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         given.append([m.text for m in kw["session"].transcript.view()])
         if task == "하나":
-            kw["tool_log"].calls.append(("edit_file", "a.py", True, "수정함: a.py"))
+            kw["tool_log"].calls.append(("edit_file", "a.py", True, "Edited: a.py"))
             await asyncio.sleep(30)
         return _result(final="답")
 
@@ -3005,7 +3005,7 @@ def test_stopped_turn_that_changed_something_is_kept_and_told_to_the_next_turn(t
             assert app.query_one("#prompt").text == "하나"
             await _submit(pilot, "둘")
             assert await _wait(pilot, lambda: len(app._active.session.turns) == 2 and not app._active.busy)
-            assert given[0] == [] and "수정한 파일: a.py" in given[1][-1]
+            assert given[0] == [] and "changed files: a.py" in given[1][-1]
     asyncio.run(go())
 
 
@@ -3087,7 +3087,7 @@ def test_a_second_window_leaves_the_session_of_the_one_at_work_alone(tmp_path):
 
 def test_a_turn_ends_with_its_answer_on_the_screen(tmp_path):
     """Its steps are folded then, and Textual moves the view to whatever is folded."""
-    edit = ToolMessage("수정함: a.py", artifact="@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60)), tool_call_id="1", name="edit_file")
+    edit = ToolMessage("Edited: a.py", artifact="@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60)), tool_call_id="1", name="edit_file")
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
         handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
@@ -3312,7 +3312,7 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
         handler = next(h for h in kw["extra_callbacks"] if isinstance(h, ToolActivityHandler))
         done = threading.Event()
         done.set()
-        edit = ToolMessage("수정함: a.py", artifact="@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60)), tool_call_id="1", name="edit_file")
+        edit = ToolMessage("Edited: a.py", artifact="@@ -1 +60 @@\n" + "\n".join(f"+line {i}" for i in range(60)), tool_call_id="1", name="edit_file")
         for i in range(5):
             while not {2: step, 3: go_on}.get(i, step if i > 2 else done).is_set():
                 await asyncio.sleep(0.02)
@@ -3753,7 +3753,7 @@ def test_stop_after_the_answer_hands_waiting_requests_back(tmp_path, monkeypatch
             assert await _wait(pilot, _turn_done(app))
             await pilot.pause()
             assert seen == ["하나"] and [t["task"] for t in app._active.session.turns] == ["하나"] and app.query_one("#prompt").text == "둘"
-            assert not any("중단됨" in f for f in _footers(app))
+            assert not any("중단함" in f for f in _footers(app))
     asyncio.run(go())
 
 
@@ -3817,7 +3817,7 @@ def test_steps_of_older_requests_are_drawn_again_when_somebody_opens_them(tmp_pa
     from uuid import uuid4
 
     async def fake(task, ws, approver, on_token, on_phase, **kw):
-        for name, args, said in (("read_file", {"path": "a.py"}, "1| x"), ("search_text", {"query": "x"}, "[1-1/총 1 히트]\na.py:1:x"),
+        for name, args, said in (("read_file", {"path": "a.py"}, "1| x"), ("search_text", {"query": "x"}, "[hits 1-1 of 1]\na.py:1:x"),
                                  ("run_command", {"command": "pytest -q", "description": "테스트 실행"}, "exit_code=1\n1 failed"), ("read_file", {"path": "b.py"}, "1| y")):
             for cb in kw["extra_callbacks"]:
                 cb.on_tool_start({"name": name}, "", run_id=(call := uuid4()), inputs=args)

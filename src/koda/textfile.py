@@ -29,7 +29,7 @@ class TextFormat:
 
     def __str__(self) -> str:
         """What sets it apart from the usual UTF-8 with LF, "" when nothing does."""
-        encoding = {"utf-8": "UTF-8(BOM)" if self.bom else "", "latin-1": "알 수 없는 인코딩"}.get(self.encoding, self.encoding.upper())
+        encoding = {"utf-8": "UTF-8(BOM)" if self.bom else "", "latin-1": "unknown encoding"}.get(self.encoding, self.encoding.upper())
         return "·".join(filter(None, [encoding, "CRLF" if self.crlf else ""]))
 
 
@@ -60,7 +60,7 @@ def visible(text: str) -> str:
 def both_ends(text: str, limit: int) -> str:
     """A long text without its middle."""
     half = limit // 2
-    return text if len(text) <= limit else f"{text[:half]}\n…({len(text) - 2 * half}자 생략)…\n{text[len(text) - half:]}"
+    return text if len(text) <= limit else f"{text[:half]}\n…(characters left out: {len(text) - 2 * half})…\n{text[len(text) - half:]}"
 
 
 _CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -136,7 +136,7 @@ def _read_as(raw: bytes, encoding: str) -> tuple[str, bool]:
             return text, bool(_STRAY.search(text))
     except (LookupError, UnicodeError):
         pass
-    raise NotTextError(f"{encoding} 로 읽을 수 없다")
+    raise NotTextError(f"It cannot be read as {encoding}")
 
 
 def decode(data: bytes, encoding: str = "") -> tuple[str, TextFormat]:
@@ -149,7 +149,7 @@ def decode(data: bytes, encoding: str = "") -> tuple[str, TextFormat]:
     if encoding:
         text, stray = _read_as(raw, encoding)
     elif b"\x00" in data[:8192]:
-        raise NotTextError("바이너리/비텍스트 파일로 보인다")
+        raise NotTextError("It looks like a binary or non-text file")
     else:
         text, encoding, stray = _guess(raw)
     crlf = "\r\n" in text and "\r\r\n" not in text and text.count("\n") == text.count("\r\n")

@@ -103,7 +103,7 @@ def _shorten(args):
     """The model only needs to recognise its own cut call; the full text would fill the context for nothing."""
     if not isinstance(args, dict):
         return {}
-    return {k: v[:_KEPT_ARG_CHARS] + "…(잘림)" if isinstance(v, str) and len(v) > _KEPT_ARG_CHARS else v for k, v in args.items()}
+    return {k: v[:_KEPT_ARG_CHARS] + "…(cut)" if isinstance(v, str) and len(v) > _KEPT_ARG_CHARS else v for k, v in args.items()}
 
 
 @dataclass

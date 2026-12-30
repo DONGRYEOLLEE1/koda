@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from harness import PNG, Run, calls, says
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool, ToolException, tool
 
-from koda.agent.calls import Calls, Gate, Limits, Output, Ways
+from koda.agent.calls import Calls, Gate, Limits, Output, Ways, change_in_words
 from koda.agent.run import _opted_in
 from koda.agent.toollog import ToolLog
 from koda.artifacts import ArtifactStore, Drawn
@@ -45,24 +46,31 @@ def refused(gate: Gate, c: dict) -> str:
 # --- permission ---
 
 @pytest.mark.parametrize("c, approver, says", [
-    (call("write_file", path="a", content="b"), no, "승인하지 않았다"),
+    (call("write_file", path="a", content="b"), no, "did not approve"),
     (call("write_file", path="a", content="b"), yes, ""),
     (call("read_file", path="a"), no, ""),
     (call("run_command", command="ls -la"), no, ""),
     (call("render_page", target="index.html", script="add.click()"), no, ""),
     (call("render_page", target="http://localhost:3000"), no, ""),
-    (call("render_page", target="http://localhost:3000", script="del.click()"), no, "승인하지 않았다"),
-    (call("run_command", command="ls -la", background=True), no, "승인하지 않았다"),
-    (call("something_of_a_server", x=1), no, "승인하지 않았다"),
-    (call("run_command", command="sudo ls"), yes, "승인 여부와 상관없이"),
-    (call("run_command", command="sudo ls"), auto, "승인 여부와 상관없이"),
-    (call("run_command", command="git push --force"), auto, "사람의 승인이 있어야"),
-    (call("run_command", command="echo '[REDACTED]-by-koda' > .env"), yes, "실제 내용이 아니라서"),
+    (call("render_page", target="http://localhost:3000", script="del.click()"), no, "did not approve"),
+    (call("run_command", command="ls -la", background=True), no, "did not approve"),
+    (call("something_of_a_server", x=1), no, "did not approve"),
+    (call("run_command", command="sudo ls"), yes, "whether it is approved or not"),
+    (call("run_command", command="sudo ls"), auto, "whether it is approved or not"),
+    (call("run_command", command="git push --force"), auto, "needs the approval of a person"),
+    (call("run_command", command="echo '[REDACTED]-by-koda' > .env"), yes, "not the real content"),
     (call("run_command", command="git push --force"), yes, ""),
 ])
 def test_who_decides(c, approver, says):
     answer = refused(Gate(approver), c)
     assert (says in answer) if says else answer == ""
+
+
+@pytest.mark.parametrize("mark", ["…(long line cut: ", "…(긴 줄 생략: "])
+def test_a_line_that_koda_has_cut_is_not_copied_into_a_command(mark):
+    # The second mark is that of koda 0.5, and an old session still shows it.
+    said = refused(Gate(yes), call("run_command", command=f"echo 'key = 12{mark}3000' > a.txt"))
+    assert said.startswith(f"(koda: The {mark.strip()}") and "not the real content" in said
 
 
 @pytest.mark.parametrize("sealed, command, asked", [(True, "make deploy", False), (False, "make deploy", True), (False, "grep -rn x src | head", False)])
@@ -77,7 +85,7 @@ def test_a_refusal_is_on_record_with_who_has_refused():
     assert not log.declined
     refused(Gate(no, log=log), c)
     assert log.declined and [(name, arg) for name, arg, _ in log.refused] == [("run_command", "sudo ls"), ("write_file", "a")]
-    assert "write_file(a): 사용자가 막음" in log.evidence() and "run_command(sudo ls): koda가 막음" in log.evidence()
+    assert "write_file(a): blocked by the user" in log.evidence() and "run_command(sudo ls): blocked by koda" in log.evidence()
 
 
 def test_what_would_throw_away_the_user_s_work_is_asked_about_or_held_back_once():
@@ -85,8 +93,15 @@ def test_what_would_throw_away_the_user_s_work_is_asked_about_or_held_back_once(
     asked = Gate(lambda name, args, why: shown.append(why) or True, takes_away=lambda call: ["a.py"])
     assert refused(asked, c) == "" and "a.py 에는 이 요청 전부터 커밋하지 않은 내용이" in shown[0]
     alone = Gate(auto, log=log, takes_away=lambda call: ["a.py"])
-    assert "같은 호출을 다시 하라" in refused(alone, c) and log.refused and not log.declined
+    assert "to throw that content away as well, make the same call again" in refused(alone, c) and log.refused and not log.declined
     assert refused(alone, c) == ""              # the agent has heard it and means it
+
+
+def test_what_is_left_out_of_a_script_that_the_person_has_changed_is_said_in_their_language():
+    # The screen shows this as words of the person. The script has no Latin letters, so any in it would be koda's.
+    script = "\n".join(f"./빌드 {n}" for n in range(900))
+    said = change_in_words(script, script.replace("빌드", "배포"))
+    assert said.count("\n…(생략)\n") == 2 and said.endswith("\n+ ./배포 899") and not re.search("[A-Za-z]", said)
 
 
 def test_opted_in_tools_of_servers_run_unasked_but_no_own_tool_does():
@@ -104,10 +119,10 @@ def test_a_tool_of_a_server_can_be_named_without_it_while_there_is_one():
 # --- arguments ---
 
 @pytest.mark.parametrize("name, args, wrong", [
-    ("run_command", {"command": "rm -rf dist", "cwd": "web"}, "없는 인자: cwd"),        # dropped without a word it would run in the wrong folder
+    ("run_command", {"command": "rm -rf dist", "cwd": "web"}, "no such argument: cwd"),        # dropped without a word it would run in the wrong folder
     ("run_command", {"cmd": "ls"}, "command: Field required"),
     ("run_command", {"command": "make", "timeout": 120000}, "timeout: Input should be less than or equal to 600"),
-    ("edit_file", {"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"}, "edit_file 의 인자: path, old, new, replace_all"),
+    ("edit_file", {"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"}, "Arguments of edit_file: path, old, new, replace_all"),
     ("multi_edit", {"path": "a.py", "edits": '[{"old": "x = 1", "new": "x = 2"}]'}, "edits: Input should be a valid list"),
 ])
 def test_arguments_are_checked_before_anybody_is_asked_and_never_guessed(tmp_path, name, args, wrong):
@@ -131,7 +146,7 @@ def test_an_edit_is_asked_about_as_it_will_be_and_not_at_all_when_it_cannot_be_m
         ("write_file", {"path": "b.py", "diff": "@@ -0,0 +1 @@\n+new"})]
     assert [(name, ok) for name, _, ok, _ in run.log.calls] == [("read_file", True), ("edit_file", False), ("write_file", False), ("edit_file", True), ("patch_file", True)] and not run.log.refused[:-1]         # on record like any call that fails
     results = [e.data for e in run.transcript.entries if e.kind == "tool"]
-    assert "찾지 못했다" in results[1]["content"] and "git 저장소 내부" in results[2]["content"] and [bool(d.get("diff")) for d in results] == [False, False, False, True, True, False]
+    assert "old was not found in a.py" in results[1]["content"] and "internals of the git repository" in results[2]["content"] and [bool(d.get("diff")) for d in results] == [False, False, False, True, True, False]
     assert (tmp_path / "a.py").read_text() == "import os\n\nx = int(a.strip())\n" and not (tmp_path / "b.py").exists()
 
 
@@ -170,7 +185,7 @@ def test_a_request_has_so_many_calls():
     for i in range(5):
         assert not limits.over and limits.refusal(call("t", i=i)) is None
         limits.noted(call("t", i=i), result(str(i)))
-    assert limits.spent and "5번을 모두 썼다" in limits.refusal(call("t", i=9)).content
+    assert limits.spent and "are used up (limit: 5)" in limits.refusal(call("t", i=9)).content
 
 
 @pytest.mark.parametrize("names", ["a", "abc"])
@@ -223,7 +238,7 @@ def _told(root, *steps, name="run_command") -> str:
     ways = Ways(root)
     for command, code in steps:
         c = call("edit_file", path=command) if code is None else call(name, command=command)
-        got = ways.noted(c, result("수정함" if code is None else f"exit_code={code}\nout"))
+        got = ways.noted(c, result("Edited" if code is None else f"exit_code={code}\nout"))
     return got.content.partition("out")[2].strip()
 
 
@@ -235,7 +250,7 @@ def _told(root, *steps, name="run_command") -> str:
 ])
 def test_the_agent_hears_that_a_command_has_needed_something_more(tmp_path, steps, failed):
     code = next(code for command, code in steps if code)
-    assert f"`{failed}` 는 exit_code={code}" in (said := _told(tmp_path, *steps)) and "remember" in said
+    assert f"`{failed}` ended with exit_code={code}" in (said := _told(tmp_path, *steps)) and "remember" in said
     assert _told(tmp_path, *steps, steps[-1]) == ""         # once
 
 
@@ -255,7 +270,7 @@ def test_a_long_output_keeps_both_ends_and_a_way_to_the_whole(tmp_path):
     full = "\n".join(f"line{i}" for i in range(200))
     said = Output(store, most=100).fit(result(full, "run_command")).content
     assert said.startswith("line0\n") and "\nline199\n(koda: " in said and "line100" not in said
-    assert "read_artifact('001-run_command'" in said and "200줄" in said
+    assert "read_artifact('001-run_command'" in said and "Lines in all: 200" in said
     assert "line150" in store.read_range("001-run_command", 145, 155)
 
 
@@ -265,14 +280,14 @@ def test_page_of_a_stored_output_says_where_to_go_on(tmp_path):
     [page] = play(Calls(make_artifact_tools(store), Gate(yes), Limits(9), Output(store, most=1000)), call("read_artifact", artifact_id="001-run_command"))
     page = page.content
     last = int(page.rsplit("start_line=", 1)[1].split(")")[0])
-    assert f"{last - 1}: line {last - 2} " in page and f"\n{last}: " not in page and "총 300줄" in page
+    assert f"{last - 1}: line {last - 2} " in page and f"\n{last}: " not in page and "lines in all: 300" in page
     assert len(list(store.dir.glob("*.txt"))) == 1          # and is not stored once more
 
 
 def test_list_of_blocks_is_cut_and_masked():
     blocks = [{"type": "text", "text": "a" * 80}, {"type": "text", "text": "ghp_" + "a1" * 12 + " " + "b" * 80}, {"type": "image", "url": "x"}]
     out = Output(most=140).fit(ToolMessage(blocks, tool_call_id="c", name="t")).content
-    assert len(out) < 260 and "자 생략" in out and "ghp_" not in out
+    assert len(out) < 260 and "characters left out" in out and "ghp_" not in out
     kept = Output().fit(ToolMessage(blocks, tool_call_id="c", name="t")).content
     assert "[REDACTED]" in kept and "image" in kept      # one text, because a text-only model refuses a request with a picture
 
@@ -282,7 +297,7 @@ def test_output_that_cannot_be_stored_is_still_cut():
         def save(self, name, content):
             raise OSError("read-only file system")
 
-    assert "자 생략" in Output(Full(), most=100).fit(result("x" * 5000)).content
+    assert "characters left out" in Output(Full(), most=100).fit(result("x" * 5000)).content
 
 
 def test_credentials_never_reach_the_model():
@@ -317,8 +332,8 @@ def touchy(path: str, times: int) -> str:
 def test_unknown_tool_and_wrong_arguments_are_explained():
     calls, log = runner(touchy)
     a, b, c = play(calls, call("nothing_like_it", "1"), call("touchy", "2", path="a"), call("touchy", "3", path="a", times=2))
-    assert "도구는 없다" in a.content and "touchy" in a.content and a.status == "error"
-    assert "times" in b.content and "touchy 의 인자: path, times" in b.content
+    assert "There is no tool 'nothing_like_it'" in a.content and "touchy" in a.content and a.status == "error"
+    assert "times" in b.content and "Arguments of touchy: path, times" in b.content
     assert c.content == "a*2" and [m.tool_call_id for m in (a, b, c)] == ["1", "2", "3"] and [ok for _, _, ok, _ in log.calls] == [True]
 
 
@@ -408,7 +423,7 @@ def test_result_that_is_not_text():
 
     calls, _ = runner(odd, silent)
     a, b = play(calls, call("odd", "1"), call("silent", "2"))
-    assert "1" in str(a.content) and b.content == "(출력 없음)"
+    assert "1" in str(a.content) and b.content == "(no output)"
 
 
 # --- pictures ---
@@ -418,8 +433,8 @@ def test_a_picture_is_kept_as_it_was_and_only_named_for_the_model(tmp_path):
     output, kept = Output(ArtifactStore(tmp_path, "s")), []
     light, dark = PNG + b"light", PNG + b"dark"
     for data in (light, dark, light):
-        result = output.fit(ToolMessage("렌더 완료", tool_call_id="1", name="render_page", artifact=Drawn(data, "home")))
-        assert result.content == "렌더 완료"
+        result = output.fit(ToolMessage("Rendered", tool_call_id="1", name="render_page", artifact=Drawn(data, "home")))
+        assert result.content == "Rendered"
         kept += result.additional_kwargs["pictures"]
     assert [Path(p).read_bytes() for p in kept] == [light, dark, light] and kept[0] == kept[2] and {Path(p).name for p in kept} == {"home.png"}
 
@@ -452,5 +467,5 @@ def test_a_picture_that_cannot_be_kept_keeps_no_result_from_the_model(tmp_path, 
     full = ArtifactStore(tmp_path, "s")
     full.dir = tmp_path / "full"
     for output, artifact in ((Output(), Drawn(PNG, "a")), (Output(full), Drawn(PNG, "a")), (Output(ArtifactStore(tmp_path, "s")), "@@ -1 +1 @@")):
-        result = output.fit(ToolMessage("됐다", tool_call_id="1", name="render_page", artifact=artifact))
-        assert result.content == "됐다" and not result.additional_kwargs.get("pictures")
+        result = output.fit(ToolMessage("Rendered", tool_call_id="1", name="render_page", artifact=artifact))
+        assert result.content == "Rendered" and not result.additional_kwargs.get("pictures")

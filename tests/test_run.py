@@ -113,7 +113,7 @@ def test_changed_rules_and_a_new_day_are_told_in_a_note(run, monkeypatch):
     run(says("답"), session=session)
     before = run.model.requests[0][0].content
     (run.root / "AGENTS.md").write_bytes("커밋은 영어로".encode("cp949"))          # as an editor of Windows leaves it
-    monkeypatch.setattr(R, "_today", lambda: "2031-01-02 (목요일, KST)")
+    monkeypatch.setattr(R, "_today", lambda: "2031-01-02 (Thursday, UTC+0900)")
     run(says("답"), session=session, task="커밋해줘")
     sent = run.model.requests[0]
     assert sent[0].content == before and "커밋은 영어로" in sent[-1].content and "2031-01-02" in sent[-1].content and sent[-1].content.endswith("커밋해줘")
@@ -129,7 +129,7 @@ def test_a_changed_memory_is_told_once(run):
     session = Session.load(run.root, session.id)
     run(says("답"), session=session, task="커밋해줘")
     said = run.model.requests[0][-1].content
-    assert "[기억]\n- 테스트는 make check 로 돌린다\n- 커밋 제목은 PROJ-번호" in said and "[프로젝트 규칙]" not in said and said.endswith("커밋해줘")
+    assert "[Memory]\n- 테스트는 make check 로 돌린다\n- 커밋 제목은 PROJ-번호" in said and "[Project rules]" not in said and said.endswith("커밋해줘")
     run(says("답"), session=session, task="끝")
     assert run.model.requests[0][-1].content == "끝"
 
@@ -159,7 +159,7 @@ def test_a_session_that_is_continued_in_another_folder_is_told_so(run, tmp_path_
     for p in session.path.parent.glob(f"{session.id}.*"):
         (copy.path.parent / p.name).write_bytes(p.read_bytes())
     run(says("답"), session=Session.load(there, session.id), ws=there)
-    assert f"작업 폴더: {there}" in run.model.requests[0][-1].content
+    assert f"Working folder: {there}" in run.model.requests[0][-1].content
 
 
 def test_callbacks_of_the_caller_see_the_tools(run):
@@ -217,7 +217,7 @@ def test_explorer_works_apart_and_only_its_summary_comes_back(run):
     r = run(calls(("explore", {"question": "a.py 에 뭐가 있나"})), calls(("read_file", {"path": "a.py"})), says("x = 1 하나다"), says("탐색 결과 x 하나다"))
     explorer, last = run.model.requests[1], run.model.requests[-1]
     assert r["final"] == "탐색 결과 x 하나다" and explorer[1].content == "a.py 에 뭐가 있나" and len(explorer) == 2
-    assert [m.type for m in last] == ["system", "human", "ai", "tool"] and last[-1].content.startswith("x = 1 하나다\n\n(koda: 하위 에이전트 · 끝까지 했다")
+    assert [m.type for m in last] == ["system", "human", "ai", "tool"] and last[-1].content.startswith("x = 1 하나다\n\n(koda: sub-agent · finished its work")
 
 
 def test_the_agent_can_keep_for_the_next_session_how_a_command_is_run(run):
@@ -226,7 +226,7 @@ def test_the_agent_can_keep_for_the_next_session_how_a_command_is_run(run):
     way = "테스트는 `PROFILE=ci ./dev test` 로 돌린다"
     run(calls(("run_command", {"command": "./dev test"})), calls(("run_command", {"command": "PROFILE=ci ./dev test"})), calls(("remember", {"text": way})), says("통과했다"),
         settings=settings(koda_verify=False))
-    hint = "`./dev test` 는 exit_code=7"
+    hint = "`./dev test` ended with exit_code=7"
     assert [hint in str(request[-1].content) for request in run.model.requests[:4]] == [False, False, True, False]
     run(says("안녕하세요"), task="안녕")
     assert way in run.model.requests[0][0].content
@@ -247,12 +247,12 @@ def test_compact_keeps_what_was_said(run):
 def test_compact_keeps_the_last_answer_behind_a_note_and_leaves_a_short_talk_alone(run):
     session = Session(run.root)
     run(says("8080 입니다"), task="포트가 뭐야?", session=session)
-    session.transcript.note("doubt", "확인되지 않았다")
+    session.transcript.note("doubt", "Treat it as not confirmed")
     before, after = asyncio.run(R.compact(session, Workspace(run.root), settings()))
     assert before == after and session.transcript.last(SUMMARY) is None
     (run.root / "big.txt").write_text("데이터 0123456789\n" * 2000)
     run(*[calls(("read_file", {"path": "big.txt", "offset": 200 * i + 1})) for i in range(8)], says("문제는 없다"), session=session)
-    session.transcript.note("doubt", "확인되지 않았다")
+    session.transcript.note("doubt", "Treat it as not confirmed")
     before, after = asyncio.run(R.compact(session, Workspace(run.root), settings()))
     assert after < before and any("문제는 없다" in str(m.content) for m in session.transcript.view())
 
@@ -286,4 +286,4 @@ def test_git_does_not_take_what_the_user_has_not_committed_when_nobody_is_asked(
     by_hand = calls(("edit_file", {"path": "bookings.json", "old": ", 99", "new": ""}))
     run(shell("echo '[1, 2, 99]' > bookings.json"), shell("git checkout bookings.json"), by_hand, says("고쳤습니다."),
         task="예약이 안 될 때가 있어. 고쳐줘", session=Session(run.root), approver=nobody)
-    assert data.read_text() == "[1, 2]\n" and "커밋하지 않은 내용이 있고" in run.model.requests[2][-1].text
+    assert data.read_text() == "[1, 2]\n" and "There is uncommitted content from before this request in bookings.json" in run.model.requests[2][-1].text

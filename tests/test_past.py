@@ -15,7 +15,6 @@ from textual.widgets import Static
 
 from koda.artifacts import ArtifactStore
 from koda.facts import fact, stored
-from koda.prompts import note_text
 from koda.session import Session
 from koda.tui import app as A
 from koda.tui.model import ToolEnd, ToolStart
@@ -53,7 +52,7 @@ class Played:
 
 
 def test_a_result_belongs_to_the_call_of_its_own_reply(tmp_path):
-    played = Played(tmp_path).did("run_command", "exit_code=1\n1 failed", command="pytest").did("todo_write", "목록을 고쳤다: 1/2", todos=[])
+    played = Played(tmp_path).did("run_command", "exit_code=1\n1 failed", command="pytest").did("todo_write", "List updated: 1/2", todos=[])
     for name in ("a.py", "none.py", "c.py"):
         played.did("read_file", "1| x", ok=name != "none.py", path=name)
     group, = played.way().widgets
@@ -62,12 +61,12 @@ def test_a_result_belongs_to_the_call_of_its_own_reply(tmp_path):
 
 
 def test_calls_that_never_ran_are_no_failures(tmp_path):
-    played = Played(tmp_path).did("run_command", "오류: (koda: 승인하지 않았다)", "만듭니다.", ok=False, fate="never", command="touch a").did("read_file", "1| x", "읽습니다.", path="a.py")
+    played = Played(tmp_path).did("run_command", "Error: (koda: The user did not approve running 'run_command'.)", "만듭니다.", ok=False, fate="never", command="touch a").did("read_file", "1| x", "읽습니다.", path="a.py")
     assert played.shows() == ["만듭니다.", "읽습니다.", "⏺ 탐색 · 읽기 a.py · 0s", "작업 과정 · 읽기 1"]
 
 
 def test_what_the_person_did_not_let_run_can_still_be_seen(tmp_path):
-    played = Played(tmp_path).did("run_command", "오류: (koda: 승인하지 않았다)", "설치합니다.", ok=False, fate="declined", command="npm install", description="설치").did("edit_file", "오류", ok=False, fate="declined", path="a.py", old="1", new="2")
+    played = Played(tmp_path).did("run_command", "Error: (koda: The user did not approve running 'run_command'.)", "설치합니다.", ok=False, fate="declined", command="npm install", description="설치").did("edit_file", "Error", ok=False, fate="declined", path="a.py", old="1", new="2")
     first, *lines = played.way().widgets
     assert [_static_text(line) for line in lines] == ["⊘ 명령 · npm install  ⎿ 실행하지 않음", "⊘ 수정 · a.py  ⎿ 바꾸지 않음"]
 
@@ -79,14 +78,16 @@ def test_a_call_that_was_cut_off_says_so_and_its_time_counts_for_nothing(tmp_pat
     played.log.ai(reply)
     played.log.close_calls()
     played.log.entries[-1].at += 15 * 3600
-    played.log.note("stopped", "(koda: 꺼졌다)")
+    played.log.note("stopped", "(koda: koda was closed in the middle of the request above.)")
     assert played.shows() == ["먼저 이것.", "명령 2 · 실패 1 · 0s", "작업 과정 · 명령 2 · 실패 1"]
     group = way_of(played.session, played.turn).widgets[1]
     assert ["(중단됨)" in str(step.title) for step in group.steps()] == [False, True]
 
 
 def test_the_time_of_a_call_cut_off_counts_for_nothing_in_a_log_of_03_either(tmp_path):
-    played = Played(tmp_path).did("run_command", note_text("interrupted"), "돌립니다.", ok=False, command="make")
+    played = Played(tmp_path).did("run_command", "", "돌립니다.", ok=False, command="make")
+    # koda 0.3 has told it by these words alone, so they stand in its logs whatever koda writes today.
+    played.log.entries[-1].data["content"] = "오류: (koda: 이 호출이 끝나기 전에 koda 가 멈췄다. 어디까지 됐는지 모르니 필요하면 지금 상태를 확인하라.)"
     played.log.entries[-1].at += 15 * 3600
     _, group, line = way_of(played.session, played.turn).widgets
     assert "(중단됨)" in str(group.title) and line._says == "작업 과정 · 명령 1 · 실패 1"
@@ -97,15 +98,15 @@ def test_a_call_that_never_began_is_no_work(tmp_path):
     played = Played(tmp_path).did("read_file", "1| x", "읽습니다.", path="a.py")
     played.log.ai(calls(("delete_path", {"path": "b.py"}), ("run_command", {"command": "touch c"}), text="지웁니다."))
     played.log.close_calls(begun=set())
-    played.log.note("stopped", "(koda: 멈췄다)")
+    played.log.note("stopped", "(koda: The request above stopped before it was finished.)")
     assert way_of(played.session, played.turn).widgets[-1]._says == "작업 과정 · 읽기 1"
-    assert [("실행되지 않았다" in m.text) for m in played.log.view() if m.type == "tool"] == [False, True, True]
+    assert [("The call was not run" in m.text) for m in played.log.view() if m.type == "tool"] == [False, True, True]
 
 
 def test_a_request_koda_was_left_in_shows_what_was_done_and_said(tmp_path):
     played = Played(tmp_path)
     played.session.turns.append({"at": 0, "task": "고쳐줘"})            # it has begun and has no end
-    played.did("edit_file", "수정함: a.py", "먼저 고칩니다.", path="a.py")
+    played.did("edit_file", "Edited: a.py", "먼저 고칩니다.", path="a.py")
     played.log.user("README 도 고쳐줘")
     shown = way_of(played.session, played.session.turns[-1]).widgets
     assert [type(w).__name__ for w in shown] == ["Markdown", "ProcessGroup", "Static", "WorkLine"] and "README" in str(shown[2].render())
@@ -119,19 +120,19 @@ def test_a_log_that_has_lost_its_end_gives_no_answer_to_another_question(tmp_pat
 def test_a_remark_that_was_cut_by_the_output_limit_is_whole(tmp_path):
     played = Played(tmp_path)
     played.log.ai(says("이것은 돌려보낸 답이다."))
-    played.log.note("no_work", "(koda: 아직이다)")
+    played.log.note("no_work", "(koda: You have answered this request without using a single tool.)")
     played.log.ai(says("설정은 세 곳에 있고, 읽히는 것은"))
-    played.log.note("cut", "(koda: 잘렸다)")
-    assert played.did("edit_file", "수정함: a.py:1", " 첫째뿐입니다.", path="a.py").shows()[0] == "설정은 세 곳에 있고, 읽히는 것은 첫째뿐입니다."
+    played.log.note("cut", "(koda: The answer was cut off at the output limit.)")
+    assert played.did("edit_file", "Edited: a.py:1", " 첫째뿐입니다.", path="a.py").shows()[0] == "설정은 세 곳에 있고, 읽히는 것은 첫째뿐입니다."
 
 
 def test_an_answer_the_verifier_has_objected_to_stays_and_what_was_missing_stands_below_it(tmp_path):
-    played = Played(tmp_path).did("edit_file", "수정함: a.py:1", "고칩니다.", path="a.py")
+    played = Played(tmp_path).did("edit_file", "Edited: a.py:1", "고칩니다.", path="a.py")
     played.log.ai(says("날짜를 저장합니다."))
-    played.log.note("verify", "(koda: 아직이다)", why=stored(fact("verdict_missing", missing="화면의 날짜 칸", reasoning="저장만 한다.")))
+    played.log.note("verify", "(koda: The verification step did not accept this work as complete.)", why=stored(fact("verdict_missing", missing="화면의 날짜 칸", reasoning="저장만 한다.")))
     played.log.ai(says("칸도"))
-    played.log.note("cut", "(koda: 잘렸다)")
-    way = played.did("edit_file", "수정함: a.py:2", " 만듭니다.", path="a.py").way().widgets
+    played.log.note("cut", "(koda: The answer was cut off at the output limit.)")
+    way = played.did("edit_file", "Edited: a.py:2", " 만듭니다.", path="a.py").way().widgets
     shown = [w._initial_markdown if isinstance(w, Markdown) else _static_text(w) if isinstance(w, Static) else type(w).__name__ for w in way]
     assert shown == ["고칩니다.", "ProcessGroup", "날짜를 저장합니다.", "↻ 검증에서 걸려 이어서 고칩니다 · 빠진 것: 화면의 날짜 칸", "칸도 만듭니다.", "ProcessGroup", "▾ 작업 과정 · 수정 2"]
 
@@ -155,15 +156,15 @@ def test_a_picture_is_shown_when_it_looks_different(tmp_path):
     played = Played(tmp_path)
     light, dark = played.files.picture(PNG + b"light", "home"), played.files.picture(PNG + b"dark", "home")
     for words, picture in (("밝게.", light), ("다시.", light), ("어둡게.", dark), ("되돌림.", light)):
-        played.did("render_page", "렌더 완료", words, pictures=[picture], target="a.html")
+        played.did("render_page", "Rendered", words, pictures=[picture], target="a.html")
     assert [w for w in played.shows() if isinstance(w, list)] == [["home"]] * 3
 
 
 def test_a_question_of_the_agent_stands_in_front_of_its_answer(tmp_path):
-    played = Played(tmp_path).did("ask_user", "답은 뒤에 있다", question="어디에 저장할까요?", options=[])
+    played = Played(tmp_path).did("ask_user", "The user has answered", question="어디에 저장할까요?", options=[])
     played.log.user("어디에 저장할까요?\n→ SQLite")
-    played.did("ask_user", "넘겼다", question="이름은?", options=[])
-    assert played.did("write_file", "만들었다", path="db.py").shows()[:4] == ["Static", "이름은?", "Static", "⏺ 쓰기 · db.py  ⎿ 됨 · 0s"]
+    played.did("ask_user", "The user has passed the question over without an answer", question="이름은?", options=[])
+    assert played.did("write_file", "Created: db.py", path="db.py").shows()[:4] == ["Static", "이름은?", "Static", "⏺ 쓰기 · db.py  ⎿ 됨 · 0s"]
 
 
 def test_a_question_that_was_open_when_koda_was_closed_was_not_skipped(tmp_path):
@@ -174,14 +175,14 @@ def test_a_question_that_was_open_when_koda_was_closed_was_not_skipped(tmp_path)
 def test_changes_alone_have_no_line_that_folds_nothing(tmp_path):
     played = Played(tmp_path)
     for name in ("a.py", "b.py"):
-        played.did("edit_file", f"수정함: {name}:1 (+1/-1)", diff="@@ -1 +1 @@\n-x\n+y", path=name)
+        played.did("edit_file", f"Edited: {name}:1 (+1/-1)", diff="@@ -1 +1 @@\n-x\n+y", path=name)
     assert played.shows() == ["DiffBlock", "DiffBlock"]
 
 
 def test_a_change_stands_there_again_when_the_session_is_opened_later(tmp_path):
     long = "@@ -1 +1,60 @@\n" + "\n".join(f"+line {n}" for n in range(60))
-    played = Played(tmp_path).did("read_file", "1| x", path="a.py").did("edit_file", "수정함: a.py:1 (+1/-1)", diff="@@ -1 +1 @@\n-x\n+y", path="a.py").did("write_file", "생성함: b.py", diff=long, path="b.py")
-    group, short, whole, line = played.did("edit_file", "오류: old 를 찾지 못했다", ok=False, path="c.py").way().widgets[:2] + played.way().widgets[2:3] + played.way().widgets[-1:]
+    played = Played(tmp_path).did("read_file", "1| x", path="a.py").did("edit_file", "Edited: a.py:1 (+1/-1)", diff="@@ -1 +1 @@\n-x\n+y", path="a.py").did("write_file", "Created: b.py", diff=long, path="b.py")
+    group, short, whole, line = played.did("edit_file", "Error: old was not found in c.py", ok=False, path="c.py").way().widgets[:2] + played.way().widgets[2:3] + played.way().widgets[-1:]
     assert str(group.title).startswith("⏺ 탐색 · 읽기 a.py") or "읽기" in str(group.title)
     assert short.title == "수정 · a.py +1 -1" and short._whole and whole.title == "쓰기 · b.py +60" and not whole._whole          # a long one is folded, as any that has been read
     assert "읽기 1 · 수정 2 · 쓰기 1 · 실패 1" in line._says and short not in line._way
@@ -217,7 +218,7 @@ def talk(*requests):
                 post(ToolEnd(f"{task}{n}", "1| x", name="read_file"))
             elif isinstance(part, int):
                 post(ToolStart(f"{task}{n}", "edit_file", "a.py"))
-                post(ToolEnd(f"{task}{n}", "수정함: a.py:1", name="edit_file", diff="@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(part))))
+                post(ToolEnd(f"{task}{n}", "Edited: a.py:1", name="edit_file", diff="@@ -1 +1 @@\n" + "\n".join(f"+{i}" for i in range(part))))
             else:
                 on_token(part)
         return _result(final=next(p for p in reversed(parts) if isinstance(p, str)))

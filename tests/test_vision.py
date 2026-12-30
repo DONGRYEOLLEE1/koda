@@ -48,7 +48,7 @@ def test_a_picture_is_described_in_words(look):
     (look.ws.root / "shot.jpg").write_bytes(b"jpg")
     assert look("shot.jpg", _Model("1. 제목이 있다\n2. 버튼이 파랗다"), "버튼 색은?") == "1. 제목이 있다\n2. 버튼이 파랗다"
     (words, image), = look.model.seen
-    assert "질문: 버튼 색은?" in words["text"] and image["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert "Question: 버튼 색은?" in words["text"] and image["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert look("shot.jpg", _Model("Temporary failure in name resolution")) == "Temporary failure in name resolution"          # a screenshot of that very error
 
 
@@ -56,11 +56,11 @@ def test_a_screen_koda_has_rendered_can_be_looked_at(look):
     (store.renders_dir(look.ws) / "before.png").write_bytes(b"png")
     assert look(".koda/renders/before.png") == look(str(look.ws.root / ".koda/renders/before.png")) == "사진이다"
     (look.ws.root / ".koda" / "x.png").write_bytes(b"png")
-    assert "읽을 수 있다" in look.fails(".koda/x.png") and look.model.seen == []
+    assert "can be read" in look.fails(".koda/x.png") and look.model.seen == []
 
 
 def test_a_picture_from_elsewhere_goes_through_the_temp_folder_and_not_into_the_project(look):
-    assert "`/tmp` 로 복사" in look.fails("~/Desktop/bug.png")
+    assert "Copy it to `/tmp`" in look.fails("~/Desktop/bug.png")
     (look.temp / "bug.png").write_bytes(b"png")
     assert look(f"{look.temp}/bug.png") == "사진이다"
 
@@ -75,8 +75,8 @@ def test_what_is_no_picture_never_reaches_the_model(look, monkeypatch, path):
 
 
 @pytest.mark.parametrize("answer, said", [
-    (RuntimeError("Error code: 500 -\n you may need to provide the mmproj"), "이미지 분석 실패(RuntimeError: Error code: 500 - you may need to provide the mmproj)"),
-    (TimeoutError(), "이미지 분석 실패(TimeoutError"), ("", "이미지에 대한 답이 비어 있다"),
+    (RuntimeError("Error code: 500 -\n you may need to provide the mmproj"), "Analyzing the image has failed (RuntimeError: Error code: 500 - you may need to provide the mmproj)"),
+    (TimeoutError(), "Analyzing the image has failed (TimeoutError"), ("", "The answer about the image is empty"),
 ])
 def test_a_failure_is_told_in_the_words_of_the_server(look, answer, said):
     (look.ws.root / "shot.png").write_bytes(b"png")

@@ -1,5 +1,5 @@
-## 프로젝트 규칙
+## Project rules
 
-사용자가 저장소에 적어 둔 규칙이다. 요청과 함께 지킨다. 요청과 충돌하면 요청이 우선이다. `…(16000/30000)` 처럼 끝나는 파일은 길어서 앞부분만 실은 것이다. 나머지가 필요하면 그 파일을 읽어라.
+Rules that the user has written down in the repository. Keep to them along with the request. Where they conflict with the request, the request comes first. A file that ends like `…(16000/30000)` is long, and only its beginning is here. Read the file if you need the rest.
 
 {rules}

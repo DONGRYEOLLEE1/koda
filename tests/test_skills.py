@@ -48,7 +48,7 @@ def test_skill_tool_returns_body_and_guides_on_unknown(tmp_path):
     out = tool.invoke({"name": "s1"})
     assert "따라 하라" in out and "---" not in out.split("\n")[0]
     miss = fails(tool, name="없는스킬")
-    assert "없습니다" in miss and "s1" in miss
+    assert "There is no skill" in miss and "s1" in miss
 
 
 def test_make_skill_tools_empty_when_no_skills():
@@ -63,8 +63,8 @@ def test_skill_list_stands_before_what_changes_more_often(tmp_path):
     skills = [Skill("frontend-design", "뚜렷한 시각 디자인 지침", "")]
     text = system_prompt("koda", skills, None, "- 기억된 사실")
     assert "frontend-design: 뚜렷한 시각 디자인 지침" in text
-    assert text.index("사용 가능한 스킬") < text.index("## 기억 (")      # what stays the same comes first, for the cache of the server
-    assert "사용 가능한 스킬" not in system_prompt("koda")
+    assert text.index("## Skills") < text.index("## Memory (")      # what stays the same comes first, for the cache of the server
+    assert "## Skills" not in system_prompt("koda")
 
 
 def test_agent_gets_the_skill_tool_only_with_skills(tmp_path):

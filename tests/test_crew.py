@@ -48,11 +48,11 @@ def test_after_a_stop_the_next_request_begins_with_who_was_at_work(ws):
     assert [("빠른 일 끝" in e.data["content"], e.data.get("fate")) for e in session.transcript.entries if e.kind == "tool"] == [(True, None), (False, "cut")]         # what is finished counts
     run = Run(ws, [says("끝")], session=session)
     run()
-    note = next(m.text for m in run.model.requests[0] if "보고가 너에게 전해지지 않은" in m.text)
-    assert "\n- 느린 일 · 사용자가 중단했다)" in note and "빠른 일" not in note
+    note = next(m.text for m in run.model.requests[0] if "whose report has not reached you" in m.text)
+    assert "\n- 느린 일 · stopped by the user)" in note and "빠른 일" not in note
     run = Run(ws, [says("네")], session=session, work=False)
     run()
-    assert "전해지지 않은" not in run.texts()[-1]           # it hears of that once
+    assert "has not reached you" not in run.texts()[-1]           # it hears of that once
 
 
 def test_after_a_kill_a_report_that_was_finished_is_not_lost(ws, tmp_path_factory):
@@ -80,8 +80,8 @@ def test_after_a_kill_a_report_that_was_finished_is_not_lost(ws, tmp_path_factor
     with again.working():
         run = Run(ws, [says("끝")], session=again)
         run()
-    note = next(m.text for m in run.model.requests[0] if "전해지지 않은" in m.text)
-    assert "- 하나 · 끝까지 했다\n찾은 것은 열쇠다\n- 느린 일 · koda 가 꺼져 끊겼다" in note
+    note = next(m.text for m in run.model.requests[0] if "has not reached you" in m.text)
+    assert "- 하나 · finished its work\n찾은 것은 열쇠다\n- 느린 일 · broke off when koda was closed" in note
 
 
 def test_they_go_with_their_session(ws):
@@ -99,8 +99,8 @@ def test_those_that_were_still_waiting_are_told_as_not_begun(ws):
     stopped(run, lambda: any(name == "run_command" for name, _ in run.log._pending.values()))
     run = Run(ws, [says("끝")], session=session)
     run()
-    note = next(m.text for m in run.model.requests[0] if "보고가 너에게 전해지지 않은" in m.text)
-    assert "\n- 일 0 · 사용자가 중단했다\n- 일 1 · 시작하지 않았다\n- 일 2 · 시작하지 않았다)" in note
+    note = next(m.text for m in run.model.requests[0] if "whose report has not reached you" in m.text)
+    assert "\n- 일 0 · stopped by the user\n- 일 1 · did not begin\n- 일 2 · did not begin)" in note
 
 
 def test_an_id_that_comes_again_says_nothing_of_the_one_before(ws):
@@ -114,4 +114,4 @@ def test_an_id_that_comes_again_says_nothing_of_the_one_before(ws):
     log.mend()          # koda was killed in it
     run = Run(ws, [says("끝")], session=session)
     run()
-    assert "- b 고치기 · koda 가 꺼져 끊겼다" in str(run.texts(0)) and "끝까지 했다" not in str(run.texts(0)[-3:])
+    assert "- b 고치기 · broke off when koda was closed" in str(run.texts(0)) and "finished its work" not in str(run.texts(0)[-3:])

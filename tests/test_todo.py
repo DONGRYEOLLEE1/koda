@@ -27,14 +27,14 @@ def test_it_is_on_the_screen_and_an_answer_stands_whatever_is_open_on_it(tmp_pat
 def test_a_list_that_was_refused_changes_nothing(tmp_path):
     run = Run(files(tmp_path), [calls(todo("completed")), calls(("todo_write", {"todos": [{"content": "일", "status": "done"}]})), says("끝")])
     run()
-    assert last_list(run.transcript.entries) == [{"content": "일 1", "status": "completed"}] and "인자가 맞지 않아" in run.texts(2)[-1]
+    assert last_list(run.transcript.entries) == [{"content": "일 1", "status": "completed"}] and "The arguments do not fit" in run.texts(2)[-1]
 
 
 def test_it_stands_in_the_record_of_its_own_request(tmp_path):
     first = Run(files(tmp_path), [calls(todo("completed", "in_progress")), says("잠깐만요?")])
     first()
     assert "- [x] 일 1\n- [ ] 일 2" in first.agent.loop.facts()
-    first.transcript.note("stopped", "멈췄다")
+    first.transcript.note("stopped", "It has stopped")
     later = Run(tmp_path, [says("안녕하세요")], task="안녕", transcript=first.transcript)
     later()
     assert "일 2" not in later.agent.loop.facts()       # the user has dropped that request

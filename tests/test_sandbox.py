@@ -72,7 +72,7 @@ def test_a_command_can_write_what_it_needs_outside_the_workspace(tmp_path, with_
 
 def test_nothing_is_said_about_places_where_everything_can_be_written(make_workspace, monkeypatch):
     monkeypatch.setattr(sandbox, "_has_bwrap", lambda: False)
-    assert "쓸 수 있는 곳" not in load_project(make_workspace().root).environment
+    assert "Where the shell can write" not in load_project(make_workspace().root).environment
 
 
 def test_what_nobody_was_asked_about_does_not_reach_keys_and_histories(make_workspace, with_bwrap, home):
@@ -182,10 +182,10 @@ def test_an_explorer_writes_nothing_and_reaches_nothing_but_files(make_workspace
         with socket.create_server(("127.0.0.1", 0)) as server:
             connect = f"python3 -c \"import socket; socket.create_connection(('127.0.0.1', {server.getsockname()[1]}), 2); print('connec' + 'ted')\""
             out = invoke(run, command=connect)
-            assert "connected" not in out and "네트워크" in out.splitlines()[-1]
+            assert "connected" not in out and "the network and writing are blocked" in out.splitlines()[-1]
             assert "not permitted" in invoke(run, command=f"kill -CONT {other.pid}")
     finally:
         other.kill()
         other.wait()
-    assert "네트워크" not in invoke(run, command="grep nothing keep.txt")        # it only reads, so its 1 means what it says
+    assert "the network and writing are blocked" not in invoke(run, command="grep nothing keep.txt")        # it only reads, so its 1 means what it says
     assert invoke(run, command="sleep 5 & kill $!; wait $! 2>/dev/null; python3 -c 'print(6 * 7)'").endswith("42")

@@ -531,7 +531,6 @@ error = "오류: {text}"
 running = "실행 중…"       # in place of the output, until there is one
 no_output = "(출력 없음)"
 for_the_model = "에이전트에게 전한 말:"      # on top of an output that koda has written for the model
-for_the_model_in = "에이전트에게 전한 말({language}):"      # ... and for whoever reads another language
 not_run = "실행하지 않음"        # behind a call the person has refused, or answered in words
 not_deleted = "지우지 않음"
 not_made = "바꾸지 않음"        # the same behind an edit
@@ -551,6 +550,8 @@ nothing = "없음"
 goes_on = "뒤에서 계속 실행 중"
 stopped = "멈춤"
 hits = "{n}건"
+equal = "같음"       # two screens that were compared, like the next one
+differs = "차이 {n}건"
 
 [came_of.not_done]      # behind came_of.failed: why a file was not read or not changed
 no_file = "없는 파일"

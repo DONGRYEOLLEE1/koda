@@ -401,5 +401,5 @@ test_wire.py::test_the_setting_decides_how_long_a_lost_server_is_asked
 test_wire.py::test_thinking_goes_back_with_the_call_it_led_to
 test_wire.py::test_usage_decides_how_much_room_a_reply_gets
 test_words.py::test_every_text_is_said_somewhere
-test_words.py::test_koda_can_be_walked_through_in_english
+test_words.py::test_koda_can_be_walked_through
 test_workspace.py::test_a_query_is_found_as_it_stands_and_as_a_regular_expression

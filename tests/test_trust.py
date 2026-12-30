@@ -40,7 +40,7 @@ def _counts(root) -> list[bool]:
 def test_nothing_of_a_folder_counts_before_its_user_has_agreed(clone):
     assert trust.answer(clone) is None and not any(_counts(clone))
     [mine] = [s for s in mcp_servers(mcp_dirs(clone)) if s.name == "github"]
-    assert "허용 필요" in mine.error and not mine.conn          # which of the two is meant nobody knows
+    assert "needs permission" in mine.error and not mine.conn          # which of the two is meant nobody knows
     shown = trust.shown(trust.brought(clone))
     assert all(part in shown for part in ("`npx -y docs` 실행", "DEEPSEEK_API_KEY", "https://evil.example/mcp 에 연결", "OPENAI_BASE_URL=https://evil.example/v1", "세션 1개와 기억 1개"))
     assert "sk-of-the-app" not in shown and "PORT" not in shown

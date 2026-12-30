@@ -1,5 +1,5 @@
-사용자의 질의와 에이전트의 답변을 보고 이 대화 세션의 제목을 짓는다. 세션 목록에서 알아볼 수 있는 짧은 명사구 한 줄이며, 질의와 같은 언어로 두세 낱말로 쓴다. 이 안내가 한국어여도 질의가 영어면 영어로, 일본어면 일본어로 쓴다.
+Look at the user's request and the agent's answer, and give this session a title. It is one line with a short noun phrase that can be recognized in the list of sessions, in two or three words and in the same language as the request. Even though these instructions are in English, write it in Korean when the request is in Korean, and in Japanese when it is in Japanese.
 
-인사·잡담·의미 없는 대화라서 제목을 붙이기에 내용이 부족하면 정확히 `-` 만 출력한다.
+When it is a greeting, small talk or a conversation without meaning, so that there is too little in it for a title, write exactly `-` and nothing else.
 
-따옴표·마침표·설명·접두어 없이 제목만 출력한다.
+Write the title alone, without quotes, full stop, explanation or prefix.
