@@ -127,7 +127,7 @@ function run(argv) {
   };
   const url = $.NSURL.URLWithString(job.url);
   if (!job.file) web.loadRequest($.NSURLRequest.requestWithURL(url));
-  else web.loadFileURLAllowingReadAccessToURL(url, $.NSURL.fileURLWithPathIsDirectory(job.root, true));
+  else web.loadFileURLAllowingReadAccessToURL(url, $.NSURL.URLWithString(job.root));
   wait(job.patience, () => !web.isLoading);
   wait(job.settle);
   told.at = ask('location.href');
@@ -430,7 +430,7 @@ def shoot(url: str, root: Path, viewport: tuple[int, int], full_page: bool, scri
     origins = [origin, *servers]
     try:
         job = {
-            "url": quote(url, safe="%:/?#[]@!$&'()*+,;=~"), "file": not origin, "lenient": False, "root": str(root), "folder": str(folder), "png": str(folder / "page.png"), "width": viewport[0], "height": viewport[1], "full": full_page, "tallest": tallest,
+            "url": quote(url, safe="%:/?#[]@!$&'()*+,;=~"), "file": not origin, "lenient": False, "root": root.as_uri() + "/", "folder": str(folder), "png": str(folder / "page.png"), "width": viewport[0], "height": viewport[1], "full": full_page, "tallest": tallest,
             "patience": patience_s, "settle": settle_s, "moving": moving_s, "origins": [o for o in origins if o], "init": init + _GUARD, "still": STILL, "hook": _HOOK, "measure": measure, "boxes": boxes, "script": script, "rules": _rules(origins)}
         told, png = _run(folder, job, running)
         said, played = told.get("said") or [], told.get("played")
