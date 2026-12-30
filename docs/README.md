@@ -19,9 +19,9 @@ New to koda: [install](install.md), then the README [quick start](../README.md#q
 | [providers/](providers/README.md) (Korean) | Environment blocks per provider, endpoint compatibility, adding a provider, troubleshooting |
 | [mcp/](mcp/README.md) (Korean) | Adding external MCP servers, keys, auto-approval, troubleshooting |
 | [development.md](development.md) | Running the tests, CI, running your working tree |
-| [benchmarks/](../benchmarks/README.md) | Method and results of the koda / opencode / Hermes comparison |
+| [benchmarks/](../benchmarks/README.md) | koda 0.1.0 compared with opencode and Hermes, and 30 tasks with koda 0.6.1: method and results |
 
-Overview (install, why koda, benchmark summary): the root README ([English](../README.md) · [한국어](../README.ko.md)).
+Overview (install, how a request runs, how well it works, principles): the root README ([English](../README.md) · [한국어](../README.ko.md)).
 
 ## 한국어
 
@@ -40,6 +40,6 @@ Overview (install, why koda, benchmark summary): the root README ([English](../R
 | [providers/](providers/README.md) | provider 별 환경변수 블록, 엔드포인트 호환 표, 새 provider 추가, 문제 해결 | 모델·엔드포인트를 바꿀 때, 401·400 이 날 때 |
 | [mcp/](mcp/README.md) | 외부 MCP 서버 등록·키 관리·자동 승인·문제 해결 | 웹 검색·문서 조회 도구를 붙일 때 |
 | [development.ko.md](development.ko.md) | 테스트 실행, CI, 작업 트리로 koda 돌리기 | 코드를 고치고 테스트할 때 |
-| [benchmarks/](../benchmarks/README.md) (영문) | koda·opencode·Hermes 비교의 방법과 결과 | 수치의 조건과 koda 가 뒤처진 항목까지 볼 때 |
+| [benchmarks/](../benchmarks/README.md) (영문) | koda 0.1.0·opencode·Hermes 비교, 그리고 koda 0.6.1 의 과제 30개. 방법과 결과 | 수치의 조건과 과제별 결과까지 볼 때 |
 
-설치·특징·벤치마크 요약은 루트 README([English](../README.md) · [한국어](../README.ko.md))에 있다.
+설치, 요청이 처리되는 과정, 성능, 설계 원칙은 루트 README([English](../README.md) · [한국어](../README.ko.md))에 있다.

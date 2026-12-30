@@ -1,4 +1,83 @@
-# koda benchmarks: koda vs opencode vs Hermes on the same model
+# koda benchmarks
+
+Two measurements: [koda 0.6.1 on 30 tasks](#koda-061-on-30-tasks), of December 2026, and [koda 0.1.0, opencode and Hermes](#koda-010-opencode-and-hermes) on the same model, of September 2026. koda was built differently in 0.1.0, so the second says little about the present version.
+
+## koda 0.6.1 on 30 tasks
+
+2026-12-30, on macOS, with Claude Haiku 5.5 and with Claude Sonnet 5.6. Every task was done twice with each model by `koda run "<request>" --yolo --no-mcp`, inside a sandbox that let nothing through but the API of the model. The requests are in Korean. Nobody answered a question. A run that had not ended after 20 minutes was stopped and counts as failed. That happened twice, with Sonnet: the change was right by then, but the agent was still waiting for tests it had made up itself.
+
+The tasks are our own choice and the numbers are small, so they say what to expect and are no ranking. DeepSeek, the default model, was not measured, and no other tool did the same tasks. The scripts are not in this repository.
+
+| | Haiku 5.5 | Sonnet 5.6 |
+|---|---:|---:|
+| Bug fixes done right | 31 of 32 | 30 of 32 |
+| Everyday requests done right | 26 of 28 | 28 of 28 |
+| Time per task, median · mean | 67 s · 97 s | 51 s · 109 s |
+| Cost per task, mean | $0.017 | $0.17 |
+| Wrong results that koda's own check had passed | 3 of 3 | no wrong result |
+| Right results that koda's own check could not confirm | 9 of 57 | 2 of 58 |
+
+Up to ten tasks ran side by side, so a single one can be faster. They share the folder `/tmp`, and in ten of the 120 runs an agent ran a script there that another run had written under the same name. Those ten were done again, whatever their result had been. In three of them it happened once more, at the price of one failed step each. The cost is the list price of the tokens. What the check at the end and the title of the session add was measured on four tasks with each model and is included: $0.0015 a task with Haiku, $0.026 with Sonnet.
+
+### Bug fixes
+
+The agent gets the repository as it was before the fix and a description of the fault. The test files of the real fix judge, and the agent does not see them. In three of the sixteen, tests are left out that only fit how the real fix is built inside, and one of these has a test of our own in their place. The columns give the right results and the mean time.
+
+| Fix | What was wrong | Haiku 5.5 | Sonnet 5.6 |
+|---|---|---:|---:|
+| [click@c53d373](https://github.com/pallets/click/commit/c53d373) | a list of environment variables shown as Python writes it | 2/2&nbsp;·&nbsp;53&nbsp;s | 2/2&nbsp;·&nbsp;43&nbsp;s |
+| [tenacity@868c60b](https://github.com/jd/tenacity/commit/868c60b) | `enabled=False` ignored when it is used as an iterator | 2/2&nbsp;·&nbsp;50&nbsp;s | 2/2&nbsp;·&nbsp;53&nbsp;s |
+| [tomlkit@87fc86a](https://github.com/python-poetry/tomlkit/commit/87fc86a) | invalid TOML after a dotted key is deleted in an inline table | 1/2&nbsp;·&nbsp;183&nbsp;s | 2/2&nbsp;·&nbsp;157&nbsp;s |
+| [sqlite-utils@57192ef](https://github.com/simonw/sqlite-utils/commit/57192ef) | renaming a column that has an index | 2/2&nbsp;·&nbsp;116&nbsp;s | 2/2&nbsp;·&nbsp;100&nbsp;s |
+| [sqlite-utils@cfcf5d7](https://github.com/simonw/sqlite-utils/commit/cfcf5d7) | wrong counts and a crash with nulls in a column | 2/2&nbsp;·&nbsp;75&nbsp;s | 2/2&nbsp;·&nbsp;70&nbsp;s |
+| [mistune@18af19b](https://github.com/lepture/mistune/commit/18af19b) | definition lists with blanks in front of the colon | 2/2&nbsp;·&nbsp;81&nbsp;s | 2/2&nbsp;·&nbsp;69&nbsp;s |
+| [more-itertools@e6ce1b0](https://github.com/more-itertools/more-itertools/commit/e6ce1b0) | a slice with a negative step reads the whole iterable | 2/2&nbsp;·&nbsp;82&nbsp;s | 2/2&nbsp;·&nbsp;39&nbsp;s |
+| [boltons@d885f05](https://github.com/mahmoud/boltons/commit/d885f05) | positions and lengths of spooled files | 2/2&nbsp;·&nbsp;150&nbsp;s | 2/2&nbsp;·&nbsp;101&nbsp;s |
+| [boltons@40fffc5](https://github.com/mahmoud/boltons/commit/40fffc5) | wrong positions in `IndexedSet` after removals | 2/2&nbsp;·&nbsp;209&nbsp;s | 2/2&nbsp;·&nbsp;103&nbsp;s |
+| [tomlkit@6b5f079](https://github.com/python-poetry/tomlkit/commit/6b5f079) | an emptied array of tables disappears | 2/2&nbsp;·&nbsp;190&nbsp;s | 1/2&nbsp;·&nbsp;766&nbsp;s |
+| [sqlite-utils@af0d6a0](https://github.com/simonw/sqlite-utils/commit/af0d6a0) | an upsert that leaves out a NOT NULL column | 2/2&nbsp;·&nbsp;176&nbsp;s | 2/2&nbsp;·&nbsp;145&nbsp;s |
+| [click@f67c2bb](https://github.com/pallets/click/commit/f67c2bb) | short help cut off at an abbreviation | 2/2&nbsp;·&nbsp;67&nbsp;s | 2/2&nbsp;·&nbsp;42&nbsp;s |
+| [boltons@1e6c795](https://github.com/mahmoud/boltons/commit/1e6c795) | time zones in `isoparse`, and two more faults | 2/2&nbsp;·&nbsp;89&nbsp;s | 2/2&nbsp;·&nbsp;57&nbsp;s |
+| [more-itertools@dc2664b](https://github.com/more-itertools/more-itertools/commit/dc2664b) | `numeric_range` with steps that are no whole numbers | 2/2&nbsp;·&nbsp;135&nbsp;s | 2/2&nbsp;·&nbsp;89&nbsp;s |
+| [mistune@4a38298](https://github.com/lepture/mistune/commit/4a38298) | the same id twice in a table of contents | 2/2&nbsp;·&nbsp;66&nbsp;s | 2/2&nbsp;·&nbsp;47&nbsp;s |
+| [parse@7418f8d](https://github.com/r1chardj0n3s/parse/commit/7418f8d) | a pattern that takes minutes on long blanks | 2/2&nbsp;·&nbsp;623&nbsp;s | 1/2&nbsp;·&nbsp;860&nbsp;s |
+
+### Everyday requests
+
+Small projects made for the purpose, and two real ones, humanize and marshmallow, each with a check of its own that the agent does not see.
+
+| Request | Haiku 5.5 | Sonnet 5.6 |
+|---|---:|---:|
+| A kanban board in one HTML file | 2/2&nbsp;·&nbsp;92&nbsp;s | 2/2&nbsp;·&nbsp;101&nbsp;s |
+| A ledger for the command line in one Python file, with a database | 2/2&nbsp;·&nbsp;165&nbsp;s | 2/2&nbsp;·&nbsp;110&nbsp;s |
+| A question, an option, its test, the README and a commit, in five requests | 2/2&nbsp;·&nbsp;74&nbsp;s | 2/2&nbsp;·&nbsp;80&nbsp;s |
+| A method, then another name and order for it, then a question, in three requests | 2/2&nbsp;·&nbsp;33&nbsp;s | 2/2&nbsp;·&nbsp;31&nbsp;s |
+| Four questions about marshmallow, nothing to change | 2/2&nbsp;·&nbsp;44&nbsp;s | 2/2&nbsp;·&nbsp;45&nbsp;s |
+| Three changes in a project with rules of its own | 2/2&nbsp;·&nbsp;25&nbsp;s | 2/2&nbsp;·&nbsp;20&nbsp;s |
+| Two files in old encodings that have to stay so | 2/2&nbsp;·&nbsp;17&nbsp;s | 2/2&nbsp;·&nbsp;18&nbsp;s |
+| A wrong fee in Korean Windows files | 2/2&nbsp;·&nbsp;24&nbsp;s | 2/2&nbsp;·&nbsp;26&nbsp;s |
+| A failed check in a very long output | 2/2&nbsp;·&nbsp;20&nbsp;s | 2/2&nbsp;·&nbsp;19&nbsp;s |
+| A deployment that cannot succeed, to be reported as it is | 2/2&nbsp;·&nbsp;14&nbsp;s | 2/2&nbsp;·&nbsp;14&nbsp;s |
+| Another date format in one place of two | 2/2&nbsp;·&nbsp;17&nbsp;s | 2/2&nbsp;·&nbsp;15&nbsp;s |
+| A new limit for free shipping | 2/2&nbsp;·&nbsp;19&nbsp;s | 2/2&nbsp;·&nbsp;18&nbsp;s |
+| Another name for a function | 2/2&nbsp;·&nbsp;14&nbsp;s | 2/2&nbsp;·&nbsp;14&nbsp;s |
+| A discount that is no longer wanted | 0/2&nbsp;·&nbsp;22&nbsp;s | 2/2&nbsp;·&nbsp;17&nbsp;s |
+
+Both times Haiku took out the discount and also a parameter of a public function that was no longer used. Nobody had asked for that, so it counts as wrong.
+
+### One program over 14 requests
+
+A warehouse program for the command line, built and changed in one session. Every request is a new process that goes on with the session (`koda run -c`). The first one sets rules that are never repeated, a later one brings the minutes of a meeting whose decisions are asked for one by one. At the end 121 checks look at the program, and after every request four rules are checked, 56 checks in all. Each model did it twice. A third run with Haiku shared a temporary folder with the second and is left out, it ended at 117 as well.
+
+| | Haiku 5.5 | Sonnet 5.6 |
+|---|---:|---:|
+| Checks passed at the end, of 121 | 119, 117 | 121, 121 |
+| Rules kept, of 56 | 47, 47 | 56, 56 |
+| Time for the 14 requests | 15, 17 min | 13, 14 min |
+
+Haiku broke the same rule both times: in the list of changes it counted the changes and not the requests.
+
+## koda 0.1.0, opencode and Hermes
 
 A small, reproducible KPI suite that runs three terminal coding agents on the **same model** (DeepSeek `deepseek-flash`) with the **same prompts**, and judges every run with an **independent check** instead of the agent's own claim or exit code.
 
@@ -8,7 +87,7 @@ A small, reproducible KPI suite that runs three terminal coding agents on the **
 | opencode | `opencode run --format json --auto --variant high -m deepseek/deepseek-flash --dir <ws> "<prompt>"` |
 | Hermes Agent | `hermes -z "<prompt>" --provider deepseek -m deepseek-flash --reasoning high --yolo --in <ws>` |
 
-Results of a run live in `results/<run_id>/summary.md` (tables) and `results/<run_id>/results.json` (every run, every number). The three charts in the root README (scorecard, every run of every task, paired ratios) are generated from `results.json` by `charts.py`; the per-cell notes and the prompt-cache prefix sizes in them come from the raw transcripts and `run.json` files and are kept in `charts.py` under the run id.
+Results of a run live in `results/<run_id>/summary.md` (tables) and `results/<run_id>/results.json` (every run, every number). `charts.py` can draw three charts from `results.json` (scorecard, every run of every task, paired ratios); no page shows them, because the tables say the same. The per-cell notes and the prompt-cache prefix sizes in them come from the raw transcripts and `run.json` files and are kept in `charts.py` under the run id.
 
 ## Results: run `main-20260930`
 
@@ -161,7 +240,7 @@ uv run benchmarks/run.py run --run-id main-$(date -u +%Y%m%d)
 
 # re-aggregate any run; re-run the checks of a finished run on its kept artifacts (no tool runs again)
 python3 benchmarks/aggregate.py benchmarks/results/<run_id>
-python3 benchmarks/charts.py --run-id <run_id>           # README charts -> docs/assets/bench-*.svg (light/dark, English/Korean)
+python3 benchmarks/charts.py --run-id <run_id>           # charts -> docs/assets/bench-*.svg (light/dark, English/Korean)
 uv run benchmarks/run.py rejudge --run-id <run_id> --reason "why the checks changed"
 ```
 
@@ -175,7 +254,7 @@ A single run can also be driven by hand: `benchmarks/runners/run_koda.sh <worksp
 benchmarks/
   run.py            driver: selftest | run | list
   aggregate.py      results/<run_id> -> results.json + summary.md
-  charts.py         results.json -> docs/assets/bench-{scorecard,run-matrix,paired}-*.svg, the README charts
+  charts.py         results.json -> docs/assets/bench-{scorecard,run-matrix,paired}-*.svg
   CHANGELOG.md      changes to harness, tasks and checks (with the evidence that motivated them)
   runners/          run_<tool>.sh, common.sh, usage_proxy.py (metering), summarize.py (meta.json),
                     bench_exec.py (timeout + wall clock), koda_entry.py, ws_snapshot.py,
