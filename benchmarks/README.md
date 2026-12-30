@@ -6,7 +6,7 @@ Two measurements: [koda 0.6.1 on 30 tasks](#koda-061-on-30-tasks), of December 2
 
 2026-12-30, on macOS, with Claude Haiku 5.5 and with Claude Sonnet 5.6. Every task was done twice with each model by `koda run "<request>" --yolo --no-mcp`, inside a sandbox that let nothing through but the API of the model. The requests are in Korean. Nobody answered a question. A run that had not ended after 20 minutes was stopped and counts as failed. That happened twice, with Sonnet: the change was right by then, but the agent was still waiting for tests it had made up itself.
 
-The tasks are our own choice and the numbers are small, so they say what to expect and are no ranking. DeepSeek, the default model, was not measured, and no other tool did the same tasks. The scripts are not in this repository.
+The tasks are our own choice and the numbers are small, so they say what to expect and are no ranking. This evaluation covered only Haiku and Sonnet on koda. No other tool ran the same tasks. The scripts are not in this repository.
 
 | | Haiku 5.5 | Sonnet 5.6 |
 |---|---:|---:|

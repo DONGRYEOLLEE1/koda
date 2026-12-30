@@ -4,7 +4,7 @@
 
 | 문서 | 대상 | 필요한 것 |
 |---|---|---|
-| [deepseek.md](deepseek.md) | DeepSeek (기본 provider) | `DEEPSEEK_API_KEY` |
+| [deepseek.md](deepseek.md) | DeepSeek | `DEEPSEEK_API_KEY` |
 | [openai.md](openai.md) | OpenAI `gpt-*` · `o*` | `OPENAI_API_KEY` + `MODEL` |
 | [anthropic.md](anthropic.md) | Anthropic `claude-*` | `ANTHROPIC_API_KEY` + `MODEL` + `claude` extra |
 | [llama.cpp.md](llama.cpp.md) | 로컬 `llama-server` | `PRIMARY=local` + 서버 주소·모델 |
@@ -28,7 +28,7 @@ provider 별 환경변수 블록·문제 해결은 위 표의 각 문서에 있�
 | provider | 모델명 (`MODEL`) | base_url | 키 | API 형태 | 형식이 정해진 답 (`STRUCTURED_METHOD`) | 비고 |
 |---|---|---|---|---|---|---|
 | **OpenAI** | `gpt-*`, `o1/o3/o4*`, `chatgpt-*`, `ft:*` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | Responses | `json_schema` | Chat Completions 는 도구 + `reasoning_effort≠none` 을 400 으로 거절해 Responses API 로 보낸다. 사고는 암호화된 채 요청에 실려 가고(`include=reasoning.encrypted_content`), 서버에는 저장하지 않는다(`store=false`) |
-| **DeepSeek** (기본) | `deepseek-*` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | Chat Completions | `function_calling` | `json_schema` 거절. 사고하는 동안에는 강제 `tool_choice` 도 거절하므로 판정은 사고를 끄고 묻는다. 앞선 답 하나라도 `reasoning_content` 가 없으면 대화 전체를 거절해, 빈 것이라도 늘 싣는다. `/anthropic` 경로는 Anthropic SDK 용이라 쓰지 않는다 |
+| **DeepSeek** | `deepseek-*` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | Chat Completions | `function_calling` | `json_schema` 거절. 사고하는 동안에는 강제 `tool_choice` 도 거절하므로 판정은 사고를 끄고 묻는다. 앞선 답 하나라도 `reasoning_content` 가 없으면 대화 전체를 거절해, 빈 것이라도 늘 싣는다. `/anthropic` 경로는 Anthropic SDK 용이라 쓰지 않는다 |
 | **Anthropic** | `claude-*` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | Messages (자체 API) | `output_config.format` | `claude` extra 의 공식 SDK 로 보낸다(`src/koda/claude.py`). 사고 강도는 `output_config.effort` 이고, 사고를 끌 수 없어 `none` 은 `low` 로 보낸다. temperature 와 강제 `tool_choice` 는 거절하므로 보내지 않는다 |
 | **로컬 서버** (llama.cpp, vLLM …) | 임의 (`LOCAL_MODEL_NAME`) | `LOCAL_OPENAI_BASE_URL` (기본 `http://localhost:8080/v1`) | `LOCAL_API_KEY` | Chat Completions | `json_schema` | `PRIMARY=local` 로 쓴다. 사고는 4,096토큰까지다(`THINKING_BUDGET`). 사고를 끄는 방법이 서버마다 달라 `THINKING_OFF` 에 적는다 |
 | **자체 호스팅·기타 OpenAI 호환** | 임의 | `OPENAI_BASE_URL` 명시 | `OPENAI_API_KEY` | Chat Completions | `function_calling` | 사고에 대해서는 아무것도 보내지 않는다. 필요한 것은 `REASONING_EFFORT`·`THINKING_BUDGET`·`THINKING_OFF` 에 적는다 |
