@@ -79,10 +79,10 @@ async def verify(model, window: int, config=None, *, asked: list[str], answer: s
         ("What the user has added during the work. Where it conflicts with what was said before, this holds. What they said not to do or to leave out is no longer part of the request, so the right result is that it is not done",
          "\n".join(f"- {text}" for text in later)),
         ("Files that the request names", named),
+        ("The agent's answer. A claim and not evidence", answer),
+        ("Tool runs that koda has recorded in the current request. What was left out for length is noted, and whatever else is not here has not happened in this request", calls),
         ("Files that are different from when the current request began. A new, M changed, D gone, R renamed", "\n".join(changed) or "(none)"),
         ("diff", diff),
-        ("Tool runs that koda has recorded in the current request. What was left out for length is noted, and whatever else is not here has not happened in this request", calls),
-        ("The agent's answer. A claim and not evidence", answer),
         ("Project rules", rules),
         ("Memory. The next session knows this as well", noted or "(none)"),
     ]

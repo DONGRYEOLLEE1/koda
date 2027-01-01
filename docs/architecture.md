@@ -54,9 +54,9 @@ Before the first call that can change the workspace, koda takes a snapshot. This
 - your request, what you have added during the work, and the answer it replies to,
 - the earlier requests of the session with what became of them, because the rules laid down there still hold and "that function" points to them,
 - the files the request names, as the agent has read them. What an earlier turn has read counts when the agent knows all of the file and it is still the same,
-- the changed files and the difference between the two snapshots, with ten lines around each change,
-- every tool call as koda has recorded it: a line with its status and its exit code, and behind it, except for reads and edits, what was typed and what came back,
 - the agent's answer, as a claim and not as evidence,
+- every tool call as koda has recorded it: a line with its status and its exit code, and behind it, except for reads and edits, what was typed and what came back,
+- the changed files and the difference between the two snapshots, with ten lines around each change,
 - the project rules, and what koda remembers. The user's rules in there hold, but a command or a setting it speaks of may have changed since, and then what has run counts,
 - what the agent has read and searched, in the room that all this leaves, the newest first. A table or a summary can only be held against its sources: without them the verifier never saw a wrong number in one.
 
