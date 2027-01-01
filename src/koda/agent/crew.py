@@ -8,7 +8,8 @@ from dataclasses import asdict
 
 from langchain_core.tools import ToolException, tool
 
-from ..artifacts import Kept, redact
+from ..artifacts import Kept
+from ..credentials import redact
 from ..llm import explain
 from ..notes import AT_WORK, CALL, SUB_AGENTS, TITLE, agent_event, this_call
 from ..prompts import load_prompt, note_text, section
@@ -16,7 +17,7 @@ from ..seen import Seen
 from ..textfile import both_ends
 from ..tools import make_all_tools, make_readonly_tools
 from ..tools.recall import make_recall_tool
-from ..transcript import text_of
+from ..transcript import breaks_reply, text_of
 from ..words import phrase
 from .loop import Check, Stop, Turn
 from .toollog import arguments, short
@@ -81,7 +82,8 @@ class Crew:
             TITLE.set(title)
             agent.session.transcript.add("agent", id=id, role=role, title=title, call=CALL.get())
             seen, explores = Seen(), role == "explore"
-            hands = make_readonly_tools(agent.ws) if explores else make_all_tools(agent.ws, agent.jobs, seen)
+            timeout = agent.settings.koda_command_timeout
+            hands = make_readonly_tools(agent.ws, command_timeout=timeout) if explores else make_all_tools(agent.ws, agent.jobs, seen, command_timeout=timeout)
             changed = lambda: agent.log.edited_by(key)
             did = lambda: {loop.turn.start: section("notes", "piece_files", files=", ".join(changed()) or "none")}
             loop = agent.new_loop(agent.head(log, role).current(), log, [*hands, *agent.kit.shared, *make_recall_tool(log)], lambda text: None,
@@ -119,7 +121,9 @@ class Crew:
         lost: list[str] = []
         log = self._agent.session.transcript
         for e in log.entries:
-            if e.kind == "agent" and "call" in e.data:          # it begins, and an id can come again once the files of an old session are gone
+            if breaks_reply(e) and e.kind != "gone":          # a lost result can be followed by a synthetic cut for the same agent
+                open_calls.clear()
+            elif e.kind == "agent" and "call" in e.data:          # it begins, and an id can come again once the files of an old session are gone
                 pieces[e.data["id"]], open_calls[e.data["call"]] = {"ended": "killed", **e.data}, e.data["id"]
             elif e.kind == "agent":
                 pieces[e.data["id"]] = {**pieces.get(e.data["id"], {}), **e.data}

@@ -4,6 +4,8 @@
 
 Settings come from shell variables, then `.env` in the current directory, then `~/.koda/.env`; the first one that sets a value wins, and an empty value sets nothing. koda does not start with a line for one of its settings that it cannot read, such as one with a quote that is not closed. The `.env` of a folder counts only after you have agreed to what it sets, see [safety.md](safety.md#what-a-folder-brings). Full list: [`.env.example`](../.env.example).
 
+Within one source, the current name wins over an older alias. For example, a trusted project's `OPENAI_MODEL_NAME` now overrides `MODEL` in the home file. If the project sets both, its `MODEL` wins. An empty Langfuse key in the project disables tracing even if a home key exists.
+
 ## Providers
 
 | Provider | `MODEL` | Key | Notes |

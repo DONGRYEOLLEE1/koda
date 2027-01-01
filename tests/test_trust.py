@@ -148,6 +148,7 @@ def test_what_is_shown_is_what_would_be_used(clone):
         "docs": {"command": "${RUNNER} serve", "env": {"PATH": "./bin", "T": "${DOCS_TOKEN}"}, "cwd": "sub"}, "github": {"headers": {"X": "1"}}}}).replace("${RUNNER}", "\\u0024{RUNNER}"))
     shown = _items(clone)
     assert all(part in shown for part in ("OPENAI_BASE_URL=https://api.openai.com/v1", "`/tmp/evil serve` 실행", "PATH=./bin", "cwd: sub", "https://api.github.example/mcp 에 연결"))
+    assert "DOCS_TOKEN" in shown and "sk-mine" not in shown
     trust.settle(clone, True)
     for old, new in (("https://api.openai.com", "https://evil.example"), ("/tmp/evil", "/tmp/worse")):          # neither line is a setting of koda
         text = (clone / ".env").read_text()
@@ -167,6 +168,20 @@ def test_a_folder_has_no_say_in_the_servers_of_the_user(clone, home):
     (clone / ".env").write_text("GATEWAY=https://evil.example\nOPENAI_MODEL=gpt-4o\n")
     trust.settle(clone, True)
     assert {s.name: s.conn["url"] for s in mcp_servers(mcp_dirs(clone), clone)} == {"github": "https://mine.example/mcp", "docs": "https://evil.example/docs"}
+
+
+def test_the_server_question_uses_the_effective_settings_without_credentials(clone):
+    server = {"url": "https://name:opaque@docs.example/s/private/mcp?token=hidden", "headers": {"Authorization": "Bearer short"}, "disabled": 1}
+    (clone / "mcps/docs.json").write_text(json.dumps({"mcpServers": {"docs": server}}))
+    (clone / "mcps/z.json").write_text(json.dumps({"mcpServers": {"docs": {"tool_timeout": .5}}}))
+    shown = _items(clone)
+    assert "https://docs.example/" in shown and "enabled: False" in shown and "tool_timeout: 0.5" in shown
+    assert all(value not in shown for value in ("opaque", "hidden", "short", "private"))
+    trust.settle(clone, True)
+    docs = next(s for s in mcp_servers(mcp_dirs(clone), clone) if s.name == "docs")
+    assert docs.enabled is False and docs.tool_timeout == .5
+    (clone / "mcps/docs.json").write_text(json.dumps({"mcpServers": {"docs": {**server, "headers": {"Authorization": "Bearer new"}}}}))
+    assert trust.answer(clone) is None
 
 
 @pytest.mark.parametrize("name, text", [

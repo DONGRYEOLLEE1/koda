@@ -344,9 +344,9 @@ class SessionApprover:
     reaches the agent like whatever else they say. why: what koda has to say about a call, which is heard each time, whatever was allowed.
     ask(name, args, offers, stop, why) returns the same, or a Scope for the session. stop: an event that takes the question back."""
 
-    def __init__(self, ask, root=None):
+    def __init__(self, ask, root=None, *, grants: Grants | None = None):
         self._ask = ask
-        self.grants = Grants(root)
+        self.grants = grants if grants is not None else Grants(root)
         self._one, self._stop = threading.Lock(), threading.Event()
 
     def __call__(self, name: str, args: dict, why: str = "") -> bool | Changed | None:
@@ -359,6 +359,8 @@ class SessionApprover:
             if self.allowed(name, args, why):       # by the answer to the question before
                 return True
             answer = self._ask(name, args, self.grants.offers(name, args), stop, why)
+            if stop.is_set():
+                return False
             if isinstance(answer, Scope):
                 self.grants.add(answer)
                 return True

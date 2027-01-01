@@ -57,7 +57,8 @@ class _Window:
         from rich.console import Console
         self.rows, self.above, self._at, self._read = [""] * height, [], 0, 0
         self.renderer = MarkdownStreamRenderer()
-        self.renderer._console = Console(file=io.StringIO(), force_terminal=True, width=width, height=height, color_system=None)
+        # The simulated window understands cursor movement even if the test runner has TERM=dumb.
+        self.renderer._console = Console(file=io.StringIO(), force_terminal=True, width=width, height=height, color_system=None, _environ={"TERM": "xterm-256color"})
 
     def look(self) -> str:
         written = self.renderer._console.file.getvalue()

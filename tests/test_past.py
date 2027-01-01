@@ -15,6 +15,7 @@ from textual.widgets import Static
 
 from koda.artifacts import ArtifactStore
 from koda.facts import fact, stored
+from koda.prompts import section
 from koda.session import Session
 from koda.tui import app as A
 from koda.tui.model import ToolEnd, ToolStart
@@ -58,6 +59,34 @@ def test_a_result_belongs_to_the_call_of_its_own_reply(tmp_path):
     group, = played.way().widgets
     command, looks = group.steps()
     assert str(group.title) == "명령 1 · 읽기 3 · 실패 2 · 0s" and "exit_code=1 · 1 failed" in str(command.title) and "a.py, none.py, c.py" in str(looks.title)
+
+
+@pytest.mark.parametrize("name, text, ok, failures", [
+    ("run_command", "exit_code=1", True, 1),
+    ("job", "exit_code=-9\n[job 1: test] 5 s\npartial", True, 1),
+    ("run_readonly_command", "exit_code=-9 (koda: this command was started before the edits above)\npartial", True, 1),
+    ("run_command", "exit_code=0\nexit_code=1", True, 0),
+    ("run_command", "exit_code=1other", True, 0),
+    ("run_command", "exit_code=0", False, 1),
+    ("mcp__docs__look", "exit_code=1\nreturned as data", True, 0),
+    ("read_file", "exit_code=1\nreturned as data", True, 0),
+])
+def test_live_and_replayed_steps_agree_on_command_failures(tmp_path, name, text, ok, failures):
+    live = StepLine("Test", name)
+    live.finish(text, ok)
+    group, = Played(tmp_path).did(name, text, command="check", ok=ok).did("run_command", "exit_code=0", command="true").way().widgets
+    replay, _ = group.steps()
+    assert live.failures == replay.failures == failures
+    assert ("실패 1" in str(group.title)) == bool(failures)
+    if name.startswith("mcp__"):
+        assert "exit_code=1" in str(live.title) and "returned as data" not in str(live.title)
+
+
+def test_a_past_start_is_no_proof_that_the_job_is_alive(tmp_path):
+    started = section("command", "started", job=1, pid=2, until=section("command", "until_koda_ends"))
+    group, = Played(tmp_path).did("run_command", started, command="server").way().widgets
+    step, = group.steps()
+    assert "당시 백그라운드에서 실행 중" in str(step.title)
 
 
 def test_calls_that_never_ran_are_no_failures(tmp_path):
@@ -322,3 +351,31 @@ def test_folding_keeps_the_place_also_near_the_end(tmp_path):
                     await pilot.pause()
                     assert line.region.y == row, up
     asyncio.run(go())
+
+
+def test_a_call_requires_a_description_and_keeps_its_line_lazy():
+    from koda.tui.crew import _Call
+    from koda.tui.past import Call, _Past
+
+    class Incomplete(Call):
+        pass
+
+    with pytest.raises(TypeError, match="start"):
+        Incomplete("0", "read_file")
+    for call in (_Call(ToolStart("0", "read_file", "x")), _Past(0, "read_file", {"path": "x"}, None)):
+        assert call.start().name == "read_file" and call.line is None
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_a_saved_tool_result_can_be_a_list_of_content_blocks(tmp_path, ok):
+    played = Played(tmp_path)
+    log = played.log
+    log.ai(calls(("read_file", {"path": "x"})))
+    log.add("tool", call=log.entries[-1].data["calls"][0]["id"], ok=ok,
+            content=[{"type": "text", "text": "saved answer"}, {"type": "image_url", "image_url": {"url": "image"}}])
+    log.ai(says("done"))
+    log.end()
+    played.session.transcript = type(log).load(log.path)
+    group, = played.way().widgets
+    step, = group.steps()
+    assert "saved answer" in str(step._body.content) and bool(step.failures) is not ok

@@ -5,11 +5,9 @@ What a reply consists of comes back in the next request as it was, the empty tho
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from importlib.util import find_spec
 from typing import Any
-from weakref import WeakKeyDictionary
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, SystemMessage, ToolMessage
@@ -20,6 +18,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import SecretStr
 
 from .config import MAX_OUTPUT_TOKENS
+from .connections import clients
+from .model_policy import BARE, THOUGHTS, ask, first_thought, is_json, model_key
 from .words import phrase
 
 _BETAS = ["thinking-display-updates-2026-08-18", "thinking-binding-controls-2026-08-01"]       # for the two last fields of _THINKING
@@ -28,15 +28,6 @@ _CACHED = {"type": "ephemeral"}
 _ENDS = {"end_turn": "stop", "stop_sequence": "stop", "pause_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length", "model_context_window_exceeded": "length", "refusal": "content_filter"}
 _LATE = {"overloaded_error": 529, "rate_limit_error": 429, "timeout_error": 504, "invalid_request_error": 400}        # an error inside a stream comes with the 200 the stream began with
 _NAME = re.compile(r"[^a-zA-Z0-9_-]")     # what the id of a call may not have here. Other servers write functions.read_file:0
-_clients: WeakKeyDictionary = WeakKeyDictionary()       # event loop -> {(address, key): client}. A connection belongs to the loop it was opened in, and every turn has its own
-
-
-def is_json(text: str) -> bool:
-    try:
-        json.loads(text or "{}", strict=False)      # the rule LangChain reads calls by: a raw line break inside a string is a slip, not a cut
-        return True
-    except ValueError:
-        return False
 
 
 def missing() -> str:
@@ -145,12 +136,13 @@ class ClaudeChat(BaseChatModel):
             from anthropic import AsyncAnthropic, Timeout
         except ImportError as e:
             raise RuntimeError(phrase("server.no_anthropic")) from e
-        clients = _clients.setdefault(asyncio.get_running_loop(), {})
+        pool = clients().anthropic
         base, key = self.base_url.rstrip("/").removesuffix("/v1"), self.api_key.get_secret_value()        # the package adds /v1 itself
-        if (base, key) not in clients:
+        identity = base, key, self.silence_s
+        if identity not in pool:
             # Without open_telemetry, or langfuse would count each call twice.
-            clients[base, key] = AsyncAnthropic(api_key=key, base_url=base, timeout=Timeout(self.silence_s, connect=30.0), open_telemetry=False)
-        return clients[base, key].with_options(max_retries=self.max_retries)
+            pool[identity] = AsyncAnthropic(api_key=key, base_url=base, timeout=Timeout(self.silence_s, connect=30.0), open_telemetry=False)
+        return pool[identity].with_options(max_retries=self.max_retries)
 
     def bind_tools(self, tools, *, tool_choice=None, **kw):
         ready = []
@@ -167,8 +159,7 @@ class ClaudeChat(BaseChatModel):
         return RunnableLambda(ask)
 
     def _request(self, messages, tools=None, tool_choice=None, answer_as=None, max_completion_tokens=None, left_out: tuple = (), **_) -> dict:
-        """left_out: see llm.ask(). With BARE that is all an older model may not know."""
-        from .llm import BARE, THOUGHTS
+        """left_out: see model_policy.ask(). With BARE that is all an older model may not know."""
         bare = left_out == BARE
         system, told = to_claude(messages, thoughts=not bare and THOUGHTS not in left_out)
         request: dict = {"model": self.model_name, "max_tokens": max_completion_tokens or self.max_tokens, "messages": told}
@@ -189,7 +180,6 @@ class ClaudeChat(BaseChatModel):
 
     async def _events(self, messages, **kw):
         """The events of one reply."""
-        from .llm import ask, first_thought, model_key          # which builds on this module
         client = self._client()
 
         async def send(left_out: tuple):
@@ -260,5 +250,4 @@ def _with_status(e: Exception) -> Exception:
 
 
 async def close_connections() -> None:
-    for client in (_clients.pop(asyncio.get_running_loop(), None) or {}).values():
-        await client.close()
+    await clients().close_anthropic()

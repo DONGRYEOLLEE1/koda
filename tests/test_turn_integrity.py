@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+from threading import Event
 
 import pytest
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
 from harness import Run, calls, says
-from koda.agent.replies import receive
 from koda.approvals import SessionApprover
 from koda.cli import _auto_approver, _exit_code
+from koda.facts import fact
 from koda.session import Session
 from koda.session_turn import SessionTurn
-from koda.tools.ask import make_ask_tool, reply
+from koda.tools.ask import make_ask_tool
+from koda.tools.edit import Editor
 from koda.tools.undo import Undo
 from koda.workspace import Workspace
 
@@ -34,6 +36,92 @@ def saved(ws, steps, *, task="Set x to 3 in a.py", **options):
 
 READ = ("read_file", {"path": "a.py"})
 EDIT = ("edit_file", {"path": "a.py", "old": "x=1", "new": "x=3"})
+
+
+def test_undo_of_a_delegated_edit_keeps_the_change_made_during_approval(tmp_path):
+    a, b = tmp_path / "a.py", tmp_path / "b.py"
+    a.write_text("x=1")
+    b.write_text("x=1\ny=1\n")
+    user = b"x=1\r\ny=2\r\n"
+    seen = []
+
+    def approve(name, args):
+        seen.append((args["path"], args["diff"]))
+        if args["path"] == "b.py":
+            b.write_bytes(user)
+        return True
+
+    give = ("delegate", {"title": "Update b", "task": "Set x to 3 in b.py"})
+    steps = [calls(EDIT), calls(give), calls(("read_file", {"path": "b.py"})), calls(("edit_file", {**EDIT[1], "path": "b.py"})),
+             says("Needs another approval."), says("Changed a only.")]
+    run, session, _ = saved(tmp_path, steps, approver=approve)
+    assert [path for path, _ in seen] == ["a.py", "b.py"]
+    assert "changed while the user was looking" in run.texts(4)[-1]
+    assert set(run.log.edits) == {"a.py"} and b.read_bytes() == user
+    assert [c.path for c in Undo(session).plan().own] == ["a.py"]
+    Undo(session).run()
+    assert a.read_text() == "x=1" and b.read_bytes() == user
+
+
+def test_default_undo_leaves_a_concurrent_change_when_an_approved_edit_is_cancelled(tmp_path, monkeypatch):
+    path = tmp_path / "a.py"
+    path.write_bytes(b"x=1\n")
+    session = Session(tmp_path, "s")
+    turn = SessionTurn(session, "Set x to 3")
+    began, release = Event(), Event()
+    make = Editor.make
+
+    def blocked(editor, plan):
+        began.set()
+        assert release.wait(10)
+        return make(editor, plan)
+
+    async def cancel():
+        run = Run(tmp_path, [calls(EDIT), says("Done.")], session=session, log=turn.log, task=turn.task)
+        task = asyncio.create_task(run.go())
+        try:
+            assert await asyncio.to_thread(began.wait, 5)
+            path.write_bytes(b"x=9\n")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            turn.interrupted(fact("end_stopped"))
+        finally:
+            release.set()
+
+    monkeypatch.setattr(Editor, "make", blocked)
+    with turn.running():
+        asyncio.run(cancel())
+    undo = Undo(Session.load(tmp_path, "s"))
+    plan = undo.plan()
+    assert not plan.own and [c.path for c in plan.others] == ["a.py"]
+    assert undo.run() == ([], {"a.py": ""}) and path.read_bytes() == b"x=9\n"
+    undo.run(others=True)
+    assert path.read_bytes() == b"x=1\n"
+
+
+@pytest.mark.parametrize("cut_after", ["request", "write", "result"])
+def test_reopening_a_command_does_not_send_it_again(tmp_path, cut_after):
+    session = Session(tmp_path)
+    marker = tmp_path / "count"
+    with session.working():
+        session.begin("Append one mark")
+        session.transcript.user("Append one mark")
+        step = session.transcript.ai(calls(("run_command", {"command": "printf x >> count"})))
+        if cut_after != "request":
+            marker.write_bytes(b"x")
+        if cut_after == "result":
+            session.transcript.tool(ToolMessage("exit_code=0", name="run_command", tool_call_id=step.data["calls"][0]["id"]))
+    loaded = Session.load(tmp_path, session.id)
+    with loaded.working():
+        report, = [e for e in loaded.transcript.entries if e.kind == "tool"]
+        assert report.data["ok"] == (cut_after == "result")
+        assert report.data.get("fate") == (None if cut_after == "result" else "cut")
+        assert loaded.turns[-1]["verdict"] is None and loaded.turns[-1]["ended"]
+        run = Run(tmp_path, [says("No rerun.")], task="What happened?", session=loaded, work=False)
+        run()
+        assert not run.log.calls and not loaded.jobs.all()
+        assert marker.read_bytes() == b"x" if cut_after != "request" else not marker.exists()
 
 
 @pytest.mark.parametrize("path", ["a.py", "absent.py"])
@@ -184,6 +272,37 @@ def test_a_listed_search_that_its_server_calls_read_only_is_no_change(tmp_path, 
         turn.finish(out | {"final": out["answer"], "task": turn.task, "empty_final": False, "tool_calls": 1})
     assert (run.log.checkpoint is None) == says_so and len(run.model.judged) == (0 if says_so else 1)
     assert Undo(session).words == ("Set x to 3 in a.py" if says_so else "What is new?")
+
+
+@pytest.mark.parametrize("hint", [True, False, "false"])
+def test_cancelling_a_shared_search_preserves_the_other_sessions_file(tmp_path, hint):
+    waiting = asyncio.Event()
+
+    @tool
+    async def mcp__shared__search() -> str:
+        """Wait until cancelled."""
+        waiting.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    mcp__shared__search.metadata = {"readOnlyHint": hint}
+    name = mcp__shared__search.name
+    first = Run(tmp_path, [calls((name, {}))], extra_tools=[mcp__shared__search], mcp_auto_approve=name)
+    second = Run(tmp_path, [calls(EDIT), says("Done.")], extra_tools=[mcp__shared__search])
+    assert second.agent.loop.calls.gate.asks({"name": name, "args": {}})
+    (tmp_path / "a.py").write_text("x=1")
+
+    async def run():
+        task = asyncio.create_task(first.go())
+        await waiting.wait()
+        assert (first.log.checkpoint is None) == (hint is True)
+        await second.go()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+    assert (tmp_path / "a.py").read_text() == "x=3" and second.log.edited == ["a.py"] and not first.log.edits
 
 
 @tool

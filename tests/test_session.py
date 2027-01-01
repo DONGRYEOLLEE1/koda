@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 from contextlib import suppress
+from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -63,6 +67,55 @@ def test_load_then_save_unchanged(tmp_path):
     before = s.path.read_bytes()
     Session.load(tmp_path, "x1").save()  # 로드→재저장 무변화 (멱등)
     assert s.path.read_bytes() == before
+
+
+def test_unknown_session_fields_survive_without_becoming_attributes(tmp_path):
+    s = Session(tmp_path, "s")
+    s.add_turn("one", "answer")
+    s.save()
+    data = json.loads(s.path.read_text())
+    data["extension"] = {"ids": [1, 2], "details": None}
+    data["turns"][0]["new_turn_field"] = "retained"
+    data["working"] = "opaque"
+    s.path.write_text(json.dumps(data))
+    loaded = Session.load(tmp_path, "s")
+    assert not hasattr(loaded, "extension") and callable(loaded.working)
+    loaded.title = "updated"
+    loaded.save()
+    assert json.loads(s.path.read_text()) == data | {"title": "updated"}
+
+
+def test_a_gap_preserves_both_kinds_of_request_reference_and_warns_on_stderr(tmp_path, capsys):
+    from koda.cli import open_session
+    from koda.words import phrase
+    from koda.workspace import Workspace
+
+    s = Session(tmp_path, "s")
+    log = s.transcript
+    log.user("first")
+    log.ai(AIMessage("lost"))
+    s.add_turn("first", "lost")
+    log.end()
+    log.user("kept")
+    log.ai(AIMessage("answer"))
+    s.add_turn("kept", "answer")
+    log.end()
+    log.add("record", text="summary", keep=3)
+    log.user("cut")
+    s.turns.append({"task": "cut", "answer": "interrupted", "cut_off": log.unfinished})
+    s.save()
+    lines = log.path.read_text().split("\n")
+    lines[1] = "{broken"
+    log.path.write_text("\n".join(lines))
+    before = log.path.read_bytes(), s.path.read_bytes()
+    reloaded = open_session(Workspace(tmp_path), "s")
+    output = capsys.readouterr()
+    assert not output.out and phrase("session.damaged", session="s") in output.err
+    assert (log.path.read_bytes(), s.path.read_bytes()) == before
+    assert [t["task"] for t in reloaded.turns] == ["first", "kept", "cut"]
+    for turn in reloaded.turns:
+        index = turn.get("request", turn.get("cut_off"))
+        assert reloaded.transcript.entries[index].data["text"] == turn["task"]
 
 
 def test_list_ids(tmp_path):
@@ -148,6 +201,40 @@ def test_sessions_an_older_koda_left_in_the_workspace_move_once(tmp_path):
     assert [t["answer"] for t in s.turns] == ["확인했다.", "a4", "a5"] and s.title == "옛 일" and not s.begun and s.reviewed == 3
     assert "넷을 했다" in s.transcript.view()[0].content and [m.content for m in s.transcript.view()[2:]] == ["q4", "a4", "q5", "a5"]
     assert Session.list_ids(tmp_path) == ["cut"] and [p.name for p in folder.iterdir()] == ["broken.json"]
+
+
+@pytest.mark.parametrize("tail", ['{"kind":', '{broken\n{"n":2,"kind":"end"}\n'])
+def test_migration_leaves_the_only_copy_of_a_damaged_log_in_place(tmp_path, tail):
+    folder = tmp_path / ".koda/sessions"
+    folder.mkdir(parents=True)
+    log = folder / "earlier.jsonl"
+    data = '{"n":0,"kind":"user","text":"real request"}\n' + tail
+    log.write_text(data)
+    assert not Session.take_over(tmp_path)
+    assert log.read_text() == data and not Session.list_ids(tmp_path)
+
+
+def test_migration_holds_the_source_until_the_destination_is_written(tmp_path, monkeypatch):
+    folder = tmp_path / ".koda/sessions"
+    folder.mkdir(parents=True)
+    older = folder / "earlier.json"
+    older.write_text('{"title":"first","turns":[]}')
+    write = Session._write
+
+    def check(session):
+        import koda.config
+
+        with monkeypatch.context() as patch:
+            patch.setattr(koda.config, "koda_home", lambda: None)
+            with pytest.raises(SessionBusy):
+                Session.delete(tmp_path, "earlier")
+        with pytest.raises(SessionBusy):
+            Session.delete(tmp_path, "earlier")
+        write(session)
+
+    monkeypatch.setattr(Session, "_write", check)
+    assert Session.take_over(tmp_path) and not older.exists()
+    assert Session.load(tmp_path, "earlier").title == "first"
 
 
 def test_turn_that_koda_did_not_survive_gets_its_end_from_whoever_goes_on(tmp_path):
@@ -368,6 +455,107 @@ def test_session_at_work_is_not_deleted(tmp_path):
     with s.working(), pytest.raises(SessionBusy):
         Session.delete(tmp_path, "s")
     assert Session.delete(tmp_path, "s")
+
+
+@pytest.mark.parametrize("first", ["writer", "delete"])
+def test_delete_and_write_hold_the_same_lock_across_processes(tmp_path, monkeypatch, first):
+    s = Session(tmp_path, "s")
+    s.transcript.user("work")
+    s.save()
+    ArtifactStore(tmp_path, "s").save("run", "mine")
+    present = {p: p.read_bytes() for p in store_of(tmp_path).rglob("*") if p.is_file() and p.name != "folder.json"}
+    child = """
+import sys
+from koda.session import Session, SessionBusy
+root, first = sys.argv[1:]
+Session(root, "other").save()
+try:
+    if first == "writer":
+        Session.delete(root, "s")
+    else:
+        Session.load(root, "s").save()
+except SessionBusy:
+    pass
+else:
+    raise AssertionError("Both windows entered the same session")
+"""
+
+    def contend():
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        subprocess.run([sys.executable, "-c", child, str(tmp_path), first], env=env, check=True, timeout=20)
+        assert {p: p.read_bytes() for p in present} == present
+
+    if first == "writer":
+        with s.working():
+            contend()
+    else:
+        unlink = Path.unlink
+
+        def before_unlink(path, **kwargs):
+            if path == s.path:
+                contend()
+            unlink(path, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", before_unlink)
+        assert Session.delete(tmp_path, "s")
+        assert not any(p.exists() for p in present)
+    assert Session.load(tmp_path, "other").id == "other"
+
+
+def test_a_stale_window_cannot_revive_a_deleted_session(tmp_path):
+    s = Session(tmp_path, "s")
+    s.save()
+    stale = Session.load(tmp_path, "s")
+    assert Session.delete(tmp_path, "s")
+    for window in s, stale:
+        with pytest.raises(SessionBusy):
+            window.save()
+    assert not s.path.exists() and not s._lock.exists()
+    replacement = Session(tmp_path, "s")
+    replacement.title = "new"
+    replacement.save()
+    with pytest.raises(SessionBusy):
+        stale.save()
+    assert Session.load(tmp_path, "s").title == "new"
+
+
+def test_a_waiter_cannot_enter_through_a_replaced_lock(tmp_path, monkeypatch):
+    import koda.session
+
+    s = Session(tmp_path, "s")
+    s.save()
+    acquire = koda.session.locked
+
+    def race(stream, seconds, **kwargs):
+        # The opener owns this descriptor but another window got the lock first.
+        monkeypatch.setattr(koda.session, "locked", acquire)
+        assert Session.delete(tmp_path, "s")
+        Session(tmp_path, "s").save()
+        return acquire(stream, seconds, **kwargs)
+
+    monkeypatch.setattr(koda.session, "locked", race)
+    with pytest.raises(SessionBusy), s.working():
+        pytest.fail("The old lock no longer protects this session")
+
+
+def test_delete_requires_a_lock_and_io_errors_propagate(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    s = Session(tmp_path, "s")
+    s.save()
+    before = s.path.read_bytes()
+
+    def failed(*args):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(fcntl, "flock", failed)
+    for code in errno.ENOLCK, errno.EIO:
+        with pytest.raises(OSError) as caught:
+            Session.delete(tmp_path, "s")
+        assert caught.value.errno == code and s.path.read_bytes() == before
+    with pytest.raises(OSError):
+        s.save()
 
 
 def test_windows_do_not_overwrite_each_other(tmp_path):

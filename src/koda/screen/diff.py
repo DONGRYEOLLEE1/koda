@@ -107,7 +107,7 @@ def clamp_tolerance_px(tolerance_px: int) -> int:
 
 def parse_name(parse: ScreenParse) -> str:
     """The parse file name a ScreenParse is stored under, without the directory."""
-    return _parse_file_name(parse.image)
+    return _parse_file_name(parse.image, parse.focus_sha256)
 
 
 def match_key(text: str) -> str:

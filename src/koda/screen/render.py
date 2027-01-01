@@ -150,6 +150,7 @@ class RenderResult:
     at: str = ""
     apps: list[str] = field(default_factory=list)
     saved: str = ""
+    png_bytes: bytes = field(default=b"", repr=False)
 
     @property
     def blocked(self) -> int:
@@ -438,24 +439,17 @@ def _render(ws: Workspace, target: RenderTarget, name: str, viewport: tuple[int,
     size, boxes, often = store.png_size(shot.png) or viewport, shot.boxes, Counter(_first_line(e) for e in shot.errors)
     errors = [text + (f" ({n} times)" if n > 1 else "") for text, n in often.items()][:MAX_CONSOLE_ERRORS]
     if len(shot.png) > MAX_PNG_BYTES:
-        for path in (store.png_path(ws, name), store.dom_path(ws, name), store.meta_path(ws, name),
-                     store.render_path(ws, name, store.PARSE_SUFFIX)):
-            path.unlink(missing_ok=True)
         raise RenderError(f"The render is larger than 5MB ({size[0]}x{size[1]}). Make the viewport smaller")
 
-    png_file = store.save_png(ws, name, shot.png)
-    dom_file = store.save_dom(ws, name, boxes, size)
     meta = store.RenderMeta(
         target=target.target, source_digest=digest, viewport=f"{viewport[0]}x{viewport[1]}", full_page=full_page,
-        png_sha256=store.file_sha256(png_file), ordinal=store.next_ordinal(),
+        ordinal=store.next_ordinal(),
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
-    meta_file = store.save_meta(ws, name, meta)
-    # Any parse of the previous render under this name describes bytes that no longer exist.
-    store.render_path(ws, name, store.PARSE_SUFFIX).unlink(missing_ok=True)
+    png_file, dom_file, meta_file = store.save_capture(ws, name, shot.png, boxes, size, meta)
     return RenderResult(
         name=name, png=png_file, dom=dom_file, meta=meta_file, width=size[0], height=size[1], viewport=viewport,
-        full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked_urls=shot.blocked, boxes=boxes,
+        png_bytes=shot.png, full_page=full_page, height_capped=shot.capped, console_errors=errors, blocked_urls=shot.blocked, boxes=boxes,
         content_type=shot.content_type, content_type_overridden=shot.overridden, played=shot.played, at=shot.at, apps=shot.apps, saved=shot.saved,
     )
 

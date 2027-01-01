@@ -7,8 +7,8 @@ import shutil
 
 import pytest
 from harness import Run, calls, says
+from langchain_core.tools import tool
 
-from koda.approvals import SessionApprover
 from koda.config import store_of
 from koda.session import Session
 
@@ -115,3 +115,65 @@ def test_an_id_that_comes_again_says_nothing_of_the_one_before(ws):
     run = Run(ws, [says("끝")], session=session)
     run()
     assert "- b 고치기 · broke off when koda was closed" in str(run.texts(0)) and "finished its work" not in str(run.texts(0)[-3:])
+
+
+@pytest.mark.parametrize("role", ["explore", "worker"])
+def test_sharing_a_tool_does_not_grant_permission_to_write(ws, role):
+    bound, sent, asked = [], [], []
+
+    @tool
+    def mcp__docs__store() -> str:
+        """Change a record."""
+        sent.append("store")
+        return "stored"
+
+    step = calls((mcp__docs__store.name, {}))
+    run = Run(ws, [EXPLORE if role == "explore" else DELEGATE, step, says("Declined."), says("Done.")],
+              approver=lambda name, args: asked.append(name) or False, extra_tools=[mcp__docs__store], work=False)
+    original = run.agent.new_loop
+
+    def capture(*args, **kwargs):
+        loop = original(*args, **kwargs)
+        bound.append(loop.calls.tools)
+        return loop
+
+    run.agent.new_loop = capture
+    run()
+    child, = bound
+    assert mcp__docs__store.name in child and mcp__docs__store.name in run.agent.loop.calls.tools
+    assert ("edit_file" in child) == (role == "worker")
+    assert not sent and asked == [mcp__docs__store.name]
+
+
+def test_cancelling_one_crew_stops_its_queue_and_leaves_the_other_parent_alone(ws):
+    entered, waiting = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    @tool
+    async def mcp__docs__read() -> str:
+        """Wait until cancelled."""
+        sent.append("read")
+        entered.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    mcp__docs__read.metadata = {"readOnlyHint": True}
+    both = calls(("delegate", {"title": "first", "task": "one"}), ("delegate", {"title": "second", "task": "two"}))
+    a = Run(ws, [both, calls((mcp__docs__read.name, {}))], extra_tools=[mcp__docs__read], mcp_auto_approve=mcp__docs__read.name,
+            koda_agents_at_once=1, on_phase=lambda phase: waiting.set() if '"waits"' in phase else None)
+    b = Run(ws, [DELEGATE, EDIT, says("Changed."), says("Finished.")], koda_agents_at_once=1)
+
+    async def run():
+        task = asyncio.create_task(a.go())
+        await asyncio.gather(entered.wait(), waiting.wait())
+        other = asyncio.create_task(b.go())
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (await other)["answer"] == "Finished."
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+    assert sent == ["read"] and not a.log.checkpoint and b.log.checkpoint
+    assert (ws / "a.py").read_text() == "x = 2\n"
+    assert [e.data.get("ended") for e in a.transcript.entries if e.kind == "agent"] == [None, "stopped"]
+    assert [e.data.get("ended") for e in b.transcript.entries if e.kind == "agent"] == [None, "done"]

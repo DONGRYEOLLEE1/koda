@@ -105,9 +105,10 @@ def test_what_is_left_out_of_a_script_that_the_person_has_changed_is_said_in_the
 
 
 def test_opted_in_tools_of_servers_run_unasked_but_no_own_tool_does():
-    gate = Gate(no, mcp_auto_approve={"mcp__docs__query", "run_command"})
+    gate = Gate(no, mcp_auto_approve={"mcp__docs__query", "run_command", "future_tool"})
     assert not refused(gate, call("mcp__docs__query", q="x"))
     assert refused(gate, call("mcp__exa__other", q="x")) and refused(gate, call("run_command", command="touch x"))
+    assert refused(gate, call("future_tool"))
 
 
 def test_a_tool_of_a_server_can_be_named_without_it_while_there_is_one():
@@ -243,6 +244,7 @@ def _told(root, *steps, name="run_command") -> str:
 
 
 @pytest.mark.parametrize("steps, failed", [
+    ([("pytest", -9), ("pytest -x", 0)], "pytest"),
     ([("./dev test", 7), ("cat dev", 0), ("./dev unlock && PROFILE=ci ./dev test 2>&1 | tail -5", 0)], "./dev test"),
     ([("mix test 2>&1 | tail -20", 1), ("MIX_ENV=prueba mix test", 0)], "mix test"),
     ([("gradle  check", 1), ("gradle check --offline", 0)], "gradle check"),

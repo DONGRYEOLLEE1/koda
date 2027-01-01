@@ -615,7 +615,7 @@ def test_no_further_work_is_asked_for_when_no_tool_may_run(ws):
 
 
 def test_window_that_is_smaller_than_believed_is_found_and_kept(ws, monkeypatch):
-    import koda.llm as L
+    import koda.model_policy as L
     monkeypatch.setattr(L, "_windows", {})
     run = Run(ws, [], window=122_000)
     refused = []

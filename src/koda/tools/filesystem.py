@@ -5,7 +5,7 @@ import os
 from langchain_core.tools import ToolException, tool
 
 from ..artifacts import ROOM, fitting
-from ..credentials import redact, redact_start
+from ..credentials import redact_start
 from ..files import blob_id
 from ..prompts import section
 from ..seen import Portion
@@ -130,13 +130,12 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
     def list_files(path: str = ".", max_depth: int = 3, max_entries: int = 200) -> str:
         """List workspace files by directory and depth, skipping ignored paths, .git, .venv and .koda. Reports truncation."""
         try:
-            files = ws.list_files(path, max_depth=max_depth)
+            files, deeper, examples = ws.files_at_depth(path, max_depth)
         except TimeoutError as e:
             raise ToolException(str(e)) from e
         if not files:
-            deeper = ws.list_files(path)
             if deeper:
-                return f"(no files within depth {max_depth}. Files further down: {len(deeper)}. For example: {', '.join(deeper[:5])})"
+                return f"(no files within depth {max_depth}. Files further down: {deeper}. For example: {', '.join(examples)})"
             try:
                 os.scandir(ws.resolve(path)).close()
             except PermissionError as e:        # as macOS keeps a terminal out of ~/Documents until its user has agreed

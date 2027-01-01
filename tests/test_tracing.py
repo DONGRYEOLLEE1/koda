@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from types import SimpleNamespace
 
 import pytest
@@ -74,15 +76,120 @@ def test_no_conversation_goes_to_langsmith_because_of_the_environment(monkeypatc
     """The variables are there for an app that the user writes."""
     from langchain_core.tracers.context import _tracing_v2_is_enabled
 
-    import koda.tracing  # noqa: F401
+    from koda.tracing import private_trace
     for name in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"):
         monkeypatch.setenv(name, "true")
-    assert not _tracing_v2_is_enabled()
+    with private_trace():
+        assert not _tracing_v2_is_enabled()
 
 
-def test_the_older_variable_of_langchain_ends_no_request(monkeypatch):
+@pytest.mark.parametrize("variable", ["LANGCHAIN_TRACING", "LANGCHAIN_HANDLER"])
+def test_the_older_variable_of_langchain_ends_no_request(monkeypatch, variable):
     from langchain_core.callbacks import CallbackManager
 
-    import koda.tracing  # noqa: F401
+    from koda.tracing import private_trace
+    monkeypatch.setenv(variable, "true")
+    with private_trace():
+        assert CallbackManager.configure() is not None
+
+
+def test_tracing_scope_leaves_other_tasks_and_the_host_alone(monkeypatch):
+    import langsmith
+    from langchain_core.callbacks import manager
+    from langchain_core.tracers.context import _tracing_v2_is_enabled
+    from koda.tracing import private_trace
+
     monkeypatch.setenv("LANGCHAIN_TRACING", "true")
-    assert CallbackManager.configure() is not None
+    original = manager.env_var_is_set
+    with langsmith.tracing_context(enabled=True):
+        host = copy_context()
+        with private_trace():
+            assert not _tracing_v2_is_enabled()
+            assert host.run(_tracing_v2_is_enabled)
+            with private_trace():
+                assert not manager.env_var_is_set("LANGCHAIN_TRACING")
+                assert host.run(manager.env_var_is_set, "LANGCHAIN_TRACING")
+        assert _tracing_v2_is_enabled()
+    assert manager.env_var_is_set is original
+
+
+def test_an_embedded_title_does_not_reach_the_hosts_callbacks():
+    from harness import ScriptedModel, says
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_core.tracers.context import collect_runs
+
+    from koda.agent.title import make_title
+
+    heard = []
+
+    class Host(BaseCallbackHandler):
+        def on_chat_model_start(self, serialized, messages, **kwargs):
+            heard.append(messages[0][-1].content)
+
+    host = {"callbacks": [Host()], "tags": ["outside"], "metadata": {"origin": "outside"}}
+    token = var_child_runnable_config.set(host)
+    try:
+        with collect_runs() as collector:
+            model = ScriptedModel(steps=[says("Private")])
+            assert asyncio.run(make_title("Private request", model=model)) == "Private"
+            assert not heard and not collector.traced_runs and var_child_runnable_config.get() is host
+            asyncio.run(model.ainvoke([("system", "Host"), ("human", "Outside")]))
+            assert heard == ["Outside"] and len(collector.traced_runs) == 1
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+def test_host_debug_and_extension_flags_are_local_even_on_failure(monkeypatch):
+    from langchain_core.callbacks import BaseCallbackHandler, CallbackManager, manager
+    from langchain_core.tracers.context import _configure_hooks
+
+    from koda.tracing import private_trace
+
+    switch = "TEST_HOST_CALLBACK"
+    original = manager.env_var_is_set
+    debug = lambda: True
+    monkeypatch.setenv(switch, "true")
+    monkeypatch.setattr(manager, "get_debug", debug)
+    _configure_hooks.append((ContextVar("test_handler", default=None), False, BaseCallbackHandler, switch))
+    try:
+        host = copy_context()
+        with pytest.raises(RuntimeError, match="intentional"), private_trace():
+            explicit = BaseCallbackHandler()
+            assert CallbackManager.configure([explicit]).handlers == [explicit]
+            assert host.run(manager.env_var_is_set, switch) and host.run(manager.get_debug)
+            raise RuntimeError("intentional")
+        assert manager.env_var_is_set is original and manager.get_debug is debug
+    finally:
+        _configure_hooks.pop()
+
+
+def test_host_can_enable_debug_and_tracing_while_a_turn_is_in_progress(monkeypatch):
+    from langchain_core.callbacks import BaseCallbackHandler, CallbackManager, manager
+    from langchain_core.globals import get_debug, set_debug
+    from langchain_core.tracers.context import _configure_hooks
+
+    from koda.tracing import private_trace
+
+    switch = "TEST_LATE_CALLBACK"
+    for name in ("LANGCHAIN_TRACING", "LANGCHAIN_HANDLER", switch):
+        monkeypatch.delenv(name, raising=False)
+    host, before = copy_context(), get_debug()
+    original = manager.env_var_is_set, manager.get_debug
+    hook = ContextVar("late_handler", default=None), False, BaseCallbackHandler, switch
+    try:
+        set_debug(False)
+        with private_trace():
+            host.run(set_debug, True)
+            _configure_hooks.append(hook)
+            monkeypatch.setenv(switch, "true")
+            monkeypatch.setenv("LANGCHAIN_TRACING", "true")
+            assert host.run(manager.get_debug) and host.run(manager.env_var_is_set, switch)
+            assert host.run(manager.env_var_is_set, "LANGCHAIN_TRACING")
+            assert not CallbackManager.configure().handlers
+        assert (manager.env_var_is_set, manager.get_debug) == original
+        assert get_debug() and manager.env_var_is_set("LANGCHAIN_TRACING")
+    finally:
+        if hook in _configure_hooks:
+            _configure_hooks.remove(hook)
+        set_debug(before)

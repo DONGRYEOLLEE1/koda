@@ -166,6 +166,21 @@ def test_without_git_the_verifier_hears_that_there_is_no_list(tmp_path, monkeypa
     assert "There is no git" in again(way_back(tmp_path, turn.before, turn.log.edits)["why"])
 
 
+def test_pending_edits_are_not_reported_as_deletions_without_a_snapshot(tmp_path):
+    edits = {"pending": [checkpoint.Edit("original", None)], "known": [checkpoint.Edit("old", "new")]}
+    assert Checkpoints(tmp_path).evidence("", "", edits) == (["…", "M known *"], "")
+
+
+def test_one_unknown_edit_keeps_its_path_out_of_default_undo(tmp_path):
+    _write(tmp_path, {"a": "original", "b": "unchanged"})
+    turn = Turn(tmp_path).edit("b", "known change")
+    turn.log.on_tool_start({"name": "edit_file"}, "", run_id="pending", inputs={"path": "a"})
+    turn.besides({"a": "other window"}).end()
+    assert turn.told == ["M a ?", "M b"]
+    assert turn.undo() == (["b"], {"a": ""})
+    assert _tree(tmp_path) == {"a": b"other window", "b": b"unchanged"}
+
+
 def test_diff_of_a_file_in_another_encoding_can_be_read(tmp_path):
     _write(tmp_path, {"설정.ini": "이름 = 서버\n포트 = 80\n".encode("cp949"), "a.md": "가나다\n"})
     diff = Turn(tmp_path).edit("설정.ini", "이름 = 호스트\n포트 = 80\n".encode("cp949")).edit("a.md", "라마바\n").end().evidence()[1]
@@ -386,9 +401,15 @@ def test_a_file_that_was_closed_to_others_is_not_made_anew_for_everybody(tmp_pat
     _repo(tmp_path, {"config/secrets.yaml": "password: x\n", "deploy.sh": "ssh\n", "open.txt": "1\n"})
     (tmp_path / "config/secrets.yaml").chmod(0o600)
     (tmp_path / "deploy.sh").chmod(0o750)
+    (tmp_path / "open.txt").chmod(0o644)
+    # Observe the effective creation mask without changing the permissions of the test process.
+    probe = tmp_path / "new"
+    probe.touch(mode=0o777)
+    allowed = probe.stat().st_mode & 0o777
+    probe.unlink()
     turn = Turn(tmp_path).delete("config/secrets.yaml").delete("open.txt")
     turn.besides(lambda: (tmp_path / "deploy.sh").rename(tmp_path / "ship.sh")).end().undo(others=True)
-    assert [(tmp_path / name).stat().st_mode & 0o777 for name in ("config/secrets.yaml", "deploy.sh", "open.txt")] == [0o600, 0o750, 0o644]
+    assert [(tmp_path / name).stat().st_mode & 0o777 for name in ("config/secrets.yaml", "deploy.sh", "open.txt")] == [allowed & mode for mode in (0o600, 0o750, 0o644)]
 
 
 def test_a_file_that_was_made_executable_goes_back(tmp_path):

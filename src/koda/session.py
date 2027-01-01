@@ -35,7 +35,24 @@ def _in_use(lock: Path) -> bool:
 
 
 class SessionBusy(RuntimeError):
-    """Another koda is at work in this session."""
+    """Another window is using the session or has removed it."""
+
+
+@contextmanager
+def _session_lock(path: Path, previous: os.stat_result | None = None, *, removing: bool = False):
+    """The lock lasts through cleanup. A waiter may already have opened the file we unlink."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream = path.open("r+" if previous else "a")
+    except FileNotFoundError:
+        raise SessionBusy(phrase("session.removed", session=path.stem)) from None
+    with stream:
+        if not locked(stream, 0 if removing else _LOCK_S, required=removing):
+            raise SessionBusy(phrase("session.busy_not_deleted", session=path.stem) if removing else fact("session_busy", session=path.stem))
+        identity = os.fstat(stream.fileno())
+        if not identity.st_nlink or not os.path.samestat(identity, path.lstat()) or previous and not os.path.samestat(identity, previous):
+            raise SessionBusy(phrase("session.removed", session=path.stem))
+        yield identity
 
 
 class Session:
@@ -63,7 +80,9 @@ class Session:
         self.updated_at = 0.0           # 마지막 답변을 받은 시각. 세션 목록의 시간 표시·정렬 기준이다
         self.branch = ""                # 이 세션이 작업한 git 브랜치 (턴마다 갱신, 저장소가 아니면 빈 값)
         self.told: set[str] = set()     # what the user has to hear only once, such as another model than the settings name
-        self._stamp = 0                 # time of the .json as this process last read or wrote it
+        self._metadata: dict = {}       # preserve fields written by newer versions without making them session attributes
+        self._stamp: int | None = None  # time of the .json, 0 when only a log was loaded
+        self._identity: os.stat_result | None = None
         self._door = threading.RLock()  # for the moments in which a thread of this koda comes in, goes, or writes the .json
         self._inside = 0                # how many have come in and not gone yet
         self._hold = ExitStack()        # the lock on the file, which the last of them lets go
@@ -81,10 +100,13 @@ class Session:
         """
         with self._door:
             if not self._inside:
-                self._lock.parent.mkdir(parents=True, exist_ok=True)
                 with ExitStack() as hold:
-                    if not locked(hold.enter_context(open(self._lock, "w")), _LOCK_S):
-                        raise SessionBusy(fact("session_busy", session=self.id))
+                    identity = hold.enter_context(_session_lock(self._lock, self._identity))
+                    if self._identity is None and self._stamp is not None and not self.path.exists() and not self.transcript.path.exists():
+                        # A session from an older version may have had no lock when we read it.
+                        self._lock.unlink()
+                        raise SessionBusy(phrase("session.removed", session=self.id))
+                    self._identity = identity
                     if self.transcript.outdated or self.path.is_file() and self.path.stat().st_mtime_ns != self._stamp:
                         self._read()
                     self._end_cut_off()
@@ -114,8 +136,16 @@ class Session:
 
     def begin(self, task: str) -> None:
         with self.working():
-            self.turns.append({"at": self._moment(), "task": task})
-            self.save()
+            entry = {"at": self._moment(), "task": task}
+            previous = self._stamp
+            self.turns.append(entry)
+            try:
+                self.save()
+            except OSError:
+                # The transcript flush can fail after the JSON was replaced. Keep that recorded request.
+                if self._stamp == previous and self.begun is entry:
+                    self.turns.pop()
+                raise
 
     def forget(self) -> None:
         """The turn that has begun came to nothing."""
@@ -125,6 +155,7 @@ class Session:
                 self.save()
             else:
                 self.path.unlink(missing_ok=True)
+                self._stamp = None
 
     def add_turn(self, task: str, answer: str, verdict: str | None = None, record: Fact | str = "", undo: dict | None = None, ended: Fact | None = None, why: Fact | str = "", left: bool = False) -> None:
         """The end of the turn that has begun. record: what koda saw it do. undo: see checkpoint.way_back(). ended: why, when it is not by its answer.
@@ -224,7 +255,7 @@ class Session:
         return self.path
 
     def _write(self) -> None:
-        data = {
+        data = self._metadata | {
             "id": self.id,
             "title": self.title,
             "title_manual": self.title_manual,
@@ -240,36 +271,42 @@ class Session:
             f.write(json.dumps(data, indent=1))
             f.flush()
             os.fsync(f.fileno())        # or the name could point at an empty file after a power cut
-        tmp.replace(self.path)  # 원자적 교체
+        tmp.replace(self.path)
         self._stamp = self.path.stat().st_mtime_ns
         self.transcript.keep()
         mark(self.root)
 
     def _read(self) -> None:
         """What the disk has of this session, FileNotFoundError when that is nothing. Without a whole .json there still is the conversation."""
-        log, data = self.transcript.path, {}
+        log, data, stamp = self.transcript.path, {}, 0
         try:
-            self._stamp = self.path.stat().st_mtime_ns
+            stamp = self.path.stat().st_mtime_ns
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             if not log.is_file():
                 raise
+        if self._stamp and data.get("created_at") and data["created_at"] != self.created_at:
+            raise SessionBusy(phrase("session.removed", session=self.id))
         self._set(data, Transcript.load(log) if log.is_file() else Transcript(log))
+        self._stamp = stamp
 
     def _set(self, data: dict, transcript: Transcript) -> None:
+        self._metadata = data
         self.turns, self.transcript = data.get("turns") or [], transcript
         for turn in self.turns[:-1]:        # only the last can be without an answer. Another program may have written in the file
             turn.setdefault("answer", "")
         self.title, self.title_manual = tame(data.get("title", "")), data.get("title_manual", False)
         self.created_at = data.get("created_at") or (transcript.entries[0].at if transcript.entries else self.created_at)
         self.updated_at, self.branch, self.reviewed = data.get("updated_at") or 0.0, data.get("branch", ""), data.get("reviewed", 0)
-        self.seen = Seen(data.get("seen") if transcript.entries else None)      # the agent has seen nothing without the conversation
+        self.seen = Seen(data.get("seen") if transcript.entries and not transcript.damaged else None)
         self._add_missing()
 
     @classmethod
     def load(cls, ws_root: str | Path, session_id: str) -> Session:
         """FileNotFoundError when there is no such session. Nothing is written, because another koda may be at work in it."""
         s = cls(ws_root, session_id)
+        with suppress(FileNotFoundError):
+            s._identity = s._lock.lstat()
         s._read()
         return s
 
@@ -282,14 +319,30 @@ class Session:
         root, moved = Path(ws_root).resolve(), False
         old = root / ".koda" / "sessions"
         for id in {p.stem for p in old.glob("*.json*")} if store_of(root) != old.parent else ():
-            s, path, log = cls(root, id), old / f"{id}.json", old / f"{id}.jsonl"
-            if s.path.exists() or _in_use(old / f"{id}.lock"):
+            s = cls(root, id)
+            if s.path.exists() or s.transcript.path.exists():
                 continue
+            try:
+                moved |= s._move_from(old)
+            except (*_DAMAGED, SessionBusy):
+                continue
+        return moved
+
+    def _move_from(self, old: Path) -> bool:
+        path, log, lock = (old / f"{self.id}.{ext}" for ext in ("json", "jsonl", "lock"))
+        had_lock = lock.exists()
+        with _session_lock(lock, removing=True):
+            moved = False
             try:
                 data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
                 told = Transcript.load(log) if log.is_file() else Transcript()
+                if not told.intact:
+                    return False          # never remove the only copy of a damaged log
                 at = (path if path.is_file() else log).stat().st_mtime
-                if history := data.get("history"):          # the oldest kept what was said apart from the turns
+                if history := data.pop("history", None):
+                    if len(history) % 2:
+                        return False
+                    told.path = None       # convert the oldest format in memory, never append to its source
                     pairs = zip(history[::2], history[1::2])
                     data["turns"] = [{"at": at, "task": q["content"], "answer": a["content"]} for q, a in pairs]
                     for t in data["turns"]:
@@ -297,18 +350,23 @@ class Session:
                         told.ai(AIMessage(t["answer"]))
                         told.end()
                 for e in told.entries:
-                    if e.kind in ("head", "facts"):         # the system prompt is written anew: this one can have come with the repository
-                        e.kind, e.data = "gone", {}         # entries point at others by number, so its place stays
-                told.path = s.transcript.path
-                s._set({"updated_at": at, **data, "reviewed": len(data.get("turns", []))}, told)
-                s.save()
-            except _DAMAGED:
-                continue
-            for name in (path, log, old / f"{id}.lock"):
-                with suppress(OSError):         # a koda in a container has left them as root
-                    name.unlink()
-            moved = True
-        return moved
+                    if e.kind in ("head", "facts"):         # a system prompt can have come with the repository
+                        e.kind, e.data = "gone", {}         # references to later entries keep their meaning
+                told.path = self.transcript.path
+                self._set({"updated_at": at, **data, "reviewed": len(data.get("turns", []))}, told)
+                with _session_lock(self._lock, removing=True):
+                    if self.path.exists() or told.path.exists():
+                        return False
+                    self._write()
+                    moved = True
+                    for name in (path, log):
+                        with suppress(OSError):         # a koda in a container has left them as root
+                            name.unlink()
+                return True
+            finally:
+                if moved or not had_lock:
+                    with suppress(OSError):
+                        lock.unlink()
 
     @staticmethod
     def _files(ws_root: str | Path) -> list[Path]:
@@ -323,16 +381,16 @@ class Session:
     def delete(cls, ws_root: str | Path, session_id: str) -> bool:
         """Whether there was one to delete. SessionBusy: another koda is at work in it."""
         s = cls(ws_root, session_id)
-        if _in_use(s._lock):
-            raise SessionBusy(phrase("session.busy_not_deleted", session=session_id))
-        files = [p for p in (s.path, s.transcript.path) if p.is_file()]
-        for p in [*files, s._lock]:
-            p.unlink(missing_ok=True)
-        for part in ("artifacts", "agents"):
-            folder = store_of(s.root).resolve() / part / session_id
-            if folder.resolve() == folder:      # a store in the workspace can have come with the repository, and a link leads anywhere
-                shutil.rmtree(folder, ignore_errors=True)
-        return bool(files)
+        with _session_lock(s._lock, removing=True):
+            files = [p for p in (s.path, s.transcript.path) if p.is_file()]
+            for p in files:
+                p.unlink(missing_ok=True)
+            for part in ("artifacts", "agents"):
+                folder = store_of(s.root).resolve() / part / session_id
+                if folder.resolve() == folder:      # a store in the workspace can have come with the repository, and a link leads anywhere
+                    shutil.rmtree(folder, ignore_errors=True)
+            s._lock.unlink()
+            return bool(files)
 
     # --- lists ---
 

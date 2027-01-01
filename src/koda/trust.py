@@ -10,9 +10,11 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .config import LangfuseSettings, ModelSettings, koda_home, read_env, store_of
 from .credentials import redact
@@ -32,27 +34,31 @@ Item = tuple[str, str, object]          # (where it stands, what koda would do w
 _settled: dict[str, tuple[str, bool]] = {}      # for as long as koda runs: what the user has said for this once, or what could not be written
 
 
-def _filled(value, own: dict[str, str]):
-    """A definition with what the .env of the folder puts into it. ${NAME} of the user's own stays as it is, because its value is theirs."""
-    if isinstance(value, str):
-        return re.sub(r"\$\{(\w+)\}", lambda m: own.get(m[1], m[0]), value)
-    if isinstance(value, dict):
-        return {str(k): _filled(v, own) for k, v in value.items()}
-    return [_filled(v, own) for v in value] if isinstance(value, list) else value
+def _address(url: str) -> str:
+    """Keep credentials and query parameters out of the question."""
+    try:
+        address = urlsplit(url)
+    except ValueError:
+        return "…"
+    # A hosted server can put a key in its path. Only the standard public endpoints are shown whole.
+    path = address.path if address.path in ("", "/", "/mcp", "/sse") else "/…"
+    bare = address._replace(netloc=address.netloc.rpartition("@")[2], path=path, query="", fragment="").geturl()
+    return redact(bare)[0] + ("?…" if address.query else "")
 
 
 def _what(spec: dict) -> str:
     """A server as it would run, nothing left out but credentials."""
     args = spec.get("args") or []
     if spec.get("url"):
-        does = [phrase("trust.brings.connects", address=spec["url"])]
+        does = [phrase("trust.brings.connects", address=_address(spec["url"]))]
     elif spec.get("command"):
-        does = [phrase("trust.brings.runs", command=" ".join(map(str, [spec["command"], *(args if isinstance(args, list) else [args])])))]
+        words = [_address(arg) if "://" in arg else arg for arg in [spec["command"], *args]]
+        does = [phrase("trust.brings.runs", command=redact(shlex.join(words))[0])]
     else:
         does = [phrase("trust.brings.does_nothing")]
-    for part in ("cwd", "env", "headers", "enabled"):
+    for part in ("cwd", "env", "headers", "enabled", "startup_timeout", "tool_timeout"):
         if (value := spec.get(part)) not in (None, {}, []):
-            shown = ", ".join(redact(f"{k}={v}")[0] for k, v in value.items()) if isinstance(value, dict) else value
+            shown = ", ".join(f"{k}=…" if part == "headers" else redact(f"{k}={v}")[0] for k, v in value.items()) if isinstance(value, dict) else value
             does.append(f"{part}: {shown}")
     given = dict.fromkeys(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False, default=str)))
     return "  ".join(does) + ("  " + phrase("trust.brings.passes_on", names=", ".join(given)) if given else "")
@@ -60,19 +66,34 @@ def _what(spec: dict) -> str:
 
 def _servers(folder: Path, own: dict[str, str]) -> Iterator[Item]:
     """Each file that defines MCP servers. One that only switches a server of the user's off is no question."""
-    from .mcp import definitions_in, merged, read_servers       # it reads its files through the settings, which ask here
+    from .mcpconfig import definitions_in, expanded, filled, merged, read_servers       # it reads its files through the settings, which ask here
     mine = definitions_in(home / "mcps", values={})[0] if (home := koda_home()) else {}
+    effective = dict(mine)
     for path in sorted((folder / "mcps").glob("*.json")):
         try:
             servers = read_servers(path)
         except Exception:       # koda names it as broken and starts nothing of it
             continue
-        used = {}
+        used, shown = {}, []
         for name, spec in servers.items():
-            if isinstance(spec, dict) and spec != {"enabled": False}:
-                used[name] = _filled(merged(mine.get(name, {}), spec), own)         # what is not said here comes from the user's own server of that name
+            try:
+                normalized = filled(spec, own)
+            except ValueError:
+                # A different expansion at launch could make the definition valid. Keep it in the trust record.
+                if isinstance(spec, dict):
+                    used[name] = expanded(spec, own)
+                    shown.append(phrase("trust.brings.server", server=name, does=phrase("trust.brings.does_nothing")))
+                continue
+            for part in ("env", "headers"):
+                if part in normalized:
+                    normalized[part] = spec[part]        # show the variable names, never the values expanded from the environment
+            effective[name] = merged(effective.get(name, {}), normalized)
+            if normalized != {"enabled": False}:
+                # Keep the original spelling in the trust record. The project's variables cannot fill in parts inherited from a user's server.
+                used[name] = merged(mine.get(name, {}), expanded(spec, own))
+                shown.append(phrase("trust.brings.server", server=name, does=_what(effective[name])))
         if used:
-            yield f"mcps/{path.name}", "\n".join(phrase("trust.brings.server", server=name, does=_what(spec)) for name, spec in used.items()), used
+            yield f"mcps/{path.name}", "\n".join(shown), used
 
 
 def _settings(folder: Path) -> Iterator[Item]:

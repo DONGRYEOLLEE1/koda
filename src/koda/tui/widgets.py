@@ -4,7 +4,7 @@ import datetime
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Container
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import groupby
@@ -40,6 +40,7 @@ from ..facts import again, names
 from ..mcp import child_log_path
 from ..mcpcli import SCOPES
 from ..notes import SUB_AGENTS
+from ..proc import exit_code, was_running
 from ..prompts import LANGUAGE, is_section, section
 from ..session import Session
 from ..textfile import tame, visible
@@ -218,7 +219,6 @@ class PromptArea(TextArea):
 MAX_EXPLORE = 32        # looks in one line
 _NAMED = 6              # files in the line of an undo
 _BRIEF_S = 2            # seconds after which the time of a step is shown
-_EXIT = re.compile(r"^exit_code=(-?\d+)\n")
 _REMARK = "(koda: "     # below an output, for the model
 
 
@@ -231,15 +231,16 @@ def elapsed_text(secs: int) -> str:
     return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
 
 
-def gist(output: str) -> str:
+def gist(output: str, tool: str = "run_command") -> str:
     """An output in one line: its first. A program says at its end how it went, so of a command it is the last that says something, and the exit code goes first when it has failed."""
-    m = _EXIT.match(output)
-    lines = [" ".join(line.split()) for line in (output[m.end():] if m else output).splitlines() if line.strip()]
-    if not m:
+    code = exit_code(tool, output)
+    body = output if code is None else output.partition("\n")[2]
+    lines = [" ".join(line.split()) for line in body.splitlines() if line.strip()]
+    if code is None:
         return lines[0] if lines else ""
     lines = [line for line in lines if not line.startswith(_REMARK)]
     last = next((line for line in reversed(lines) if any(map(str.isalnum, line))), lines[-1] if lines else "").replace(section("command", "no_output"), phrase("step.no_output"))
-    return " · ".join(filter(None, [f"exit_code={m[1]}" if m[1] != "0" else "", last]))
+    return " · ".join(filter(None, [f"exit_code={code}" if code or not last else "", last]))
 
 
 def _by_a_server(tool: str, text: str) -> bool:
@@ -247,18 +248,23 @@ def _by_a_server(tool: str, text: str) -> bool:
     return tool.startswith("mcp__") and not is_section(text.partition(": ")[2].partition(": ")[2], "server_gone")
 
 
-def came_of(tool: str, output: str, ok: bool, diff: str = "") -> str:
+def came_of(tool: str, output: str, ok: bool, diff: str = "", recorded: bool = False) -> str:
     """What came of a call, in one line. koda has written its results for the model, so whoever reads another language gets that in words of their own.
     What a file, a program or a server has said stays as it is. diff: see ToolEnd."""
-    line = gist(output)
+    line = gist(output, tool if ok else "")
     if tool in EDIT_TOOLS and ok:
         return changed(diff) or phrase("came_of.done")
     if line in ("", phrase("step.cut_off")):
         return line
-    if tool in (*SHELL_TOOLS, "job") and ok and not _EXIT.match(output):
-        return phrase("came_of.goes_on") if any(is_section(output, "command", name) for name in ("goes_on", "started", "job_runs")) else \
-            phrase("came_of.stopped") if is_section(output, "command", "job_stopped") else phrase("came_of.done")
-    if _EXIT.match(output) or _by_a_server(tool, line):
+    if ok and (tool in SHELL_TOOLS or tool == "job"):
+        if exit_code(tool, output) is not None:
+            return line
+        if was_running(tool, output):
+            return phrase("came_of.was_running" if recorded else "came_of.goes_on")
+        if tool == "job":
+            return phrase("came_of.stopped") if is_section(output, "command", "job_stopped") else phrase("came_of.done")
+        return phrase("came_of.unknown_exit")
+    if _by_a_server(tool, line):
         return line
     if not ok:
         return _why_not(output.removeprefix(phrase("tool.error", text="")))
@@ -292,17 +298,16 @@ _FROM_ELSEWHERE = LOOKS | {"analyze_image", "read_artifact", "recall", "skill", 
 
 def _opened(tool: str, output: str, ok: bool) -> str:
     """The output below a step that was opened. Where it is koda that speaks to the model there, that is said."""
-    if not output or _EXIT.match(output):
+    if not output or exit_code(tool, output) is not None:
         return output.replace(section("command", "no_output"), phrase("step.no_output")) or phrase("step.no_output")
     if output.startswith(phrase("step.cut_off")) or _by_a_server(tool, output) or ok and (tool in _FROM_ELSEWHERE or language() == LANGUAGE):
         return output
     return f"{phrase('step.for_the_model')}\n{output}"
 
 
-def went_wrong(output: str, ok: bool) -> bool:
+def went_wrong(output: str, ok: bool, tool: str = "run_command") -> bool:
     """With an error, or as a command with another exit code than 0. That is a normal step of the work, so it is counted and not painted red."""
-    m = _EXIT.match(output)
-    return not ok or bool(m and m.group(1) != "0")
+    return not ok or bool(exit_code(tool, output))
 
 
 _CAME = "  ⎿ "          # between what a step was about and what came of it
@@ -346,7 +351,7 @@ class StepLine(Collapsible):
         self._output, self._rows = "", 0        # what it has printed until now, and how many lines of that are seen
         self.failed = False
         self._state: bool | None = None
-        self._said: tuple[str, bool, str] | None = None      # what came back, whether it went well, and what an edit has changed
+        self._said: tuple[str, bool, str, bool] | None = None      # arguments for drawing the same step again
         self._body = DiffView(f"$ {command}" if command else phrase("step.running"), markup=False)
         # Textual sets -collapsed when it mounts the widget. Until then the output would count, and the view jump by its height.
         super().__init__(self._body, title="", collapsed=True, collapsed_symbol="", expanded_symbol="", classes="-run -collapsed")
@@ -441,11 +446,11 @@ class StepLine(Collapsible):
             return step
         return draw
 
-    def finish(self, output: str, ok: bool, diff: str = "") -> None:
-        self._said = output, ok, diff
+    def finish(self, output: str, ok: bool, diff: str = "", recorded: bool = False) -> None:
+        self._said = output, ok, diff, recorded
         self.set_state(True)
-        self.failed = went_wrong(output, ok)
-        self._summary = came_of(self._tool_name, output, ok, diff)
+        self.failed = went_wrong(output, ok, self._tool_name)
+        self._summary = came_of(self._tool_name, output, ok, diff, recorded)
         self._refresh_title()
         self._body.update(Diff(diff, self) if diff else (f"$ {self._command}\n" if self._command else "") + _opened(self._tool_name, output, ok))
 
@@ -465,7 +470,7 @@ class ExploreStep(StepLine):
 
     @property
     def failures(self) -> int:
-        return sum(went_wrong(*output) for output in self._outputs.values())
+        return sum(went_wrong(*output, self._calls[key][0]) for key, output in self._outputs.items())
 
     @property
     def open(self) -> bool:
@@ -648,12 +653,17 @@ class DiffBlock(DiffView):
 class Step(Protocol):
     """What the line of a group tells of the steps in it: StepLine, and what past.py knows of one that nobody has asked to see."""
 
-    title: object
-    labels: list[str]
-    failures: int
+    @property
+    def title(self) -> object: ...
+
+    @property
+    def labels(self) -> Sequence[str]: ...
+
+    @property
+    def failures(self) -> int: ...
 
 
-def in_short(steps: list[Step]) -> str:
+def in_short(steps: Sequence[Step]) -> str:
     """What was done in these steps: `Read 6 · Search 2 · Command 10 · failed 1`. Thoughts count when there is nothing else."""
     acts = [s for s in steps if not isinstance(s, ReasoningStep)] or steps
     done = [*Counter(what for s in acts for what in s.labels).items(), (phrase("step.failed"), sum(s.failures for s in acts))]
@@ -683,19 +693,19 @@ class ProcessGroup(Steps):
         await self.query_one(Collapsible.Contents).mount(step)
 
     @classmethod
-    def of(cls, steps: list[Step], secs: int, draw: Callable[[], list[StepLine]]) -> ProcessGroup:
+    def of(cls, steps: Sequence[Step], secs: int, draw: Callable[[], list[StepLine]]) -> ProcessGroup:
         """One that is over. Nothing but its line is drawn until somebody opens it."""
         group = cls()
         group._tell(steps, secs)
         group._away = draw
         return group
 
-    def sums_up(self, steps: list[Step], secs: int) -> None:
+    def sums_up(self, steps: Sequence[Step], secs: int) -> None:
         acts = [s for s in steps if not isinstance(s, ReasoningStep)]
         done = str(acts[0].title) if len(acts) == 1 and len(acts[0].labels) == 1 else in_short(steps)        # a single one says more by itself
         self.title = Content(f"{done} · {elapsed_text(secs)}")
 
-    def _tell(self, steps: list[Step], secs: int) -> None:
+    def _tell(self, steps: Sequence[Step], secs: int) -> None:
         self.sums_up(steps, secs)
         self.told = self.collapsed = True
 

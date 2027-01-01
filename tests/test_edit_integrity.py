@@ -13,7 +13,10 @@ from harness import Run, calls, fails, says
 from langchain_core.tools import ToolException
 
 from koda.seen import Seen
+from koda.approvals import Grants
+from koda.agent.calls import Gate, _company
 from koda.session import Session
+from koda.toolnames import DELETE_TOOLS, EDIT_TOOLS
 from koda.tools import edit as editing, make_all_tools
 from koda.tools.edit import Editor
 from koda.workspace import Workspace
@@ -21,6 +24,19 @@ from koda.workspace import Workspace
 
 def _tools(folder):
     return {t.name: t for t in make_all_tools(Workspace(folder), seen=Seen())}
+
+
+def test_each_editor_has_a_preview_a_gate_and_an_exclusive_write(tmp_path):
+    ws = Workspace(tmp_path)
+    previews = Editor(ws).about
+    registered = {t.name for t in editing.make_editor_tools(ws)}
+    grants, gate = Grants(tmp_path), Gate(lambda *_: False)
+    assert previews.keys() == EDIT_TOOLS == registered - DELETE_TOOLS
+    for name in registered:
+        call = {"name": name, "args": {"path": "a.py"}}
+        assert gate.asks(call) and gate.may_change(call) and not _company(name)
+        scopes = grants.offers(name, call["args"])
+        assert [scope.kind for scope in scopes] == (["edits"] if name in EDIT_TOOLS else [])
 
 
 def test_two_sessions_never_lose_a_successful_edit(tmp_path, monkeypatch):

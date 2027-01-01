@@ -43,6 +43,8 @@ def test_every_call_has_a_line_with_how_it_ended():
 
 @pytest.mark.parametrize("name", ["run_command", "run_readonly_command"])
 @pytest.mark.parametrize("text, outcome", [
+    ("exit_code=1", "failure"),
+    ("exit_code=-15 (koda: this command was started before the edits above)\nno result", "failure"),
     ("exit_code=-9\nexit_code=0", "failure"),
     ("exit_code=0\nexit_code=1", "success"),
     ("exit_code=127\n", "failure"),
@@ -63,6 +65,7 @@ def test_a_server_output_cannot_set_the_status_of_a_tool_call():
     _run(log, "run_command", {"command": "check"}, _failed("exit_code=0"), "2")
     assert "lookup() → success:" in log.evidence()
     assert "run_command(check) → failure:" in log.evidence()
+    assert "exit_code=0" not in log.digest()
 
 
 def test_the_end_of_an_older_command_is_no_work_of_this_turn():

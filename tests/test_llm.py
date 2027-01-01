@@ -534,3 +534,142 @@ def test_what_is_no_reply_and_a_proxy_that_cannot_be_used_are_told_in_words(monk
     assert L.explain(ValueError("Unknown scheme for proxy URL")).startswith("프록시 설정 all_proxy=socks://… 은(는)")
     monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "gone.pem"))
     assert "SSL_CERT_FILE=" in L.explain(FileNotFoundError(2, "No such file or directory"))
+
+
+def test_cancelling_a_turn_sharing_the_event_loop_leaves_other_connections_open(monkeypatch):
+    from koda.connections import connections
+
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+
+    async def exercise():
+        ready = asyncio.Event()
+        cancelled = []
+
+        async def other_turn():
+            async with connections():
+                cancelled.append(L._client())
+                ready.set()
+                await asyncio.Future()
+
+        async with connections():
+            current = L._client()
+            assert current is not None
+            other = asyncio.create_task(other_turn())
+            await ready.wait()
+            other.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await other
+            assert cancelled[0] is not current and cancelled[0].is_closed
+            assert L._client() is current and not current.is_closed
+        assert current.is_closed
+
+    asyncio.run(exercise())
+
+
+def test_anthropic_clients_are_scoped_by_turn_and_timeout(monkeypatch):
+    from koda.claude import ClaudeChat
+    from koda.connections import connections
+
+    class Fake:
+        closed = False
+
+        def __init__(self, **kw):
+            self.timeout = kw["timeout"]
+
+        def with_options(self, **kw):
+            return self
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(pytest.importorskip("anthropic"), "AsyncAnthropic", Fake)
+
+    async def exercise():
+        model = ClaudeChat(model_name="same", api_key="placeholder")
+        async with connections():
+            a = model._client()
+            b = model.model_copy(update={"silence_s": 4})._client()
+            assert b is not a and b.timeout.read == 4
+            async with connections():
+                child = model._client()
+                assert child is not a
+            assert child.closed and not a.closed and model._client() is a
+        assert a.closed and b.closed
+
+    asyncio.run(exercise())
+
+
+def test_one_lost_connection_does_not_prevent_the_rest_from_closing():
+    from koda.connections import clients, connections
+    from unittest.mock import AsyncMock
+
+    async def exercise():
+        lost, other, http = AsyncMock(), AsyncMock(), AsyncMock()
+        lost.close.side_effect = OSError("already gone")
+        async with connections():
+            clients().anthropic.update({("a", "", 1): lost, ("b", "", 1): other})
+            clients().http = http
+        lost.close.assert_awaited_once()
+        other.close.assert_awaited_once()
+        http.aclose.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("name", ["claude-test", "gpt-test"])
+def test_clients_do_not_inherit_host_cache_or_verbose_output(name):
+    from langchain_core.caches import InMemoryCache
+    from langchain_core.globals import get_llm_cache, get_verbose, set_llm_cache, set_verbose
+
+    previous, verbose = get_llm_cache(), get_verbose()
+    cache = InMemoryCache()
+    try:
+        set_llm_cache(cache)
+        set_verbose(True)
+        model = build_model(ModelSettings(model=name))
+        assert model.cache is False and model.verbose is False
+        assert get_llm_cache() is cache and get_verbose() is True
+    finally:
+        set_llm_cache(previous)
+        set_verbose(verbose)
+
+
+@pytest.mark.parametrize("failure", [None, ValueError, asyncio.CancelledError])
+def test_client_cleanup_preserves_the_outcome_of_the_turn(failure):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from koda.connections import clients, connections
+
+    async def exercise():
+        first, other, http = AsyncMock(), AsyncMock(), AsyncMock()
+        first.close.side_effect = RuntimeError("closed loop")
+        http.aclose.side_effect = RuntimeError("already closed")
+        with pytest.raises(failure, match="turn") if failure else nullcontext():
+            async with connections():
+                clients().anthropic.update({("one", "", 1): first, ("two", "", 1): other})
+                clients().http = http
+                if failure:
+                    raise failure("turn")
+        first.close.assert_awaited_once()
+        other.close.assert_awaited_once()
+        http.aclose.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+def test_claude_only_process_does_not_load_the_openai_adapter():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = """
+import sys
+from koda.agent import run_task
+from koda.config import ModelSettings
+from koda.llm import build_model
+assert build_model(ModelSettings(model="claude-test")).model_name == "claude-test"
+assert "langchain_openai" not in sys.modules
+assert "koda.openai_chat" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1] / "src", check=True)

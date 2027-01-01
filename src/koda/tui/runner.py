@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from concurrent.futures import Future
 from functools import partial
 
 from ..agent import compact, review_session, run_task
-from ..approvals import SessionApprover
+from ..approvals import Grants, SessionApprover
 from ..cli import _auto_approver
 from ..facts import Fact, fact
 from ..files import readable
@@ -49,28 +50,40 @@ class _Bridge:
 
     def __init__(self, post):
         self._post = post
-        self._resolve = None
+        self._lock = threading.Lock()
+        self._pending: set[Future] = set()
 
-    def _ask(self, message, *what):
-        answered, box = threading.Event(), []
+    def _ask(self, message, *what, stop=None):
+        answer = Future()
 
-        def resolve(answer) -> None:
-            box.append(answer)
-            answered.set()
+        def resolve(value) -> None:
+            with self._lock:
+                if answer in self._pending:
+                    self._pending.remove(answer)
+                    answer.set_result(value)
 
-        self._resolve = resolve
-        self._post(message(*what, resolve))
-        answered.wait()         # somebody who is away has not said no, so the work waits for them
-        return box[0]
+        with self._lock:
+            if stop is not None and stop.is_set():
+                return False
+            self._pending.add(answer)
+        try:
+            if self._post(message(*what, resolve)) is False:
+                return False
+            return answer.result()
+        finally:
+            with self._lock:
+                self._pending.discard(answer)
 
     def cancel(self) -> None:
-        if self._resolve:
-            self._resolve(False)
+        with self._lock:
+            for pending in self._pending:
+                pending.set_result(False)
+            self._pending.clear()
 
 
 class ApprovalBridge(_Bridge):
     def __call__(self, name, args, offers, stop, why=""):
-        return self._ask(lambda resolve: ApprovalRequest(name, args, resolve, offers, why, TITLE.get()))
+        return self._ask(lambda resolve: ApprovalRequest(name, args, resolve, offers, why, TITLE.get()), stop=stop)
 
 
 class QuestionBridge(_Bridge):
@@ -94,9 +107,26 @@ class TuiTurnRunner:
         self.queue: list[str] = []      # sent while a turn runs. The agent takes it at its next step; what comes too late starts the next turn
         self._taking = threading.Lock()
         self.unsaved = False            # whether a turn could not be written when it ended
-        self.approver = _auto_approver if auto_yes else SessionApprover(ApprovalBridge(self.post), ws.root)
-        self.ask = QuestionBridge(self.post)
         self.leaving = False
+        self._grants = None if auto_yes else Grants(ws.root)
+        self._listen()
+
+    def _listen(self) -> None:
+        """Grants last for the session. A sender and the questions it asks last for one turn."""
+        self.owner = object()
+        self.post = partial(self._post, self.owner)
+        self.approver = _auto_approver if self._grants is None else SessionApprover(ApprovalBridge(self.post), grants=self._grants)
+        self.ask = QuestionBridge(self.post)
+
+    def _withdraw(self) -> None:
+        if self._grants is not None:
+            self.approver.cancel()
+        self.ask.cancel()
+
+    def end_turn(self) -> None:
+        self._withdraw()
+        with self._taking:
+            self._listen()
 
     # These belong to the app: /model and /mcp hold for all sessions.
     @property
@@ -107,20 +137,25 @@ class TuiTurnRunner:
     def mcp_tools(self) -> list:
         return self._app._mcp_tools
 
-    def post(self, msg) -> None:
-        """From a worker to the screen, with the name of the session."""
-        msg.session_id = self.session.id
-        if self._app.is_running:        # while koda closes there is no place left where it could be shown
-            self._app.post_message(msg)
+    def _post(self, owner, msg) -> bool:
+        """A worker can outlive the session, or the turn its callback came from."""
+        if owner is not self.owner or self.leaving or not self._app.is_running:
+            return False
+        msg.session_id, msg.owner = self.session.id, owner
+        return self._app.post_message(msg)
 
     def cancel_turn(self) -> bool:
         """False when none runs."""
-        return _cancel(self._turn)
+        if not _cancel(self._turn):
+            return False
+        self._withdraw()
+        return True
 
     def leave(self) -> None:
         """koda closes, and nothing goes on working while the window is taken apart."""
         self.leaving = True
-        self.cancel_turn()
+        if not self.cancel_turn():
+            self._withdraw()
 
     def cancel_review(self) -> None:
         _cancel(self._review)
@@ -141,17 +176,17 @@ class TuiTurnRunner:
         if not os.path.isdir(self._ws.root):            # renamed or ejected since koda was started
             self.post(TurnFailed(phrase("turn.no_folder", path=self._ws.root), "", [task]))
             return
+        turn = SessionTurn(self.session, task)
         try:
-            with self.session.working():        # until it is stored. In between another window would take it for one that was cut off
-                self._play(task)
+            with turn.running() as started:
+                self._play(turn, **started)
         except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
             self.post(TurnFailed(said(e), "", [task]))
         except OSError as e:
             self.post(TurnFailed(phrase("turn.cannot_store", error=e), "", [task]))
 
-    def _play(self, task: str) -> None:
-        post = self.post
-        turn = SessionTurn(self.session, task)
+    def _play(self, turn: SessionTurn, **started) -> None:
+        post, task = self.post, turn.task
         result = None
         try:
             result = asyncio.run(self._within_reach(self._run_task(
@@ -159,11 +194,11 @@ class TuiTurnRunner:
                 lambda t: post(TokenChunk(t)),
                 lambda p: post(PhaseEvent(p)),
                 mcp_tools=self.mcp_tools,       # loaded once for all sessions
-                inbox=self._taken,
+                inbox=partial(self._taken, self.owner),
                 ask=self.ask,
                 extra_callbacks=[ToolActivityHandler(post)],
                 settings=self.settings,
-                **turn.begin(),
+                **started,
             )))
             self.session.branch = git_ref(self._ws.root)         # the work may have changed it, and so may the user
             if turn.finish(result):
@@ -220,18 +255,20 @@ class TuiTurnRunner:
         finally:
             self._review = None
 
-    def take(self) -> list[str]:
+    def take(self, owner=None) -> list[str]:
         """What waits goes to whoever asks first: the agent between two steps, or the prompt when the user has pressed Ctrl+C."""
         texts = []
         with self._taking:
+            if owner is not None and self.owner is not owner:
+                return []
             while self.queue:
                 texts.append(self.queue.pop(0))
         return texts
 
-    def _taken(self) -> list[str]:
+    def _taken(self, owner) -> list[str]:
         """What the user has sent since the last look. Called by the agent, in the thread of the turn."""
-        if texts := self.take():
-            self.post(Delivered(texts))
+        if texts := self.take(owner):
+            self._post(owner, Delivered(texts))
         return texts
 
     def undo(self, undo, others: bool) -> None:

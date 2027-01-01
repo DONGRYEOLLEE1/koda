@@ -7,7 +7,7 @@ import re
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException
@@ -19,7 +19,8 @@ from ..credentials import redact
 from ..diffs import fair_share
 from ..facts import fact
 from ..letters import strange
-from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, model_key, window_of
+from ..connections import connections
+from ..llm import build_judge, build_model, build_vision_model, match_local_server, model_key, window_of
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
 from ..notes import ASIDE, AT_WORK, TITLE
@@ -31,7 +32,7 @@ from ..session import Session
 from ..skills import load_skills
 from ..textfile import both_ends, decode, printable
 from ..threads import in_thread
-from ..toolnames import OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS
+from ..toolnames import SAFE_TOOLS, SHELL_TOOLS
 from ..tools import make_all_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.ask import make_ask_tool
@@ -45,8 +46,8 @@ from ..tools.skill import make_skill_tools
 from ..tools.todo import as_list, in_words, last_list, make_todo_tool
 from ..tools.undo import UndoTool, undo_mark
 from ..tools.vision import make_vision_tools
-from ..tracing import get_tracer
-from ..transcript import Decided, Entry, Transcript, text_of
+from ..tracing import get_tracer, private_trace
+from ..transcript import Decided, Entry, Transcript, answered_calls, text_of
 from ..words import phrase
 from ..workspace import Workspace
 from .calls import Calls, Gate, Limits, Output
@@ -176,14 +177,14 @@ def _words_of_the_user(transcript: Transcript) -> str:
     return "\n".join(e.data["text"] for e in transcript.entries if e.kind == "user")
 
 
-def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Models, log: ToolLog, mcp_tools=(), on_phase=lambda event: None, ask=None) -> Kit:
-    memory, project, skills = Memory(ws.root), load_project(ws.root, models.name, settings.project_rules_max_chars), load_skills(ws.root)
+def _kit(session: Session, ws: Workspace, log: ToolLog, *, project: Project = Project(), vision=None, mcp_tools=(), on_phase=lambda event: None, ask=None) -> Kit:
+    memory, skills = Memory(ws.root), load_skills(ws.root)
     store, undo = ArtifactStore(ws.root, session.id), UndoTool(session, log)
     ports = lambda: session.jobs.ports() | servers_in(ws.root)
     shared = [
         *mcp_tools,
-        *(make_vision_tools(ws, models.vision) if models.vision is not None else ()),
-        *make_screen_tools(ws, models.vision, ports),
+        *(make_vision_tools(ws, vision) if vision is not None else ()),
+        *make_screen_tools(ws, vision, ports),
         *make_artifact_tools(store),
     ]
     own = [
@@ -195,17 +196,18 @@ def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Model
     return Kit(memory, project, skills, store, shared, own, {"undo": undo.about, "delete_path": _what_goes(ws)})
 
 
-def _agent_tools(session: Session, ws: Workspace, kit: Kit, crew=None, on_phase=lambda event: None) -> list:
+def _agent_tools(session: Session, ws: Workspace, kit: Kit, crew=None, on_phase=lambda event: None, *, command_timeout: int | None = None) -> list:
     """All tools of the agent of a session, in the order in which they stand in every prompt."""
     listed = make_todo_tool(lambda todos: on_phase(f"todo:{in_words(todos)}"))
     recall = make_recall_tool(session.transcript, lambda: Session.files(ws.root), session.id)
-    return [*make_all_tools(ws, session.jobs, session.seen), *kit.shared, *make_crew_tools(crew), *listed, *recall, *kit.own]
+    return [*make_all_tools(ws, session.jobs, session.seen, command_timeout=command_timeout), *kit.shared, *make_crew_tools(crew), *listed, *recall, *kit.own]
 
 
-def tools_of(session: Session, ws: Workspace, *, images: bool = True) -> list:
+def tools_of(session: Session, ws: Workspace, *, images: bool = True, settings: ModelSettings | None = None) -> list:
     """The tools of koda's own that the agent of a session has, for whoever wants to know what they take of the window. None of them is called."""
-    models = Models("", None, None, None, object() if images else None)
-    return _agent_tools(session, ws, _kit(session, ws, ModelSettings(), models, ToolLog(ws.root), ask=print))
+    kit = _kit(session, ws, ToolLog(ws.root), vision=object() if images else None, ask=print)
+    timeout = settings.koda_command_timeout if settings else ModelSettings.model_fields["koda_command_timeout"].default
+    return _agent_tools(session, ws, kit, command_timeout=timeout)
 
 
 def _opted_in(listed: frozenset[str], names: list[str]) -> set[str]:
@@ -261,8 +263,7 @@ class Agent:
         self._edits, self._first_change = asyncio.Lock(), asyncio.Lock()
         self.crew = Crew(self)
         head = Head(session.transcript, kit.skills, kit.project, kit.memory)
-        tools = _agent_tools(session, ws, kit, self.crew, on_phase)
-        self._listed = _opted_in(settings.mcp_auto_approve_set, [t.name for t in tools]) - OWN_TOOLS
+        tools = _agent_tools(session, ws, kit, self.crew, on_phase, command_timeout=settings.koda_command_timeout)
         self.loop = self.new_loop(
             head.current(), session.transcript, tools, on_token, on_phase, self.ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
 
@@ -282,7 +283,10 @@ class Agent:
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided, [t.name for t in tools if (t.metadata or {}).get("readOnlyHint")])
+        listed = _opted_in(s.mcp_auto_approve_set, [t.name for t in tools])
+        read_only = [t.name for t in tools if (t.metadata or {}).get("readOnlyHint") is True]
+        gate = Gate(self.approver, self.ws.root, listed, self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away,
+                    on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided, read_only)
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens, meter=model_key(self.models.agent), local=s.primary == "local")
@@ -357,28 +361,26 @@ class Agent:
         return note_text("job", results=self._results(unread)) if unread else ""
 
     def _earlier_tools(self) -> str:
-        """Only recorded results count. A call id can be reused in the next reply."""
-        calls, seen = {}, {}
-        for entry in self.loop.transcript.entries[:self.loop.turn.start]:
-            data = entry.data
-            if entry.kind == "ai":
-                calls = {c["id"]: c for c in data["calls"]}
-            elif entry.kind == "tool" and data.get("fate") not in ("never", "declined", "cut") and (call := calls.get(data["call"])):
-                name = call["name"]
-                args = short(arguments(name, data.get("args", call["args"])))
-                status = "returned" if data.get("ok", True) else "failure"
-                if name in ("run_command", "run_readonly_command", "job"):
-                    status = short(text_of(data["content"]).partition("\n")[0])
-                seen[f"{name}({args})"] = status
+        """Only recorded results count."""
+        seen = {}
+        for _, call, result in answered_calls(self.loop.transcript.entries[:self.loop.turn.start]):
+            data, name = result.data, call["name"]
+            if data.get("fate") in ("never", "declined", "cut"):
+                continue
+            args = short(arguments(name, data.get("args", call["args"])))
+            status = "returned" if data.get("ok", True) else "failure"
+            if name in ("run_command", "run_readonly_command", "job"):
+                status = short(text_of(data["content"]).partition("\n")[0])
+            seen[f"{name}({args})"] = status
         return "\n".join(f"- {call}: {result}" for call, result in seen.items())
 
     async def _only_looked(self) -> bool:
         """Whether the snapshot was taken only for tools of servers that may run unasked, such as a search, and no file is different. Such a turn has only
         looked, and it is no step of /undo."""
-        log, used = self.log, {name for name, *_ in self.log.calls}
-        if not used & self._listed or used - self._listed - SAFE_TOOLS - SHELL_TOOLS or log.refused:
+        log, used, listed = self.log, {name for name, *_ in self.log.calls}, self.loop.calls.gate.mcp_auto
+        if not used & listed or used - listed - SAFE_TOOLS - SHELL_TOOLS or log.refused:
             return False
-        if any(ran.partition("(")[0] not in self._listed for ran in log.ran):       # a command that does more than read, or a page that was used at a server
+        if any(ran.partition("(")[0] not in listed for ran in log.ran):       # a command that does more than read, or a page that was used at a server
             return False
         with suppress(Exception):           # _verified() says what is wrong
             return not (await asyncio.to_thread(self._evidence, log.checkpoint))[0]
@@ -388,6 +390,8 @@ class Agent:
         """A read is evidence for an answer, but cannot by itself establish that a requested edit happened. The judge gets only a part of what was read,
         so it does not say whether an answer that comes from reading has seen all it states: it sent back every other right answer about code."""
         log, turn = self.log, self.loop.turn
+        if log.uncertain_writes:
+            return ""          # a local diff cannot confirm a remote write
         if log.checkpoint is not None and await self._only_looked():
             log.checkpoint = None           # the next call that can change something takes another
         if stop.empty or log.checkpoint is not None or log.refused or log.has_looked and not self.settings.koda_verify:
@@ -413,6 +417,9 @@ class Agent:
     async def _verified(self, stop: Stop) -> str:
         """The verdict on a turn that may have changed something. A fail goes back to the agent."""
         turn, log = self.loop.turn, self.log
+        if uncertain := log.uncertain_writes:
+            turn.verdict, turn.verify_detail = "unverified", uncertain
+            return ""
         if log.checkpoint is None and not log.refused:
             return ""
         if log.checkpoint is None and log.only_talked:      # a script that only sees the exit code must not take this for done
@@ -468,19 +475,18 @@ class Agent:
     def _named(self, changed: list[str]) -> str:
         """What the agent knows of the files the request names: "fix what is in BUGS.md" asks for what stands there. What the turn has changed is in the diff.
         The agent need not read again what it knows from before, and then the judge gets what the file holds now: the page of an earlier turn can be outdated."""
-        asked, told, open_calls, pages, earlier = "\n".join(self.asked()), "\n".join(changed), {}, {}, {}
-        for e in self.loop.transcript.entries:
-            if e.kind == "ai":
-                open_calls = {c["id"]: c["args"] for c in e.data["calls"] if c["name"] == "read_file"}
-            elif e.kind == "tool" and e.data["ok"] and (args := open_calls.get(e.data["call"])):
-                path = str(args.get("path"))
-                if (name := Path(path).name) not in asked or name in told:
-                    continue
-                if e.n > self.loop.turn.start:
-                    pages[str(args)] = f"--- {path}\n{text_of(e.data['content'])}"
-                    earlier[path] = False
-                else:
-                    earlier.setdefault(path, True)
+        asked, told, pages, earlier = "\n".join(self.asked()), "\n".join(changed), {}, {}
+        for _, call, e in answered_calls(self.loop.transcript.entries):
+            if call["name"] != "read_file" or not e.data.get("ok", True) or not (args := call["args"]):
+                continue
+            path = str(args.get("path"))
+            if (name := Path(path).name) not in asked or name in told:
+                continue
+            if e.n > self.loop.turn.start:
+                pages[str(args)] = f"--- {path}\n{text_of(e.data['content'])}"
+                earlier[path] = False
+            else:
+                earlier.setdefault(path, True)
         for path in (path for path, unread in earlier.items() if unread):
             with suppress(OSError, ToolException, ValueError):
                 file = find_file(self.ws, path)
@@ -551,12 +557,30 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
                 mcp_tools = await load_mcp_tools(mcps_dir, on_log=lambda m: on_phase(f"mcp:{m}"), cwd=ws.root)
             except Exception as e:
                 on_phase(f"mcp:{phrase('server.none_loaded', error=type(e).__name__)}")
-    kit = _kit(session, ws, settings, models, log, mcp_tools, on_phase, ask)
+    project = load_project(ws.root, models.name, settings.project_rules_max_chars)
+    kit = _kit(session, ws, log, project=project, vision=models.vision, mcp_tools=mcp_tools, on_phase=on_phase, ask=ask)
     return Agent(session, ws, settings, models, kit, approver, on_token, on_phase, log, inbox, callbacks)
 
 
+class TaskResult(TypedDict):
+    """The in-process result used by the terminal, scripts and benchmark runner."""
+
+    task: str
+    final: str
+    stopped: bool
+    title: str
+    verdict: str | None
+    verify_detail: str
+    taken_back: bool
+    empty_final: bool
+    empty_reason: str
+    retries: int
+    tool_calls: int
+    trace_url: str | None
+
+
 async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, *, session: Session | None = None, settings=None, mcps_dir=None,
-                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list, ask=None, generate_title: bool = True) -> dict:
+                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list, ask=None, generate_title: bool = True) -> TaskResult:
     """One request in a session. mcp_tools: loaded once per session, so that the tool list, which stands at the front of every prompt, stays the same.
     mcps_dir: folders to load them from when they are not given. tool_log: the caller's own, so that what a cancelled or failed turn did is still known.
     inbox: what the user has sent since the last look. ask: shows the user a question of the agent, see tools/ask.py.
@@ -570,8 +594,8 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
         _once(session, on_phase)("note:no_tracing")
     first_words, stopped = " ".join(task.split())[:15] or "koda", False
     callbacks = [*tracer.callbacks, log, *(extra_callbacks or [])]
-    try:
-        with session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
+    async with connections():
+        with private_trace(), session.working(), tracer.turn(session.title or first_words, task, session_id=session.id) as span:
             agent = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox, ask)
             title = session.title
             turn, stop = await agent.run(task)
@@ -582,8 +606,6 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
                     asyncio.current_task().uncancel()
                     stopped = True
             span.done(stop.answer, name=title or first_words)
-    finally:
-        await close_connections()
     tracer.flush()
     return {
         "task": turn.words,         # with what the user has added meanwhile
@@ -604,11 +626,9 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
 async def compact(session: Session, ws: Workspace, settings=None, mcp_tools=(), on_phase=None) -> tuple[int, int]:
     """/compact: everything but the newest step becomes a summary now. (tokens before, tokens after)"""
     log, nobody, nothing = ToolLog(ws.root), lambda name, args: False, lambda text: None
-    try:
-        with session.working():
+    async with connections():
+        with private_trace(), session.working():
             agent = await _agent(session, ws, nobody, nothing, on_phase or nothing, settings or load_model_settings(), None, list(mcp_tools), [log], log)
             before = agent.loop.context.size()
             await agent.loop.compact()
             return before, agent.loop.context.size()
-    finally:
-        await close_connections()

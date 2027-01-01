@@ -144,7 +144,7 @@ window.addEventListener("load", () => setTimeout(() => {
 
 
 @pytest.fixture(scope="module")
-def browser():
+def browser(playwright_browsers):
     sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
     with sync_playwright() as p:
         b = p.chromium.launch(headless=True)

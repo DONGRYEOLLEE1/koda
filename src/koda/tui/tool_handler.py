@@ -6,7 +6,7 @@ import os
 from langchain_core.callbacks import BaseCallbackHandler
 from rich.cells import cell_len
 
-from ..artifacts import redact
+from ..credentials import redact
 from ..diffs import counts, shortened
 from ..notes import ASIDE, AT_WORK, OUTPUT, SUB_AGENTS
 from ..toolnames import EDIT_TOOLS

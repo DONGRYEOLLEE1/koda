@@ -158,6 +158,11 @@ class ScreenParse(BaseModel):
     issues: list[Issue] = Field(default_factory=list)
     image_sha256: str = ""
     source: ParseSource = "image"
+    # Optional so older parses can still be opened explicitly. They do not identify a cache entry.
+    capture_sha256: str = ""
+    model_key: str = ""
+    parser_key: str = ""
+    focus_sha256: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
 
 
 def _uses_pixels(elements: list[ElementOut], size: tuple[int, int] | None) -> bool:

@@ -189,10 +189,11 @@ class _Tools:
         """Whether each time a tool came to a file, and at the end, it was as the one before had left it. content: what it holds now."""
         calls, known = self.at(c.path), None if c.old_mode == _UNKEPT else c.old        # None: nobody knows
         for call in calls:
-            if known not in (None, call.found):
+            # A cancelled writer could still be waiting on its lock. Another window may have made the entire change.
+            if call.left is None or known not in (None, call.found):
                 return False
             known = call.left
-        return bool(calls) and known in (None, content) if c.new else self.took_away(c.path)
+        return bool(calls) and known == content if c.new else self.took_away(c.path)
 
 
 def way_back(root: Path, before: str | None, edits: dict[str, list[Edit]], ran: list[str] | None = None, after: str = "") -> dict | None:
@@ -451,7 +452,8 @@ class Checkpoints:
     def evidence(self, before: str, after: str, edits: dict[str, list[Edit]], ran: list[str] | None = None) -> tuple[list[str], str]:
         """(changed files, diff) for the verifier. ran: see way_back()."""
         if not before:          # an empty list would say that nothing was done
-            known = [Change(path, calls[0].found, calls[-1].left or "", _UNKEPT, own=True) for path, calls in edits.items()]
+            known = [Change(path, calls[0].found, calls[-1].left or "", _UNKEPT, own=True)
+                     for path, calls in edits.items() if all(call.left is not None for call in calls)]
             return [_MORE, *(readable(str(c)) for c in known)], ""
         changes = self._work(before, after, edits, ran).changes
         renamed = {c.was for c in changes}

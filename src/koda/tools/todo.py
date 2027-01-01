@@ -6,6 +6,8 @@ from typing import Literal
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
+from ..transcript import answered_calls
+
 NAME = "todo_write"
 
 
@@ -26,14 +28,14 @@ def as_list(todos: list[dict]) -> str:
 
 def last_list(entries) -> list[dict]:
     """The newest list in these entries of a conversation. One that was refused, for a slip in its JSON for example, leaves the one before in force."""
-    taken = {e.data["call"] for e in entries if e.kind == "tool" and e.data["ok"]}
-    for e in reversed(entries):
-        for call in reversed(e.data["calls"] if e.kind == "ai" else []):
-            if call["name"] == NAME and call["id"] in taken:
-                try:
-                    return [Todo.model_validate(t).model_dump() for t in call["args"].get("todos") or []]
-                except (ValueError, AttributeError):
-                    continue
+    accepted = [call["args"] for _, call, result in answered_calls(entries)
+                if call["name"] == NAME and result.data.get("ok", True) and not result.data.get("fate")]
+    for args in reversed(accepted):
+        if isinstance(args, dict) and isinstance(todos := args.get("todos"), list):
+            try:
+                return [Todo.model_validate(t).model_dump() for t in todos]
+            except ValueError:
+                continue
     return []
 
 

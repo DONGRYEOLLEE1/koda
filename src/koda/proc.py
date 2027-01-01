@@ -20,8 +20,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .prompts import note_text, section
+from .prompts import is_section, note_text, section
 from .textfile import decode_lines, printable
+from .toolnames import SHELL_TOOLS
 
 MAX_JOBS = 16
 _READ_BYTES = 2 * 1024 * 1024       # of an output, as much as anybody reads: the newest part
@@ -34,6 +35,23 @@ _GRACE_S = 0.5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 _left_running: set[Command] = set()     # commands that run, or have left something running. They end with koda
+
+_EXIT = re.compile(r"exit_code=(-?[0-9]+)(?=\s|$)")
+
+
+def exit_code(tool: str, output: str) -> int | None:
+    """Read only the header koda writes for commands and finished jobs. It can end there or carry a note about intervening edits."""
+    if (tool in SHELL_TOOLS or tool == "job") and (match := _EXIT.match(output)):
+        with suppress(ValueError):       # damaged records with thousands of digits
+            return int(match[1])
+    return None
+
+
+def was_running(tool: str, output: str) -> bool:
+    """A fact about the instant of the call. The job may be gone when the user opens the session again."""
+    if tool == "job":
+        return is_section(output, "command", "job_runs")
+    return tool == "run_command" and (is_section(output, "command", "goes_on") or is_section(output, "command", "started"))
 
 
 @dataclass(frozen=True)

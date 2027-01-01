@@ -8,9 +8,9 @@ from datetime import datetime
 
 from langchain_core.tools import ToolException, tool
 
-from ..artifacts import redact
+from ..credentials import redact
 from ..facts import again
-from ..transcript import Transcript, text_of
+from ..transcript import Transcript, answered_calls, text_of
 from .undo import undo_mark
 
 _FINDINGS = ("job", "over", "crew", "verify", "doubt", "memo")      # notes that hold a result, or what the agent has written down
@@ -69,12 +69,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
     """sessions: gives the files of all sessions of the workspace."""
 
     def says(e) -> tuple[str, str]:
-        results = {}
-        for later in transcript.entries[e.n + 1:] if e.kind == "ai" else []:
-            if later.kind == "ai":          # some servers number the calls of every reply from 0
-                break
-            if later.kind == "tool":
-                results[later.data["call"]] = later.n
+        results = {call["id"]: result.n for _, call, result in answered_calls(transcript.entries, only=e)} if e.kind == "ai" else {}
         return _says(e, results)
 
     def here(words: list[str]) -> list[str]:

@@ -15,6 +15,9 @@ did not run to its end
 ## did_halfway
 calls that stopped halfway (it is not known how far they got): {calls}
 
+## mcp_uncertain
+The result of {tools} is unknown. The change may already have happened. Do not repeat this request in this turn. Check the server state first.
+
 ## did_looked
 reads, searches and the like: {n}
 

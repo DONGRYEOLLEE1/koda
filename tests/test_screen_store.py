@@ -220,8 +220,10 @@ def test_parse_name_prefixes_workspace_images_and_keeps_render_stems():
     assert parse_name(".koda/renders/after.png") == "after.parse.json"
     assert parse_name("design.png") == "src__design.parse.json"
     assert parse_name("shots/bug.png") == "src__shots_bug.parse.json"
-    assert parse_name("a/b/c.v2.jpeg") == "src__a_b_c.v2.parse.json"
+    assert parse_name("a/b/c.v2.jpeg") == "src__a_b_c.v2~jpeg.parse.json"
     assert parse_name("./bug.png") == "src__bug.parse.json"
+    paths = ["a/b.png", "a_b.png", "a/b.jpg", "a/b~jpg.png", "a%5Fb.png"]
+    assert len(set(map(parse_name, paths))) == len(paths)
 
 
 def test_parse_and_diff_path_rules(ws):
@@ -396,3 +398,67 @@ def test_resolve_dom_and_meta_only_under_renders(ws, monkeypatch):
     monkeypatch.setattr(store, "MAX_PARSE_BYTES", 4)
     with pytest.raises(ValueError, match="too large"):
         resolve_meta(ws, ".koda/renders/a.meta.json")
+
+
+@pytest.mark.parametrize("failure", [1, 2, 3])
+def test_failed_publication_preserves_the_previous_capture(ws, monkeypatch, failure):
+    meta = RenderMeta(target="index.html")
+    paths = store.save_capture(ws, "page", png_bytes(640, 480), [], (640, 480), meta)
+    old = {p: p.read_bytes() for p in paths}
+    write, calls = store._write, []
+
+    def interrupt(path, data, mode):
+        assert not paths[0].exists()   # an older reader without manifest checks must not see a partial render
+        calls.append(path)
+        if len(calls) == failure:
+            raise OSError("disk full")
+        write(path, data, mode)
+
+    monkeypatch.setattr(store, "_write", interrupt)
+    with pytest.raises(OSError, match="disk full"):
+        store.save_capture(ws, "page", png_bytes(320, 480), [], (320, 480), meta)
+    assert all(p.read_bytes() == expected and registry_status(p) == "fresh" for p, expected in old.items())
+
+
+def test_capture_rejects_an_unsafe_sidecar_before_replacing_anything(ws):
+    paths = store.save_capture(ws, "page", png_bytes(640, 480), [], (640, 480), RenderMeta(target="index.html"))
+    previous = {path: path.read_bytes() for path in paths}
+    paths[1].unlink()
+    paths[1].symlink_to(paths[0])
+    with pytest.raises(SandboxError):
+        store.save_capture(ws, "page", png_bytes(320, 480), [], (320, 480), RenderMeta(target="other.html"))
+    assert paths[1].is_symlink() and all(p.read_bytes() == previous[p] for p in (paths[0], paths[2]))
+
+
+def test_same_name_writers_publish_whole_captures(ws, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    ready, contending = Event(), Event()
+    lock, write = store.locked, store._write
+
+    def notice_writer(file, seconds, **kw):
+        if ready.is_set():
+            contending.set()
+        return lock(file, seconds, **kw)
+
+    def pause(path, data, mode):
+        write(path, data, mode)
+        if not ready.is_set():
+            ready.set()
+            assert contending.wait(5)
+
+    def draw(width):
+        return store.save_capture(ws, "same", png_bytes(width, 400), [], (width, 400), RenderMeta(target=str(width)))
+
+    monkeypatch.setattr(store, "locked", notice_writer)
+    monkeypatch.setattr(store, "_write", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(draw, 700)
+        assert ready.wait(5)
+        second = pool.submit(draw, 800)
+        assert first.result() == second.result()
+    png, dom, manifest = second.result()
+    meta = load_meta(manifest)
+    assert meta.target == "800" and image_size(png) == (800, 400) and load_dom(dom).size.w == 800
+    assert meta.png_sha256 == file_sha256(png) and meta.dom_sha256 == file_sha256(dom)

@@ -135,7 +135,7 @@ class Picture:
             if not self._make_room():
                 self.drawn = False          # there would be a hole in the conversation. Its name is shown
                 self._widget.call_later(self._widget.lay_out)
-                return [Segment(" " * columns)]
+                return [Segment(" " * columns, Style())]          # Textual's monochrome filter needs a style even on a blank row
             self._send(columns, rows)
         color = Style(color=Color.from_rgb(self._number >> 16, self._number >> 8 & 255, self._number & 255))
         return [Segment(_PIECE + _MARKS[row] + _MARKS[column], color) for column in range(columns)]

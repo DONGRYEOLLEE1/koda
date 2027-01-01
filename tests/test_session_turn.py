@@ -65,11 +65,15 @@ def test_the_end_of_a_turn_is_recorded_once(tmp_path, monkeypatch, last, taken):
     monkeypatch.setattr(Checkpoints, "take", lambda self, like=None: times.append(like) or plain(self, like))
     (tmp_path / "a.py").write_text("x = 1\n")
     session = Session(tmp_path)
-    play(session, "고쳐줘", [calls(edit("x = 1", "x = 2")), *last], verdicts=["fail", "pass"] if len(last) == 3 else ["pass"])
-    assert len(times) == taken
-    (tmp_path / "mine.txt").write_text("그 뒤에 쓴 글")
-    Undo(session).run()
-    assert (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "mine.txt").exists()
+    try:
+        play(session, "고쳐줘", [calls(edit("x = 1", "x = 2")), *last], jobs=session.jobs, verdicts=["fail", "pass"] if len(last) == 3 else ["pass"])
+        assert len(times) == taken
+        (tmp_path / "mine.txt").write_text("그 뒤에 쓴 글")
+        Undo(session).run()
+        assert (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "mine.txt").exists()
+    finally:
+        for job in session.jobs.all():
+            asyncio.run(session.jobs.stop(job))
 
 
 def stopped(session, task, steps, when, why=fact("end_stopped"), **kw):
@@ -407,9 +411,9 @@ def test_a_request_that_was_brought_back_is_the_next_to_go_again(session):
     undoing(session, "x and y")
     put(session, {"b.py": "y = 1\n# mine\n"})
     assert back(Undo(session).run()) == (["a.py"], {"b.py": ""}) and tree(session)["a.py"] == "x = 2\n"           # the undo of the undo, as far as it goes
-    for words, went in (("x and y", ["a.py"]), ("z", ["c.py"])):
+    for task, went in (("x and y", ["a.py"]), ("z", ["c.py"])):
         again = Undo(Session.load(session.root, session.id))
-        assert again.words == words and back(again.run())[0] == went
+        assert again.words == task and back(again.run())[0] == went
     assert tree(session) == {"a.py": "x = 1\n", "b.py": "y = 1\n# mine\n", "c.py": "z = 1\n"}
 
 
@@ -804,3 +808,39 @@ def test_prior_file_content_is_not_presented_as_current_evidence(session):
     assert "earlier value" not in checked.model.judged[0]
     assert "Files that the request names" not in checked.model.judged[0]
     assert "Files that changed again" in UndoTool(session).run("")[0]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_only_one_outcome_can_finish_a_saved_request(session, cancel):
+    turn = SessionTurn(session, "first")
+    with turn.running() as given:
+        assert given == {"tool_log": turn.log, "session": session}
+        session.transcript.user("first")
+        turn.log.calls.append(("read_file", "a.py", True, "1| original"))
+        if cancel:
+            assert turn.interrupted(fact("end_stopped"))
+        else:
+            assert turn.finish({"final": "done"})
+        original = (session.path.read_bytes(), session.transcript.path.read_bytes())
+        assert not turn.finish({"final": "late"})
+        assert not turn.interrupted(fact("end_stopped"))
+        assert original == (session.path.read_bytes(), session.transcript.path.read_bytes())
+    saved = Session.load(session.root, session.id)
+    assert len(saved.turns) == 1 and saved.turns[0]["answer"] == ("" if cancel else "done")
+
+
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_failure_at_the_start_preserves_exactly_what_reached_disk(session, monkeypatch, after_replace):
+    def full():
+        raise OSError("full")
+
+    if after_replace:
+        monkeypatch.setattr(session.transcript, "keep", full)
+    else:
+        monkeypatch.setattr(session, "save", full)
+    with pytest.raises(OSError, match="full"), SessionTurn(session, "not started").running():
+        pytest.fail("a request that cannot be recorded must not run")
+    assert bool(session.begun) is after_replace
+    assert session.path.is_file() is after_replace
+    if after_replace:
+        assert Session.load(session.root, session.id).begun["task"] == "not started"

@@ -101,9 +101,13 @@ def _until(jobs: proc.Jobs) -> str:
     return section("command", "until_answer" if jobs.until_answer else "until_koda_ends")
 
 
-def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None) -> list:
+def _timeout(seconds: int | None) -> int:
+    return load_model_settings().koda_command_timeout if seconds is None else seconds
+
+
+def make_shell_tools(ws: Workspace, jobs: proc.Jobs | None = None, *, command_timeout: int | None = None) -> list:
     """jobs: commands of the session that go on after their call."""
-    jobs, usual = jobs if jobs is not None else proc.Jobs(), load_model_settings().koda_command_timeout
+    jobs, usual = jobs if jobs is not None else proc.Jobs(), _timeout(command_timeout)
 
     @tool(description=load_prompt("tools/run_command"), response_format="content_and_artifact")
     async def run_command(command: str, timeout: Seconds = usual, background: bool = False, description: str = "") -> tuple[str, int]:
@@ -147,9 +151,9 @@ def job_report(jobs: proc.Jobs, job: proc.Job) -> tuple[str, tuple[int, str, str
             (job.id, job.text, section("command", "ended", code=c.code, output=output)))
 
 
-def make_readonly_shell_tools(ws: Workspace) -> list:
+def make_readonly_shell_tools(ws: Workspace, *, command_timeout: int | None = None) -> list:
     """The shell of an explorer. What does more than read runs sealed off."""
-    jobs, usual = proc.Jobs(), load_model_settings().koda_command_timeout
+    jobs, usual = proc.Jobs(), _timeout(command_timeout)
 
     @tool(description=load_prompt("tools/run_readonly_command"))
     async def run_readonly_command(command: str, timeout: Seconds = usual, description: str = "") -> str:

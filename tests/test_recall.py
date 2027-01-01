@@ -246,3 +246,39 @@ def test_recall_says_where_else_something_is(tmp_path):
         assert "30분" in tool.invoke({"query": "만료 시간"}) and "is not in this conversation" in tool.invoke({"query": "없는글자"})
     [alone] = make_recall_tool(s.transcript)
     assert alone.invoke({"query": "없는글자"}) == "'없는글자' is not in this conversation."          # a sub-agent has no others to look in
+
+
+def test_memory_review_only_advances_past_its_input(monkeypatch, tmp_path):
+    s = told(tmp_path, ("older", "answer"), ("z" * R._REVIEW + "latest", "ok"))
+
+    async def answer(model, schema, messages, config=None):
+        assert "older" not in messages[-1].content and "latest" in messages[-1].content
+        s.add_turn("during review", "later")
+        return schema(found=[])
+
+    monkeypatch.setattr(R, "astructured", answer)
+    monkeypatch.setattr(R, "_fast_model", lambda settings: None)
+    assert asyncio.run(R.review_session(s, Memory(tmp_path))) == []
+    assert s.reviewed == 2 and s.turns[s.reviewed]["task"] == "during review"
+
+
+def test_a_review_uses_only_the_visible_part_of_one_request_as_proof(review, tmp_path):
+    task = "Never quoted." + "z" * R._REVIEW + "Always use pnpm."
+    session = told(tmp_path, ("Do not save this.", "old"), (task, "fine"), ("Run tests.", "Never quoted."))
+    saved = review(session, ("first", "project", "Do not save this."), ("second", "project", "Never quoted."),
+                   ("joined", "project", "Always use pnpm. Run tests."), ("Use pnpm", "project", "Always use pnpm."))
+    assert saved == [("project", "Use pnpm")]
+    assert len(review.asked) == 1 and session.reviewed == 3
+    assert review.asked[0].endswith(f"[user] {task}\n[koda] fine\n[user] Run tests.\n[koda] Never quoted."[-R._REVIEW:])
+
+
+def test_review_proof_is_frozen_at_dispatch(monkeypatch, tmp_path):
+    session = told(tmp_path, ("Use pnpm", "done"))
+
+    async def answer(model, schema, messages, config=None):
+        session.turns[0]["task"] = "Use yarn"
+        return schema(found=[{"text": rule, "evidence": rule, "scope": "project", "why": ""} for rule in ("Use pnpm", "Use yarn")])
+
+    monkeypatch.setattr(R, "astructured", answer)
+    monkeypatch.setattr(R, "_fast_model", lambda settings: None)
+    assert asyncio.run(R.review_session(session, Memory(tmp_path))) == [("project", "Use pnpm")]

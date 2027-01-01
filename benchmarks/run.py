@@ -56,11 +56,13 @@ BENCH_PLAYWRIGHT_VERSION = "1.64.0"
 KNOWN_NEEDS = {"playwright"}
 DEFAULT_TIMEOUT_S = 300
 WS_PYTHON = os.environ.get("BENCH_WS_PYTHON", "3.13")
-STRUCTURED_SCHEMA_NAMES = {"_Route", "Verdict", "MemoryJudgement"}
 DEFAULT_SEED = 20261001
 
 sys.path.insert(0, str(TASKS_DIR / "_lib"))
 import checklib  # noqa: E402
+
+sys.path.insert(0, str(RUNNERS_DIR))
+from request_kind import is_structured, request_kind  # noqa: E402
 
 KODA_DIR = Path(os.environ.get("KODA_DIR", BENCH_DIR.parent)).resolve()
 STATE_DIR = Path(os.environ.get("BENCH_STATE_DIR", Path.home() / ".cache" / "koda-bench"))
@@ -292,12 +294,6 @@ def load_jsonl(p: Path) -> list[dict]:
     return rows
 
 
-def is_structured(row: dict) -> bool:
-    q = row.get("req") or {}
-    names = q.get("tool_names") or []
-    return len(names) == 1 and (q.get("tool_choice") == "object" or names[0] in STRUCTURED_SCHEMA_NAMES)
-
-
 def hangul_ratio(text: str) -> float | None:
     han = len(re.findall(r"[가-힣]", text))
     lat = len(re.findall(r"[A-Za-z]", text))
@@ -400,20 +396,29 @@ def build_tool_calls(out: Path) -> dict | None:
     rows = load_jsonl(out / "proxy.jsonl")
     if not rows:
         return None
-    results = {}
-    for r in rows:
-        for w in r.get("watched_tool_results") or []:
-            results[w.get("id")] = w.get("result_prefix")
     calls = []
+    by_response, by_id = {}, {}
     captured = False
     for r in rows:
         if "resp_tool_call_list" in r:
             captured = True
-        if is_structured(r):
-            continue
+        structured = is_structured(r)
         for c in r.get("resp_tool_call_list") or []:
-            calls.append({"seq": r.get("seq"), "id": c.get("id"), "name": c.get("name"), "args": c.get("args"),
-                          "args_chars": c.get("args_chars"), "result_prefix": results.get(c.get("id"))})
+            seq, tid = r.get("seq"), c.get("id")
+            item = {"seq": seq, "id": tid, "name": c.get("name"), "args": c.get("args"),
+                    "args_chars": c.get("args_chars"), "result_prefix": None}
+            if isinstance(tid, str) and tid:
+                # Old proxies stored no sequence on results. An id alone is safe only if unique across the entire log.
+                by_id[tid] = item if tid not in by_id else None
+                by_response[seq, tid] = item if (seq, tid) not in by_response else None
+            if not structured:
+                calls.append(item)
+    for r in rows:
+        for result in r.get("watched_tool_results") or []:
+            tid, seq = result.get("id"), result.get("response_seq")
+            item = by_response.get((seq, tid)) if seq is not None else by_id.get(tid)
+            if item and (not result.get("name") or result["name"] == item["name"]):
+                item["result_prefix"] = result.get("result_prefix")
     if not captured and any((r.get("resp_tool_calls") or 0) > 0 for r in rows):
         return None  # tool calls happened but arguments were not captured -> cannot judge
     return {"calls": calls}
@@ -436,7 +441,7 @@ def compact_requests(out: Path) -> list[dict]:
             "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens"),
             "finish_reason": r.get("finish_reason"), "resp_tool_calls": r.get("resp_tool_calls"),
             "tool_call_names": [c.get("name") for c in r.get("resp_tool_call_list") or []],
-            "structured_output": is_structured(r), "latency_s": r.get("latency_s"), "ttfb_s": r.get("ttfb_s"),
+            "structured_output": is_structured(r), "request_kind": request_kind(r), "latency_s": r.get("latency_s"), "ttfb_s": r.get("ttfb_s"),
         })
     return keep
 

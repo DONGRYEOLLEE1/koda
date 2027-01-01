@@ -418,3 +418,62 @@ def test_what_koda_cannot_open_of_its_own_is_named(home, tmp_path):
         assert [e.filename for e in closed_to_koda(tmp_path)] == [str(own)]
     finally:
         own.chmod(0o700)
+
+
+def test_alias_priority_is_local_to_each_source(monkeypatch, home, tmp_path):
+    from koda.config import origin
+    monkeypatch.chdir(tmp_path)
+    (home / ".koda").mkdir()
+    (home / ".koda/.env").write_text("MODEL=gpt-home\nTHINKING_BUDGET=100\n")
+    project = tmp_path / ".env"
+    project.write_text("OPENAI_MODEL_NAME=claude-project\nTHINKING_BUDGET_CODER=200\n")
+    assert load_model_settings().model == "gpt-home"
+    trust.settle(tmp_path, True)
+    settings = load_model_settings()
+    assert settings.model == "claude-project" and settings.thinking_budget == 200
+    assert origin("model") == origin("MODEL") == origin("OPENAI_MODEL_NAME")
+    assert "OPENAI_MODEL_NAME" in origin("model") and str(project.resolve()) in origin("model")
+    monkeypatch.setenv("OPENAI_MODEL_NAME", "gpt-env")
+    assert load_model_settings().model == "gpt-env" and "OPENAI_MODEL_NAME" in origin("model")
+    monkeypatch.setenv("MODEL", "gpt-first")
+    assert load_model_settings().model == "gpt-first" and "OPENAI_MODEL_NAME" not in origin("model")
+    monkeypatch.setenv("MODEL", "")
+    assert load_model_settings().model == "gpt-env"
+
+
+def test_source_of_validation_error_is_the_file_that_won(tmp_path, monkeypatch):
+    bad = tmp_path / "given.env"
+    bad.write_text("THINKING_BUDGET_CODER=invalid\nANTHROPIC_API_KEY=private-test-key\n")
+    monkeypatch.setattr("koda.config._env_files", lambda env_file=None: (env_file,) if env_file else ())
+    assert "private-test-key" not in repr(ModelSettings.resolve(str(bad)))
+    with pytest.raises(ValueError) as e:
+        load_model_settings(str(bad))
+    assert str(bad.resolve()) in str(e.value) and "THINKING_BUDGET_CODER" in str(e.value)
+    assert "private-test-key" not in str(e.value)
+
+
+def test_unrelated_environment_names_do_not_override_resolved_settings(monkeypatch, tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("MODEL=gpt-test\nOPENAI_API_KEY=home-placeholder\n")
+    monkeypatch.setenv("BASE_URL", "https://unrelated.example")
+    monkeypatch.setenv("API_KEY", "unrelated-key")
+    assert load_model_settings(str(path)).in_use == ("gpt-test", "https://api.openai.com/v1", "home-placeholder")
+    path.write_text("MODEL=gpt-test\n")
+    assert load_model_settings(str(path)).cloud_key == ""
+
+
+def test_dedicated_key_is_bound_to_the_declared_provider_address(monkeypatch):
+    from pydantic import Field
+    from koda.config import PROVIDER_PROFILES
+
+    class Additional(ModelSettings):
+        example_api_key: str = Field(default="", alias="EXAMPLE_API_KEY", repr=False)
+
+    monkeypatch.setitem(PROVIDER_PROFILES, "example", dict(
+        models=("example-",), base_url="https://example.test/v1", key_field="example_api_key"))
+    monkeypatch.setenv("EXAMPLE_API_KEY", "new-provider-key")
+    monkeypatch.setenv("MODEL", "example-one")
+    settings = Additional.from_files()
+    assert settings.in_use == ("example-one", "https://example.test/v1", "new-provider-key")
+    assert Additional.names()[settings.key_field] == ("EXAMPLE_API_KEY",)
+    assert switch_model(settings, "gpt-test").cloud_key == ""

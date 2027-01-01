@@ -489,8 +489,13 @@ class KodaTui(App):
         self._runs[session.id] = run
         return run
 
-    def _run_of(self, msg) -> SessionRun:
-        return self._runs.get(getattr(msg, "session_id", "") or "", self._active)
+    def _run_of(self, msg: SessionMessage) -> SessionRun | None:
+        """Only legacy messages without an address belong to the foreground session."""
+        session_id, owner = getattr(msg, "session_id", ""), getattr(msg, "owner", None)
+        run = self._runs.get(session_id) if session_id else self._active
+        if run is None or owner is not None and owner is not run.runner.owner:
+            return None
+        return run
 
     async def on_event(self, event) -> None:
         if isinstance(event, Key):
@@ -576,6 +581,8 @@ class KodaTui(App):
             self._active.conv.anchor()          # near the prompt, where one looks
         if self._notice:
             self.notify(self._notice, severity="warning")
+        if self._active.session.transcript.damaged:
+            self.notify(phrase("session.damaged", session=self._active_id), severity="warning")
         if chosen and chosen not in self.available_themes:
             self.notify(phrase("theme.unknown", theme=chosen), severity="warning")
         if self._mcp_dirs:
@@ -657,7 +664,7 @@ class KodaTui(App):
             def size(*parts) -> int:
                 return count_tokens([SystemMessage(system_prompt("koda", *parts))])
 
-            skills, builtin = load_skills(self._ws.root), tools_of(self.runner.session, self._ws, images=self._images)
+            skills, builtin = load_skills(self._ws.root), tools_of(self.runner.session, self._ws, images=self._images, settings=self._settings)
             base, with_skills = size(), size(skills)            # the differences are what the skills and the memory take
             with_memory = size(skills, None, self._memory.read())
             items = sum(len(self._memory.items(k)) for k in SCOPES)
@@ -1191,6 +1198,8 @@ class KodaTui(App):
                 self.notify(phrase("session.unreadable", session=session_id, why=unforeseen(e)), severity="error")
                 return
             run = await self._mount_run(session)
+            if session.transcript.damaged:
+                self.notify(phrase("session.damaged", session=session.id), severity="warning")
         await self._activate(run)
 
     async def _mount_run(self, session) -> SessionRun:
@@ -1628,7 +1637,7 @@ class KodaTui(App):
 
         def start() -> None:
             session = run.session
-            something_new = session.id in self._runs and len(session.turns) > session.reviewed
+            something_new = self._runs.get(session.id) is run and len(session.turns) > session.reviewed
             if something_new and not self._at_work and not self._close_requested:
                 self.run_worker(run.runner.review, thread=True, exclusive=True, group=f"review-{session.id}")
 
@@ -1741,7 +1750,7 @@ class KodaTui(App):
 
     @on(UndoDone)
     async def _on_undo_done(self, msg: UndoDone) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         back = self._place(run)
         if msg.files:
             await run.conv.mount(undone_line(msg.files, msg.aside))
@@ -1788,6 +1797,7 @@ class KodaTui(App):
                 w.summarize()
 
     def _end_turn(self, run: SessionRun) -> None:
+        run.runner.end_turn()
         run.busy, run.asked = False, []
         self._fold(run)
         if not self.is_running:     # closing takes the widgets away one after the other
@@ -1805,7 +1815,7 @@ class KodaTui(App):
 
     @on(TokenChunk)
     async def _on_token(self, msg: TokenChunk) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         turn = run.turn
         turn.goes_on()
         if turn.prose_stream is None:
@@ -1816,7 +1826,7 @@ class KodaTui(App):
 
     @on(ReplyStart)
     async def _on_reply_start(self, msg: ReplyStart) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         turn = run.turn
         if turn.called:             # a call that ran has closed the paragraph. One that was refused or cut has not
             await self._close_prose(run)
@@ -1873,7 +1883,7 @@ class KodaTui(App):
 
     @on(PhaseEvent)
     async def _on_phase(self, msg: PhaseEvent) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         turn = run.turn
         kind, _, which = msg.phase.partition(":")
         if kind == "think":
@@ -2053,7 +2063,7 @@ class KodaTui(App):
 
     @on(TurnDone)
     async def _on_turn_done(self, msg: TurnDone) -> None:
-        run, result = self._run_of(msg), msg.result
+        run, result = msg.run, msg.result
         final, back = (result.get("final") or "").strip(), self._place(run)
         await self._close_prose(run)
         self._fold(run)
@@ -2104,7 +2114,7 @@ class KodaTui(App):
 
     @on(TurnCancelled)
     async def _on_turn_cancelled(self, msg: TurnCancelled) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         back = self._place(run)
         await self._close_prose(run)
         await self._ends(run, TurnEnd(run.session.turns[-1] if msg.did else self._now(run, "end_stopped")), back)
@@ -2112,7 +2122,7 @@ class KodaTui(App):
 
     @on(TurnFailed)
     async def _on_turn_failed(self, msg: TurnFailed) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         run.turn.failed = True      # the panel says so until the next turn
         back = self._place(run)
         await self._close_prose(run)
@@ -2124,7 +2134,7 @@ class KodaTui(App):
 
     @on(CompactDone)
     async def _on_compact_done(self, msg: CompactDone) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         if msg.note:
             self.notify(msg.note, title=phrase("compact.title"))
         else:
@@ -2135,7 +2145,7 @@ class KodaTui(App):
     @on(Delivered)
     async def _on_delivered(self, msg: Delivered) -> None:
         """The words of the user stand where the agent has read them."""
-        await self._says(self._run_of(msg), msg.texts)
+        await self._says(msg.run, msg.texts)
 
     async def _says(self, run: SessionRun, texts: Sequence[str]) -> None:
         await self._close_prose(run)
@@ -2175,7 +2185,7 @@ class KodaTui(App):
 
     @on(TodoList)
     def _on_todos(self, msg: TodoList) -> None:
-        self._run_of(msg).turn.todos = msg.todos
+        msg.run.turn.todos = msg.todos
         self._show_todos()
 
     def _show_todos(self) -> None:
@@ -2206,7 +2216,7 @@ class KodaTui(App):
 
     @on(ToolStart)
     async def _on_tool_start(self, msg: ToolStart) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         turn = run.turn
         turn.goes_on()
         self._keep_up(run)
@@ -2240,7 +2250,7 @@ class KodaTui(App):
 
     @on(ReasoningEnd)
     async def _on_reasoning_end(self, msg: ReasoningEnd) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         turn = run.turn
         if not self._thinking_visible:
             return
@@ -2258,7 +2268,7 @@ class KodaTui(App):
 
     @on(ToolOutput)
     def _on_tool_output(self, msg: ToolOutput) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         if msg.agent:
             if row := run.turn.agents.get(msg.agent):
                 row.prints(msg)
@@ -2268,7 +2278,7 @@ class KodaTui(App):
 
     @on(ToolEnd)
     async def _on_tool_end(self, msg: ToolEnd) -> None:
-        run = self._run_of(msg)
+        run = msg.run
         turn = run.turn
         if msg.agent:           # its edits stand behind its line, and the answer says what came of them
             if row := turn.agents.get(msg.agent):
@@ -2301,7 +2311,7 @@ class KodaTui(App):
     @on(UserQuestion)
     def _on_asked(self, msg: ApprovalRequest | UserQuestion) -> None:
         """The agent waits for an answer."""
-        run = self._run_of(msg)
+        run = msg.run
         run.asked.append(msg)
         self._refresh_statusline()
         self._show_asked(run)
@@ -2323,8 +2333,9 @@ class KodaTui(App):
             return
 
         def answered(value) -> None:
-            if msg in run.asked:
-                run.asked.remove(msg)
+            if msg not in run.asked:
+                return
+            run.asked.remove(msg)
             if not approves and isinstance(value, str):
                 run.queue.append(reply(msg.question, value))        # the way of all that the user says
                 value = None
@@ -2362,7 +2373,9 @@ class KodaTui(App):
         prompt, back = self.query_one("#prompt", PromptArea), self.focused
 
         def answered(value) -> None:
-            if run.question.on_the_card:
+            if run.question is not card:
+                return
+            if card.on_the_card:
                 prompt.rests()          # a second Enter is not for what stands in the prompt
             run.question = None
             then(value)
@@ -2376,7 +2389,7 @@ class KodaTui(App):
             elif not isinstance(self.focused, (Viewer, OptionList)):        # a click on an answer has taken it from the prompt
                 prompt.focus()
 
-        run.question = question(answered)
+        card = run.question = question(answered)
         if own := run.question.request is None:         # somebody has just asked for it, so the keys go there, and a half-written request makes room
             run.draft = "\n".join(filter(None, [run.draft, prompt.text]))
             prompt.clear()
@@ -2587,8 +2600,14 @@ class KodaTui(App):
 
     async def _on_message(self, message) -> None:
         """Once koda closes, its widgets go one after the other, and nothing of a turn that still runs is drawn any more."""
-        if self._close_requested and isinstance(message, SessionMessage):
-            return
+        if isinstance(message, SessionMessage):
+            run = None if self._close_requested else self._run_of(message)
+            asking = isinstance(message, (ApprovalRequest, UserQuestion))
+            if run is None or asking and run.turn.stopping:
+                if asking:
+                    message.resolve(False)
+                return
+            message.run = run
         try:
             await super()._on_message(message)
         except (NoMatches, MountError):         # they went in the middle of it
