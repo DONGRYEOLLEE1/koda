@@ -140,6 +140,14 @@ def test_summaries_orders_by_last_answer_not_mtime(tmp_path):
     assert out[0]["updated"] == a.updated_at
 
 
+def test_the_list_carries_only_the_beginning_of_a_request(tmp_path):
+    # `koda run "Review this: $(git diff)" > out` has no title, and a hundred of them held up the screen for seconds.
+    s = Session(tmp_path, "s1")
+    s.add_turn("리뷰해줘: " + "x" * 60_000, "답")
+    s.save()
+    assert s.summary()["first_task"] == Session.summaries(tmp_path)[0]["first_task"] == "리뷰해줘: " + "x" * 94
+
+
 def test_updated_at_tracks_answers(tmp_path):
     s = Session(tmp_path, session_id="u1")
     assert s.updated_at == 0.0 and s.created_at > 0            # 대화 전에는 답변 시각이 없다

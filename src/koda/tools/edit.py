@@ -296,7 +296,7 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
 
     @tool(response_format="content_and_artifact")
     def write_file(path: str, content: str) -> tuple[str, Written]:
-        """Atomically create or overwrite a whole file (workspace-relative path), preserving encoding and line endings. Before overwriting a nonempty file, read the entire current version with read_file. Use an absolute mktemp path for temporary files. For partial edits use edit_file."""
+        """Atomically create or overwrite a whole file (workspace-relative path), preserving encoding and line endings. Before overwriting a nonempty file, read the entire current version with read_file. Files for a check go into your own folder in /tmp. For partial edits use edit_file."""
         return editor.make(editor.write_file(path, content))
 
     @tool(response_format="content_and_artifact")

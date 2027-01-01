@@ -869,9 +869,9 @@ def test_command_outputs_cannot_displace_edits_or_changes_to_existing_files(tmp_
     monkeypatch.setattr(store, "_work", lambda *args: checkpoint.Work([*new, *source], [], {}))
     monkeypatch.setattr(store, "_git", lambda *args, stdout: stdout.write("".join(chunks).encode()))
     changed, diff = store.evidence("old", "new", {"src/c": [checkpoint.Edit("", "1")]})
-    assert changed[:3] == ["A src/a", "M src/b ?", "A src/c ?"] and changed[-1] == f"… +{n + 3 - 60}"
+    assert changed[:3] == ["A src/a", "A src/c ?", "M src/b ?"] and changed[-1] == f"… +{n + 3 - 60}"        # first what an edit tool was at
     assert diff.count(body) == 3 and len(diff) <= checkpoint.MAX_TOTAL_CHARS
-    assert "out/0000" in diff and f"out/{n - 1:04d}" in diff and f"diffs of new files left out: {n - 8}" in diff
+    assert "out/0000" in diff and f"out/{n - 1:04d}" in diff and f"diffs of files left out: {n - diff.count('b/out/')}" in diff
 
 
 def test_an_earlier_generated_file_filling_the_git_buffer_keeps_the_actual_edit(tmp_path, monkeypatch):
@@ -879,7 +879,47 @@ def test_an_earlier_generated_file_filling_the_git_buffer_keeps_the_actual_edit(
     turn = Turn(tmp_path).edit("z[1]", "updated\nAPI_KEY=9f8e7d6c5b4a39281706\n").besides({"a": "x" * 4096}).end()
     changed, diff = turn.evidence()
     assert changed == ["A a ?", "A z[1]"]
-    assert "+updated" in diff and "9f8e7d6c5b4a" not in diff and "diffs of new files left out: 1" in diff
+    assert "+updated" in diff and "9f8e7d6c5b4a" not in diff and diff.index("b/z[1]") < diff.index("b/a\n")
+
+
+@pytest.mark.parametrize("beside", [{"README.md": "# shop\n\nSee billing/\n"}, {"package-lock.json": "".join(f'  "integrity": "sha512-{i:064x}",\n' for i in range(900))}])
+def test_what_a_command_has_made_is_not_cut_for_one_change_elsewhere(tmp_path, beside):
+    # `git apply` and a line in the README: of 2,712 new lines the verifier saw 189.
+    _write(tmp_path, {name: "old\n" for name in beside})
+    made = {f"billing/{name}.py": "".join(f"def {name}_{i}(rows): return sum(rows) * {i}\n" for i in range(60)) for name in "abcdefghijkl"}
+    _, diff = Turn(tmp_path).besides(made).besides(beside).end().evidence()
+    assert all(f"+def {name}_{i}(" in diff for name in "abcdefghijkl" for i in range(60))
+
+
+def test_very_many_changed_files_are_looked_at_and_the_rest_is_counted(tmp_path):
+    # Of 830 files that a command had changed the verifier saw none, and nothing said so.
+    parts = [f"diff --git a/f{i} b/f{i}\n" + "-old line\n+new line\n" * 10 for i in range(830)]
+    diff = checkpoint._review_diff(parts, set(), {part.partition("\n")[0] for part in parts}, 0)
+    seen = diff.count("diff --git ")
+    assert seen > 70 and f"diffs of files left out: {830 - seen}" in diff and "b/f0\n" in diff and "b/f829\n" in diff and len(diff) <= checkpoint.MAX_TOTAL_CHARS
+
+
+@pytest.mark.parametrize("others", ["gone", "changed"])
+def test_the_edit_of_the_agent_comes_before_what_a_command_has_done_to_others(tmp_path, others):
+    old = {f"legacy/{i:03d}.py": "".join(f"x{n} = {n}\n" for n in range(60)) for i in range(100)}
+    _write(tmp_path, old | {"src/index.py": "a = 1\n"})
+    turn = Turn(tmp_path).edit("src/index.py", "".join(f"new_{i} = {i}\n" for i in range(41)))
+    turn.besides((lambda: shutil.rmtree(tmp_path / "legacy")) if others == "gone" else {name: text.replace(" = ", "=") for name, text in old.items()})
+    changed, diff = turn.end().evidence()
+    assert changed[0] == "M src/index.py" and all(f"+new_{i} = {i}\n" in diff for i in range(41)) and "legacy/000.py" in diff
+
+
+def test_an_edit_and_a_small_file_are_seen_beside_a_large_data_set(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "_MAX_DIFF_BYTES", 4096)
+    turn = Turn(tmp_path).edit("z.py", "updated = 1\n").besides({"app.py": "app = 1\n"} | {f"data/{i}": f"{i}" * 4096 for i in range(5)}).end()
+    _, diff = turn.evidence()
+    assert "+updated = 1" in diff and "+app = 1" in diff and "diffs of files left out: " in diff
+
+
+def test_a_renamed_file_is_named_before_what_a_command_has_made(tmp_path):
+    _write(tmp_path, {"old.py": "".join(f"line {i}\n" for i in range(60))})
+    turn = Turn(tmp_path).besides(lambda: (tmp_path / "old.py").rename(tmp_path / "z_new.py")).besides({f"dist/{i}": f"{i}\n" for i in range(61)}).end()
+    assert turn.told[0] == "R old.py → z_new.py ?"
 
 
 def test_unreadable_files_and_sockets_do_not_stop_a_snapshot(tmp_path):

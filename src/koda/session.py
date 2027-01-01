@@ -249,7 +249,7 @@ class Session:
             "id": id,
             "title": data["title"],
             "turns": len(turns),
-            "first_task": turns[0]["task"] if turns else "",
+            "first_task": turns[0]["task"][:100] if turns else "",       # for a line in a list. A script can hand over a whole diff
             "branch": data["branch"],
             "updated": float(data["updated_at"] or data["created_at"] or 0),
         }

@@ -426,7 +426,7 @@ class Walk:
         """to: where a cd leads. One into a folder that is there does not fail. sure: it has been taken care of that it may."""
         if c.in_pipe and not self.blocks:           # it ends with the command there, but `ls | if cd x; then` holds as long as the block
             return
-        if c.after == "||" and not self.blocks and _ends_shell(c):
+        if c.after == "||" and not self.blocks and ends_shell(c):
             self.here = self._went_well
         elif to is None:
             return
@@ -438,7 +438,7 @@ class Walk:
             self.here = to
 
 
-def _ends_shell(c: Command) -> bool:
+def ends_shell(c: Command) -> bool:
     """exit, or a { group; } with one at its end."""
     if c.braces and not c.words:
         return any(last.words[:1] == ["exit"] and last.after in ("", ";") and not last.in_pipe for last in read_line(c.nested[0]).commands[-1:])

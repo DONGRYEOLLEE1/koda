@@ -207,7 +207,7 @@ def test_no_way_of_writing_a_target_hides_it(command):
 @pytest.mark.parametrize("command", [
     "rm -rf $(cat list)", "rm -rf `cat list`", "rm -rf ${D:-x}", 'rm -rf "$BUILD_DIR/"*', "rm -rf ./$X/*", 'rm -rf "$PWD/$X"', "rm -rf /tmp/$X", 'rm -rf "${D%/}"/*', "A=$A; rm -rf $A", 'while read f; do rm -rf "$f"; done < list', "while read f; do rm -rf ./$f; done < l",
     # it was set, but perhaps not here or not any more
-    "D=build | true; rm -rf $D", "(D=build); rm -rf $D", "D=build; unset D; rm -rf $D", "make && D=build; rm -rf $D/*", "D=build; if a; then D=/; fi; rm -rf $D", "[ -d x ] && D=~ || D=build; rm -rf $D", "D=build; f() { D=/; }; f; rm -rf $D",
+    "D=build | true; rm -rf $D", "(D=build); rm -rf $D", "D=build; unset D; rm -rf $D", "make && D=build; rm -rf $D/*", "make && D=build || exit | cat; rm -rf $D/*", "make && D=build || { exit; } | cat; rm -rf $D/*", "D=build; if a; then D=/; fi; rm -rf $D", "[ -d x ] && D=~ || D=build; rm -rf $D", "D=build; f() { D=/; }; f; rm -rf $D",
     'for d in / build; do rm -rf "$d"; done', 'for d in build dist; do rm -rf "$d"; done',
 ])
 def test_a_person_decides_about_values_nobody_sees(command):
@@ -215,7 +215,7 @@ def test_a_person_decides_about_values_nobody_sees(command):
 
 
 @pytest.mark.parametrize("command", [
-    'D=build; rm -rf "$D"', 'D=$(mktemp -d); cp a $D; rm -rf "$D"', "D=$(pwd)/build && rm -rf $D", "TMP=/tmp/abc; rm -rf $TMP", 'cd src && T=$(mktemp -d) && cp a.py $T/ && rm -rf "$T"', "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; ls", 'rm -rf "$TMPDIR/x"',
+    'D=build; rm -rf "$D"', 'D=$(mktemp -d); cp a $D; rm -rf "$D"', "D=$(pwd)/build && rm -rf $D", "TMP=/tmp/abc; rm -rf $TMP", 'cd src && T=$(mktemp -d) && cp a.py $T/ && rm -rf "$T"', "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; ls", 'cd src && T=$(mktemp -d /tmp/koda.XXXXXX) || exit 1; echo "$T"\nrm -rf "$T"', 'rm -rf "$TMPDIR/x"',
     "rm -rf build/$X", "rm -rf dist-$VERSION", "rm -rf /tmp/x-$$", "D=build; rm -rf ${D}_old $D/{a,b}",
 ])
 def test_values_that_the_line_itself_says(command):

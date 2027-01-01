@@ -56,7 +56,9 @@ _PAUSE_S = 600                          # before a folder that is too large is t
 _MAX_IGNORED_BYTES = 1024 * 1024        # of a single file that git ignores, such as config.local.json
 _MAX_IGNORED = 2000                     # of them. More are data and no settings
 _MAX_LISTED = 60                        # changed files named to the verifier
-_ADDED_CHARS = 6_000                    # for incidental additions when they would crowd out the edits
+_A_LOOK = 600                           # characters of the diff of a file. With less it is a name and a note
+_ADDED_CHARS = 6_000                    # for new files at least, when there are too many files to look at all of them
+_FOR_NOTE = 100
 _MAX_EMPTY = 1_000                      # empty folders a snapshot remembers
 _AROUND = 10                            # lines of the diff around a change
 _MAX_DIFF_BYTES = 32 * 1024 * 1024      # read before it is cut for the verifier
@@ -125,18 +127,31 @@ class Work(NamedTuple):
     stays: dict[str, str]       # places no undo touches: where the thing there was before, "" when it is new or nobody knows
 
 
-def _review_diff(parts: list[str], primary: set[str], missing: int) -> str:
-    """A build can add hundreds of files. Sharing one budget across all of them can remove every line of the actual edit."""
-    main, added = [], []
+def _review_diff(parts: list[str], own: set[str], primary: set[str], missing: int) -> str:
+    """What the verifier sees of many files. A build adds hundreds and a command can change or delete as many, so with one share for each nothing would be left
+    of the agent's own edit. That comes first. Of very many others the changed ones go before the new ones. own, primary: first lines of parts."""
+    if not missing and sum(map(len, parts)) <= MAX_TOTAL_CHARS:
+        return "".join(parts)
+    mine, main, added = [], [], []
     for part in parts:
-        (main if part.partition("\n")[0] in primary else added).append(part)
-    if not missing and (not main or not added or sum(map(len, parts)) <= MAX_TOTAL_CHARS):
-        return fair_share(parts)
-    sample = [*added[:4], *added[-4:]] if len(added) > _MAX_LISTED else added
-    rest = fair_share(sample, _ADDED_CHARS)
-    missing += len(added) - len(sample)
-    omitted = f"\n... (diffs of new files left out: {missing})\n" if missing else ""
-    return fair_share(main, MAX_TOTAL_CHARS - len(rest) - len(omitted)) + omitted + rest
+        head = part.partition("\n")[0]
+        (mine if head in own else main if head in primary else added).append(part)
+    first, unseen = _looked_at(mine, MAX_TOTAL_CHARS * 2 // 3 if main or added else MAX_TOTAL_CHARS - _FOR_NOTE)
+    room, new, unseen_new = MAX_TOTAL_CHARS - _FOR_NOTE - len(first), "", 0
+    if len(main) + len(added) <= room // _A_LOOK:       # what a patch or a script has made can be the very thing that was asked for
+        others, unseen_others = fair_share([*main, *added], room), 0
+    else:
+        new, unseen_new = _looked_at(added, max(_ADDED_CHARS, room - sum(map(len, main))))
+        others, unseen_others = _looked_at(main, room - len(new))
+    missing += unseen + unseen_new + unseen_others
+    return first + others + (f"\n... (diffs of files left out: {missing})\n" if missing else "") + new
+
+
+def _looked_at(parts: list[str], room: int) -> tuple[str, int]:
+    """(as many of them, from both ends, as there is room to look at, how many are left out)"""
+    n = room // _A_LOOK // 2
+    seen = parts if len(parts) <= 2 * n or sum(map(len, parts)) <= room else [*parts[:n], *parts[-n:]]
+    return fair_share(seen, room), len(parts) - len(seen)
 
 
 class Plan(NamedTuple):
@@ -459,30 +474,36 @@ class Checkpoints:
         renamed = {c.was for c in changes}
         shown = [c for c in changes if c.new or c.path not in renamed]
         touched = {fold(name) for name in edits}
-        priority = {c.path for c in shown if c.old or c.was or c.own or fold(c.path) in touched}
+        own = {c.path for c in shown if c.own or fold(c.path) in touched}
+        priority = own | {c.path for c in shown if c.old or c.was}
         if len(shown) > _MAX_LISTED:
-            shown.sort(key=lambda c: c.path not in priority)
+            shown.sort(key=lambda c: (c.path not in own, c.path not in priority))
         lines = [str(c) for c in shown[:_MAX_LISTED]]
         if len(shown) > len(lines):
             lines.append(f"{_MORE} +{len(shown) - len(lines)}")
         heads = {f"diff --git a/{c.was or c.path} b/{c.path}": c.path for c in shown if c.kept}
         primary = {head for head, path in heads.items() if path in priority}
-        args = ("diff-tree", "-r", "-p", "-M", "--no-color", "--no-ext-diff", "--ignore-submodules=none", f"-U{_AROUND}", f"{before}:files", f"{after}:files")
-        missing = 0
+        parts, more = self._parts(before, after, heads)
+        if more and (paths := [p for c in shown if c.kept and c.path in own for p in (c.was, c.path) if p][:2 * _MAX_LISTED]):
+            first = self._parts(before, after, heads, "--", *paths)[0]          # data can fill the read buffer before the first edit appears
+            parts = first | {head: part for head, part in parts.items() if head not in first}
+        missing = len(heads) - len(parts) if more else 0
+        diff = _review_diff([*parts.values()], {head for head, path in heads.items() if path in own}, primary, missing)
+        return list(map(readable, lines)), redact(printable(diff))[0]
+
+    def _parts(self, before: str, after: str, heads: dict[str, str], *paths: str) -> tuple[dict[str, str], bool]:
+        """({first line: diff of a file} as far as it is read, whether there is more)"""
         with tempfile.TemporaryFile() as out:       # a turn can unpack a data set
-            self._git(*args, stdout=out)
-            if out.tell() > _MAX_DIFF_BYTES and 0 < len(primary) <= _MAX_LISTED and len(primary) < len(heads):
-                # A single generated file can fill the read buffer before the first edit appears.
-                paths = [p for c in shown if c.kept and c.path in priority for p in (c.was, c.path) if p]
-                out.seek(0)
-                out.truncate()
-                self._git(*args, "--", *paths, stdout=out)
-                missing = len(heads) - len(primary)
+            self._git("diff-tree", "-r", "-p", "-M", "--no-color", "--no-ext-diff", "--ignore-submodules=none", f"-U{_AROUND}",
+                      f"{before}:files", f"{after}:files", *paths, stdout=out)
+            more = out.tell() > _MAX_DIFF_BYTES
             out.seek(0)
             text = _BESIDE.sub(r"\1", decode_lines(out.read(_MAX_DIFF_BYTES)))       # it names the function above, and not the one that was changed
-        parts = [part for part in re.split(r"(?m)^(?=diff --git )", text) if part.partition("\n")[0] in heads]
-        diff = _review_diff(parts, primary, missing)
-        return list(map(readable, lines)), redact(printable(diff))[0]
+        parts: dict[str, str] = {}
+        for part in re.split(r"(?m)^(?=diff --git )", text):
+            if (head := part.partition("\n")[0]) in heads:
+                parts[head] = parts.get(head, "") + part + "\n" * (not part.endswith("\n"))        # a file that has become a link comes in two
+        return parts, more
 
     # --- the way back ---
 

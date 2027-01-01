@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator
 
 from .credentials import code_names_secret, names_secret, names_secret_for_sure
 from .facts import Fact, fact
-from .shellwords import SHELLS, Command, Walk, Word, git_call, program, read_line
+from .shellwords import SHELLS, Command, Walk, Word, ends_shell, git_call, program, read_line
 
 Hit = tuple[str, Fact]      # ("deny" | "confirm", reason). No approval lets a deny through. A confirm is put to a person each time, and --yolo refuses it
 
@@ -147,7 +147,9 @@ class _Gate:
         for i, command in enumerate(commands):
             self.walk.enter(command)
             if command.after != "&&":
-                self.known |= dict.fromkeys(self.in_chain, _UNKNOWN)
+                # Behind `cd src && T=$(mktemp -d) || exit 1` it is set. An exit in a pipe or a block ends less than that.
+                if not (command.after == "||" and not command.in_pipe and not self.walk.blocks and ends_shell(command)):
+                    self.known |= dict.fromkeys(self.in_chain, _UNKNOWN)
                 self.in_chain = set()
             pipeline = [*pipeline, command] if command.piped else [*before, command]
             piped = any(c.piped for c in commands[i + 1:i + 2])

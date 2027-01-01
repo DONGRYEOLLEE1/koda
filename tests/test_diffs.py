@@ -4,15 +4,33 @@ import random
 
 import pytest
 
+from koda.credentials import redact
 from koda.diffs import Row, _differs, counts, fair_share, in_plain_text, rows, shortened, unified
 
 
 def test_small_diffs_stay_whole_and_large_ones_share_the_rest():
-    small, large, larger = "s" * 100, "L" * 5000 + "end of L", "M" * 9000 + "end of M"
+    small, large, larger = "s" * 100, ("L" * 24 + "\n") * 200 + "end of L", ("M" * 24 + "\n") * 360 + "end of M"
     text = fair_share([large, small, larger], 4100)
-    assert small in text and "end of L" in text and "end of M" in text and 1900 < text.count("L") < 2100 and 1900 < text.count("M") < 2100 and len(text) <= 4100
+    assert small in text and "end of L" in text and "end of M" in text and 1750 < text.count("L") < 2100 and 1750 < text.count("M") < 2100 and len(text) <= 4100
     assert fair_share([large, small], 10_000) == large + small
     assert len(fair_share(["x" * 1000] * 5000, 10_000)) <= 10_000
+
+
+_KEY = "sk-ant-api03-" + "Zq7Xw2Lp9" * 12
+
+
+@pytest.mark.parametrize("before, behind", [("+line of code\n" * 9, "\n" + "+line of code\n" * 9), ('{"a": 1, "b": [2, 3], ' * 20, '", "c": 4}' + ', {"d": 5}' * 20)])
+def test_a_cut_leaves_no_half_of_a_key(before, behind):
+    # Masking comes after the cut, and 160 of 164 characters of a key were no key for it.
+    text = f'{before}+API_KEY="{_KEY}"{behind}'
+    for room in range(90, len(text)):
+        seen, _ = redact(fair_share([text], room))
+        assert not any(_KEY[i:i + 12] in seen for i in range(len(_KEY) - 12)), room
+
+
+def test_a_cut_costs_a_text_without_spaces_nothing():
+    text = "변경된내용을한줄로길게이어서적은문서" * 400
+    assert len(fair_share([text], 2000)) > 1950
 
 
 def test_a_diff_leads_from_one_text_to_the_other():
