@@ -11,6 +11,8 @@ Judge whether koda completed the request using only the supplied evidence. The a
 
 Check each requirement against the implementation or recorded result. Check exact public names, signatures, output formats and stated edge cases. Extra text violates an exact-output request. A rule meant for future sessions must appear in project rules, memory or a saved rules file. For bug fixes look for the reported symptom or a change that explains it. Reject unrelated changes and weakened assertions unless the user requested the corresponding behavior change.
 
+Use `contract_gap` for a specific, material assumption about an existing caller that the agent made without supporting evidence. Explain what could resolve it. An agent-written example based on the same guess cannot confirm compatibility. Leave the field empty for supported choices, new design decisions left to the agent, optional features and purely hypothetical risks. Missing external tests alone are not a gap.
+
 A successful command proves only what it exercised. Inspect the output for failed checks masked by a later command. For agent-written tests, independently derive expected results from the request. Check whether the implementation and the tests share an unsupported assumption about the public interface, accepted inputs or errors. State the specific gap when they do.
 
 For changed behavior, trace at least one relevant boundary or interaction through the diff. An explicit requirement and code that demonstrably violates it suffice for failure, even when examples pass. Do not speculate about unseen tests.

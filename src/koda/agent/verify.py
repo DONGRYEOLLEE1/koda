@@ -24,6 +24,7 @@ class Verdict(BaseModel):
     """The reasoning comes first, so that the verdict follows from it."""
 
     reasoning: str = Field(description=f"What the verdict rests on. Two or three sentences in {screen()}")
+    contract_gap: str = Field(default="", json_schema_extra=no_default, description="A material assumption about an existing public contract that still needs evidence, in the language of the reasoning. Empty if none.")
     missing: str = Field(default="", json_schema_extra=no_default, description="Only for fail or unverified. fail: the requirement that is not met, and the lines of the diff or the output that show it. unverified: what is not confirmed, and what to look at to confirm it. In the same language as the reasoning")
     verdict: Literal["pass", "fail", "unverified"] = Field(description="pass when what was asked for is done, fail when you can show by evidence that it is not, unverified when neither holds")
 
@@ -38,6 +39,8 @@ async def judge(model, text: str, config=None) -> tuple[str, str]:
         return "unverified", fact("verdict_no_judge")
     missing = v.missing.strip()
     if v.verdict == "pass" or not missing:
+        if gap := v.contract_gap.strip():
+            return "unverified", fact("verdict_unseen", reasoning=v.reasoning, missing=gap)
         return "pass" if v.verdict == "pass" else "unverified", v.reasoning
     return v.verdict, fact("verdict_missing" if v.verdict == "fail" else "verdict_unseen", reasoning=v.reasoning, missing=missing)
 

@@ -42,6 +42,18 @@ def test_a_judge_that_cannot_say_what_is_wrong_has_found_no_fault(answer, verdic
     assert given == verdict and ("tool_choice is not supported" in why) is isinstance(answer, Exception)          # what the user needs to set it right
 
 
+@pytest.mark.parametrize("verdict, missing, expected, detail", [
+    ("pass", "", "unverified", "호출 규약"),
+    ("unverified", "", "unverified", "호출 규약"),
+    ("fail", "", "unverified", "호출 규약"),
+    ("fail", "테스트 실패", "fail", "테스트 실패"),
+    ("unverified", "실행 불가", "unverified", "실행 불가"),
+])
+def test_an_unsupported_contract_cannot_pass_or_trigger_a_retry_by_itself(verdict, missing, expected, detail):
+    (given, why), _ = _judged({"reasoning": "검토", "contract_gap": "호출 규약", "missing": missing, "verdict": verdict})
+    assert given == expected and detail in said(why)
+
+
 @pytest.mark.parametrize("verdict, first", [("fail", "빠진 것: 테스트"), ("unverified", "확인하지 못한 것: 테스트"), ("pass", "요청은 …")])
 def test_a_person_reads_first_what_is_missing(verdict, first):
     # The reasons begin with what was asked, and the two lines that are seen said nothing.
