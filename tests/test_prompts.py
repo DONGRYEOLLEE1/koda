@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 _PROMPTS = Path(__file__).resolve().parents[1] / "src" / "koda" / "prompts"
@@ -13,6 +15,32 @@ def _all_prompt_text() -> str:
 
 def test_no_stale_argv_contract():
     assert "argv" not in _all_prompt_text()
+
+
+def test_scratch_example_uses_the_private_temp_folder_and_stops_on_failure(tmp_path):
+    from koda.agent.run import system_prompt
+    from koda.approvals import is_read_only
+    from koda.denygate import check_command
+    from koda.tools.edit import make_editor_tools
+    from koda.workspace import Workspace
+
+    command = 'scratch=$(mktemp -d "${TMPDIR:-/tmp}/koda.XXXXXX") || exit 1; echo "$scratch"'
+    for role in ("koda", "worker"):
+        assert f"`{command}`" in system_prompt(role)
+    write = next(t for t in make_editor_tools(Workspace(tmp_path)) if t.name == "write_file")
+    assert "/tmp" not in write.description
+    assert not is_read_only(command, tmp_path)
+    assert check_command(command, tmp_path) is None
+
+    private = tmp_path / "private temp"
+    private.mkdir()
+    env = {"PATH": os.defpath, "TMPDIR": str(private)}
+    paths = [Path(subprocess.check_output(["bash", "-c", command], cwd=tmp_path, env=env, text=True).strip()) for _ in range(2)]
+    assert paths[0] != paths[1]
+    assert all(p.parent == private and p.is_dir() and not p.stat().st_mode & 0o077 for p in paths)
+    env["TMPDIR"] = str(private / "missing")
+    result = subprocess.run(["bash", "-c", command + "; echo continued"], cwd=tmp_path, env=env, capture_output=True)
+    assert result.returncode == 1 and not result.stdout
 
 
 def test_no_workspace_prefixed_tool_names():
