@@ -15,10 +15,11 @@ from langchain_core.tools import ToolException
 from ..artifacts import ArtifactStore
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
+from ..credentials import redact
 from ..diffs import fair_share
 from ..facts import fact
 from ..letters import strange
-from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, window_of
+from ..llm import build_judge, build_model, build_vision_model, close_connections, match_local_server, model_key, window_of
 from ..mcp import load_mcp_tools
 from ..memory import SCOPES, Memory
 from ..notes import ASIDE, AT_WORK, TITLE
@@ -28,8 +29,9 @@ from ..prompts import load_prompt, note_text
 from ..seen import Seen
 from ..session import Session
 from ..skills import load_skills
-from ..textfile import both_ends
+from ..textfile import both_ends, decode, printable
 from ..threads import in_thread
+from ..toolnames import OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS
 from ..tools import make_all_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.ask import make_ask_tool
@@ -41,7 +43,7 @@ from ..tools.screen import make_screen_tools
 from ..tools.shell import job_report
 from ..tools.skill import make_skill_tools
 from ..tools.todo import as_list, in_words, last_list, make_todo_tool
-from ..tools.undo import UndoTool
+from ..tools.undo import UndoTool, undo_mark
 from ..tools.vision import make_vision_tools
 from ..tracing import get_tracer
 from ..transcript import Decided, Entry, Transcript, text_of
@@ -144,7 +146,7 @@ class Models(NamedTuple):
     agent: Any              # thinks as the settings say
     quick: Any              # does not think: a title
     judge: Any              # thinks a little where an answer in a given form can be had that way
-    vision: Any = None      # takes pictures
+    vision: Any = None      # None when no configured model can read images
 
 
 class Kit(NamedTuple):
@@ -180,7 +182,7 @@ def _kit(session: Session, ws: Workspace, settings: ModelSettings, models: Model
     ports = lambda: session.jobs.ports() | servers_in(ws.root)
     shared = [
         *mcp_tools,
-        *make_vision_tools(ws, models.vision),
+        *(make_vision_tools(ws, models.vision) if models.vision is not None else ()),
         *make_screen_tools(ws, models.vision, ports),
         *make_artifact_tools(store),
     ]
@@ -200,9 +202,10 @@ def _agent_tools(session: Session, ws: Workspace, kit: Kit, crew=None, on_phase=
     return [*make_all_tools(ws, session.jobs, session.seen), *kit.shared, *make_crew_tools(crew), *listed, *recall, *kit.own]
 
 
-def tools_of(session: Session, ws: Workspace) -> list:
+def tools_of(session: Session, ws: Workspace, *, images: bool = True) -> list:
     """The tools of koda's own that the agent of a session has, for whoever wants to know what they take of the window. None of them is called."""
-    return _agent_tools(session, ws, _kit(session, ws, ModelSettings(), Models("", None, None, None), ToolLog(ws.root), ask=print))
+    models = Models("", None, None, None, object() if images else None)
+    return _agent_tools(session, ws, _kit(session, ws, ModelSettings(), models, ToolLog(ws.root), ask=print))
 
 
 def _opted_in(listed: frozenset[str], names: list[str]) -> set[str]:
@@ -254,12 +257,12 @@ class Agent:
         self.checkpoints = Checkpoints(ws.root)
         self.ears = _Ears(inbox)
         self._aside = {"callbacks": self.callbacks, "tags": [ASIDE]}        # for the judges
-        self._work_wanted = False           # see _grounded
         # What only one of several agents may do at a time.
         self._edits, self._first_change = asyncio.Lock(), asyncio.Lock()
         self.crew = Crew(self)
         head = Head(session.transcript, kit.skills, kit.project, kit.memory)
         tools = _agent_tools(session, ws, kit, self.crew, on_phase)
+        self._listed = _opted_in(settings.mcp_auto_approve_set, [t.name for t in tools]) - OWN_TOOLS
         self.loop = self.new_loop(
             head.current(), session.transcript, tools, on_token, on_phase, self.ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
 
@@ -279,10 +282,10 @@ class Agent:
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided)
+        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided, [t.name for t in tools if (t.metadata or {}).get("readOnlyHint")])
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
-        context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens)
+        context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens, meter=model_key(self.models.agent), local=s.primary == "local")
         return Loop(
             self.models.agent, system, transcript, context, calls, on_token, on_phase, self.callbacks, inbox, unseen=unseen, retry_s=s.koda_retry_s, **more)
 
@@ -296,8 +299,7 @@ class Agent:
 
     def _did(self) -> dict[int, str]:
         """For a summary: what koda has seen each request do, by its entry in the log."""
-        undone = "(undone by the user with /undo) "
-        before = {t.get("request", t.get("cut_off")): undone * bool(t.get("undone")) + (t.get("record") or "") for t in self.session.turns}
+        before = {t.get("request", t.get("cut_off")): " ".join(filter(None, [undo_mark(t).strip(), t.get("record")])) for t in self.session.turns}
         return before | {self.loop.turn.start: self.log.digest()}
 
     def asked(self) -> list[str]:
@@ -354,26 +356,71 @@ class Agent:
         unread = [j for j in self.jobs.all() if j.wanted or j.command.failed]
         return note_text("job", results=self._results(unread)) if unread else ""
 
+    def _earlier_tools(self) -> str:
+        """Only recorded results count. A call id can be reused in the next reply."""
+        calls, seen = {}, {}
+        for entry in self.loop.transcript.entries[:self.loop.turn.start]:
+            data = entry.data
+            if entry.kind == "ai":
+                calls = {c["id"]: c for c in data["calls"]}
+            elif entry.kind == "tool" and data.get("fate") not in ("never", "declined", "cut") and (call := calls.get(data["call"])):
+                name = call["name"]
+                args = short(arguments(name, data.get("args", call["args"])))
+                status = "returned" if data.get("ok", True) else "failure"
+                if name in ("run_command", "run_readonly_command", "job"):
+                    status = short(text_of(data["content"]).partition("\n")[0])
+                seen[f"{name}({args})"] = status
+        return "\n".join(f"- {call}: {result}" for call, result in seen.items())
+
+    async def _only_looked(self) -> bool:
+        """Whether the snapshot was taken only for tools of servers that may run unasked, such as a search, and no file is different. Such a turn has only
+        looked, and it is no step of /undo."""
+        log, used = self.log, {name for name, *_ in self.log.calls}
+        if not used & self._listed or used - self._listed - SAFE_TOOLS - SHELL_TOOLS or log.refused:
+            return False
+        if any(ran.partition("(")[0] not in self._listed for ran in log.ran):       # a command that does more than read, or a page that was used at a server
+            return False
+        with suppress(Exception):           # _verified() says what is wrong
+            return not (await asyncio.to_thread(self._evidence, log.checkpoint))[0]
+        return False
+
     async def _grounded(self, stop: Stop) -> str:
-        """An answer without any work before it, which is right for a question of general knowledge. A small model invents finished work that way."""
-        if stop.empty or not self.log.idle:
+        """A read is evidence for an answer, but cannot by itself establish that a requested edit happened. The judge gets only a part of what was read,
+        so it does not say whether an answer that comes from reading has seen all it states: it sent back every other right answer about code."""
+        log, turn = self.log, self.loop.turn
+        if log.checkpoint is not None and await self._only_looked():
+            log.checkpoint = None           # the next call that can change something takes another
+        if stop.empty or log.checkpoint is not None or log.refused or log.has_looked and not self.settings.koda_verify:
             return ""
-        before = self.loop.transcript.entries[:self.loop.turn.start]
-        seen = dict.fromkeys(f"- {c['name']}({short(arguments(c['name'], c['args']))})" for e in before if e.kind == "ai" for c in e.data["calls"])
+        if log.has_looked:      # the answer stands on the screen, and the person should see why they still wait
+            self.on_phase("verify")
         grounds = await lacks_grounds(
-            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen="\n".join(seen))
-        self._work_wanted = grounds.work
-        return note_text("no_work") if grounds.work or grounds.unseen else ""
+            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen=self._earlier_tools(), current=lambda room: log.evidence(room, include_reads=True),
+            earlier=self._earlier, rules=self.kit.project.rules, noted=self.kit.memory.read())
+        if grounds is None:     # a busy server, or one that gives no answer in a set form. That says nothing about this answer, and a greeting needs no proof
+            if "no_work" in turn.objections:        # but the one before it was found wanting
+                turn.verdict, turn.verify_detail = "unverified", fact("verdict_no_judge")
+            return ""
+        if grounds.blocked:
+            turn.verdict, turn.verify_detail = "unverified", fact("verdict_blocked")
+        elif grounds.work or grounds.unseen and not log.has_looked:
+            if "no_work" not in turn.objections and not self.loop.calls.limits.spent:
+                return note_text("no_work")
+            turn.verdict = "fail" if grounds.work else "unverified"
+            turn.verify_detail = fact("verdict_nothing_done" if grounds.work and log.only_talked else "verdict_unsupported")
+        return ""
 
     async def _verified(self, stop: Stop) -> str:
         """The verdict on a turn that may have changed something. A fail goes back to the agent."""
         turn, log = self.loop.turn, self.log
-        if log.checkpoint is None and not (log.refused or self._work_wanted):
+        if log.checkpoint is None and not log.refused:
             return ""
         if log.checkpoint is None and log.only_talked:      # a script that only sees the exit code must not take this for done
-            turn.verdict, turn.verify_detail = "fail" if log.idle else "unverified", fact("verdict_nothing_done")
+            turn.verdict, turn.verify_detail = "unverified", fact("verdict_nothing_done")
             return ""
         if not self.settings.koda_verify:
+            if log.edits_all_failed:
+                turn.verdict, turn.verify_detail = "unverified", fact("verdict_failed_edits")
             return ""
         self.on_phase("verify")
         try:
@@ -402,9 +449,9 @@ class Agent:
     def _earlier(self, room: int) -> str:
         """The requests before this one, for the judge: "that function" points to them, and the rules laid down there still hold.
         The newest first, as far as `room` characters reach. None has more than a quarter of what is left: one long paste must not push out all others."""
-        undone, lines = {t.get("request", t.get("cut_off")) for t in self.session.turns if t.get("undone")}, []
+        undone, lines = {t.get("request", t.get("cut_off")): undo_mark(t) for t in self.session.turns}, []
         for number, (entry, words, note) in reversed([*enumerate(self.loop.transcript.requests(self.loop.turn.start), 1)]):
-            marks = " (stopped)" * bool(note) + " (undone)" * (entry in undone)
+            marks = " (stopped)" * bool(note) + both_ends(undone.get(entry, ""), room // 8)
             line = f"Request {number}{marks}: " + both_ends("\n".join([*words, note]).strip(), room // 4)
             if len(line) > room:
                 lines.append(f"(requests before these, left out for length: {number})")
@@ -419,20 +466,34 @@ class Agent:
         return next((text_of(e.data["content"]).strip() for e in before if e.kind == "ai" and not e.data["calls"]), "")
 
     def _named(self, changed: list[str]) -> str:
-        """What the agent has read of the files the request names: "fix what is in BUGS.md" asks for what stands there.
-        What the turn has changed is in the diff."""
-        asked, told, open_calls, pages = "\n".join(self.asked()), "\n".join(changed), {}, {}
+        """What the agent knows of the files the request names: "fix what is in BUGS.md" asks for what stands there. What the turn has changed is in the diff.
+        The agent need not read again what it knows from before, and then the judge gets what the file holds now: the page of an earlier turn can be outdated."""
+        asked, told, open_calls, pages, earlier = "\n".join(self.asked()), "\n".join(changed), {}, {}, {}
         for e in self.loop.transcript.entries:
             if e.kind == "ai":
                 open_calls = {c["id"]: c["args"] for c in e.data["calls"] if c["name"] == "read_file"}
             elif e.kind == "tool" and e.data["ok"] and (args := open_calls.get(e.data["call"])):
-                name = Path(str(args.get("path"))).name
-                if name in asked and name not in told:
-                    pages[str(args)] = f"--- {args['path']}\n{text_of(e.data['content'])}"
+                path = str(args.get("path"))
+                if (name := Path(path).name) not in asked or name in told:
+                    continue
+                if e.n > self.loop.turn.start:
+                    pages[str(args)] = f"--- {path}\n{text_of(e.data['content'])}"
+                    earlier[path] = False
+                else:
+                    earlier.setdefault(path, True)
+        for path in (path for path, unread in earlier.items() if unread):
+            with suppress(OSError, ToolException, ValueError):
+                file = find_file(self.ws, path)
+                if self.session.seen.current(file):
+                    pages[path] = f"--- {path}\n{redact(printable(decode(file.read_bytes(), self.ws.encodings.get(file, ''))[0]))[0]}"
         return "\n\n".join(pages.values())
 
     async def run(self, task: str) -> tuple[Turn, Stop]:
         turn = Turn(task)
+        transcript = self.loop.transcript
+        if previous := transcript.requests(len(transcript.entries)):
+            # A question and a request that changed no file still count. Messages added during work belong to that same request.
+            transcript.note("request_number", note_text("request_number", number=len(previous) + 1))
         self.log.ran += [short(j.text) for j in self.jobs.all() if j.command.running]         # a build that watches follows what this turn edits
         if over := [j for j in self.jobs.all() if not j.command.running]:
             self.loop.transcript.note("over", note_text("jobs_over", results=self._results(over)))
@@ -469,14 +530,15 @@ async def _models(session: Session, settings: ModelSettings, on_phase) -> tuple[
     once = _once(session, on_phase)
     tell = lambda said: once(f"model:{said}")
     # In a thread, because a server that computes takes its time to answer, and stopping has to work meanwhile.
-    settings, _, said = await in_thread(match_local_server, settings)
+    settings, served, said = await in_thread(match_local_server, settings)
     if said:
         tell(said)
     name, *_ = settings.in_use
     settings = settings.model_copy(update={"context_budget_tokens": window_of(settings, name)})
     agent = build_model(settings, tell, max_retries=0)          # the loop asks again by itself. It waits longer and tells the user
     quick = build_model(settings, tell, quick=True)
-    return settings, Models(name, agent, quick, build_judge(settings, tell), build_vision_model(settings, tell))
+    vision = build_vision_model(settings, tell) if served.can_read_images(settings) else None
+    return settings, Models(name, agent, quick, build_judge(settings, tell), vision)
 
 
 async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox=list, ask=None) -> Agent:

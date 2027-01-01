@@ -40,6 +40,18 @@ def count_tokens(messages) -> int:
     return total
 
 
+def thought_tokens(reply, ratio: float) -> int:
+    """Tokens of the thought in a reply. llama.cpp does not count them apart, so there they are what the rest of the reply leaves of the whole.
+    That rest is an estimate, see Context.ratio, and counts a fifth less: a thought that went up to its limit should not look shorter. Behind a long answer
+    that says too little, and such an answer has not come too early either, so 0 stands for its thought."""
+    usage, extra = reply.usage_metadata or {}, reply.additional_kwargs
+    counted = (usage.get("output_token_details") or {}).get("reasoning")
+    if counted is not None or not extra.get("reasoning_content"):
+        return counted or 0
+    rest = count_tokens([reply.model_copy(update={"additional_kwargs": {}})])
+    return 0 if rest > 1000 else max(0, usage.get("output_tokens", 0) - int(0.8 * ratio * rest))
+
+
 def schema_tokens(tools) -> int:
     """What the tool schemas take of every prompt. Measured, because a few MCP servers can add tens of thousands."""
     return count_tokens([HumanMessage(json.dumps([convert_to_openai_tool(t) for t in tools], ensure_ascii=False))]) if tools else 0
@@ -53,21 +65,29 @@ def share(sizes: list[int], room: int) -> int:
     return room // len(left) if left else max(sizes, default=0)
 
 
-def full_from(window: int) -> int:
-    """Tokens of a prompt from which on room is made for the next step."""
-    return window - min(RESERVE, window // 3)
+def full_from(window: int, *, local: bool = False) -> int:
+    """Local servers can take a long time to reread the prompt. Limit the next reply to the remaining space before giving up the prefix."""
+    reserve = min(RESERVE, window // 3)
+    if local:
+        reserve = min(reserve, max(8192, window // 5))
+    return window - reserve
 
 
 class Context:
-    def __init__(self, transcript: Transcript, system: str, tools, window: int, max_output: int = MAX_OUTPUT_TOKENS):
+    def __init__(self, transcript: Transcript, system: str, tools, window: int, max_output: int = MAX_OUTPUT_TOKENS, *, meter: str = "", local: bool = False):
         """window: prompt and reply together."""
         self.transcript = transcript
         self.window, self.max_output = window, max_output
-        self.fixed = count_tokens([SystemMessage(system)]) + schema_tokens(tools)
-        self._ratio = transcript.ratio          # tokens the server counts for one that is estimated
+        self._schemas = schema_tokens(tools)
+        self.set_system(SystemMessage(system))
+        self.meter, self.local = meter, local
+        self._ratio = transcript.ratio_for(meter)          # tokens the server counts for one that is estimated
         self.request = 0            # entry of the running request
 
     # --- size ---
+
+    def set_system(self, system: SystemMessage) -> None:
+        self.fixed = self._schemas + count_tokens([system])
 
     @property
     def ratio(self) -> float:
@@ -76,17 +96,25 @@ class Context:
     def size(self) -> int:
         """Tokens of the next prompt: an estimate, put right by how far off it was for the newest prompt that the server has counted."""
         estimate, steps = self.fixed + count_tokens(self.transcript.view()), self.transcript.steps()
+        changed_at = self.transcript.changed_at
         for i in range(len(steps) - 1, -1, -1):
-            if steps[i].n <= self.transcript.changed_at:
+            if steps[i].n <= changed_at:
                 break
             if counted := (steps[i].data.get("usage") or {}).get("input_tokens"):
+                if not steps[i].measured_by(self.meter):
+                    break
                 self._ratio = counted / max(1, estimate - count_tokens([e.message for e in steps[i:]]))
                 break
         return int(estimate * self._ratio)
 
+    def measure(self, usage: dict | None) -> None:
+        """What the server has counted of the prompt just sent. It holds for a reply that was cut as well, which the log keeps without its usage."""
+        if counted := (usage or {}).get("input_tokens"):
+            self._ratio = counted / max(1, self.fixed + count_tokens(self.transcript.view()))
+
     @property
     def limit(self) -> int:
-        return full_from(self.window)
+        return full_from(self.window, local=self.local)
 
     @property
     def full(self) -> bool:
@@ -104,8 +132,8 @@ class Context:
 
     @property
     def memo_room(self) -> int:
-        """Tokens the agent may write down before a cut."""
-        return max(_LEAST_REPLY, min(MEMO, self.space // 4, self.reply_limit() or MEMO))
+        """Tokens the agent may write down before a cut. At most half of what the reply may have, because it also thinks."""
+        return max(_LEAST_REPLY // 2, min(MEMO, self.space // 4, (self.reply_limit() or 2 * MEMO) // 2))
 
     # --- making room ---
 

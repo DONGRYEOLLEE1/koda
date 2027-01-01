@@ -155,7 +155,7 @@ def test_a_report_says_what_koda_knows_of_the_work(ws):
     run = Run(ws, [give("a"), work, says("했다"), says("끝")], max_calls=4)
     run()
     assert run.texts(3)[-1] == "했다\n\n(koda: sub-agent · reached the limit of tool calls, so it got only this far and reported · tool calls: 4 · files changed with the edit tools: a.py, c.py)"         # no edit that failed, and nothing of what the command did
-    circles = Run(ws, [calls(("explore", {"question": "어디?"})), *[calls(("read_file", {"path": "a.py"}))] * 24, says("못 찾았다"), says("끝")])
+    circles = Run(ws, [calls(("explore", {"question": "어디?"})), *[calls(("read_file", {"path": "a.py"}))] * 24, says("못 찾았다"), says("끝")], work=False)
     circles()
     assert "only repeated the same calls" in circles.texts(-1)[-1] and "changed with the edit tools" not in circles.texts(-1)[-1]           # an explorer changes none
 
@@ -263,7 +263,7 @@ def test_the_time_of_one_does_not_count_its_wait_and_its_name_no_secret(ws, monk
             return says("했다")
         return says("끝") if messages[-1].type == "tool" else calls(("delegate", {"title": f"{key} 를 쓰는 곳", "task": "하나"}), ("delegate", {"title": "b", "task": "둘"}))
 
-    run = Run(ws, [model], koda_agents_at_once=1)
+    run = Run(ws, [model], koda_agents_at_once=1, work=False)
     run()
     assert [e["seconds"] for e in told(run, "ends")] == [50, 50] and [e["title"].partition(" ")[2] for e in told(run, "ends")] == ["를 쓰는 곳", ""] and key[:20] not in str(run.phases)
 
@@ -367,7 +367,7 @@ def test_the_screen_can_tell_whose_call_it_is(ws):
     seen = []
     twice = calls(*[("delegate", {"title": "같은 일", "task": "a.py 를 본다"})] * 2)
     look = lambda messages: says("끝") if messages[-1].type == "tool" else calls(("read_file", {"path": "a.py"}))
-    run = Run(ws, [twice, look, look, look, look, says("다 했다")], callbacks=[ToolActivityHandler(seen.append)])
+    run = Run(ws, [twice, look, look, look, look, says("다 했다")], work=False, callbacks=[ToolActivityHandler(seen.append)])
     run()
     one, two = [e["key"] for e in told(run, "begins")]
     starts = [(m.name, m.about, m.agent, m.starts) for m in seen if type(m).__name__ == "ToolStart"]

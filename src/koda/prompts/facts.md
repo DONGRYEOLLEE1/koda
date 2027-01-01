@@ -39,6 +39,18 @@ There is uncommitted content from before this request in {files}, and this comma
 ## verdict_nothing_done
 Nothing was changed or run in this request.
 
+## verdict_failed_edits
+Every edit attempt failed. Check the tool results before continuing.
+
+## verdict_filtered
+The provider stopped the reply. Check any changes before continuing.
+
+## verdict_unsupported
+The recorded actions do not support the answer.
+
+## verdict_blocked
+The agent reported that it could not complete the requested work.
+
 ## verdict_no_evidence
 The changes could not be checked: {why}
 
@@ -67,6 +79,9 @@ The files changed in the request "{request}" were put back to what they were bef
 
 ## undone_nothing
 No file of the request "{request}" was put back.
+
+## partial_undo
+partially undone · taken back: {restored} · remaining: {remaining}
 
 ## undo_goes
 {path} (removed)

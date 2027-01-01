@@ -10,7 +10,7 @@ from langchain_core.tools import ToolException, tool
 from langchain_core.messages import HumanMessage
 
 from ..artifacts import Drawn
-from ..prompts import load_prompt
+from ..prompts import load_prompt, section
 from ..screen import store
 from ..screen.diff import (
     DEFAULT_TOLERANCE,
@@ -96,9 +96,11 @@ def _play_lines(r) -> list[str]:
 
 
 def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
-    """The three screen evidence tools bound to a workspace and a vision model. ports: says where the servers of this project take connections."""
+    """Without a vision model, renders and comparisons of recorded evidence still work. ports: where servers of this project take connections."""
     async def _parse_image(image: Path, focus: str = "") -> ScreenParse:
         """Parse a resolved image with the vision model and save the parse."""
+        if vision_model is None:
+            raise ToolException(section("tools/screen_diff", "needs_vision"))
         rel = store.relative_path(ws, image)
         sha = store.file_sha256(image)
         source = "render" if store.is_render_path(ws, image) else "image"
@@ -184,7 +186,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> tuple[str, Drawn]:
         """Renders an HTML file in the workspace (opened as file://) or a URL at http://localhost or http://127.0.0.1 without a window,
         saves .koda/renders/<name>.png and the DOM boxes (<name>.dom.json), and reports the console errors that came up while it ran. The user's browser
-        is not used. Outside networks such as a CDN and files outside the workspace are blocked. Of servers at other ports only those get through that you have started or that run in the working folder (when script is given for a page that is opened as a file, they are blocked too. Then serve the page from a server as well). Pass the PNG path in the first line to parse_screen or screen_diff.
+        is not used. Outside networks such as a CDN and files outside the workspace are blocked. Of servers at other ports only those get through that you have started or that run in the working folder (when script is given for a page that is opened as a file, they are blocked too. Then serve the page from a server as well). Pass the PNG path in the first line to screen_diff.
         viewport is WxH (200 to 2000 each), full_page is the whole document (up to a height of 4000px). When name is empty, it is made from the path of the target, and the same name overwrites the render before.
         script is JavaScript that runs in the page before the picture is taken. Use it to press buttons and type text and see whether it really works. Do not build a fake DOM, check with this.
         await can be used (up to 10 seconds), and the value that you return comes back. Example: `document.querySelector('#title').value = 'milk'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
@@ -221,6 +223,8 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         lines += [f"Console: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... and {len(r.console_errors) - MAX_CONSOLE_LINES} more")
+        if vision_model is None:
+            lines.append(section("tools/render_page", "not_seen"))
         return "\n".join(lines), Drawn(r.png.read_bytes(), r.png.stem)
 
     def _classify(rel: str) -> _Input:
@@ -282,7 +286,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         inp.stale = inp.stale or stale
         return cached or await _parse_image(inp.path)
 
-    @tool
+    @tool(description=section("tools/screen_diff", "without_images") if vision_model is None else None)
     async def screen_diff(before: str, after: str, tolerance: int = 0) -> str:
         """Compares two screens. The inputs are paths of a render PNG (.koda/renders/<name>.png), of an image in the workspace or of a .parse.json in .koda/renders/.
         When the pixels are the same, they are equal at once. When both are renders, they are compared in px by their DOM boxes (tolerance is in px, 0 means 2px).
@@ -321,4 +325,4 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         store.save_diff(ws, result)
         return render_diff(result)
 
-    return [parse_screen, render_page, screen_diff]
+    return [render_page, screen_diff] if vision_model is None else [parse_screen, render_page, screen_diff]

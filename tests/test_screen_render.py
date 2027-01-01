@@ -316,6 +316,11 @@ def leak():
 @pytest.fixture(scope="module")
 def served(site, leak):
     leak_port = leak[0]
+    (site.root / "site" / "served.html").write_text(
+        "<!doctype html><html><head><link rel='stylesheet' href='style.css'>"
+        "<script src='http://127.0.0.1:1/x.js'></script></head><body><h1>served</h1></body></html>",
+        encoding="utf-8",
+    )
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a, **k):
@@ -341,11 +346,6 @@ def served(site, leak):
 
 
 def test_localhost_url_allows_same_origin_only(site, served):
-    (site.root / "site" / "served.html").write_text(
-        "<!doctype html><html><head><link rel='stylesheet' href='style.css'>"
-        "<script src='http://127.0.0.1:1/x.js'></script></head><body><h1>served</h1></body></html>",
-        encoding="utf-8",
-    )
     r = render(site, f"http://127.0.0.1:{served}/served.html")
 
     assert r.name == f"127.0.0.1_{served}_served.html"

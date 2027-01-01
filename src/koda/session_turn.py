@@ -49,7 +49,7 @@ class SessionTurn:
         did, log = self.log.digest(), self.session.transcript
         answer = log.answer       # it stands on the screen, whatever its check would have said
         if did or answer:         # before the note, which ends the request in the log: nobody would store it after that
-            self._store(log.asked or self.task, answer, "unverified" if answer and self.log.checkpoint is not None else None, fact("end_stopped") if leaving else why, error, leaving)         # an older koda knows no other word for it
+            self._store(log.asked or self.task, answer, "unverified" if answer else None, fact("end_stopped") if leaving else why, error, leaving)         # an older koda knows no other word for it
         elif leaving:
             return ""
         else:

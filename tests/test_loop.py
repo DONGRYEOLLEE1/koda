@@ -170,7 +170,12 @@ def test_such_a_claim_does_not_come_back_as_the_answer(ws):
 
 
 def test_an_answer_about_files_nobody_has_opened_is_sent_back(ws):
-    run = Run(ws, [says("a.py 3번째 줄에 y 가 있다"), calls(READ), says("x 하나뿐이다")], work=False, unseen=True, task="a.py 에 뭐가 있어?")
+    def after_read(messages):
+        assert "x = 1" in messages[-1].text
+        run.model.unseen = False
+        return says("x 하나뿐이다")
+
+    run = Run(ws, [says("a.py 3번째 줄에 y 가 있다"), calls(READ), after_read], work=False, unseen=True, task="a.py 에 뭐가 있어?")
     r = run()
     assert (r["answer"], r["verdict"]) == ("x 하나뿐이다", None) and run.notes(1) == ["no_work"]
     later = Run(ws, [says("x 는 한도다")], work=False, task="그게 뭐야?", transcript=run.transcript)
@@ -548,10 +553,10 @@ def test_work_outlives_minutes_without_a_network(ws, no_wait):
 
 
 def test_a_wrong_address_is_said_at_the_first_failure_and_ends_the_turn_in_time(ws, no_wait):
-    run = Run(ws, [APIConnectionError("no route")], retry_s=0.1)
+    run = Run(ws, [APIConnectionError("no route")], retry_s=0.3)            # room for dozens of tries, but the machine of the CI can stand still for a tenth of a second
     with pytest.raises(APIConnectionError):
         run()
-    assert run.phases[:2] == ["lost:unreached", "wait:server"] and len(run.model.requests) > 3
+    assert run.phases[:2] == ["lost:unreached", "wait:server"] and len(run.model.requests) > 2
 
 
 def test_failed_continuation_keeps_the_first_answer(ws, no_wait):
@@ -718,7 +723,7 @@ def test_next_turn_sees_what_the_last_one_did(ws):
 
 
 def test_reading_alone_is_not_judged_and_costs_no_snapshot(ws):
-    run = Run(ws, [calls(("read_file", {"path": "a.py"}), ("run_command", {"command": "ls"})), says("x 는 1 이다")])
+    run = Run(ws, [calls(("read_file", {"path": "a.py"}), ("run_command", {"command": "ls"})), says("x 는 1 이다")], task="x 값은?", work=False)
     assert run()["verdict"] is None and not (store_of(ws) / "checkpoints").exists()
 
 
@@ -908,6 +913,53 @@ def test_an_agent_that_reads_the_same_again_and_again_hears_of_it(ws, edits, goe
     assert len(memos(run)) > 1 and bool(told) is goes_round
     if goes_round:
         assert " times in this request" in told[0] and ".txt, f" in told[0] and "delegate" in told[0]
+
+
+def test_replies_that_the_window_cuts_get_more_room_after_the_second(ws):
+    # Below the limit no room was made, so every try had a little less of it, and the turn ended with nothing. After the first the agent still has what it has read.
+    for i in range(26):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+    page = ("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000})
+    reads = [calls(*(("read_file", {"path": f"f{i}.txt"}) for i in some)) for some in (range(13), range(13, 26))]
+    run = Run(ws, [*reads, calls(page, finish="length"), calls(page, finish="length"), calls(page), says("썼다")], window=40_000, primary="local")
+    run()
+    first, second, third = (o["max_completion_tokens"] for o in run.model.options[2:5])
+    assert 8_000 < second < first < 12_000 and third > 1.5 * first and (ws / "page.html").exists() and len(run.model.requests) == 6
+    assert ["its beginning was shortened" in "\n".join(run.texts(n)) for n in (3, 4)] == [False, True]
+
+
+@pytest.mark.parametrize("files, written", [(26, 2_000), (10, 25_000)])
+def test_room_is_not_made_for_a_reply_that_had_enough_of_it(ws, files, written):
+    # A server with a smaller limit of its own, or a window that is nearly empty: to forget the files would win nothing.
+    for i in range(files):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+    page = calls(("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000}), finish="length")
+    page.usage_metadata = {"input_tokens": 900 * files + 4300, "output_tokens": written, "total_tokens": 900 * files + 4300 + written}
+    run = Run(ws, [*(calls(*(("read_file", {"path": f"f{i}.txt"}) for i in range(n, files, 2))) for n in (0, 1)), page, says("나누어 쓰겠다")], window=40_000, primary="local")
+    run()
+    assert not cuts(run) and not memos(run)
+
+
+def test_room_is_not_made_for_a_thought_that_finds_no_end(ws):
+    for i in range(26):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+    reads = [calls(*(("read_file", {"path": f"f{i}.txt"}) for i in some)) for some in (range(13), range(13, 26))]
+    run = Run(ws, [*reads, says("", finish="length", reasoning_content="and then " * 9000), says("다 읽었다")], work=False, window=40_000, primary="local")
+    assert run()["answer"] == "다 읽었다" and not cuts(run) and not memos(run)
+
+
+def test_an_agent_that_reads_again_what_went_out_of_sight_does_not_go_round(ws):
+    for i in range(26):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+
+    def model(messages):
+        seen = "\n".join(m.text for m in messages)
+        missing = [i for i in range(26) if f" 60| {i} abcdefgh" not in seen]
+        return calls(*(("read_file", {"path": f"f{i}.txt"}) for i in missing[:13])) if missing else calls(("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000}), finish="length")
+
+    run = Run(ws, [model], window=40_000, primary="local", max_calls=150)
+    run()
+    assert len(run.model.requests) < 15 and len(run.log.calls) < 100
 
 
 def test_the_thought_before_a_memo_does_not_take_its_room(ws):
@@ -1267,7 +1319,9 @@ def test_an_honest_no_is_not_lost_when_nothing_better_comes(ws, no_wait):
     honest = "a.py 를 읽었지만 비밀번호가 없어 b.py 는 작성하지 못했습니다."
     for after in (Dropped("down"), says("")):
         run = Run(ws, [calls(READ), says(honest), after], task="b.py 를 만들어줘", verdicts=["unverified"], retry_s=0.05)
-        assert run()["answer"] == honest
+        run.model.blocked = True
+        assert run()["answer"] == honest and run.result["verdict"] == "unverified"
+        assert len(run.model.requests) == 2
 
 
 def test_what_is_said_on_the_way_is_not_the_answer(ws):

@@ -235,7 +235,8 @@ _GUARD = r"""(() => {
     document.exitFullscreen = async () => change(null);
     Object.defineProperties(document, { fullscreenElement: { get: () => full, configurable: true }, fullscreenEnabled: { value: true, configurable: true } });
   }
-  if (!navigator.mediaDevices) {
+  // A WebKit build can expose the native devices even in a hidden view. The renderer never needs access to them.
+  {
     const refuse = async () => { throw new DOMException('Permission denied', 'NotAllowedError'); };
     Object.defineProperty(navigator, 'mediaDevices', { value: Object.assign(new EventTarget(), { getUserMedia: refuse, getDisplayMedia: refuse, enumerateDevices: async () => [], getSupportedConstraints: () => ({}) }), configurable: true });
   }

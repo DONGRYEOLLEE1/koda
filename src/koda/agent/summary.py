@@ -36,10 +36,12 @@ def compose(transcript: Transcript, first: int, current: int, did: dict[int, str
     did: a line on each request, by its entry. room: tokens it may take, and as many again for the words of the running request.
     Where that is not enough, what the requests have done goes first, then all but the beginning of long words, and at last the oldest requests."""
     head, tail = note_text("summary"), [*_memos(transcript, first), facts]
+    starts = [n for n, *_ in transcript.requests(first)]
     if current < first:
         tail.insert(-1, note_text("running", step=current, did=did.get(current) or "not known"))
+        if current in starts:
+            tail.insert(-1, note_text("request_number", number=starts.index(current) + 1))
     left, kept, sizes = max(room // 4, room - text_tokens("".join([head, *tail]))), {}, {}          # a long memo takes no request away
-    starts = [n for n, *_ in transcript.requests(first)]
     steps = {n: transcript.entries[n:end] for n, end in zip(starts, [*starts[1:], first])}
 
     def put(n: int, line: str, most: int, cost: float) -> bool:

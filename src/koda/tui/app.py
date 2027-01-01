@@ -38,7 +38,7 @@ from ..config import DEFAULT_CONTEXT_BUDGET, gone_settings, keep_setting, reason
 from ..facts import fact, stored
 from ..gitinfo import git_ref
 from ..proc import before_a_signal, still_up
-from ..llm import match_local_server, window_of
+from ..llm import match_local_server, settings_key, window_of
 from ..mcp import (child_log_path, config_path, connect_mcp, connect_server, disconnect_server, find_config,
                    log_size, mcp_dirs, remove_config, set_enabled, write_config)
 from ..memory import SCOPES, Memory, parse_remember
@@ -407,7 +407,7 @@ class KodaTui(App):
     """
 
     def __init__(self, ws, session, memory, mcp_dirs: list | None, auto_yes: bool, run_task_fn=None,
-                 model_name: str = "", settings=None, notice: str = "", window: int = 0):
+                 model_name: str = "", settings=None, notice: str = "", window: int = 0, images: bool = True):
         """mcp_dirs: None for no servers. notice: what the user hears first."""
         super().__init__()
         self._ws = ws
@@ -420,6 +420,7 @@ class KodaTui(App):
         self._settings = settings
         self._model_name = model_name         # the one that answers, which can be another than the settings name
         self._window = window                 # ... and its window, as the server says
+        self._images = images
         self._mcp_dirs = mcp_dirs
         self._mcp: list = []
         self._mcp_tools: list = []
@@ -627,6 +628,10 @@ class KodaTui(App):
     # --- the status line and what takes up the window of the model ---
 
     @property
+    def _meter(self) -> str:
+        return settings_key(self._settings, self._model_name) if self._settings else ""
+
+    @property
     def _ctx_budget(self) -> int:
         """The window the agent works with, which finds it out by itself at every turn."""
         if self._settings is None:
@@ -652,7 +657,7 @@ class KodaTui(App):
             def size(*parts) -> int:
                 return count_tokens([SystemMessage(system_prompt("koda", *parts))])
 
-            skills, builtin = load_skills(self._ws.root), tools_of(self.runner.session, self._ws)
+            skills, builtin = load_skills(self._ws.root), tools_of(self.runner.session, self._ws, images=self._images)
             base, with_skills = size(), size(skills)            # the differences are what the skills and the memory take
             with_memory = size(skills, None, self._memory.read())
             items = sum(len(self._memory.items(k)) for k in SCOPES)
@@ -672,7 +677,7 @@ class KodaTui(App):
         rows = self._static_rows()
         talk = max(0, self._ctx_tokens(run) - sum(tok for _, tok, _, _ in rows))
         from ..agent.context import full_from
-        left = max(0, full_from(self._ctx_budget) - self._ctx_tokens(run))
+        left = max(0, full_from(self._ctx_budget, local=self._settings is not None and self._settings.primary == "local") - self._ctx_tokens(run))
         return [*rows, (phrase("context.part.conversation"), talk, phrase("context.until_compact", tokens=self._k(left)), "/compact")]
 
     def _grid_cells(self, rows: list) -> list[int]:
@@ -687,13 +692,14 @@ class KodaTui(App):
         """Of the next prompt: what the server counted last, or an estimate before the first answer and behind a cut."""
         from ..agent.context import count_tokens
         transcript = run.session.transcript
-        return transcript.counted or int((sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())) * transcript.ratio)
+        meter = self._meter
+        return transcript.counted_by(meter) or int((sum(tok for _, tok, _, _ in self._static_rows()) + count_tokens(transcript.view())) * transcript.ratio_for(meter))
 
     def _statusline_text(self) -> Text:
         """In a narrow window the branch goes first, then the servers, then the drawing of the gauge."""
         run = self._active
         waiting = sum(bool(r.asked) for r in self._runs.values() if r is not run)
-        self._gauged = run.session.transcript.counted
+        self._gauged = run.session.transcript.counted_by(self._meter)
         used, budget = self._ctx_tokens(run), self._ctx_budget
         ratio = min(1.0, used / budget) if budget else 0.0
         color = self._theme_color("text-success" if ratio < 0.5 else "text-warning" if ratio < 0.8 else "text-error")
@@ -842,7 +848,7 @@ class KodaTui(App):
         t.append(_pad(phrase("context.part.free"), 16))
         t.append(_pad(self._k(free), 8), style="bold")
         t.append(f"{free / budget:.1%}", style=muted)
-        t.append("\n\n  " + phrase("context.counted" if run.session.transcript.counted else "context.estimated"), style=muted)
+        t.append("\n\n  " + phrase("context.counted" if run.session.transcript.counted_by(self._meter) else "context.estimated"), style=muted)
         self.push_screen(InfoScreen(phrase("context.title"), t))
 
     def _thinking(self) -> str:
@@ -890,8 +896,7 @@ class KodaTui(App):
             self.notify(text, severity="warning")
             return
         self._settings = new
-        self._model_name, self._window = new.in_use[0], 0
-        self._refresh_statusline()
+        self._model_is(new, new.in_use[0], 0, True)
         self._look_at_model(switched=True)
 
     def _ask_local_server(self) -> None:
@@ -920,12 +925,14 @@ class KodaTui(App):
         if settings.primary == "local" and not served.id and not switched:         # it is away, and what is known of it stays
             return
         name, url, _ = fitted.in_use
-        self.call_from_thread(self._model_is, settings, name, fitted.context_budget_tokens)
+        self.call_from_thread(self._model_is, settings, name, fitted.context_budget_tokens, served.can_read_images(fitted))
         if switched:
             tell(phrase("model.switched", model=name, address=url) + (f"\n{text}" if text else ""), severity="warning" if text else "information")
 
-    def _model_is(self, settings, name: str, window: int) -> None:
+    def _model_is(self, settings, name: str, window: int, images: bool) -> None:
         if settings is self._settings:      # not after yet another /model
+            if images != self._images:
+                self._images, self._baseline = images, None
             self._model_name, self._window = name, window
             self._refresh_statusline()
 
@@ -1259,7 +1266,7 @@ class KodaTui(App):
                 row.tick(self._spin())
             for step in run.turn.steps.values():
                 step.tick()
-        if run.session.transcript.counted != self._gauged:      # the agent has added a reply, or the conversation has been cut
+        if run.session.transcript.counted_by(self._meter) != self._gauged:      # the agent has added a reply, or the conversation has been cut
             self._refresh_statusline()
         self.query_one(SessionPanel).set_states(self._open_rows(), self._active_id, self._spin())
 
@@ -2085,9 +2092,9 @@ class KodaTui(App):
 
     @staticmethod
     def _tell_undone(run: SessionRun) -> None:
-        undone = {Session.key_of(turn): bool(turn.get("undone")) for turn in run.session.turns}
+        turns = {Session.key_of(turn): turn for turn in run.session.turns}
         for end in run.conv.query(TurnEnd):
-            end.set_undone(undone.get(end.key, False))
+            end.set_undone(turns.get(end.key, {}))
 
     @staticmethod
     def _why_empty(result: dict) -> str:
@@ -2647,18 +2654,19 @@ def run_tui(args, before: Sequence[str] = ()) -> int:
     if (session := open_session(ws, args.resume, args.go_on)) is None:
         return 2
 
-    settings, model_name, window, text = None, "", 0, ""
+    settings, model_name, window, text, images = None, "", 0, "", True
     try:
         from ..config import load_model_settings
         settings = load_model_settings()
-        fitted, _, text = match_local_server(settings)
+        fitted, served, text = match_local_server(settings)
         model_name, window = fitted.in_use[0], fitted.context_budget_tokens
+        images = served.can_read_images(fitted)
     except Exception:       # the screen comes up all the same, and says so when it is asked for something
         pass
 
     app = KodaTui(
         ws, session, Memory(ws.root), None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), auto_yes=args.yolo, settings=settings,
-        model_name=model_name, window=window, notice="\n".join(filter(None, [*before, text, gone_settings()])),
+        model_name=model_name, window=window, images=images, notice="\n".join(filter(None, [*before, text, gone_settings()])),
     )
     log = child_log_path(ws.root)       # of the servers, whose stderr would end up in the middle of the screen
     size = log_size(log)

@@ -11,6 +11,7 @@ from ..diffs import counts, shortened
 from ..notes import ASIDE, AT_WORK, OUTPUT, SUB_AGENTS
 from ..toolnames import EDIT_TOOLS
 from ..tools import ask, todo
+from ..tools.edit import Written
 from ..transcript import text_of
 from ..words import phrase
 from .model import ReasoningEnd, ReplyStart, TodoList, ToolEnd, ToolOutput, ToolStart
@@ -131,8 +132,9 @@ class ToolActivityHandler(BaseCallbackHandler):
         name = self._names.pop(run_id, "")
         if name in (todo.NAME, ask.NAME):
             return
+        diff = beside.diff if isinstance(beside, Written) else beside
         self._post(ToolEnd(run_id, shown(text if ok else phrase("tool.error", text=text)), ok=ok, name=name, agent=AT_WORK.get(),
-                           diff=shortened(redact(beside)[0], _SHOWN) if name in EDIT_TOOLS and beside else ""))
+                           diff=shortened(redact(diff)[0], _SHOWN) if name in EDIT_TOOLS and diff else ""))
 
     @staticmethod
     def _of_the_agent(tags) -> bool:

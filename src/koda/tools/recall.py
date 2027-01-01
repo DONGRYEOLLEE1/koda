@@ -11,6 +11,7 @@ from langchain_core.tools import ToolException, tool
 from ..artifacts import redact
 from ..facts import again
 from ..transcript import Transcript, text_of
+from .undo import undo_mark
 
 _FINDINGS = ("job", "over", "crew", "verify", "doubt", "memo")      # notes that hold a result, or what the agent has written down
 _HITS = 8
@@ -96,7 +97,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
                     text = "\n".join(filter(None, [f"Request: {t.get('task', '')}", f"Answer: {t.get('answer', '')}", f"({again(t['ended'])})" if t.get("ended") else "", f"Done: {t['record']}" if t.get("record") else ""]))
                     if fit := _find(text, words):
                         doubt = " · verification failed" if t.get("verdict") == "fail" else ""
-                        hits.append((fit, f"[{day} · {data.get('title') or p.stem}{doubt}] {_snippet(text, words)}"))
+                        hits.append((fit, f"[{day} · {data.get('title') or p.stem}{doubt}{undo_mark(t)}] {_snippet(text, words)}"))
         return _best(hits)
 
     @tool

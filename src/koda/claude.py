@@ -189,13 +189,13 @@ class ClaudeChat(BaseChatModel):
 
     async def _events(self, messages, **kw):
         """The events of one reply."""
-        from .llm import ask, first_thought          # which builds on this module
+        from .llm import ask, first_thought, model_key          # which builds on this module
         client = self._client()
 
         async def send(left_out: tuple):
             return await client.beta.messages.create(**self._request(messages, left_out=left_out, **kw), stream=True)
 
-        kind, optional = (self.base_url, self.model_name, self.reasoning_effort), ("effort",) * bool(self.reasoning_effort)
+        kind, optional = (model_key(self), self.reasoning_effort), ("effort",) * bool(self.reasoning_effort)
         events = await ask(send, kind, optional, bool(kw.get("answer_as")), self.tell, first_thought(messages))
         async with events:
             try:

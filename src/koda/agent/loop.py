@@ -16,15 +16,16 @@ from langchain_core.messages import SystemMessage, ToolMessage
 
 from ..config import RETRY_S
 from ..facts import fact, stored
-from ..llm import asked_to_wait, ends_well, how_lost, is_overflow, is_transient, remember_window
+from ..llm import asked_to_wait, ends_well, how_lost, is_overflow, is_transient, model_key, remember_window, thinking_for
 from ..notes import ASIDE, note
 from ..prompts import note_text
+from ..seen import pending_reads
 from ..toolnames import EDIT_TOOLS
 from ..transcript import SUMMARY, Entry, Transcript, text_of
 from ..words import said
 from .calls import Calls
-from .context import Context, count_tokens, first_tokens
-from .replies import broken_off, receive, sort_out, was_cut, went_round
+from .context import Context, count_tokens, first_tokens, thought_tokens
+from .replies import broken_off, filtered, receive, sort_out, was_cut, went_round
 from .summary import compose
 
 _WAITS_S = (2, 4, 8, 16, 30)    # seconds before each next try of a call that a lost server did not answer. The last one holds from then on
@@ -41,6 +42,7 @@ class Stop:
     answer: str = ""
     finish: str = "unknown"
     taken_back: bool = False
+    reasoning_tokens: int = 0
 
     @property
     def empty(self) -> bool:
@@ -108,7 +110,10 @@ class Loop:
         calls.on_change = lambda id, args: transcript.add("change", call=id, args=args)          # for the next koda, should this one be killed in it
         self.unseen, self.retry_s = unseen, retry_s
         self.turn = Turn("")
+        self._extend = False
         self._bad = 0               # replies in a row nobody could use
+        self._room = 0              # tokens the last reply was given because the window had no more, 0 for the model's own limit
+        self._cleared = 0           # entry at which room was made for a reply that was cut, in this request
         self.tokens = Tokens()
         tools = list(calls.tools.values())
         self._with_tools = model.bind_tools(tools) if tools else model
@@ -119,13 +124,21 @@ class Loop:
 
     async def run(self, turn: Turn, checks: list[Check]) -> Stop:
         turn.start = self.context.request = self.transcript.user(turn.task).n
-        self.turn = turn
+        self.turn, self._cleared = turn, 0
         try:
-            return await self.settle(checks)
+            return await self.settle([Check("thinking", self._thinking), *checks])
         except BaseException:       # stopped by the user, or the server is gone: the conversation has to stay one that can go on
             self.transcript.close_calls(self.calls.begun)
             self.heard()            # what only a sub-agent has heard until now
             raise
+
+    async def _thinking(self, stop: Stop) -> str:
+        """A local server may end a thought at the limit and report a normal stop before the model has taken action. A thought far beyond the limit was
+        not ended by it: some servers refuse the limit or pass over it."""
+        limit = getattr(self.model, "auto_thinking_budget", 0)
+        if limit <= stop.reasoning_tokens < 1.25 * limit and stop.finish == "stop" and not self.calls.limits.over and "thinking" not in self.turn.objections:
+            return note_text("thinking_limit")
+        return ""
 
     async def settle(self, checks: list[Check]) -> Stop:
         best: Stop | None = None        # the last answer with text: a continuation that breaks or says nothing must not lose it
@@ -146,10 +159,14 @@ class Loop:
                 stop.answer, stop.taken_back = best.answer, best.taken_back
             if not stop.empty:
                 best = stop
-            for check in checks if stop.finish != "content_filter" else ():       # the service would only end the next one as well
+            if stop.finish == "content_filter":
+                # A filter notice can contain text, but it cannot confirm completion. Do not ask for the filtered content again.
+                turn.verdict, turn.verify_detail = "unverified", fact("verdict_filtered")
+                return stop
+            for check in checks:
                 text, before = await check.run(stop), turn.objections.count(check.name)
                 if text and before < check.times and (check.name == "empty" or not self.calls.limits.spent):
-                    if check.name == "no_work":     # a claim without any work is nothing to fall back on
+                    if check.name == "no_work" and not self.calls.limits.used:          # a claim without any work is nothing to fall back on
                         best = None
                     if check.name != "empty":       # new instructions, so what the agent was stuck in before does not count against it
                         self.calls.limits.forgive()
@@ -160,6 +177,7 @@ class Loop:
                         stop.taken_back = True
                         self.on_phase(f"sent_back:{check.name}")
                         self.transcript.note(check.name, text)
+                    self._extend = check.name == "thinking"
                     turn.objections.append(check.name)
                     break
             else:
@@ -179,22 +197,43 @@ class Loop:
                 told = True
                 self.transcript.note("limit", note_text("limit", why=over))
             reply = await self.reply(answer_only=bool(over))
+            if (reads := self.transcript.reads) and not filtered(reply):        # also of a turn that was broken off behind them: this request has shown them
+                shortened = self.transcript.limits
+                for result in self.transcript.unread():
+                    if result.n not in shortened and result.data["ok"] and (accept := reads.get(result.data["call"])):
+                        accept()
+                reads.clear()
+            self._extend = False
             got = sort_out(reply, self.calls.tools)
             if went_round(reply):       # what was dropped goes from the screen too
                 self.on_phase("lost:endless")
             if got.keep is not None:
-                self.transcript.ai(got.keep)
+                self.transcript.ai(got.keep, meter=self.context.meter)
             for answer in got.answers:
                 self.transcript.tool(answer)
             self._bad = self._bad + 1 if got.bad or over and got.calls else 0       # some servers know no tool_choice
             stuck = self._bad > _BAD_IN_A_ROW
             if got.note and not stuck:
                 self.transcript.note("cut", got.note)
+            if not stuck and self._cut_short(reply):
+                self._cleared = len(self.transcript.entries)
+                await self.make_room()
             if got.calls:
-                await self.calls.run(got.calls, self._ended)
+                with pending_reads() as self.transcript.reads:
+                    await self.calls.run(got.calls, self._ended)
             if stuck or not got.calls and not got.bad:
                 finish = (reply.response_metadata or {}).get("finish_reason") or "unknown"
-                return Stop(self.transcript.answer_since(since).strip("\n"), finish)
+                return Stop(self.transcript.answer_since(since).strip("\n"), finish, reasoning_tokens=thought_tokens(reply, self.context.ratio))
+
+    def _cut_short(self, reply) -> bool:
+        """Whether replies keep ending for want of room in the window, and not at a limit of the model's own, and a cut of the conversation would give the next
+        one much more. After the first one the model hears that it has to write in smaller parts, and for that it needs what it has read in sight. Only once until
+        something is written: whoever has to read again what went out of sight would go round."""
+        written, context = (reply.usage_metadata or {}).get("output_tokens") or self._room, self.context
+        if self._bad < 2 or not was_cut(reply) or not self._room or written < 0.9 * self._room or context.size() < context.limit - context.space // 2:
+            return False
+        since = self.transcript.entries[self._cleared:] if self._cleared else None
+        return since is None or any(e.kind == "tool" and e.data["ok"] and e.data["name"] in EDIT_TOOLS for e in since)
 
     def _ended(self, result: ToolMessage) -> None:
         self.transcript.tool(result)
@@ -238,7 +277,11 @@ class Loop:
         """One reply to these messages. A lost connection or a busy server repeats only this call, until retry_s is over.
         aside: it stands beside the conversation, so nothing of it is shown."""
         options = {"max_completion_tokens": tokens} if tokens else {}
-        name, silent, lost_at = getattr(self.model, "model_name", ""), False, None
+        if not aside:
+            self._room = tokens or 0
+        if aside or self._extend:       # a memo may get little room, and it must not all go into the thought
+            options.update(thinking_for(self.model, tokens or self.context.max_output, longer=not aside))
+        key, silent, lost_at = model_key(self.model), False, None
         watch = not aside and self._bad < _BAD_IN_A_ROW         # what goes round at every try is what the user wants, or all there will be
 
         def shown(text: str) -> None:
@@ -253,10 +296,12 @@ class Loop:
                 stream = model.astream([self.system, *messages], self._aside if aside else self.config, **options)
                 reply = await receive(stream, shown, self.on_phase, watch=watch)
                 self.tokens.count(reply.usage_metadata)
-                if broken_off(reply, ends_well.get(name, True) and not silent):
+                if not aside:
+                    self.context.measure(reply.usage_metadata)
+                if broken_off(reply, ends_well.get(key, True) and not silent):
                     silent = True           # twice in a row it is the way of this server
                     raise ConnectionError("the server broke off in the middle of a reply")
-                ends_well[name] = bool((reply.response_metadata or {}).get("finish_reason"))
+                ends_well[key] = bool((reply.response_metadata or {}).get("finish_reason"))
                 return reply
             except Exception as e:
                 now, pause, first = time.monotonic(), max(wait, asked_to_wait(e)), lost_at is None
@@ -357,10 +402,11 @@ class Loop:
     def start_over(self, first: int) -> None:
         """A summary in the place of everything in front of entry `first`. The server has to read much of the conversation again now, so this is the
         time for a new system prompt too."""
-        text = compose(self.transcript, first, self.turn.start, self.did(), self.facts(), self.context.summary_room)
-        self.transcript.add(SUMMARY, text=text, keep=first, ratio=self.context.ratio)
         if self._new_head:
             self.system = SystemMessage(self._new_head())
+            self.context.set_system(self.system)
+        text = compose(self.transcript, first, self.turn.start, self.did(), self.facts(), self.context.summary_room)
+        self.transcript.add(SUMMARY, text=text, keep=first, ratio=self.context.ratio, meter=self.context.meter)
 
     async def compact(self) -> None:
         """/compact: a summary at once, of everything in front of the last reply. No request is running. Nothing happens where the memo could be longer."""

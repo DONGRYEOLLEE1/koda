@@ -51,6 +51,12 @@ The request you are working on now is [{step}], and it is not finished yet. Do n
 ## go_on
 The answer was cut off at the output limit. Do not repeat the same content, go on writing from where it broke off.
 
+## request_number
+Request {number} in this session, counting all requests including questions. Messages added while a request runs are part of that request.
+
+## thinking_limit
+Your thinking was ended at its limit, so the answer you have just written may have come too early. It was not delivered. Look at the request and the results above. If work is left, go on with it, and do not repeat what has succeeded. If nothing is left, write the whole answer again. Only the last answer is read, so it must not merely say that the work is done.
+
 ## thought_too_long
 The thinking used up the output limit, so there was neither an answer nor a tool call. Decide only the next step, briefly, and call a tool or answer at once. If an answer that you were writing was cut off before this, go on writing from where it broke off.
 
@@ -82,7 +88,23 @@ What the user has seen of the answer that was being written: {seen}
 
 ## undone
 With /undo the user has taken back what was changed in the request "{task}". These files have the content from before that request: {files}
-Where the files are as they were right before the undo: {aside}
+Where koda put the files it replaced or removed during this undo: {aside}
+
+## partly_undone
+After /undo the request "{task}" is {scope}.
+Where koda put the files it replaced or removed during this undo: {aside}
+
+## undo_list
+This list describes earlier changes, the newest first. Nothing was restored yet. Call undo with the chosen id to restore eligible files. Each path is checked independently. Files that changed again after that request will be skipped even with everything=true. Files that the user or another session changed while it ran go back with everything=true, so name them and ask first. To take back several requests, take one after the other, the newest first. Read the result before reporting what was restored.
+
+## undo_changed_since
+These paths no longer matched the recorded state after the earlier request, so they were left untouched: {paths}
+
+## undo_left
+Other paths left in place: {paths}. Their content was not recorded (secrets, very large files, what git ignores), or they are older than the request (unpacked, moved or copied here, so this may be the only copy), or they could not be written. The record does not establish which of these holds for each.
+
+## undo_aside
+Copies of the files replaced or removed during this undo: {paths}. Location: {aside}. Skipped files were not copied there.
 
 ## shortened
 To save room, only both ends of {chars} characters are kept. Full text: recall(step={step})
@@ -118,7 +140,7 @@ Before this, `{failed}` ended with exit_code={code}, and this command, which add
 The output is long, so its middle was left out. See the whole with read_artifact('{id}', start_line, end_line). Lines in all: {lines}.
 
 ## no_picture
-{kind}: a picture or file that a tool has returned cannot be put here. Use a tool that gives its result as text, or save it to a file and look at it with analyze_image.
+{kind}: a picture or file that a tool has returned cannot be put here. Use a tool that gives its result as text. If analyze_image is available, you can also save the picture to a file and inspect it there.
 
 ## no_such_tool
 There is no tool '{tool}'. Tools that you can use: {tools}
@@ -254,8 +276,11 @@ The to-do list that you have written
 {todos}
 
 ## no_work
-You have answered this request without using a single tool. You have not really seen, changed or run anything. Now call the tools that are needed, do the work or check it, and answer again on the basis of the results.
+What you have done so far does not support your answer, so it was not delivered. Review the request and the tool results. Carry out the missing work or check the facts, then write the whole answer again from the evidence.
 If it is work that you cannot do, write that you have not done it and why. If it is work that can only be done once the user has decided something, ask that one thing.
+
+## after_question
+This call did not run. Read the answer to your question before deciding what to do next.
 
 ## began_earlier
 this command was started before the edits above

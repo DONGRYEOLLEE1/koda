@@ -31,6 +31,7 @@ from uuid import uuid4
 from .credentials import names_secret, redact
 from .config import store_of
 from .diffs import fair_share
+from .editlock import writing
 from .facts import fact, stored
 from .files import (
     GIT_TIMEOUT_S,
@@ -130,6 +131,7 @@ class Plan(NamedTuple):
     others: list[Change]        # changed by a command of the turn, by the user or by another session. Nobody knows which
     stays: dict[str, str]       # as in Work, with what has changed since
     ran: list[str] = []         # the commands of the turn, and what it has asked of servers
+    changed_since: frozenset[str] = frozenset()
 
     @property
     def without_others(self) -> dict[str, str]:
@@ -523,7 +525,13 @@ class Checkpoints:
         own = self._possible([c for c in changes if c.own])
         others = sorted({*self._possible(changes)} - {*own})
         since = {c.path: "" for c in {*changes} - {*own, *others} if not self._is(c.path, c.old, c.old_mode)}
-        return Plan(own, others, kept["stays"] | since, kept.get("ran", []))
+        return Plan(own, others, kept["stays"] | since, kept.get("ran", []), frozenset(since))
+
+    def left_out(self, record: str) -> set[str]:
+        """What was there before a turn without being recorded: packages, and what git ignores. A folder ends with "/"."""
+        with suppress(OSError, ValueError, KeyError):
+            return {*self._about(self._kept(record)["before"])["left_out"]}
+        return set()
 
     def undo(self, record: str, others: bool = False) -> tuple[list[Change], dict[str, str], str]:
         """Puts the files of a turn back: (what went back, what stays, the folder where the replaced files are now).
@@ -535,6 +543,7 @@ class Checkpoints:
         closed = kept["modes"] if "files" in kept else self._about(kept["before"])["closed"]
         restored, stays, why = [], dict(plan.stays if others else plan.without_others), None
         aside = self.dir.parent / "undone" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:4]}"
+        root = self.root.resolve()
         with tempfile.TemporaryFile() as contents:
             if ids := [c.old for c in todo if c.old]:
                 self._git("cat-file", "--batch", stdin=self._lines(ids), stdout=contents)
@@ -545,7 +554,9 @@ class Checkpoints:
                     data = contents.read(int(head[2]))
                     contents.read(1)
                 try:
-                    self._put_back(c, data, aside, closed.get(c.path) or (0o777 if c.old_mode == "100755" else 0o666))
+                    # Hold just this path from the final comparison through replacement, as the editor does.
+                    with writing(root, root / c.path):
+                        self._put_back(c, data, aside, closed.get(c.path) or (0o777 if c.old_mode == "100755" else 0o666))
                     restored.append(c)
                 except (OSError, ValueError) as e:       # the others can still go back
                     stays[c.path] = ""

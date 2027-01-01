@@ -24,21 +24,21 @@ Any other OpenAI-compatible server (vLLM, a proxy) works with `MODEL`, `OPENAI_B
 When a server refuses a request (400 or 422), koda sends it again with less in it: first the optional fields go, one after the other and the one that the refusal names before the rest, and then everything but what a server has to take. What has helped holds for such requests until koda ends, and koda shows you what is left out and what the server had said.
 
 - `REASONING_EFFORT` (unset): how hard the model is asked to think, in the word its server has for it, such as `low`, `high` or `max`. Unset it is `medium` on OpenAI and Anthropic, with `low` for the verdict, and elsewhere nothing is sent, so the model thinks as its maker has set it. `default` sends nothing anywhere, and `none` switches thinking off. What you set holds for the verdict too. During a session `/model effort=high` changes it and `/model effort=off` is `none`; the server reads the whole conversation again once after that.
-- `THINKING_BUDGET` (4096 with `PRIMARY=local`, else unset): tokens after which the server ends a thought, for the agent, the explorer and the sub-agents. Without one a local model can think for many minutes. llama.cpp, vLLM and Splash read it under two different names, and koda sends both. `0` is no limit.
+- `THINKING_BUDGET` limits reasoning per reply for the main agent and sub-agents. The default is 4,096 tokens for `PRIMARY=local` and no limit elsewhere. If a local server reports a normal stop at the automatic limit, koda can ask once per turn whether work remains. That follow-up can raise the limit to 8,192 tokens if there is room. Where the server does not count reasoning apart, as llama.cpp does not, koda takes what the rest of the reply leaves of its total. For a [memo](architecture.md#the-context-window) the limit goes down to half of the reply when little room is left. Set `THINKING_BUDGET` explicitly to keep a fixed limit, or set it to `0` to remove the limit. A budget set in `EXTRA_BODY` also disables the automatic increase.
 - `THINKING_OFF` (`{"reasoning_effort": "none"}`): what a request says, as JSON, to switch thinking off. koda asks for titles and other small judgements that way. Servers differ in it: Qwen on llama.cpp takes `{"chat_template_kwargs": {"enable_thinking": false}}`.
 - `EXTRA_BODY` (`{}`): fields, as JSON, that go with every request to the main model as they are, for what only your server knows, such as `{"top_k": 20}`.
 - `KODA_TEMPERATURE` (unset): sampling of the agent. Unset, nothing is sent and the server uses its own, because at 0 some models repeat the same call and others refuse it. Titles and small judgements run at 0 where a server takes that. Like the next one it carries koda's name, because koda also reads your project's `.env` and an app there may set `TEMPERATURE` for itself.
 - `KODA_MAX_OUTPUT_TOKENS` (32000): upper limit of one reply, thinking included. koda asks for less when the prompt leaves less room, and for 8,192 at most where the answer is a title or a verdict without thinking. A server that refuses this limit gets none, so give the one it takes.
 - `MODEL_SILENCE_S` (900): after so many seconds without a sign of the model server koda takes the connection for dead and asks again. Raise it for a local server that reads long prompts slowly.
 - `KODA_RETRY_S` (300): how many seconds koda goes on asking a model server that does not answer or is overloaded. A server at home may have to load its model first, and a laptop leaves its network for some minutes. 0 ends the turn at the first failure.
-- `STRUCTURED_METHOD` (unset): how verdicts and other answers in a given form are asked for, `json_schema` or `function_calling`. Unset it is `json_schema` on OpenAI, Anthropic and local servers, `function_calling` elsewhere. When every verdict is `unverified`, the server does not take the one in use.
+- `STRUCTURED_METHOD` (unset): how verdicts and other answers in a given form are asked for, `json_schema` or `function_calling`. Unset it is `json_schema` on OpenAI, Anthropic and local servers, `function_calling` elsewhere. If the server rejects the output format, try the other method.
 - `LOCAL_MODEL_NAME`: when it names something the server doesn't have and the server serves exactly one model, koda uses that one and says so.
 - `CONTEXT_BUDGET_TOKENS` (122000): the prompt and the reply together, see [features.md → Context window](features.md#context-window). A local server that reports a smaller window lowers it. When a server refuses a prompt that should have fitted, or has a small limit per minute, set the right size here. koda says so when a local server has a window under 32,000 tokens; start it with a larger one.
-- `KODA_VERIFY` (`true`): whether a second model call judges each turn that has changed or run something. `false` saves that call and its seconds, and no change is judged any more ([how a change is judged](architecture.md#how-a-change-is-judged)).
+- `KODA_VERIFY` defaults to `true`. Set it to `false` to skip the [change verifier](architecture.md#how-a-change-is-judged) and the short check of answers that come from reading. koda still checks answers that no tool has come back for, and reports interrupted replies.
 - `KODA_MAX_CALLS` (1000): tool calls one request may make, and each of its sub-agents by itself. It stops a run that got lost; lower it for runs that nobody watches.
 - `KODA_AGENTS_AT_ONCE` (unset): sub-agents that work side by side. Unset, it is 4, and 1 with a local server, where two requests at once would each run at half the speed.
 - `KODA_MAX_TOOL_OUTPUT` (12000): characters of a tool result that reach the model, at most a tenth of `CONTEXT_BUDGET_TOKENS`. The whole stays readable with `read_artifact`.
-- `KODA_MCP_AUTO_APPROVE`: [safety.md](safety.md) (layer 2) and [mcp/](mcp/README.md) (Korean).
+- `KODA_MCP_AUTO_APPROVE` lists read-only tools that can run without asking. koda still takes a snapshot before such a call, unless the server marks the tool as read-only (`readOnlyHint`). See [safety.md](safety.md) and [mcp/](mcp/README.md) (Korean).
 - `KODA_COMMAND_TIMEOUT` (60): seconds until a shell command goes on in the background as a job. The agent can ask for up to 600 in a call.
 - `KODA_SANDBOX` (`on`): the guard of the operating system around shell commands, see [safety.md](safety.md) (layer 3). `off` where every command fails, as in some containers.
 - `KODA_WRITABLE` (empty): further folders that a command you have approved may write to on Linux, separated as in `PATH`: `~/.gem:~/.composer`. koda knows the stores of the common package managers; with another one an installation ends with `Read-only file system`.
@@ -50,11 +50,11 @@ When a server refuses a request (400 or 422), koda sends it again with less in i
 
 ## Vision model
 
-Image calls (`parse_screen`, `analyze_image`) go to the main model unless these are set. They are asked with thinking off.
+Image calls use the main model with thinking off unless you set `VISION_MODEL`. If the local server explicitly reports text-only input and no vision model is set, koda omits `parse_screen` and `analyze_image`. See [screen evidence](visual.md#tools).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VISION_MODEL` | empty | Model for image calls. Empty means the main model takes them, without thinking. |
+| `VISION_MODEL` | empty | Model for image calls. Set this to use a different model for images. |
 | `VISION_BASE_URL` | empty | Endpoint for that model; empty uses that of the main model. As with the main model, the address says who serves it. |
 | `VISION_API_KEY` | empty | Key for that endpoint; empty uses the one koda has for that address, such as `OPENAI_API_KEY` at OpenAI, and never the key of another host. |
 | `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` on the host of the main model, and the provider elsewhere. |

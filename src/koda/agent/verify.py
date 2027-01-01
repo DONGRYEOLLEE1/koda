@@ -16,7 +16,7 @@ from ..words import screen
 from .context import share, text_tokens
 
 _MOST = 20_000      # tokens the judge reads, at most half of a small window. They are read anew for every verdict
-_GLANCE = 4000      # ... and for the question that comes after every answer without a tool call
+_GLANCE = 4000      # ... and in each half of the short question after an answer that has changed nothing
 _ALL = 10**9
 
 
@@ -90,17 +90,16 @@ async def verify(model, window: int, config=None, *, asked: list[str], answer: s
 
 
 class Grounds(BaseModel):
-    """What speaks against an answer that came without a single tool call."""
+    """The answer after no action, possibly after inspecting the workspace."""
 
-    work: bool = Field(description="true when the request is to change files or to run commands")
-    unseen: bool = Field(description="true when the answer states facts of the workspace that were never seen in this session")
+    work: bool = Field(description="A requested change or command is missing, or the answer claims work that did not happen")
+    unseen: bool = Field(description="The answer states workspace facts unsupported by this session")
+    blocked: bool = Field(default=False, json_schema_extra=no_default, description="The answer explains why the requested work cannot be completed")
 
 
-async def lacks_grounds(model, config=None, *, asked: list[str], before: str, answer: str, seen: str) -> Grounds:
-    """seen: the calls of the session before this request. A judge that could not run has found no fault."""
-    parts = [("Earlier tool calls", seen or "(none)"), ("Previous answer", before), ("Request", "\n".join(asked)), ("Answer", answer)]
-    try:
-        found = await astructured(model, Grounds, [SystemMessage(load_prompt("grounds")), HumanMessage(case_file(parts, _GLANCE))], config)
-    except Exception:
-        found = None
-    return found or Grounds(work=False, unseen=False)
+async def lacks_grounds(model, config=None, *, asked: list[str], before: str, answer: str, seen: str, current: Part = "",
+                        earlier: Part = "", rules: str = "", noted: str = "") -> Grounds | None:
+    """None when the check could not run. earlier, rules, noted: see verify(). They have a room of their own, or long rules would push out what was seen."""
+    known = case_file([("Project rules", rules), ("Memory", noted), ("Earlier requests", earlier)], _GLANCE)
+    parts = [("Earlier tool calls", seen or "(none)"), ("Previous answer", before), ("Request", "\n".join(asked)), ("Current tool results", current or "(none)"), ("Answer", answer)]
+    return await astructured(model, Grounds, [SystemMessage(load_prompt("grounds")), HumanMessage("\n\n".join(filter(None, [known, case_file(parts, _GLANCE)])))], config)

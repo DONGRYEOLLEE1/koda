@@ -521,7 +521,7 @@ def test_failed_verdict_is_marked_in_history(tmp_path):
             await _submit(pilot, "프론트 백엔드 다 죽여줘")
             assert await _wait(pilot, _turn_done(app))
             assert session.turns[0]["answer"].startswith("완료했습니다.") and session.turns[0]["verdict"] == "fail"
-            assert _footers(app) == ["▸ ✗ 완료 · 검증을 통과하지 못함\n    실행된 도구가 없다"]
+            assert _footers(app) == ["▸ ✗ 검증을 통과하지 못함\n    실행된 도구가 없다"]
             await app._replay_history(app._active)              # and so it is when the session is opened again
             assert len(set(_footers(app))) == 1 and len(_footers(app)) == 2
     asyncio.run(go())
@@ -1386,13 +1386,13 @@ def test_slash_command_picker_completes_and_full_command_submits(tmp_path):
 
 
 def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch):
-    # 컨텍스트 게이지는 프롬프트에 실리는 전부(시스템·메모리·스킬·도구 스키마·히스토리·도구 출력)를 모델 예산과 견준다.
+    # The gauge includes the system prompt and tool schemas as well as the conversation.
     from koda.config import ModelSettings
     from koda.tui.app import _GRID_CELLS
     from langchain_core.messages import AIMessage
 
     st = ModelSettings(_env_file=None, model="deepseek-v4-flash", deepseek_api_key="dk", context_budget_tokens=20000)
-    assert ModelSettings(_env_file=None).context_budget_tokens == 122_000   # 기본 예산은 koda 의 구조적 천장
+    assert ModelSettings(_env_file=None).context_budget_tokens == 122_000
 
     def pct(app):
         return int(_static_text(app.query_one("#statusline")).rsplit(" ", 1)[-1].rstrip("%"))
@@ -1404,46 +1404,47 @@ def test_statusline_context_usage_status_and_model_switch(tmp_path, monkeypatch)
         async with app.run_test(size=(120, 30)) as pilot:
             line = _static_text(app.query_one("#statusline"))
             assert line.startswith("deepseek-v4-flash · 묻지 않음 (yolo)") and "컨텍스트" in line
-            assert "대기 중" not in line and "koda" not in line     # 진행 상태는 활동바가 말한다
+            assert "대기 중" not in line and "koda" not in line     # Activity has its own bar.
             base = _fixed(app)
-            assert base > 0                                          # 첫 턴 전에도 고정 몫이 잡힌다
+            assert base > 0
             assert pct(app) == min(100, round(base / 20000 * 100))
 
-            session.transcript.user("질문 " * 3000)                   # 대화가 쌓이면 오른다
+            session.transcript.user("질문 " * 3000)
             app._refresh_statusline()
             await pilot.pause()
             assert pct(app) > round(base / 20000 * 100)
 
-            session.transcript.ai(AIMessage("답", usage_metadata={"input_tokens": 18000, "output_tokens": 1000, "total_tokens": 19000}))
-            app._refresh_statusline()                                # 서버가 센 값이 있으면 그것이 맞다
+            session.transcript.ai(AIMessage("답", usage_metadata={"input_tokens": 18000, "output_tokens": 1000, "total_tokens": 19000}), meter=app._meter)
+            app._refresh_statusline()                                # Only the current model can measure its prompt.
             assert pct(app) == 95
 
             await _submit(pilot, "/status")
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "InfoScreen")
             body = _static_text(app.screen.query_one("#info_body"))
             assert "deepseek-v4-flash (deepseek)" in body
-            assert "세션" in body and "모델" in body and "환경" in body      # 구획으로 나뉜다
-            # 컨텍스트·압축은 /context 로 옮겼다
+            assert "세션" in body and "모델" in body and "환경" in body
+            # Detailed counts belong in /context.
             assert "19k / 20k 토큰" not in body and "줄이기까지" not in body
-            assert "/context" in body                                        # 안내가 남는다
+            assert "/context" in body
             await pilot.press("escape")
             assert await _wait(pilot, lambda: type(app.screen).__name__ != "InfoScreen")
 
-            await _submit(pilot, "/context")                                 # 범주별 내역은 /context 가 맡는다
+            await _submit(pilot, "/context")
             assert await _wait(pilot, lambda: type(app.screen).__name__ == "InfoScreen")
             ctx = _static_text(app.screen.query_one("#info_body"))
             assert "19k / 20k 토큰" in ctx and "서버가 마지막 답에서 센 값" in ctx
             for name in ("시스템 프롬프트", "내장 도구", "MCP 도구", "스킬", "메모리", "대화", "남은 공간"):
                 assert name in ctx
-            assert ctx.count("█") + ctx.count("░") >= _GRID_CELLS            # 10x5 격자
+            assert ctx.count("█") + ctx.count("░") >= _GRID_CELLS
             assert "한 칸 = " in ctx
-            assert "/mcp" in ctx and "/compact" in ctx                       # 줄일 곳을 커맨드로 안내한다
+            assert "/mcp" in ctx and "/compact" in ctx
             await pilot.press("escape")
             assert await _wait(pilot, lambda: type(app.screen).__name__ != "InfoScreen")
             await _submit(pilot, "/model gpt-5.6 key=ok")
             assert await _wait(pilot, lambda: app.runner.settings.model == "gpt-5.6")
             assert app.runner.settings.api_key == "ok" and app.runner.settings.use_responses_api is True
             assert _static_text(app.query_one("#statusline")).startswith("gpt-5.6 · 묻지 않음 (yolo)")
+            assert session.transcript.counted_by(app._meter) == 0 and app._ctx_tokens(app._active) != 19000
     asyncio.run(go())
 
 
@@ -1463,7 +1464,7 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
 
         def reply(used):
             handler.on_chat_model_start({}, [[]], run_id="m")
-            transcript.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": str(used)}], usage_metadata={"input_tokens": used, "output_tokens": 0, "total_tokens": used}))
+            transcript.ai(AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": str(used)}], usage_metadata={"input_tokens": used, "output_tokens": 0, "total_tokens": used}), meter=state["meter"])
 
         transcript.user(task)
         for n, used in enumerate((20_000, 60_000), 1):
@@ -1495,6 +1496,7 @@ def test_bar_and_gauge_follow_a_long_turn(tmp_path):
             def shows(bar="", gauge=""):
                 return lambda: bar in _static_text(app.query_one("#activity")) and _static_text(app.query_one("#statusline")).endswith(gauge)
 
+            state["meter"] = app._meter
             await _submit(pilot, "로그를 다 읽어줘")
             for n, seen in ((1, shows("작업 중", " 20%")), (2, shows("작업 중", " 60%")), (2.5, shows("적는 중")), (3, lambda: _said(app, "오래된 도구 결과를 줄임")), (4, shows("작업 중", " 30%"))):
                 assert await _wait(pilot, seen), n
@@ -1985,6 +1987,37 @@ def test_the_list_of_things_to_do_stands_there_while_the_agent_works(tmp_path):
     asyncio.run(go())
     long = [{"content": f"일 {i}", "status": "completed" if i < 7 else "in_progress" if i == 7 else "pending"} for i in range(20)]
     assert todo_text(long).plain.splitlines() == ["할 일 7/20", " ✓ 일 5", " ✓ 일 6", " ▸ 일 7", " ○ 일 8", " ○ 일 9", " ○ 일 10", "   외 14개"]
+
+
+def test_tool_cost_follows_image_support_on_startup_and_after_a_switch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from koda.agent.context import schema_tokens
+    from koda.agent.run import tools_of
+    from koda.config import ModelSettings
+    from koda.llm import Served
+    import koda.tui.app as A
+
+    settings = ModelSettings(_env_file=None, primary="local", local_model="m")
+    monkeypatch.setattr("koda.config.load_model_settings", lambda *a: settings)
+    monkeypatch.setattr(A, "match_local_server", lambda s: (s, Served("m", text_only=True), ""))
+    monkeypatch.setattr(A.KodaTui, "_refresh_statusline", lambda self: None)
+    seen = []
+
+    def run(app):
+        monkeypatch.setattr(app, "call_from_thread", lambda f, *a: f(*a))
+        without = schema_tokens(tools_of(app.runner.session, app._ws, images=False))
+        all_tools = schema_tokens(tools_of(app.runner.session, app._ws))
+        seen.append(app._static_rows()[1][1])
+        monkeypatch.setattr(A, "match_local_server", lambda s: (s, Served("m"), ""))
+        app._check_model(settings, switched=False)
+        assert seen == [without] and app._static_rows()[1][1] == all_tools > without
+        app._model_is(settings.model_copy(), "old", 8000, False)
+        assert app._static_rows()[1][1] == all_tools
+
+    monkeypatch.setattr(A.KodaTui, "run", run)
+    assert A.run_tui(SimpleNamespace(workspace=str(tmp_path), resume=None, go_on=False, no_mcp=True, mcps_dir=None, yolo=True)) == 0
+    assert seen
 
 
 def test_window_of_the_served_model_ends_with_that_model(tmp_path, monkeypatch):
@@ -2543,9 +2576,10 @@ def test_edit_diff_is_shown_in_conversation_not_folded(tmp_path):
             assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock", "ProcessGroup"])
             # 턴이 끝나 과정이 접혀도 diff 는 그대로 보인다
             app.post_message(ToolEnd("r2", "내용", ok=True, name="read_file"))
-            for w in app._active.turn.widgets:
-                if isinstance(w, ProcessGroup):
-                    w.summarize()
+            groups = lambda: [w for w in app._active.turn.widgets if isinstance(w, ProcessGroup)]
+            assert await _wait(pilot, groups)           # it stands in the conversation a moment before it belongs to the turn
+            for w in groups():
+                w.summarize()
             await pilot.pause()
             assert all(g.collapsed for g in app.query(ProcessGroup))
             assert block.display and block.is_attached
@@ -2679,7 +2713,7 @@ def test_context_rows_total_matches_gauge(tmp_path):
         app = _make_app(tmp_path, None, session=session)
         async with app.run_test() as pilot:
             session.transcript.user("질문")
-            session.transcript.ai(AIMessage("답", usage_metadata={"input_tokens": 90_000, "output_tokens": 500, "total_tokens": 90_500}))
+            session.transcript.ai(AIMessage("답", usage_metadata={"input_tokens": 90_000, "output_tokens": 500, "total_tokens": 90_500}), meter=app._meter)
             await pilot.pause()
             rows = app._context_rows(app._active)
             assert sum(tok for _, tok, _, _ in rows) == app._ctx_tokens(app._active)
@@ -2905,7 +2939,7 @@ def test_what_has_no_answer_comes_back_to_the_prompt(tmp_path, steps, left):
                 return {"read": calls(("read_file", {"path": "a.py"})), "gone": RuntimeError("server gone"), "chinese": says("文件已经读完了，没有问题。")}.get(step) or says("답")
             return reply
 
-        run = Run(ws.root, [play(s) for s in steps], transcript=kw["session"].transcript, log=kw["tool_log"], inbox=kw["inbox"], task=task)
+        run = Run(ws.root, [play(s) for s in steps], work=False, transcript=kw["session"].transcript, log=kw["tool_log"], inbox=kw["inbox"], task=task)
         if steps == ["read", "answer", "wait"]:
             async def judge(stop):
                 state["waiting"] = True
@@ -3344,6 +3378,28 @@ def test_who_reads_further_up_during_a_turn_is_left_there(tmp_path):
             assert await _wait(pilot, _turn_done(app))
             await pilot.pause(0.3)
             assert app._active.conv.scroll_y == 5 and "End" in _static_text(app.query_one("#activity"))         # also when the answer has come
+    asyncio.run(go())
+
+
+def test_partial_undo_is_visible_on_the_existing_and_the_reopened_turn(tmp_path):
+    session = Session(tmp_path)
+    session.add_turn("둘 다 수정", "고쳤다", "pass")
+    turn = session.turns[0]
+
+    async def go():
+        app = _make_app(tmp_path, None, session=session)
+        async with app.run_test(size=(120, 30)) as pilot:
+            assert await _wait(pilot, lambda: bool(app._active.conv.query(TurnEnd)))
+            turn["undo_result"] = {"restored": ["a.py"], "remaining": ["b.py"]}
+            app._tell_undone(app._active)
+            await app._active.conv.mount(TurnEnd(turn))
+            for end in app._active.conv.query(TurnEnd):
+                line = _static_text(end)
+                assert "일부 되돌림" in line and "a.py" in line and "b.py" in line
+            turn["undo_result"] = {"restored": ["a.py", "b.py"], "remaining": []}
+            turn["undone"] = True
+            app._tell_undone(app._active)
+            assert all("되돌림" in _static_text(end) and "일부" not in _static_text(end) for end in app._active.conv.query(TurnEnd))
     asyncio.run(go())
 
 

@@ -30,6 +30,15 @@ def test_read_and_search_tools(make_workspace):
     assert "x.txt:1:hello" in out and "[hits 1-1 of 1]" in out
 
 
+def test_a_hit_beside_a_key_shows_no_piece_of_it(make_workspace):
+    key = "sk-proj-" + "a1B2c3D4" * 20
+    ws = make_workspace({"my app/.env": "PORT=3000\nDB_PASSWORD=correct-horse-battery\n", "one line.json": '{"a": "' + "x" * 900 + f'", "k": "{key}", "needle": 1, "b": "' + "y" * 900 + '"}'})
+    search = {t.name: t for t in make_filesystem_tools(ws)}["search_text"]
+    assert "horse" not in search.invoke({"query": "DB_PASSWORD"}) and "DB_PASSWORD" in search.invoke({"query": "DB_PASSWORD"})
+    found = search.invoke({"query": "needle"})
+    assert "needle" in found and "a1B2c3D4" not in found
+
+
 def test_search_text_caps_hits(make_workspace):
     src = "\n".join("match here" for _ in range(50)) + "\n"
     tools = {t.name: t for t in make_filesystem_tools(make_workspace({"m.txt": src}))}

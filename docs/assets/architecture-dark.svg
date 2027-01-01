@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1276" viewBox="0 0 1600 1276" role="img" aria-labelledby="arch-title arch-desc" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, &quot;Helvetica Neue&quot;, Arial, &quot;Noto Sans&quot;, sans-serif">
 <title id="arch-title">koda architecture: one agent, one conversation</title>
-<desc id="arch-desc">koda architecture, from top to bottom. koda, koda chat and koda run put a request into one conversation per session. The agent loop asks the model for a reply and runs the tools it calls. When a reply calls none, five checks look at the result: an empty answer, another language, a command that still runs, an answer without a single tool call, and a verifier that reads the diff of two snapshots, koda's own log of the tool calls and the earlier requests. The first that objects sends a note back into the same conversation. Every tool call passes limits, the deny gate, approval, the workspace sandbox and the masking of credentials. The prompt grows only at its end; when the window is nearly full, a memo, shortened old results or a summary of the oldest part make room. Conversations, snapshots and memory lie in the home folder, not in the workspace</desc>
+<desc id="arch-desc">koda runs tools in a single conversation. It checks the answer against the request and tool results, and checks changes against a pair of snapshots. A failed check can send the agent back to the same conversation.</desc>
 <defs><marker id="arch-arrow-muted" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#6e77a6"/></marker><marker id="arch-arrow-primary" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#7c74f4"/></marker><marker id="arch-arrow-rose" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#f7768e"/></marker><marker id="arch-arrow-green" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#7ee787"/></marker></defs>
 <rect width="1600" height="1276" fill="#191a24"/>
 <text x="48" y="66" font-size="36" fill="#c0caf5"><tspan fill="#e6e9ff" font-weight="800">koda</tspan><tspan fill="#9aa5ce" font-weight="400">  one agent, one conversation</tspan></text>
@@ -46,20 +46,23 @@
 <text x="504" y="472" font-size="24" font-weight="700" fill="#e6e9ff" data-box="arch-checks">checks on the result, in order</text>
 <circle cx="515" cy="500" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="515" y="504.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">1</text>
-<text x="533" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">is the answer empty?</text>
+<text x="533" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">reasoning limit reached?</text>
 <circle cx="515" cy="530" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="515" y="534.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">2</text>
-<text x="533" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">is it in another language?</text>
+<text x="533" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">empty answer?</text>
 <circle cx="515" cy="560" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="515" y="564.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">3</text>
-<text x="533" y="566" font-size="18" fill="#c0caf5" data-box="arch-checks">does a command still run?</text>
+<text x="533" y="566" font-size="18" fill="#c0caf5" data-box="arch-checks">unexpected language?</text>
 <circle cx="795" cy="500" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="795" y="504.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">4</text>
-<text x="813" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">was no tool called?</text>
-<circle cx="795" cy="530" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
+<text x="813" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">unfinished command?</text>
+<circle cx="795" cy="530" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="795" y="534.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">5</text>
-<text x="813" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">does the evidence agree?</text>
-<text x="1066" y="472" font-size="16" fill="#9aa5ce" text-anchor="end" data-box="arch-checks">4 and 5 ask a model</text>
+<text x="813" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">unsupported claim?</text>
+<circle cx="795" cy="560" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
+<text x="795" y="564.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">6</text>
+<text x="813" y="566" font-size="18" fill="#c0caf5" data-box="arch-checks">does the change fit?</text>
+<text x="1066" y="472" font-size="16" fill="#9aa5ce" text-anchor="end" data-box="arch-checks">5 and 6 ask a model</text>
 <path d="M482 512 H468 Q456 512 456 500 V294 Q456 282 468 282 H480" fill="none" stroke="#f7768e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
 <text x="470" y="406" font-size="16" fill="#f7768e">a note goes back</text>
 <rect x="1160" y="140" width="392" height="228" rx="14" fill="#191a24" stroke="#7ee787" stroke-width="2.5" id="arch-verifier"/>
@@ -73,7 +76,7 @@
 <text x="1182" y="342" font-size="17" fill="#c0caf5" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-verifier">→ pass | fail | unverified</text>
 <path d="M1040 432 V412 Q1040 400 1052 400 H1344 Q1356 400 1356 388 V370" fill="none" stroke="#7ee787" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-green)"/>
 <circle cx="1080" cy="400" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
-<text x="1080" y="404.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">5</text>
+<text x="1080" y="404.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">6</text>
 <rect x="1160" y="432" width="392" height="158" rx="14" fill="#22242f" stroke="#6e77a6" stroke-width="2" id="arch-answer"/>
 <text x="1182" y="472" font-size="28" font-weight="700" fill="#e6e9ff" data-box="arch-answer">answer</text>
 <text x="1182" y="506" font-size="18" fill="#c0caf5" data-box="arch-answer">when no check objects any more</text>

@@ -1689,3 +1689,31 @@ def test_a_picture_that_is_none_goes_back_to_the_agent(tmp_path):
 def test_the_card_of_a_deletion_says_that_nothing_is_deleted(tmp_path):
     asked = approval(ApprovalRequest("delete_path", {"path": "old.txt"}, print), print)
     assert [answer.about for answer in asked._answers][1] == "지우지 않습니다"
+
+
+def test_choosing_an_option_stops_later_calls_in_the_same_reply(tmp_path):
+    from harness import Run, calls, says
+    from koda.cli import _auto_approver
+
+    observed = []
+    target = tmp_path / "db.txt"
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        def answered(messages):
+            observed.append((messages[-1].text, target.exists()))
+            return calls(("write_file", {"path": "db.txt", "content": "SQLite"}))
+
+        choose = ("ask_user", {"question": "Database?", "options": [{"label": "SQLite"}, {"label": "Postgres"}]})
+        premature = ("write_file", {"path": "db.txt", "content": "Postgres"})
+        run = Run(ws.root, [calls(choose, premature), answered, says("Done")], approver=_auto_approver,
+                  own_tools=make_ask_tool(kw["ask"], ws), inbox=kw["inbox"])
+        await run.go()
+        return _result(final="Done")
+
+    async def act(app, pilot):
+        await pilot.press("1", "enter")
+        assert await _wait(pilot, lambda: target.is_file(), 5)
+
+    played(tmp_path, [], act, agent=fake)
+    assert observed == [("Database?\n→ SQLite", False)]
+    assert target.read_text() == "SQLite"

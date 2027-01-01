@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1276" viewBox="0 0 1600 1276" role="img" aria-labelledby="arch-title arch-desc" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, &quot;Helvetica Neue&quot;, Arial, &quot;Noto Sans&quot;, sans-serif">
 <title id="arch-title">koda 아키텍처: 에이전트 하나, 대화 하나</title>
-<desc id="arch-desc">koda 아키텍처를 위에서 아래로 그린 그림. koda, koda chat, koda run 이 요청을 세션마다 하나뿐인 대화에 넣는다. 에이전트 루프는 모델에 응답을 요청하고 응답이 부른 도구를 실행한다. 응답이 도구를 부르지 않으면 검사 다섯이 결과를 본다. 빈 답, 다른 언어, 아직 도는 명령, 도구를 하나도 쓰지 않은 답, 그리고 스냅샷 두 개의 diff 와 koda 가 적은 도구 실행 기록과 앞선 요청들을 읽는 verifier 다. 처음으로 문제를 찾은 검사가 같은 대화에 지시를 돌려보낸다. 모든 도구 호출은 상한, 차단 게이트, 승인, 워크스페이스 샌드박스, 자격증명 가림을 거친다. 프롬프트는 뒤에만 덧붙고, 창이 거의 차면 메모, 줄인 도구 결과, 가장 오래된 부분의 요약으로 자리를 만든다. 대화와 스냅샷과 기억은 워크스페이스가 아니라 홈 폴더에 둔다</desc>
+<desc id="arch-desc">koda는 한 대화에서 도구를 실행한다. 요청과 실행 기록을 근거로 답변을 확인하고 두 스냅샷으로 변경 내역을 검증한다. 빠뜨린 일이 있으면 같은 대화에서 이어서 작업한다.</desc>
 <defs><marker id="arch-arrow-muted" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#6e77a6"/></marker><marker id="arch-arrow-primary" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#7c74f4"/></marker><marker id="arch-arrow-rose" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#f7768e"/></marker><marker id="arch-arrow-green" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M1.5 1.5 L10.5 6 L1.5 10.5 Z" fill="#7ee787"/></marker></defs>
 <rect width="1600" height="1276" fill="#191a24"/>
 <text x="48" y="66" font-size="36" fill="#c0caf5"><tspan fill="#e6e9ff" font-weight="800">koda</tspan><tspan fill="#9aa5ce" font-weight="400">  에이전트 하나, 대화 하나</tspan></text>
@@ -46,20 +46,23 @@
 <text x="504" y="472" font-size="24" font-weight="700" fill="#e6e9ff" data-box="arch-checks">결과를 차례로 검사</text>
 <circle cx="515" cy="500" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="515" y="504.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">1</text>
-<text x="533" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">답이 비었나?</text>
+<text x="533" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">추론 한도에 도달했나?</text>
 <circle cx="515" cy="530" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="515" y="534.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">2</text>
-<text x="533" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">다른 언어로 답했나?</text>
+<text x="533" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">답이 비었나?</text>
 <circle cx="515" cy="560" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="515" y="564.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">3</text>
-<text x="533" y="566" font-size="18" fill="#c0caf5" data-box="arch-checks">아직 도는 명령이 있나?</text>
+<text x="533" y="566" font-size="18" fill="#c0caf5" data-box="arch-checks">다른 언어로 답했나?</text>
 <circle cx="795" cy="500" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="795" y="504.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">4</text>
-<text x="813" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">도구를 안 썼나?</text>
-<circle cx="795" cy="530" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
+<text x="813" y="506" font-size="18" fill="#c0caf5" data-box="arch-checks">끝나지 않은 명령이 있나?</text>
+<circle cx="795" cy="530" r="10" fill="#9aa5ce" stroke="#9aa5ce" stroke-width="1.5"/>
 <text x="795" y="534.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">5</text>
-<text x="813" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">증거가 맞나?</text>
-<text x="838" y="472" font-size="16" fill="#9aa5ce" data-box="arch-checks">4 와 5 는 모델에 묻는다</text>
+<text x="813" y="536" font-size="18" fill="#c0caf5" data-box="arch-checks">답변에 근거가 있나?</text>
+<circle cx="795" cy="560" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
+<text x="795" y="564.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">6</text>
+<text x="813" y="566" font-size="18" fill="#c0caf5" data-box="arch-checks">변경이 요청과 맞나?</text>
+<text x="838" y="472" font-size="16" fill="#9aa5ce" data-box="arch-checks">5와 6은 모델에 묻는다</text>
 <path d="M482 512 H468 Q456 512 456 500 V294 Q456 282 468 282 H480" fill="none" stroke="#f7768e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 6" marker-end="url(#arch-arrow-rose)"/>
 <text x="470" y="406" font-size="16" fill="#f7768e">지시가 돌아간다</text>
 <rect x="1160" y="140" width="392" height="228" rx="14" fill="#191a24" stroke="#7ee787" stroke-width="2.5" id="arch-verifier"/>
@@ -73,7 +76,7 @@
 <text x="1182" y="342" font-size="17" fill="#c0caf5" font-family="ui-monospace, SFMono-Regular, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Liberation Mono&quot;, &quot;DejaVu Sans Mono&quot;, monospace" data-box="arch-verifier">→ pass | fail | unverified</text>
 <path d="M1040 432 V412 Q1040 400 1052 400 H1344 Q1356 400 1356 388 V370" fill="none" stroke="#7ee787" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arch-arrow-green)"/>
 <circle cx="1080" cy="400" r="10" fill="#7ee787" stroke="#7ee787" stroke-width="1.5"/>
-<text x="1080" y="404.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">5</text>
+<text x="1080" y="404.68" font-size="13" font-weight="800" fill="#14151d" text-anchor="middle">6</text>
 <rect x="1160" y="432" width="392" height="158" rx="14" fill="#22242f" stroke="#6e77a6" stroke-width="2" id="arch-answer"/>
 <text x="1182" y="472" font-size="28" font-weight="700" fill="#e6e9ff" data-box="arch-answer">답</text>
 <text x="1182" y="506" font-size="18" fill="#c0caf5" data-box="arch-answer">더 문제 삼는 검사가 없을 때</text>

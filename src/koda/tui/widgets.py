@@ -44,6 +44,7 @@ from ..prompts import LANGUAGE, is_section, section
 from ..session import Session
 from ..textfile import tame, visible
 from ..toolnames import DELETE_TOOLS, EDIT_TOOLS, SHELL_TOOLS
+from ..tools.undo import partial_undo
 from ..words import language, phrase, said
 from .colors import QUIET
 from .diff import Diff, DiffView, chosen_ground
@@ -758,7 +759,7 @@ class TurnEnd(Static):
 
     def __init__(self, turn: dict, hint: str = "") -> None:
         """turn: as the session keeps it, see Session.add_turn(). hint: what the person can do about it."""
-        self.key, self._undone, self._hint, self._whole = Session.key_of(turn), bool(turn.get("undone")), hint, False
+        self.key, self._undone, self._hint, self._whole = Session.key_of(turn), self._undo_status(turn), hint, False
         how, verdict, took, answered = names(turn.get("ended")), turn.get("verdict") or "", turn.get("took"), bool(turn.get("answer"))
         why, did = (tame(said(again(it or ""))) for it in (turn.get("why") or "end_failed" in how and turn["ended"], turn.get("did") or turn.get("record")))          # koda 0.4.0 kept less of it
         self._time = [elapsed_text(took)] if took else []
@@ -775,18 +776,24 @@ class TurnEnd(Static):
         elif "end_failed" in how:
             self._mark, self._color, words, self._seen = "✗", "error", [phrase("turn.failed"), *self._time], why
             self._seen += f"\n{phrase('turn.did_before', did=did)}" * bool(did)
-        elif "verdict_nothing_done" in names(turn.get("why")):          # somebody has said no, for one, and that is no reason to worry
-            self._mark, self._color, words = "⊘", "", [phrase("turn.done"), *self._time, phrase("turn.nothing_changed")]
+        elif verdict == "unverified" and "verdict_nothing_done" in names(turn.get("why")):          # somebody has said no, for one, and that is no reason to worry
+            self._mark, self._color, words = "⊘", "", [phrase("turn.nothing_changed"), *self._time]
         else:
             self._mark, self._color, judged = self._VERDICTS.get(verdict, ("✓", "success", ""))
-            words, self._why = [phrase("turn.done"), *self._time, judged], why if judged else ""
+            words = [judged, *self._time] if verdict in ("fail", "unverified") else [phrase("turn.done"), *self._time, judged]
+            self._why = why if judged else ""
         if how and isinstance(way := turn.get("undo"), dict) and way.get("record") and not self._hint:
             self._hint = phrase("turn.undo_can")
         self._words, self._loud = " · ".join(filter(None, words)), verdict in ("unverified", "fail") and self._mark != "⊘" or bool(how)
         super().__init__(classes="turn-footer", markup=False)
         self.can_focus = bool(self._why)
 
-    def set_undone(self, undone: bool) -> None:
+    @staticmethod
+    def _undo_status(turn: dict) -> str:
+        return phrase("turn.undone") if turn.get("undone") else tame(said(partial_undo(turn) or ""))
+
+    def set_undone(self, turn: dict) -> None:
+        undone = self._undo_status(turn)
         if undone != self._undone:
             self._undone = undone
             self.refresh(layout=True)
@@ -795,7 +802,7 @@ class TurnEnd(Static):
         colors = self.app.theme_variables
         color, quiet = (colors.get(name, "").removeprefix("ansi_") for name in (f"text-{self._color}", QUIET))
         if self._undone:
-            return Text(f"  ↶ {phrase('turn.undone')}", quiet)
+            return Text(f"  ↶ {self._undone}", quiet)
         line = Text("▾ " if self._why and self._whole else "▸ " if self._why else "  ", quiet)
         line.append(f"{self._mark} ", color)
         line.append(self._words, f"bold {color}" if self._loud else quiet)

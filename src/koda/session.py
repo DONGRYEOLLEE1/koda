@@ -155,7 +155,7 @@ class Session:
                     edits.setdefault(e.data["path"], []).append(Edit(e.data["found"], e.data["left"]))
             before = next((e.data["checkpoint"] for e in entries if e.kind == "snapshot"), "")
             undo = way_back(self.root, before, edits) if before or edits else None
-            self.add_turn(log.asked or self.begun["task"], answer, "unverified" if answer and before else None, undo=undo, ended=fact("end_killed"))
+            self.add_turn(log.asked or self.begun["task"], answer, "unverified" if answer else None, undo=undo, ended=fact("end_killed"))
             self.turns[-1].pop("took", None)            # it would last until somebody goes on, tomorrow for example
             self._write()
             if start >= 0:
@@ -179,7 +179,7 @@ class Session:
             now |= {"answer": "", "elsewhere": True}
         elif not log.answer:
             now["ended"] = stored(fact("end_killed"))
-        elif any(e.kind == "snapshot" for e in log.entries[max(0, log.unfinished):]):          # koda was killed while it checked the answer
+        else:          # a read-only answer may also have been interrupted before its check finished
             now["verdict"] = "unverified"
         return [*self.turns[:-1], self.turns[-1] | now]
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import time
@@ -8,6 +9,7 @@ from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 from urllib.request import getproxies
 
 import httpx
@@ -40,6 +42,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
     # Without its earlier thinking a model sees replies that did not think and stops thinking after a few steps, so what a server gives goes back to it.
     # DeepSeek even answers 400 when any earlier reply lacks the field, also one without a thought.
     thoughts_in_every_reply: bool = False
+    auto_thinking_budget: int = 0       # only a default set by koda can be raised for a second try
     # How this server is asked for an answer in a given form: json_schema or function_calling.
     structured_method: str = "function_calling"
     # What the user should hear.
@@ -93,8 +96,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
     def _ask(self, send, messages, kwargs):
         said = {"temperature": self.temperature is not None, "reasoning_effort": self.reasoning_effort}
         limit = "max_output_tokens" if self.use_responses_api else "max_tokens"         # the last to go, because some models find no end without it
-        optional = (*(name for name, here in said.items() if here), *(self.extra_body or ()), limit)
-        kind = (self.openai_api_base, self.model_name, self.temperature, self.reasoning_effort, str(self.extra_body))
+        extra = kwargs.get("extra_body", self.extra_body)
+        optional = (*(name for name, here in said.items() if here), *(extra or ()), limit)
+        kind = (model_key(self), self.temperature, self.reasoning_effort, _fingerprint(extra))
         forced = bool(kwargs.get("response_format")) or kwargs.get("tool_choice") not in (None, "auto", "none")
         return ask(send, kind, optional, forced, self.tell, first_thought(messages))
 
@@ -127,12 +131,44 @@ class ReasoningChatOpenAI(ChatOpenAI):
         return out
 
 
+# --- what koda learns about a model ---
+
+def _fingerprint(value) -> str:
+    return hashlib.sha256(repr(value).encode("utf-8", "replace")).hexdigest()
+
+
+def _model_key(address: str, name: str, anthropic: bool, responses: bool) -> str:
+    """The same key for a client and the settings that build it. Only this opaque id belongs in a transcript."""
+    if not address and not name:
+        return ""
+    url = urlsplit(address)
+    host = url.netloc.rpartition("@")[2].lower()
+    if url.scheme in ("http", "https"):
+        host = host.removesuffix(":443" if url.scheme == "https" else ":80")
+    path = url.path.rstrip("/")
+    if anthropic:
+        path = path.removesuffix("/v1")       # the client adds it itself
+    protocol = "messages" if anthropic else "responses" if responses else "chat"
+    return _fingerprint((url.scheme, host, path, protocol, name))
+
+
+def model_key(model) -> str:
+    address = getattr(model, "openai_api_base", None) or getattr(model, "base_url", "")
+    return _model_key(str(address or ""), getattr(model, "model_name", ""), isinstance(model, ClaudeChat), bool(getattr(model, "use_responses_api", False)))
+
+
+def settings_key(settings: ModelSettings, model_name: str) -> str:
+    """model_name is the id the server actually serves, which can differ from the requested name."""
+    local = settings.primary == "local"
+    return _model_key(settings.local_base_url if local else settings.base_url, model_name, settings.provider == "anthropic", not local and bool(settings.use_responses_api))
+
+
 # --- what a server does not take ---
 
 BARE = ("*",)           # everything is left out but what a server has to take
 THOUGHTS = "koda:thoughts"     # what the model has thought in this conversation, or another one before /model
 _NEEDED = {"model", "messages", "input", "tools", "tool_choice", "stream", "store", "response_format", "text", "text_format"}
-_unread: set[str] = set()       # the first thought of each conversation whose thoughts its server has refused
+_unread: set[tuple] = set()       # the first thought of each conversation whose thoughts this server has refused
 _left_out: dict[tuple, tuple] = {}          # kind of request (address, model, and how it is asked to think) -> what its server does not take, until koda ends
 
 
@@ -150,9 +186,10 @@ async def ask(send, kind: tuple, optional: tuple, forced: bool, tell=None, thoug
     thought: see first_thought(). The thoughts go first, and for this conversation alone.
     """
     left_out, refused = _left_out.get(kind, ()), None
-    if thought:
+    key = (kind, _fingerprint(thought)) if thought else None
+    if key and left_out != BARE:
         optional = (THOUGHTS, *optional)
-        left_out += (THOUGHTS,) * (thought in _unread)
+        left_out += (THOUGHTS,) * (key in _unread)
     while True:
         try:
             answer = await send(left_out)
@@ -167,8 +204,8 @@ async def ask(send, kind: tuple, optional: tuple, forced: bool, tell=None, thoug
             named = [name for name in rest if name in str(e)]
             left_out = (*left_out, (named or rest)[0]) if rest else BARE
     if refused and not forced:
-        if THOUGHTS in left_out:
-            _unread.add(thought)
+        if key and THOUGHTS in left_out:
+            _unread.add(key)
         if learnt := tuple(name for name in left_out if name != THOUGHTS):
             _left_out[kind] = learnt
         if tell:
@@ -234,16 +271,16 @@ def is_overflow(exc: BaseException) -> bool:
     return _status(exc) in (None, 400, 422, 429) and bool(_TOO_LONG.search(_message(exc)))
 
 
-ends_well: dict[str, bool] = {}         # model name -> whether its server has said how its last reply ended. Every server of this API should
-_windows: dict[str, int] = {}           # model name -> context window, learnt when a server refused a prompt that should have fitted
+ends_well: dict[str, bool] = {}         # whether this model's server said how its last reply ended
+_windows: dict[str, int] = {}           # a context window learnt when a server refused a prompt that should have fitted
 
 
 def remember_window(model, tokens: int) -> None:
-    _windows[getattr(model, "model_name", "")] = tokens
+    _windows[model_key(model)] = tokens
 
 
 def window_of(settings: ModelSettings, model_name: str) -> int:
-    return min(settings.context_budget_tokens, _windows.get(model_name, settings.context_budget_tokens))
+    return min(settings.context_budget_tokens, _windows.get(settings_key(settings, model_name), settings.context_budget_tokens))
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -346,6 +383,11 @@ class Served:
     id: str = ""
     context: int = 0
     root: str = ""          # the same for one model under several names
+    text_only: bool = False
+
+    def can_read_images(self, settings: ModelSettings) -> bool:
+        """Servers need not advertise modalities. Only a known text-only model rules out image calls."""
+        return bool(settings.vision_model) or not self.text_only
 
 
 @dataclass(frozen=True)
@@ -361,12 +403,13 @@ _probed: dict[str, Probe] = {}      # what each server said last
 def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
     """What a local server says of itself. One without a list of models, or a slow one, is still up."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    key = _fingerprint((base_url.rstrip("/"), api_key))       # different accounts can see different models
     try:
         resp = httpx.get(base_url.rstrip("/") + "/models", headers=headers, timeout=httpx.Timeout(timeout, read=_BUSY_S))
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.InvalidURL):
         return Probe(up=False)
     except httpx.ReadTimeout:       # it has its hands full
-        return _probed.get(base_url, Probe(up=True))
+        return _probed.get(key, Probe(up=True))
     except httpx.HTTPError:
         return Probe(up=True)
     if resp.status_code != 200:
@@ -374,10 +417,16 @@ def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
     models = []
     with suppress(ValueError, AttributeError, TypeError):
         for row in resp.json().get("data") or []:
-            context = row.get("context_length") or row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx") or 0
-            models.append(Served(str(row.get("id") or ""), int(context), str(row.get("root") or row.get("id"))))
-    _probed[base_url] = Probe(up=True, models=tuple(m for m in models if m.id))
-    return _probed[base_url]
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            context = 0
+            with suppress(ValueError, AttributeError, TypeError, OverflowError):
+                context = max(0, int(row.get("context_length") or row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx") or 0))
+            about = row.get("architecture") if isinstance(row.get("architecture"), dict) else {}
+            takes = row.get("input_modalities") or about.get("input_modalities")        # Splash says it of the model, llama.cpp of its architecture
+            models.append(Served(str(row["id"]), context, str(row.get("root") or row["id"]), takes == ["text"]))
+    _probed[key] = Probe(up=True, models=tuple(models))
+    return _probed[key]
 
 
 _SMALL_WINDOW = 32_000      # the system prompt and the tools alone take 9,000
@@ -413,6 +462,14 @@ _PATIENCE_S = 60                    # ... and all the time it may take, because 
 _BUDGET_FIELDS = "thinking_budget_tokens", "thinking_token_budget"          # the limit of a thought, as llama.cpp and as vLLM and Splash call it
 
 
+def thinking_for(model, room: int, longer: bool = False) -> dict:
+    """Options for one reply of at most `room` tokens, half of which stay free for what it says. Only a limit that is set already changes.
+    longer: the thought before this one was ended at the limit that koda sets by itself, so this one may be twice as long."""
+    extra, usual = getattr(model, "extra_body", None) or {}, getattr(model, "auto_thinking_budget", 0)
+    limits = {name: min(2 * usual if longer and usual else extra[name], room // 2) for name in _BUDGET_FIELDS if isinstance(extra.get(name), int)}
+    return {"extra_body": {**extra, **limits}} if any(extra[name] != limit for name, limit in limits.items()) else {}
+
+
 def _room_for(settings: ModelSettings, tokens: int) -> int:
     """A reply limit that also fits a small window: many servers refuse a request whose prompt and reply together are larger."""
     return max(1024, min(tokens, settings.koda_max_output_tokens, settings.context_budget_tokens // 4))
@@ -427,6 +484,7 @@ def build_model(settings: ModelSettings, tell=None, quick: bool = False, **more)
     more = {"max_tokens": _room_for(settings, SHORT_OUTPUT_TOKENS) if quick else settings.koda_max_output_tokens, "tell": tell, **({"max_retries": 0} if quick else {}), **more}
     if settings.provider == "anthropic":
         return ClaudeChat(model_name=model, base_url=base, api_key=key, reasoning_effort=effort, silence_s=silence, **more)
+    automatic = settings.primary == "local" and effort != "none" and settings.thinking_budget is None and not set(_BUDGET_FIELDS).intersection(settings.extra_body)
     if effort == "none":
         extra = {**settings.extra_body, **settings.thinking_off}
         effort = extra.pop("reasoning_effort", "")
@@ -439,6 +497,7 @@ def build_model(settings: ModelSettings, tell=None, quick: bool = False, **more)
         temperature=0 if quick and settings.row.get("takes_temperature", True) else settings.koda_temperature,
         reasoning_effort=effort or None,
         extra_body=extra or None,
+        auto_thinking_budget=settings.budget if automatic else 0,
         use_responses_api=settings.primary != "local" and settings.use_responses_api,
         thoughts_in_every_reply=provider_of(model) == "deepseek",         # it refuses a conversation in which a reply lacks the field for its thoughts, even an empty one
         structured_method=settings.structured_method,

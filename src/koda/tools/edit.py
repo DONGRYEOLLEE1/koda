@@ -3,14 +3,17 @@ from __future__ import annotations
 import difflib
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
 from langchain_core.tools import ToolException, tool
 from pydantic import validate_call
 
-from ..credentials import MASK, redact
+from ..credentials import MASK, names_secret, redact
 from ..diffs import counts, unified
+from ..editlock import writing
+from ..files import LARGE_BYTES, blob_id, content_id
 from ..notes import AGREED
 from ..prompts import section
 from ..textfile import STRAY_MARK, NotTextError, TextFormat, decode, encode, write_atomic
@@ -80,6 +83,14 @@ def _same_but_line_ends(text: str, old: str) -> str:
     return found[0] if len(found) == 1 else ""
 
 
+def _covered(text: str) -> dict[int, str]:
+    """The lines with a value that koda masks, by the number at which read_file shows the mask: of a private key of several lines that is the first."""
+    lines = text.splitlines()
+    shown = redact("\n".join(f"{n}| {line}" for n, line in enumerate(lines, 1)))[0].splitlines()
+    numbers = [int(line.partition("|")[0]) for line in shown]
+    return {n: "\n".join(lines[n - 1:next_ - 1]) for n, next_, line in zip(numbers, [*numbers[1:], len(lines) + 1], shown) if MASK in line}
+
+
 def _without_places(diff: str) -> str:
     """Lines above it can have come or gone, and it is the same change."""
     return re.sub(r"^@@ .*$", "@@", diff, flags=re.M)
@@ -92,8 +103,18 @@ class Plan(NamedTuple):
     path: str           # as the agent has named it
     said: str           # for the agent, who has written the change itself
     diff: str           # for the person
+    base: str           # id of the bytes the plan was built on, "" for a new file
     data: bytes         # of the file afterwards
     whole: bool = False         # all of the text comes from the agent, so it has seen all of it
+
+
+class Written(NamedTuple):
+    """What this edit committed. The file may have changed again by the time the callbacks run."""
+
+    diff: str
+    file: Path
+    found: str
+    left: str
 
 
 class Editor:
@@ -116,53 +137,83 @@ class Editor:
         """Resolved path of something the model may change."""
         return self.guarded(find_file(self._ws, path), path)
 
-    def _read(self, path: str) -> tuple[Path, str, TextFormat]:
-        """(the file, its text, how it is stored)"""
+    def _read(self, path: str) -> tuple[Path, str, str, TextFormat]:
+        """(the file, its content id, its text, how it is stored)"""
         p = self.target(path)
         try:
-            return p, *decode(p.read_bytes(), self._ws.encodings.get(p, ""))
+            data = p.read_bytes()
+            return p, blob_id(data), *decode(data, self._ws.encodings.get(p, ""))
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as e:
             raise not_found(self._ws, path) from e
         except NotTextError as e:
             raise ToolException(section("files", "no_text_to_change", path=path, why=e)) from e
 
     @staticmethod
-    def _plan(p: Path, path: str, said: str, before: str, after: str, fmt: TextFormat, whole: bool = False) -> Plan:
+    def _plan(p: Path, base: str, path: str, said: str, before: str, after: str, fmt: TextFormat, whole: bool = False) -> Plan:
         _refuse_marks(before, after)
         try:
             data = encode(after, fmt)
         except UnicodeEncodeError as e:
             raise ToolException(section("files", "encoding", path=path, encoding=fmt.encoding, letters=repr(after[e.start:e.end]))) from e
         diff = unified(before, after)
-        return Plan(p, path, said if whole else "{} (+{}/-{})".format(said, *counts(diff)), diff, data, whole)
+        return Plan(p, path, said if whole else "{} (+{}/-{})".format(said, *counts(diff)), diff, base, data, whole)
 
-    def make(self, plan: Plan) -> tuple[str, str]:
+    @contextmanager
+    def _writing(self, file: Path, path: str):
+        try:
+            with writing(self._ws.root, file):
+                yield
+        except BlockingIOError:
+            raise ToolException(section("files", "busy", path=path)) from None
+
+    def make(self, plan: Plan) -> tuple[str, Written]:
         if (agreed := AGREED.get()) is not None and _without_places(agreed) != _without_places(plan.diff):
             raise ToolException(section("files", "changed_while_asked", path=plan.path))
-        known = self._seen and (plan.whole or self._seen.current(plan.file))
-        write_atomic(plan.file, plan.data)
-        if known:
-            self._seen.note(plan.file)
-        return plan.said, plan.diff
+        with self._writing(plan.file, plan.path):
+            p = self.target(plan.path)
+            if p != plan.file or (blob_id(p.read_bytes()) if p.is_file() else "") != plan.base:
+                raise ToolException(section("files", "changed_since", path=plan.path))
+            known = self._seen and (plan.whole or self._seen.current(p, plan.base))
+            found = content_id(p) if plan.base and p.stat().st_size > LARGE_BYTES else plan.base
+            write_atomic(p, plan.data)
+            written = Written(plan.diff, p, found, content_id(p) if len(plan.data) > LARGE_BYTES else blob_id(plan.data))
+            if known:
+                self._seen.note(p, blob_id(plan.data))
+            elif self._seen:
+                self._seen.became(p, plan.base, blob_id(plan.data))
+        return plan.said, written
+
+    def _keeps_secrets(self, p: Path, path: str, text: str, after: str, first: int = 1, last: int = 10**9, named: int = 0) -> None:
+        """Of a .env and the like no content is ever recorded, so /undo could not bring back a key that goes unseen with the lines around it.
+        after: what takes the place of the lines from first to last. named: how many of them the call has given. That counts where it begins at the key or takes
+        lines out: whoever replaces others may only have copied it."""
+        if not self._seen or not names_secret(str(p.relative_to(self._ws.root) if p.is_relative_to(self._ws.root) else p)):
+            return
+        covered = _covered(text)
+        first += named if not after or first in covered else 0
+        if lines := [n for n, secret in covered.items() if first <= n <= last and secret not in after]:
+            raise ToolException(section("files", "covered", path=path, lines=", ".join(map(str, lines[:20]))))
 
     def write_file(self, path: str, content: str) -> Plan:
-        p, before, fmt, existed = self.target(path), "", TextFormat(), False
+        p, base, before, fmt = self.target(path), "", "", TextFormat()
         if p.is_file():
-            existed = True
-            if self._seen and p.stat().st_size and not (current := self._seen.current(p)):
+            data = p.read_bytes()
+            base = blob_id(data)
+            if self._seen and data and not (current := self._seen.current(p, base)):
                 if current is None:
-                    missing = " " + section("files", "lines_not_seen", lines=lines) if (lines := self._seen.not_shown(p)) else ""
+                    missing = " " + section("files", "lines_not_seen", lines=lines) if (lines := self._seen.not_shown(p, base)) else ""
                     raise ToolException(section("files", "not_seen", path=path, missing=missing))
                 raise ToolException(section("files", "changed_since", path=path))
             try:
-                before, fmt = decode(p.read_bytes(), self._ws.encodings.get(p, ""))
+                before, fmt = decode(data, self._ws.encodings.get(p, ""))
             except NotTextError:
                 pass
-        said = f"{'Overwritten' if existed else 'Created'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)"
-        return self._plan(p, path, said, before, content, fmt, whole=True)
+        self._keeps_secrets(p, path, before, content)
+        said = f"{'Overwritten' if base else 'Created'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)"
+        return self._plan(p, base, path, said, before, content, fmt, whole=True)
 
     def edit_file(self, path: str, old: str, new: str, replace_all: bool = False) -> Plan:
-        p, text, fmt = self._read(path)
+        p, base, text, fmt = self._read(path)
         if not old:
             raise ToolException(section("files", "old_empty"))
         if old == new:
@@ -177,10 +228,10 @@ class Editor:
             raise ToolException(_multi_match_help(text, old, path))
         new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
         where = f", {count} places" if count > 1 else f":{text[:text.find(old)].count("\n") + 1}"
-        return self._plan(p, path, f"Edited: {path}{where}", text, new_text, fmt)
+        return self._plan(p, base, path, f"Edited: {path}{where}", text, new_text, fmt)
 
     def multi_edit(self, path: str, edits: list) -> Plan:
-        p, text, fmt = self._read(path)
+        p, base, text, fmt = self._read(path)
         if not isinstance(edits, list) or not edits:
             raise ToolException(section("files", "edits_empty"))
         work = text
@@ -189,12 +240,13 @@ class Editor:
                 raise ToolException(section("files", "edits_shape", i=i))
             c = work.count(e["old"])
             if c != 1:
+                _refuse_marks(work, e["old"])
                 raise ToolException(section("files", "edits_matches", i=i, total=c) if c else section("files", "edits_no_match", i=i))
             work = work.replace(e["old"], e["new"], 1)
-        return self._plan(p, path, f"Edited: {path}, edits: {len(edits)}", text, work, fmt)
+        return self._plan(p, base, path, f"Edited: {path}, edits: {len(edits)}", text, work, fmt)
 
     def patch_file(self, path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> Plan:
-        p, text, fmt = self._read(path)
+        p, base, text, fmt = self._read(path)
         lines = text.splitlines()
         total = len(lines)
         is_insert = start_line == end_line + 1
@@ -212,8 +264,16 @@ class Editor:
         if start_line <= total and not fits(start_line):        # behind the last line nothing can be overwritten
             now = [at for at in range(1, total + 1) if fits(at)]
             advice = section("files", "patch_moved", line=now[0]) if len(now) == 1 else section("files", "patch_look_again")
-            raise ToolException(section("files", "patch_anchor", path=path, start=start_line, wanted=expected_head.rstrip("\n"), really=as_shown(lines[start_line - 1]), advice=advice))
-        return self._plan(p, path, f"Patched: {path}, lines {start_line}-{end_line}", text, _apply_patch(text, start_line, end_line, replacement), fmt)
+            raise ToolException(section("files", "patch_anchor", path=path, start=start_line, wanted=expected_head.rstrip("\n"), really=redact(as_shown(lines[start_line - 1]))[0], advice=advice))
+        if self._seen and AGREED.get() is None:
+            # Of a line that read_file cuts, a prefix tells the place but not all that would go.
+            for i, number in enumerate(range(start_line, end_line + 1)):
+                if CUT_MARKS[0] not in as_shown(lines[number - 1]) or i < len(head) and head[i] == lines[number - 1] or self._seen.knows_line(p, base, number):
+                    continue
+                missing = section("files", "lines_not_seen", lines=number)
+                raise ToolException(section("files", "not_seen", path=path, missing=" " + missing))
+        self._keeps_secrets(p, path, text, replacement, start_line, end_line, named=len(head))
+        return self._plan(p, base, path, f"Patched: {path}, lines {start_line}-{end_line}", text, _apply_patch(text, start_line, end_line, replacement), fmt)
 
     @property
     def about(self) -> dict:
@@ -235,7 +295,7 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
     editor = Editor(ws, seen)
 
     @tool(response_format="content_and_artifact")
-    def write_file(path: str, content: str) -> tuple[str, str]:
+    def write_file(path: str, content: str) -> tuple[str, Written]:
         """Creates a file, or overwrites the whole of it with content (atomic). path is relative to the root. Temporary files for a check are written to `/tmp/…`.
 
         The encoding and the line endings of an existing file are kept. To change only a part, use edit_file.
@@ -243,7 +303,7 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
         return editor.make(editor.write_file(path, content))
 
     @tool(response_format="content_and_artifact")
-    def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> tuple[str, str]:
+    def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> tuple[str, Written]:
         """Replaces old with new in a file (changes a part of it, atomic).
 
         By default old has to appear **exactly once** in the file. With replace_all=True every match is replaced.
@@ -252,7 +312,7 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
         return editor.make(editor.edit_file(path, old, new, replace_all))
 
     @tool(response_format="content_and_artifact")
-    def multi_edit(path: str, edits: list) -> tuple[str, str]:
+    def multi_edit(path: str, edits: list) -> tuple[str, Written]:
         """Applies several edits to one file in one call (atomic, written only if all of them succeed).
 
         edits: [{"old": ..., "new": ...}, ...]. They are applied in order, and each old has to match exactly once
@@ -261,7 +321,7 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
         return editor.make(editor.multi_edit(path, edits))
 
     @tool(response_format="content_and_artifact")
-    def patch_file(path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> tuple[str, str]:
+    def patch_file(path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> tuple[str, Written]:
         """Replaces the range of lines [start_line, end_line] of a file with replacement (counted from 1, end included, atomic).
 
         Use the line numbers just as read_file has put them. When an earlier edit changes the number of lines, the numbers below it shift.
@@ -273,23 +333,25 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
         """
         return editor.make(editor.patch_file(path, start_line, end_line, replacement, expected_head))
 
-    @tool
-    def delete_path(path: str) -> str:
+    @tool(response_format="content_and_artifact")
+    def delete_path(path: str) -> tuple[str, Written]:
         """Deletes a file or a directory. Of a link only the link is deleted. The workspace root, .git and .koda cannot be deleted."""
         named = ws.place(path)
         # Only the folder it lies in is resolved. Resolving the name itself would delete what a link points to and leave the link.
         p = editor.target(path) if named.name in ("", "..") or named == ws.root else editor.guarded(ws.resolve(str(named.parent)) / named.name, path)
         if p == ws.root:
             raise ToolException(section("files", "root"))
-        if p.is_symlink():
-            p.unlink()
-            return f"Deleted the link: {path} (its target is untouched)"
-        if not p.exists():
-            return f"Does not exist: {path}"
-        if p.is_dir():
-            shutil.rmtree(p)
-        else:
-            p.unlink()
-        return f"Deleted: {path}"
+        with editor._writing(p, path):
+            removed = Written("", p, content_id(p), "")
+            if p.is_symlink():
+                p.unlink()
+                return f"Deleted the link: {path} (its target is untouched)", removed
+            if not p.exists():
+                return f"Does not exist: {path}", removed
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            return f"Deleted: {path}", removed
 
     return [write_file, edit_file, multi_edit, patch_file, delete_path]

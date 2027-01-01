@@ -42,7 +42,7 @@ def _forget_servers(monkeypatch):
     a server that it plays itself."""
     monkeypatch.setattr(llm, "_TRY_AGAIN_S", (0, 0, 0, 0))
     yield
-    for learnt in (llm._windows, llm._probed, llm._left_out, llm.ends_well, trust._settled):
+    for learnt in (llm._windows, llm._probed, llm._left_out, llm._unread, llm.ends_well, trust._settled):
         learnt.clear()
 
 

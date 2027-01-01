@@ -62,10 +62,10 @@ async def receive(stream, on_token, on_phase, watch: bool = True) -> AIMessage:
                 return AIMessage("", response_metadata={"finish_reason": _CIRCLES})
     if not chunks:
         return AIMessage("")
-    if not isinstance(chunks[0], AIMessageChunk):       # a model that does not stream
-        return chunks[-1]
-    message = message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
-    if filtered(message) and not message.tool_calls:
+    message = chunks[-1]
+    if isinstance(chunks[0], AIMessageChunk):
+        message = message_chunk_to_message(add_ai_message_chunks(chunks[0], *chunks[1:]) if len(chunks) > 1 else chunks[0])
+    if filtered(message):       # even a well-formed call may only be part of a filtered reply
         why = "\n\n" * bool(written) + phrase("answer.filtered")
         on_token(why)
         meta = {**message.response_metadata, "finish_reason": "content_filter"}
@@ -76,6 +76,8 @@ async def receive(stream, on_token, on_phase, watch: bool = True) -> AIMessage:
 def broken_off(message, ends_well: bool = False) -> bool:
     """Whether the server gave up in the middle of a reply without an error. ends_well: this server says of every reply how it ended, so one without a
     word on it has none. Some servers never say."""
+    if filtered(message):
+        return False
     meta = getattr(message, "response_metadata", None) or {}
     if str(meta.get("id") or "").startswith("resp_"):       # the Responses API: its event for a failure gets lost on the way
         return not meta.get("status") or meta["status"] == "failed"
@@ -171,8 +173,13 @@ def sort_out(reply: AIMessage, tools=()) -> Sorted:
     emptied = [{"name": c.get("name") or "unknown", "args": {}, "id": c["id"], "type": "tool_call"} for c in broken]
     answers = [tool_error(whole[i], note_text("cut_call")) for i in sorted(refused_at)]
     answers += [tool_error(c, note_text("cut_call" if cut else "bad_json")) for c in broken]
+    runnable = [c for i, c in enumerate(whole) if i not in refused_at]
+    if any(c.get("name") == "ask_user" for c in (*refused, *broken)):
+        # The provider may have lost the order relative to the broken question.
+        answers.extend(tool_error(c, note_text("after_question")) for c in runnable)
+        runnable = []
     extra = {k: v for k, v in reply.additional_kwargs.items() if k != "cut_calls"}
     # Without its usage: what the server counted was the whole reply, not what is kept of it.
     keep = reply.model_copy(update={"tool_calls": [*kept, *emptied], "invalid_tool_calls": [], "additional_kwargs": extra,
                                     "content": own_content(reply), "usage_metadata": None})
-    return Sorted(keep, calls=[c for i, c in enumerate(whole) if i not in refused_at], answers=answers, bad=True)
+    return Sorted(keep, calls=runnable, answers=answers, bad=True)

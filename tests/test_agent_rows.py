@@ -188,7 +188,8 @@ def test_what_somebody_has_opened_stays_and_says_why_it_broke_off(tmp_path):
         await second._head.action_turn()
         await first._head.action_turn()
         await pilot.pause(0.2)
-        assert app._active.conv.region.contains_region(first._head.region) and "문단 3" in _drawn(app) and "문단 59" not in _drawn(app)         # read from its beginning
+        seen = lambda: app._active.conv.region.contains_region(first._head.region) and "문단 3" in _drawn(app) and "문단 59" not in _drawn(app)
+        assert await _wait(pilot, seen)         # read from its beginning
         go_on()
         assert await _wait(pilot, lambda: app.query_one(CrewGroup)._folded)
         await pilot.pause()
