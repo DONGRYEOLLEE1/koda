@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
+import tempfile
 from pathlib import Path
+from shlex import quote
 
 _PROMPTS = Path(__file__).resolve().parents[1] / "src" / "koda" / "prompts"
 
@@ -17,30 +17,47 @@ def test_no_stale_argv_contract():
     assert "argv" not in _all_prompt_text()
 
 
-def test_scratch_example_uses_the_private_temp_folder_and_stops_on_failure(tmp_path):
+def test_scratch_example_uses_the_private_temp_folder_and_stops_on_failure(make_workspace, tmp_path_factory, monkeypatch):
+    from harness import invoke
+
     from koda.agent.run import system_prompt
     from koda.approvals import is_read_only
     from koda.denygate import check_command
     from koda.tools.edit import make_editor_tools
-    from koda.workspace import Workspace
+    from koda.tools.filesystem import make_filesystem_tools
+    from koda.tools.shell import make_shell_tools
 
-    command = 'scratch=$(mktemp -d "${TMPDIR:-/tmp}/koda.XXXXXX") || exit 1; echo "$scratch"'
+    ws = make_workspace()
+    private = tmp_path_factory.mktemp(r"private temp\test").resolve()
+    monkeypatch.setenv("TMPDIR", f"{private}/")
+    monkeypatch.setattr(tempfile, "tempdir", None)       # pytest has already cached the system temp folder
+    tools = {t.name: t for t in [*make_shell_tools(ws), *make_editor_tools(ws), *make_filesystem_tools(ws)]}
+    run = tools["run_command"]
+    command = 'mktemp -d "${TMPDIR:-/tmp}/koda.XXXXXX" || exit 1'
     for role in ("koda", "worker"):
         assert f"`{command}`" in system_prompt(role)
-    write = next(t for t in make_editor_tools(Workspace(tmp_path)) if t.name == "write_file")
-    assert "/tmp" not in write.description
-    assert not is_read_only(command, tmp_path)
-    assert check_command(command, tmp_path) is None
+    assert "/tmp" not in tools["write_file"].description
+    assert not is_read_only(command, ws.root)
+    assert check_command(command, ws.root) is None
 
-    private = tmp_path / "private temp"
-    private.mkdir()
-    env = {"PATH": os.defpath, "TMPDIR": str(private)}
-    paths = [Path(subprocess.check_output(["bash", "-c", command], cwd=tmp_path, env=env, text=True).strip()) for _ in range(2)]
-    assert paths[0] != paths[1]
-    assert all(p.parent == private and p.is_dir() and not p.stat().st_mode & 0o077 for p in paths)
-    env["TMPDIR"] = str(private / "missing")
-    result = subprocess.run(["bash", "-c", command + "; echo continued"], cwd=tmp_path, env=env, capture_output=True)
-    assert result.returncode == 1 and not result.stdout
+    def scratch():
+        code, path = invoke(run, command=command).splitlines()
+        folder = Path(path)
+        assert code == "exit_code=0" and folder.parent == private and folder.is_dir()
+        assert not folder.stat().st_mode & 0o077
+        return folder
+
+    first, second = scratch(), scratch()
+    assert first != second
+    script = str(first / "check.txt")
+    invoke(tools["write_file"], path=script, content="one\n")
+    assert invoke(run, command=f"cat {quote(script)}") == "exit_code=0\none"
+    assert invoke(run, command=f"rmdir {quote(str(second))}").startswith("exit_code=0")
+    assert not second.exists() and invoke(tools["read_file"], path=script) == "1| one"
+
+    monkeypatch.setenv("TMPDIR", str(private / "missing"))
+    result = invoke(run, command=command + "; echo continued")
+    assert result.startswith("exit_code=1\n") and "continued" not in result.splitlines()
 
 
 def test_no_workspace_prefixed_tool_names():

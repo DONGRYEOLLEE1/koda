@@ -13,7 +13,23 @@ from koda.textfile import both_ends
 from koda.words import said
 
 
-def _judged(answer) -> tuple[tuple[str, str], str]:
+_API = """diff --git a/api.py b/api.py
+--- a/api.py
++++ b/api.py
+@@ -1 +1 @@
+-def run(path): ...
++def run(name): ...
+"""
+_CALLER = """diff --git a/client.py b/client.py
+--- a/client.py
++++ b/client.py
+@@ -1 +1 @@
+-run(path="x")
++run(name="x")
+"""
+
+
+def _judged(answer, diff="+x = 2") -> tuple[tuple[str, str], str]:
     """((verdict, reason), what the judge was given)"""
     given = []
 
@@ -27,7 +43,7 @@ def _judged(answer) -> tuple[tuple[str, str], str]:
             return RunnableLambda(ask)
 
     out = asyncio.run(V.verify(Judge(), 122_000, asked=["버그를 모두 고쳐줘", "b.py 는 두고"], answer="고쳤다", calls="- #1 edit_file(a.py)", changed=["M a.py"],
-                               diff="+x = 2", earlier=lambda room: "Request 1: 탭 대신 빈칸", rules="영어로"))
+                               diff=diff, earlier=lambda room: "Request 1: 탭 대신 빈칸", rules="영어로"))
     return out, given[0]
 
 
@@ -146,7 +162,7 @@ def test_all_that_the_judge_reads_fits_into_one_budget():
 ])
 def test_only_an_explicit_contract_break_conflicts_with_a_pass(risk, expected):
     evidence = "An existing caller supplies the previously accepted keyword."
-    (label, reason), _ = _judged({"verdict": "pass", "reasoning": evidence, "risk": risk})
+    (label, reason), _ = _judged({"verdict": "pass", "reasoning": evidence, "risk": risk}, _API + _CALLER)
     assert (label, reason) == (expected, evidence)
 
 
@@ -159,7 +175,7 @@ def test_legacy_remarks_and_missing_evidence_are_not_contract_breaks():
 @pytest.mark.parametrize("label", ["fail", "unverified"])
 def test_a_real_conflict_does_not_erase_the_evidence_of_a_non_pass(label):
     (verdict, why), _ = _judged({"verdict": label, "risk": "regression", "reasoning": "The signature changed.",
-                                 "missing": "Call with the original keyword."})
+                                 "missing": "Call with the original keyword."}, _API + _CALLER)
     assert verdict == label and "Call with the original keyword." in said(why)
 
 
@@ -173,5 +189,42 @@ def test_a_contradictory_verdict_does_not_call_the_judge_twice():
                 return schema(reasoning="Existing calls now raise TypeError.", verdict="pass", risk="regression")
             return RunnableLambda(report)
 
-    label, reason = asyncio.run(V.judge(Judge(), "Review the public interface."))
+    label, reason = asyncio.run(V.judge(Judge(), "Review the public interface.", cross_file=True))
     assert len(calls) == 1 and label == "unverified" and "TypeError" in reason
+
+
+@pytest.mark.parametrize("other", [
+    "",
+    _API,
+    "@@ -30 +30 @@\n-another hunk\n+another line\n",
+    "diff --git a/client.py b/client.py\n--- a/client.py\n+++ b/client.py\n@@ -1 +1,2 @@\n line\n+more\n",
+    "diff --git a/new b/new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n",
+    "diff --git a/b b/c\nrename from b\nrename to c\n",
+    "diff --git a/bin b/bin\nBinary files a/bin and b/bin differ\n",
+    "diff --git a/b b/b\n@@ -1 +1 @@\n-   \n+new\n",
+    "+diff --git a/b b/b\n+@@ -1 +1 @@\n+-old\n",
+])
+def test_one_changed_contract_is_not_cross_file(other):
+    assert not V._cross_file(_API + other)
+
+
+def test_only_the_diff_the_judge_can_see_selects_the_caller_review():
+    sent, sizes = [], []
+
+    class Judge:
+        def with_structured_output(self, schema):
+            def ask(messages):
+                sent.append((schema, messages[0].text))
+                return schema(reasoning="Compatible.", verdict="pass")
+            return RunnableLambda(ask)
+
+    def diff(room):
+        sizes.append(room)
+        return _API + _CALLER + " context\n" * 2000 if room > 17_000 else _API
+
+    for window in (122_000, 2400):
+        asyncio.run(V.verify(Judge(), window, asked=["[diff]\n" + _API + _CALLER], calls=_API + _CALLER, answer="Done.",
+                             changed=["M api.py", "M client.py"], diff=diff))
+    assert len(sizes) == 3 and sizes[0] == sizes[1] > sizes[2]
+    assert sent == [(V.CallerVerdict, V.load_prompt("verifier_callers").format(language=V.screen())),
+                    (V.Verdict, V.load_prompt("verifier").format(language=V.screen()))]

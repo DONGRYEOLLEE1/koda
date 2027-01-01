@@ -167,7 +167,7 @@ def play(tmp_path, monkeypatch):
         session, quick = Session(tmp_path), build_model(settings, quick=True)
         session.transcript = transcript or session.transcript
         models = Models("m", build_model(settings, max_retries=0), quick, quick)
-        agent = Agent(session, Workspace(tmp_path), settings, models, Kit(Memory(tmp_path)), lambda n, a: True, tokens.append, phases.append, ToolLog())
+        agent = Agent(session, Workspace(tmp_path), settings, models, Kit(Memory(tmp_path)), lambda n, a: True, tokens.append, phases.append, ToolLog(tmp_path))
 
         async def run():
             try:
@@ -187,6 +187,18 @@ def play(tmp_path, monkeypatch):
 WRITE = json.dumps({"path": "a.py", "content": "LIMIT = 1000\n"})
 
 
+def _classic_verdict(server):
+    from anthropic import transform_schema
+
+    from koda.agent.verify import Verdict
+
+    judge, = server.asked
+    schema = judge["output_config"]["format"]["schema"]
+    assert list(schema["properties"]) == ["reasoning", "verdict", "missing"]
+    assert schema == transform_schema(Verdict.model_json_schema())
+    return judge
+
+
 def test_a_turn_from_the_request_to_the_verdict(play, tmp_path):
     server, out = play(reply(("think", "s1"), ("say", "파일을 만들겠습니다."), ("use", "write_file", WRITE), stop="tool_use"), reply(("say", "다 됐는지 봤습니다."), ("text", "만들었습니다."), read=100))
     first, second = server.bodies
@@ -200,18 +212,34 @@ def test_a_turn_from_the_request_to_the_verdict(play, tmp_path):
     assert call["type"] == "tool_use" and call["input"]["path"] == "a.py"
     usage = [e.data["usage"] for e in out["entries"] if e.kind == "ai"][-1]
     assert usage["input_tokens"] == 200 and usage["input_token_details"]["cache_read"] == 100 and usage["output_token_details"]["reasoning"] == 9
-    judge = next(a for a in server.asked if isinstance(a, dict))
+    judge = _classic_verdict(server)
+    assert "+LIMIT = 1000\n" in judge["messages"][-1]["content"][0]["text"]
     assert judge["output_config"]["effort"] == "low" and judge["max_tokens"] >= 8192 and "cache_control" not in judge and "tools" not in judge
 
 
+def test_a_single_existing_file_uses_the_original_verdict(play, tmp_path):
+    (tmp_path / "settings.py").write_text("LIMIT = 100\nDEFAULT = LIMIT\n")
+    edit = json.dumps({"path": "settings.py", "old": "LIMIT = 100\nDEFAULT = LIMIT", "new": "LIMIT = 1000\nDEFAULT = 100"})
+    server, out = play(reply(("use", "edit_file", edit), stop="tool_use"), reply(("text", "Done.")))
+    assert out["verdict"] == "pass" and len(server.bodies) == 2
+    judge = _classic_verdict(server)
+    assert "-LIMIT = 100\n-DEFAULT = LIMIT\n" in judge["messages"][-1]["content"][0]["text"]
+
+
 @pytest.mark.parametrize("risk, expected", [("regression", "unverified"), ("assumption", "pass")])
-def test_contract_risk_is_resolved_in_one_verdict(play, risk, expected):
+def test_contract_risk_is_resolved_in_one_verdict(play, tmp_path, risk, expected):
+    (tmp_path / "settings.py").write_text("LIMIT = 100\n")
+    (tmp_path / "client.py").write_text("from settings import LIMIT\nassert LIMIT == 100\n")
+    edits = [("use", "edit_file", json.dumps({"path": path, "old": "100", "new": "1000"})) for path in ("settings.py", "client.py")]
     reason = "The existing caller depends on the old limit."
     verdict = {"reasoning": reason, "risk": risk, "verdict": "pass", "missing": ""}
-    server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), reply(("text", "Done.")), verdict=verdict)
+    server, out = play(reply(*edits, stop="tool_use"), reply(("text", "Done.")), verdict=verdict)
     assert (out["verdict"], out["verify_detail"]) == (expected, reason)
-    assert len(server.bodies) == 2 and len(server.asked) == 1
-    field = server.asked[0]["output_config"]["format"]["schema"]["properties"]["risk"]
+    assert len(server.bodies) == 2
+    judge, = server.asked
+    text = judge["messages"][-1]["content"][0]["text"]
+    assert "-LIMIT = 100\n" in text and "-assert LIMIT == 100\n" in text
+    field = judge["output_config"]["format"]["schema"]["properties"]["risk"]
     assert set(field["enum"]) == {"none", "assumption", "regression"} and "default" not in field
 
 
