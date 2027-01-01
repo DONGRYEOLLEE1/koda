@@ -82,7 +82,7 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
 
     @tool
     def read_file(path: str, offset: int = 1, limit: int = _LINES, encoding: str = "", column: int = 1) -> str:
-        """Read numbered text by workspace-relative path or absolute path in the system temp directory. Set offset (1-based line) and limit (line count) for a range. Follow the continuation hint. A column above 1 reads only that line from that position. Set encoding if detection fails. Edits keep it."""
+        """Read numbered text by workspace-relative path or absolute path in the system temp directory. Set offset (1-based line) and limit (line count) for a range. Follow the continuation hint. A column above 1 reads only that line from that position. The encoding shown for a file that is not UTF-8 is a guess. If its letters make no sense, read it again with encoding set (e.g. cp1254). Edits keep it."""
         try:
             file = find_file(ws, path)
             if file.exists() and not file.is_file() and not file.is_dir():      # nothing may ever come out of it

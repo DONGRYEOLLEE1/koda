@@ -90,6 +90,16 @@ def test_a_script_does_not_spend_a_call_naming_a_session(run):
     assert run.titles == []
 
 
+def test_a_session_that_a_script_has_begun_is_named_after_its_work(run):
+    # Who goes on with it in a terminal says "commit that", and for good that was the name of the session.
+    session = Session(run.root)
+    session.add_turn("결제를 v3 로 옮겨줘", "옮겼습니다")
+    with session.working():
+        session.begin("커밋해줘")       # as SessionTurn does, so the turn that runs stands among them already
+        run(says("커밋했습니다"), task="커밋해줘", session=session)
+    assert run.titles == [("결제를 v3 로 옮겨줘\n\n커밋해줘", "커밋했습니다")]
+
+
 def test_a_title_is_asked_for_until_there_is_one(run, monkeypatch):
     answers = iter(["", "로그인 수정"])
 

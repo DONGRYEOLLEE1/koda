@@ -75,11 +75,12 @@ def _has_shown(name: str, said: str) -> bool:
 
 
 def _outcome(name: str, ok: bool, output: str) -> str:
-    """A shell tool can return normally while the command fails or is still running."""
+    """How a call ended. A shell tool has done its work whatever the command says, so there the exit code stands. Whether it is a failure or what was
+    wanted, as of a search that should find nothing, is for the reader to say."""
     if not ok:
         return "failure"
     if (code := exit_code(name, output)) is not None:
-        return "failure" if code else "success"
+        return f"exit code {code}" if code else "success"
     if name in SHELL_TOOLS or was_running(name, output):
         return "no exit code"
     return "success"

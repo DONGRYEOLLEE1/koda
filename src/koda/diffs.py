@@ -11,6 +11,7 @@ MAX_TOTAL_CHARS = 48_000
 _AROUND = 3             # lines above and below a change
 _CUT = "…"              # begins a line in place of others, with the numbers of those that are gone: `… +459 -0`. No line of a diff is like it, because each begins with its sign
 _WIDE = 300             # characters of a line where a diff is shortened
+_LONG_WORD = 2_000      # characters without a space or a quote, as of a token
 _PLACE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -121,7 +122,19 @@ def _ends(text: str, room: int) -> str:
     """Both ends of a text that is too long, nothing when not even the note has room."""
     note = f"\n... (characters left out of the diff of this file: {len(text) - room})\n"
     room -= len(note)
-    return f"{text[:room * 2 // 3]}{note}{text[len(text) - room // 3:]}" if room > 0 else ""
+    if room <= 0:
+        return ""
+    head, tail = text[:room * 2 // 3], text[len(text) - room // 3:]
+    return f"{head[:len(head) - _torn(head[::-1])]}{note}{tail[_torn(tail):]}"
+
+
+def _torn(text: str) -> int:
+    """How much at the beginning is the rest of a line that a cut runs through, or of a word when the line is a very long one. It goes: what is left of a key is no
+    longer known for one, and would stand there to be read. A letter that no key has ends a word too, so a text without spaces loses nothing."""
+    for stop, near in ((r"\n", _WIDE), (r"[^!#-&(-+\--:<-~]", _LONG_WORD)):
+        if found := re.compile(stop).search(text, 0, near):
+            return found.start()
+    return 0
 
 
 def fair_share(chunks: list[str], limit: int = 0) -> str:

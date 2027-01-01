@@ -594,7 +594,7 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
     """One request in a session. mcp_tools: loaded once per session, so that the tool list, which stands at the front of every prompt, stays the same.
     mcps_dir: folders to load them from when they are not given. tool_log: the caller's own, so that what a cancelled or failed turn did is still known.
     inbox: what the user has sent since the last look. ask: shows the user a question of the agent, see tools/ask.py.
-    generate_title: scripts can leave untitled sessions to the session list's first-request fallback."""
+    generate_title: False for a script. The list of sessions then shows the first request, until a turn in a terminal gives the session its title."""
     on_phase = on_phase or (lambda p: None)
     settings = settings or load_model_settings()
     session = session or Session(ws.root)
@@ -611,7 +611,8 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
             turn, stop = await agent.run(task)
             if generate_title and not title:
                 try:
-                    title = await make_title(task, stop.answer, settings, agent.models.quick)
+                    asked = [*(t["task"] for t in session.turns if "answer" in t), task]       # a script can have begun the session, and its work is what it is about
+                    title = await make_title("\n\n".join(asked), stop.answer, settings, agent.models.quick)
                 except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
                     asyncio.current_task().uncancel()
                     stopped = True
