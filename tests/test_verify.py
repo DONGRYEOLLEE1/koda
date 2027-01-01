@@ -101,7 +101,7 @@ def test_nobody_waits_for_a_verdict_longer_than_a_minute(monkeypatch):
 
 def test_the_judge_reads_what_was_recorded():
     _, given = _judged({"reasoning": "됐다", "verdict": "pass"})
-    places = [given.index(part) for part in ("탭 대신 빈칸", "버그를 모두 고쳐줘", "- b.py 는 두고", "고쳤다", "#1 edit_file", "M a.py", "+x = 2", "영어로")]
+    places = [given.index(part) for part in ("탭 대신 빈칸", "버그를 모두 고쳐줘", "- b.py 는 두고", "M a.py", "+x = 2", "#1 edit_file", "고쳤다", "영어로")]
     assert places == sorted(places) and "Previous answer" not in given         # nothing is said of what there is not
     assert given.endswith("(none)")          # but that nothing is remembered is something to go by
 

@@ -25,8 +25,8 @@ class Verdict(BaseModel):
 
     reasoning: str = Field(description=f"What the verdict rests on. One brief sentence in {screen()}")
     verdict: Literal["pass", "fail", "unverified"] = Field(description="pass when what was asked for is done, fail when you can show by evidence that it is not, unverified when neither holds")
-    contract_gap: str = Field(default="", json_schema_extra=no_default, description="Which specific caller expectation is unsupported, and why it matters. Empty unless there is a material risk.")
-    missing: str = Field(default="", json_schema_extra=no_default, description="For fail, cite the unmet requirement with proof. For unverified, state what to check. Empty for pass.")
+    contract_gap: str = Field(default="", json_schema_extra=no_default, description="A concrete compatibility risk, specifying the alternative required behavior and why a caller might depend on it. Empty if the choice is conventional or merely hypothetical.")
+    missing: str = Field(default="", json_schema_extra=no_default, description="Only for fail or unverified. fail: the requirement that is not met, and the lines of the diff or the output that show it. unverified: what is not confirmed, and what to look at to confirm it. In the same language as the reasoning")
 
 
 async def judge(model, text: str, config=None) -> tuple[str, str]:
@@ -79,10 +79,10 @@ async def verify(model, window: int, config=None, *, asked: list[str], answer: s
         ("What the user has added during the work. Where it conflicts with what was said before, this holds. What they said not to do or to leave out is no longer part of the request, so the right result is that it is not done",
          "\n".join(f"- {text}" for text in later)),
         ("Files that the request names", named),
-        ("The agent's answer. A claim and not evidence", answer),
-        ("Tool runs that koda has recorded in the current request. What was left out for length is noted, and whatever else is not here has not happened in this request", calls),
         ("Files that are different from when the current request began. A new, M changed, D gone, R renamed", "\n".join(changed) or "(none)"),
         ("diff", diff),
+        ("Tool runs that koda has recorded in the current request. What was left out for length is noted, and whatever else is not here has not happened in this request", calls),
+        ("The agent's answer. A claim and not evidence", answer),
         ("Project rules", rules),
         ("Memory. The next session knows this as well", noted or "(none)"),
     ]
