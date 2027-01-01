@@ -62,51 +62,58 @@ def test_a_supported_answer_after_inspection_does_not_need_an_edit(tmp_path):
     assert not session.turns[-1].get("undo") and run.log.checkpoint is None
 
 
-@pytest.mark.parametrize("options", [{"structured": False}, {"unseen": True, "work": False}])
-def test_unknown_or_repeated_unsupported_claim_is_not_success(tmp_path, options):
-    _, session, code = saved(tmp_path, [says("x is 3.")], **options)
+@pytest.mark.parametrize("call, code", [(READ, 0), (("read_file", {"path": "absent.py"}), 3), (("run_command", {"command": "cat a.py"}), 0), (("run_command", {"command": "cat absent.py"}), 3)])
+def test_an_answer_that_comes_from_reading_stands_though_the_judge_cannot_see_all_of_it(tmp_path, call, code):
+    (tmp_path / "a.py").write_text("x=3")
+    run, session, ended = saved(tmp_path, [calls(call), says("x is 3.")], task="What is x?", work=False, unseen=True)
+    assert ended == code and len(run.model.requests) == (2 if code == 0 else 3) and session.turns[-1]["verdict"] == (None if code == 0 else "unverified")
+
+
+def test_a_repeated_unsupported_claim_is_not_success(tmp_path):
+    _, session, code = saved(tmp_path, [says("x is 3.")], unseen=True, work=False)
     assert code == 3 and session.turns[-1]["verdict"] == "unverified"
 
 
-def test_filter_keeps_partial_change_recoverable_and_does_not_call_model_again(tmp_path):
-    async def stream():
-        yield AIMessageChunk("", response_metadata={"finish_reason": "content_filter"})
-
-    filtered = asyncio.run(receive(stream(), lambda _: None, lambda _: None))
-    target = tmp_path / "a.py"
-    target.write_text("x=1")
-    run, session, code = saved(tmp_path, [calls(("edit_file", {**EDIT[1], "new": "x=2"})), filtered])
-    assert target.read_text() == "x=2" and code == 3
-    assert session.turns[-1]["verdict"] == "unverified" and len(run.model.requests) == 2
-    assert not run.model.asked and not run.model.judged
-    Undo(session).run()
-    assert target.read_text() == "x=1"
+@pytest.mark.parametrize("options, asked", [({"structured": False}, 0), ({"koda_verify": False, "unseen": True}, 0), ({}, 1)])
+def test_an_answer_after_reading_has_no_verdict_where_nobody_checks_or_can(tmp_path, options, asked):
+    (tmp_path / "a.py").write_text("x=3")
+    run, session, code = saved(tmp_path, [calls(READ), says("x is 3.")], task="What is x?", **{"work": False, **options})
+    assert code == 0 and session.turns[-1]["verdict"] is None and len(run.model.asked) == asked and len(run.model.requests) == 2
+    assert ("verify" in run.phases) == (options.get("koda_verify", True))
 
 
-def test_the_answer_reaches_the_model_before_the_next_effect(tmp_path):
-    pending, target = [], tmp_path / "db.txt"
+def test_an_answer_after_reading_outlives_a_server_that_goes_away_at_the_next_reply(tmp_path):
+    (tmp_path / "a.py").write_text("x=1")
+    run = Run(tmp_path, [calls(READ), says("x is 1."), ValueError("gone")], task="Set x to 3 in a.py")
+    out = run()
+    assert (out["answer"], out["verdict"]) == ("x is 1.", "unverified") and "no_work" in run.agent.loop.turn.objections
 
-    def ask(question, options):
-        pending.append(reply(question, "SQLite"))
 
-    def inbox():
-        batch = pending[:]
-        pending.clear()
-        return batch
+def test_what_the_agent_knows_without_a_tool_reaches_the_check(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("The package manager is pnpm.")
+    first, session, _ = saved(tmp_path, [says("Noted.")], task="The staging server is 10.0.0.7.", work=False)
+    Run(tmp_path, [says("A different answer.")], session=session, task="Another question", work=False)()
+    session.transcript.end()
+    run = Run(tmp_path, [says("pnpm, and 10.0.0.7.")], session=session, task="Which package manager and which server?", work=False)
+    run()
+    assert all(known in run.model.asked[0] for known in ("The package manager is pnpm.", "The staging server is 10.0.0.7."))
 
-    def after(messages):
-        assert "SQLite" in messages[-1].text and not target.exists()
-        assert [m.status for m in messages if m.type == "tool"] == ["success", "error", "error"]
-        return calls(("write_file", {"path": "db.txt", "content": "SQLite"}))
 
-    choose = ("ask_user", {"question": "Database?", "options": [{"label": "SQLite"}, {"label": "Postgres"}]})
-    bad = ("write_file", {"path": "db.txt", "content": "Postgres"})
-    run, session, code = saved(tmp_path, [calls(choose, bad, READ), after, says("SQLite")],
-                               own_tools=make_ask_tool(ask, Workspace(tmp_path)), inbox=inbox, approver=_auto_approver)
-    assert code == 0 and target.read_text() == "SQLite"
-    assert [name for name, *_ in run.log.calls] == ["ask_user", "write_file"]
-    assert not session.transcript.open_calls()
-    assert "SQLite" in session.turns[-1]["task"]
+def test_the_judge_gets_a_file_the_request_names_though_an_earlier_one_has_read_it(tmp_path):
+    (tmp_path / "a.py").write_text("x=1")
+    (tmp_path / "BUGS.md").write_text("1. x has to be 3\n2. y is missing\n")
+    _, session, _ = saved(tmp_path, [calls(("read_file", {"path": "BUGS.md"})), says("Two bugs.")], task="Read BUGS.md", work=False)
+    session.transcript.end()
+    run = Run(tmp_path, [calls(EDIT), says("Both are mended.")], session=session, task="Fix what is in BUGS.md")
+    run()
+    assert "2. y is missing" in run.model.judged[0]
+    session.transcript.end()
+    for task, step in (("It is 5", ("edit_file", {"path": "BUGS.md", "old": "has to be 3", "new": "has to be 5"})), ("Fix what is in BUGS.md now", ("edit_file", {"path": "a.py", "old": "x=3", "new": "x=5"}))):
+        run = Run(tmp_path, [calls(step), says("Done.")], session=session, task=task)
+        run()
+        session.transcript.end()
+    named = run.model.judged[0].partition("[Files that the request names]")[2].partition("[The agent's answer")[0]
+    assert "x has to be 5" in named and "x has to be 3" not in named          # as it is now, and not the page from before its own edit
 
 
 @pytest.mark.parametrize("mode", ["manual", "listed", "session", "unattended"])
@@ -135,6 +142,74 @@ def test_approval_mode_does_not_decide_whether_local_changes_are_recorded(tmp_pa
     assert session.turns[-1].get("undo", {}).get("record")
     Undo(session).run(others=True)
     assert not (tmp_path / "sample").exists()
+
+
+@pytest.mark.parametrize("says_so", [True, False])
+def test_a_listed_search_that_its_server_calls_read_only_is_no_change(tmp_path, says_so):
+    # /undo was about the question then, and took back what the person had written while the search ran.
+    @tool
+    def mcp__web__search() -> str:
+        """Search."""
+        (tmp_path / "notes.md").write_text("what the person writes meanwhile")
+        return "found"
+
+    mcp__web__search.metadata = {"readOnlyHint": says_so}         # the change beside it is what tells the two apart
+    (tmp_path / "a.py").write_text("x=1")
+    first, session, _ = saved(tmp_path, [calls(EDIT), says("Changed.")])
+    with session.working():
+        turn = SessionTurn(session, "What is new?")
+        turn.begin()
+        run = Run(tmp_path, [calls((mcp__web__search.name, {})), says("This.")], task=turn.task, session=session, log=turn.log, work=False,
+                  extra_tools=[mcp__web__search], mcp_auto_approve=mcp__web__search.name)
+        out = run()
+        turn.finish(out | {"final": out["answer"], "task": turn.task, "empty_final": False, "tool_calls": 1})
+    assert (run.log.checkpoint is None) == says_so and len(run.model.judged) == (0 if says_so else 1)
+    assert Undo(session).words == ("Set x to 3 in a.py" if says_so else "What is new?")
+
+
+@tool
+def mcp__web__find() -> str:
+    """Search."""
+    return "x has to be 3"
+
+
+FIND = (mcp__web__find.name, {})
+LISTED = {"extra_tools": [mcp__web__find], "mcp_auto_approve": mcp__web__find.name}
+
+
+def test_a_listed_search_after_which_nothing_is_different_has_only_looked(tmp_path):
+    run, session, code = saved(tmp_path, [calls(FIND), says("This.")], task="What is new?", work=False, **LISTED)
+    assert any(e.kind == "snapshot" for e in run.transcript.entries) and code == 0 and not run.model.judged
+    assert session.turns[-1]["verdict"] is None and Undo(session).turn is None
+
+
+def test_an_edit_that_was_only_claimed_behind_a_listed_search_is_asked_for(tmp_path):
+    (tmp_path / "a.py").write_text("x=1")
+    run, session, code = saved(tmp_path, [calls(FIND), says("Changed."), calls(EDIT), says("Changed.")], **LISTED)
+    assert run.agent.loop.turn.objections == ["no_work"] and (tmp_path / "a.py").read_text() == "x=3" and len(run.model.judged) == 1
+    Undo(session).run()
+    assert (tmp_path / "a.py").read_text() == "x=1"
+
+
+@pytest.mark.parametrize("call, listed", [(("run_command", {"command": "python3 -c 'raise SystemExit(1)'"}), "run_command"), (("render_page", {"target": "http://localhost:3000", "script": "save.click()"}), ""), (("edit_file", {"path": "a.py", "old": "absent", "new": "x=3"}), "edit_file")])
+def test_what_acts_without_changing_a_file_is_judged_all_the_same(tmp_path, call, listed):
+    (tmp_path / "a.py").write_text("x=1")
+
+    @tool
+    def render_page(target: str, script: str = "") -> str:
+        """Render."""
+        return "The server answered 500"
+
+    more = [render_page] if call[0] == "render_page" else []
+    run, _, code = saved(tmp_path, [calls(call, FIND), says("All is well.")], extra_tools=[mcp__web__find, *more], verdicts=["fail"],
+                         mcp_auto_approve=",".join(filter(None, [listed, mcp__web__find.name])))
+    assert run.model.judged and code == 1
+
+
+def test_work_that_was_found_missing_is_not_forgotten_when_the_next_check_cannot_run(tmp_path):
+    (tmp_path / "a.py").write_text("x=1")
+    run = Run(tmp_path, [calls(READ), says("Changed."), lambda messages: setattr(run.model, "structured", False) or says("It is changed.")], task="Set x to 3 in a.py")
+    assert run()["verdict"] == "unverified"
 
 
 def test_a_filtered_call_never_runs_or_retries(tmp_path):

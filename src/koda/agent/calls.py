@@ -45,16 +45,17 @@ def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
 class Gate:
     """Which calls may run. Everything outside SAFE_TOOLS is asked about, and the deny gate looks at a shell command before anybody is asked."""
 
-    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None, on_refused=lambda why: None, on_changed=lambda words: None):
+    def __init__(self, approver, root=None, mcp_auto_approve=(), log=None, about=None, takes_away=None, on_wait=lambda call: None, on_refused=lambda why: None, on_changed=lambda words: None, only_read=()):
         """approver: (tool name, args, what koda has to say about the call, where it has something) -> yes, no, a Changed, or None for other words: see SessionApprover.
         about: {tool: function of its arguments}, what a person is asked where the arguments do not tell, None for a call that changes nothing, a ToolException for one that cannot be done.
         takes_away(call): the files whose uncommitted content a call would throw away along with its own changes.
         on_wait: hears of a call for which a person is asked, and with None that they have answered. on_refused: why a command that they have changed does not run.
-        on_changed: what they have made of a command, once that has run."""
+        on_changed: what they have made of a command, once that has run. only_read: tools of MCP servers that change nothing, as the server says."""
         self._approver, self._about, self._takes_away = approver, about or {}, takes_away
         self.root, self._log = root, log
         self._auto = getattr(approver, "auto", False)                   # --yolo: nobody is there to be asked
         self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
+        self._only_read = self._mcp_auto & frozenset(only_read)
         self._on_wait, self._on_refused, self.on_changed = on_wait, on_refused, on_changed
         self._told: set[str] = set()                                    # files the agent has been warned about
         self._in_words = False      # the user has answered to a call of this reply with something else than yes or no
@@ -88,11 +89,12 @@ class Gate:
         return call["name"] not in self._mcp_auto and self.may_change(call)
 
     def may_change(self, call: dict) -> bool:
-        """Even a preapproved server can change the workspace. Permission cannot recover its previous contents."""
+        """Even a preapproved server can change the workspace. Permission cannot recover its previous contents. When the server as well says that a tool
+        only reads, it is taken at its word: after a web search /undo would otherwise be about what the person has written meanwhile."""
         name, args = call["name"], call["args"]
         if name == "run_readonly_command":      # without a sandbox it is a shell like the other one
             return not is_read_only(command_text(args), self.root) and (not can_seal() or looks_into_home(command_text(args), self.root))
-        if name in SAFE_TOOLS and not acts_on_a_server(name, args):
+        if name in self._only_read or name in SAFE_TOOLS and not acts_on_a_server(name, args):
             return False
         return name != "run_command" or bool(args.get("background")) or not is_read_only(command_text(args), self.root)
 

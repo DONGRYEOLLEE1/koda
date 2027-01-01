@@ -97,8 +97,9 @@ class Grounds(BaseModel):
     blocked: bool = Field(default=False, json_schema_extra=no_default, description="The answer explains why the requested work cannot be completed")
 
 
-async def lacks_grounds(model, config=None, *, asked: list[str], before: str, answer: str, seen: str, current: Part = "") -> Grounds | None:
-    """Return None when the check could not run. A missing check cannot establish that the answer was supported."""
-    parts = [("Earlier tool calls", seen or "(none)"), ("Previous answer", before), ("Request", "\n".join(asked)),
-             ("Current tool results", current or "(none)"), ("Answer", answer)]
+async def lacks_grounds(model, config=None, *, asked: list[str], before: str, answer: str, seen: str, current: Part = "",
+                        earlier: Part = "", rules: str = "", noted: str = "") -> Grounds | None:
+    """None when the check could not run. earlier, rules, noted: see verify()."""
+    parts = [("Project rules", rules), ("Memory", noted), ("Earlier requests", earlier), ("Earlier tool calls", seen or "(none)"), ("Previous answer", before),
+             ("Request", "\n".join(asked)), ("Current tool results", current or "(none)"), ("Answer", answer)]
     return await astructured(model, Grounds, [SystemMessage(load_prompt("grounds")), HumanMessage(case_file(parts, _GLANCE))], config)

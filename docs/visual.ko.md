@@ -22,7 +22,7 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 본 에이전트와 하위 에이전트가 모두 사용 가능한 화면 도구를 쓴다. localhost URL에서 `script`를 실행할 때만 승인을 묻는다. 실행할 수 없으면 `error` 상태와 이유를 모델에게 영어로 알린다.
 
-로컬 서버의 `/models`에서 선택한 모델의 `architecture.input_modalities`가 `["text"]`이고 별도의 `VISION_MODEL`이 없으면 `analyze_image`와 `parse_screen`은 도구 목록에서 빠진다. 페이지를 렌더하고 `screen_diff`로 DOM 박스, 바이트가 같은 이미지, 저장된 파싱 결과를 비교할 수는 있다. 새로 이미지를 파싱해야 하는 비교라면 필요한 설정을 알려 준다. 서버가 입력 형식을 알리지 않으면 기존 이미지 도구를 유지한다.
+로컬 서버의 `/models`에서 선택한 모델의 `input_modalities`나 `architecture.input_modalities`가 `["text"]`이고 별도의 `VISION_MODEL`이 없으면 `analyze_image`와 `parse_screen`은 도구 목록에서 빠진다. 페이지를 렌더하고 `screen_diff`로 DOM 박스, 바이트가 같은 이미지, 저장된 파싱 결과를 비교할 수는 있다. 이때 `render_page`는 에이전트에게 화면을 직접 보지 못했다고 알려서 답변에 그 사실을 적게 한다. 새로 이미지를 파싱해야 하는 비교라면 필요한 설정을 알려 준다. 서버가 입력 형식을 알리지 않으면 기존 이미지 도구를 유지한다.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 

@@ -15,6 +15,7 @@ from langchain_core.tools import ToolException
 from ..artifacts import ArtifactStore
 from ..checkpoint import Checkpoints
 from ..config import ModelSettings, load_model_settings
+from ..credentials import redact
 from ..diffs import fair_share
 from ..facts import fact
 from ..letters import strange
@@ -28,8 +29,9 @@ from ..prompts import load_prompt, note_text
 from ..seen import Seen
 from ..session import Session
 from ..skills import load_skills
-from ..textfile import both_ends
+from ..textfile import both_ends, decode, printable
 from ..threads import in_thread
+from ..toolnames import OWN_TOOLS, SAFE_TOOLS, SHELL_TOOLS
 from ..tools import make_all_tools
 from ..tools.artifact import make_artifact_tools
 from ..tools.ask import make_ask_tool
@@ -260,6 +262,7 @@ class Agent:
         self.crew = Crew(self)
         head = Head(session.transcript, kit.skills, kit.project, kit.memory)
         tools = _agent_tools(session, ws, kit, self.crew, on_phase)
+        self._listed = _opted_in(settings.mcp_auto_approve_set, [t.name for t in tools]) - OWN_TOOLS
         self.loop = self.new_loop(
             head.current(), session.transcript, tools, on_token, on_phase, self.ears.heard, session.seen, facts=self._running, did=self._did, new_head=head.write)
 
@@ -279,7 +282,7 @@ class Agent:
                     seen.forget(find_file(self.ws, path))
 
         s = self.settings
-        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided)
+        gate = Gate(self.approver, self.ws.root, _opted_in(s.mcp_auto_approve_set, [t.name for t in tools]), self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away, on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided, [t.name for t in tools if (t.metadata or {}).get("readOnlyHint")])
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)
         calls = Calls(tools, gate, Limits(s.koda_max_calls), output, self.callbacks, self._snapshot, self._edits)
         context = Context(transcript, system, tools, s.context_budget_tokens, s.koda_max_output_tokens, meter=model_key(self.models.agent), local=s.primary == "local")
@@ -369,16 +372,39 @@ class Agent:
                 seen[f"{name}({args})"] = status
         return "\n".join(f"- {call}: {result}" for call, result in seen.items())
 
+    async def _only_looked(self) -> bool:
+        """Whether the snapshot was taken only for tools of servers that may run unasked, such as a search, and no file is different. Such a turn has only
+        looked, and it is no step of /undo."""
+        log = self.log
+        quiet = all(name in self._listed or name in SAFE_TOOLS - SHELL_TOOLS for name, *_ in log.calls)
+        if not log.calls or not quiet or log.refused or any(ran.partition("(")[0] not in self._listed for ran in log.ran):          # a page at a server of the user's can have been used, too
+            return False
+        with suppress(Exception):           # _verified() says what is wrong
+            return not (await asyncio.to_thread(self._evidence, log.checkpoint))[0]
+        return False
+
     async def _grounded(self, stop: Stop) -> str:
-        """A read is evidence for an answer, but cannot by itself establish that a requested edit happened."""
+        """A read is evidence for an answer, but cannot by itself establish that a requested edit happened. The judge gets only a part of what was read,
+        so it does not say whether an answer that comes from reading has seen all it states: it sent back every other right answer about code."""
         log, turn = self.log, self.loop.turn
-        if stop.empty or log.checkpoint is not None or log.refused:
+        if log.checkpoint is not None and await self._only_looked():
+            log.checkpoint = None           # the next call that can change something takes another
+        if stop.empty or log.checkpoint is not None or log.refused or log.has_looked and not self.settings.koda_verify:
             return ""
+        known = {}
+        if log.has_looked:      # the answer stands on the screen, and the person should see why they still wait
+            self.on_phase("verify")
+        else:                   # what the agent knows without a tool, because it stands in its prompt
+            known = {"earlier": self._earlier, "rules": self.kit.project.rules, "noted": self.kit.memory.read()}
         grounds = await lacks_grounds(
-            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen=self._earlier_tools(), current=lambda room: log.evidence(room, include_reads=True))
-        if grounds is None or grounds.blocked:
-            turn.verdict, turn.verify_detail = "unverified", fact("verdict_no_judge" if grounds is None else "verdict_blocked")
-        elif grounds.work or grounds.unseen:
+            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen=self._earlier_tools(), current=lambda room: log.evidence(room, include_reads=True), **known)
+        if grounds is None:     # a busy server, or one that gives no answer in a set form. That says nothing about this answer, and a greeting needs no proof
+            if "no_work" in turn.objections:        # but the one before it was found wanting
+                turn.verdict, turn.verify_detail = "unverified", fact("verdict_no_judge")
+            return ""
+        if grounds.blocked:
+            turn.verdict, turn.verify_detail = "unverified", fact("verdict_blocked")
+        elif grounds.work or grounds.unseen and not log.has_looked:
             if "no_work" not in turn.objections and not self.loop.calls.limits.spent:
                 return note_text("no_work")
             turn.verdict = "fail" if grounds.work else "unverified"
@@ -441,16 +467,26 @@ class Agent:
         return next((text_of(e.data["content"]).strip() for e in before if e.kind == "ai" and not e.data["calls"]), "")
 
     def _named(self, changed: list[str]) -> str:
-        """What the agent has read of the files the request names: "fix what is in BUGS.md" asks for what stands there.
-        What the turn has changed is in the diff. Earlier turns may have read an obsolete version."""
-        asked, told, open_calls, pages = "\n".join(self.asked()), "\n".join(changed), {}, {}
-        for e in self.loop.transcript.entries[self.loop.turn.start:]:
+        """What the agent knows of the files the request names: "fix what is in BUGS.md" asks for what stands there. What the turn has changed is in the diff.
+        The agent need not read again what it knows from before, and then the judge gets what the file holds now: the page of an earlier turn can be outdated."""
+        asked, told, open_calls, pages, earlier = "\n".join(self.asked()), "\n".join(changed), {}, {}, {}
+        for e in self.loop.transcript.entries:
             if e.kind == "ai":
                 open_calls = {c["id"]: c["args"] for c in e.data["calls"] if c["name"] == "read_file"}
             elif e.kind == "tool" and e.data["ok"] and (args := open_calls.get(e.data["call"])):
-                name = Path(str(args.get("path"))).name
-                if name in asked and name not in told:
-                    pages[str(args)] = f"--- {args['path']}\n{text_of(e.data['content'])}"
+                path = str(args.get("path"))
+                if (name := Path(path).name) not in asked or name in told:
+                    continue
+                if e.n > self.loop.turn.start:
+                    pages[str(args)] = f"--- {path}\n{text_of(e.data['content'])}"
+                    earlier[path] = False
+                else:
+                    earlier.setdefault(path, True)
+        for path in (path for path, unread in earlier.items() if unread):
+            with suppress(OSError, ToolException, ValueError):
+                file = find_file(self.ws, path)
+                if self.session.seen.current(file):
+                    pages[path] = f"--- {path}\n{redact(printable(decode(file.read_bytes(), self.ws.encodings.get(file, ''))[0]))[0]}"
         return "\n\n".join(pages.values())
 
     async def run(self, task: str) -> tuple[Turn, Stop]:

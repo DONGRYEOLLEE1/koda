@@ -81,7 +81,7 @@ The files changed in the request "{request}" were put back to what they were bef
 No file of the request "{request}" was put back.
 
 ## partial_undo
-partially undone · restored: {restored} · remaining: {remaining}
+partially undone · taken back: {restored} · remaining: {remaining}
 
 ## undo_goes
 {path} (removed)

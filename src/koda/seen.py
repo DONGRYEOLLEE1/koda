@@ -73,6 +73,7 @@ class Seen:
     def __init__(self, kept: dict[str, str] | None = None) -> None:
         self._ids = {Path(file): content.removeprefix(_WHOLE) for file, content in (kept or {}).items() if isinstance(content, str) and content.startswith(_WHOLE)}
         self._pages: dict[Path, _Pages] = {}
+        self._became: dict[tuple[Path, str], str] = {}
         self._reading = Lock()        # neighbouring calls of read_file run on separate threads
 
     def kept(self) -> dict[str, str]:
@@ -88,6 +89,7 @@ class Seen:
     def note_lines(self, file: Path, content: str, encoding: str, portions: list[Portion], total: int) -> None:
         if self.current(file, content):
             return       # the same reply may write a newer version before this read reaches the model
+        self._became.pop((file, content), None)         # the file is this again, by /undo or a command, so only an edit from here on leads further
         if (reads := _pending.get()) is not None:
             reads[CALL.get()] = partial(self._received, file, content, encoding, portions, total)
             return
@@ -101,7 +103,16 @@ class Seen:
             for portion in portions:
                 pages.add(portion)
             if len(pages.whole) == total:
+                while later := self._became.get((file, content)):
+                    content = later
                 self.note(file, content)
+
+    def became(self, file: Path, before: str, after: str) -> None:
+        """An edit of the agent's own, made while the read of the same reply had not reached it yet. Nothing may lead on from what the file is now, or the
+        way would go in a circle."""
+        if before != after:
+            self._became.pop((file, after), None)
+            self._became[file, before] = after
 
     def knows_line(self, file: Path, content: str, line: int) -> bool:
         if self.current(file, content):

@@ -5,7 +5,7 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
-from koda.agent.context import Context, count_tokens, schema_tokens, text_tokens
+from koda.agent.context import MEMO, Context, count_tokens, schema_tokens, text_tokens
 from koda.transcript import SUMMARY, Transcript
 
 
@@ -264,6 +264,24 @@ def test_reply_gets_what_the_prompt_leaves():
     assert 15_000 < c.reply_limit() < 60_000 - c.size() and c.reply_limit(short=True) == 10_000
     small = Context(filled(1), "system", [], 32_000)
     assert 20_000 < small.reply_limit() < 32_000
+
+
+def test_what_a_server_counts_holds_for_a_reply_that_is_kept_without_its_usage():
+    c = Context(filled(5), "system", [], 100_000, meter="another")
+    guess = c.size()
+    c.measure({"input_tokens": 2 * guess})
+    c.transcript.ai(AIMessage("cut"), meter="another")
+    assert abs(c.size() - 2 * guess) < 20
+    c.measure(None)
+    assert abs(c.size() - 2 * guess) < 20
+
+
+def test_a_memo_gets_half_of_a_short_reply():
+    t = Transcript()
+    t.user("a" * 112_000)
+    c = Context(t, "system", [], 32_000)
+    assert 3_000 < c.reply_limit() < 4_000 and c.memo_room == c.reply_limit() // 2
+    assert Context(t, "system", [], 80_000).memo_room == MEMO
 
 
 @pytest.mark.parametrize("ended", ["answer", "stop"])

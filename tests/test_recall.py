@@ -223,7 +223,7 @@ def test_recall_shows_how_much_of_an_earlier_change_was_undone(tmp_path):
     [tool] = make_recall_tool(s.transcript, lambda: Session.files(tmp_path), s.id)
     result = tool.invoke({"query": "Update", "past_sessions": True})
     assert "(undone)" in result and "partially undone" in result
-    assert "restored: a.py" in result and "remaining: b.py" in result
+    assert "taken back: a.py" in result and "remaining: b.py" in result
 
 
 def test_recall_says_where_else_something_is(tmp_path):

@@ -197,6 +197,11 @@ class ToolLog(BaseCallbackHandler):
         return all(name in TALK_TOOLS for name, *_ in self.calls)
 
     @property
+    def has_looked(self) -> bool:
+        """Whether a tool has come back with something of the workspace in this turn. A command that failed has shown nothing for certain."""
+        return any(ok and name not in TALK_TOOLS and (name not in SHELL_TOOLS or said.startswith("exit_code=0")) for name, _, ok, said in self.calls)
+
+    @property
     def edits_all_failed(self) -> bool:
         """A failed edit alone cannot stand for completed work, even with the optional verifier switched off."""
         edits = [ok for name, _, ok, _ in self.calls if name in EDIT_TOOLS]

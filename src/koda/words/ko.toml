@@ -317,7 +317,7 @@ title = "컨텍스트  (Esc 닫기)"
 used = "{used} / {all} 토큰"
 one_cell = "한 칸 = {tokens} 토큰"       # of the picture above
 counted = "서버가 마지막 답에서 센 값"
-estimated = "아직 답이 없어 추정한 값"
+estimated = "이 모델이 아직 세지 않아 추정한 값"
 count = "{n}개"       # behind the tools or the skills
 no_skills = "없음"
 until_compact = "줄이기까지 {tokens}"       # room for 17 cells
@@ -904,7 +904,7 @@ verdict_fell_back = "답을 고치던 중 모델 호출이 실패해({error}) �
 verdict_no_second_answer = "뒤에 나온 결과를 보고 모델이 답하지 않아 그 전의 답을 보입니다."
 undone = "요청 \"{request}\" 에서 바뀐 파일을 그 전으로 돌렸습니다."
 undone_nothing = "요청 \"{request}\" 에서 되돌린 파일이 없습니다."
-partial_undo = "일부 되돌림 · 복원한 파일: {restored} · 그대로 둔 파일: {remaining}"
+partial_undo = "일부 되돌림 · 되돌린 파일: {restored} · 그대로 둔 파일: {remaining}"
 undo_goes = "{path} (없앰)"
 undo_changes = "{path} (이전 상태로)"
 undo_comes_back = "{path} (복구)"

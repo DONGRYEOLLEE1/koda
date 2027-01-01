@@ -5,7 +5,7 @@ import os
 from langchain_core.tools import ToolException, tool
 
 from ..artifacts import ROOM, fitting
-from ..credentials import redact
+from ..credentials import redact, redact_start
 from ..files import blob_id
 from ..prompts import section
 from ..seen import Portion
@@ -19,12 +19,11 @@ CUT_MARK = "…(long line cut: "
 CUT_MARKS = CUT_MARK, section("korean", "cut_line")         # what an old session has shown can still be copied out of it
 
 
-def _portion(line: str, number: int, start: int, room: int) -> tuple[str, Portion | None]:
+def _portion(line: str, number: int, start: int, room: int) -> tuple[str, Portion]:
     """A column page of one line. Redact before splitting a credential across two pages."""
     line = printable(line)
-    masked = 0
     if start or len(line) > min(MAX_LINE_CHARS, room):
-        line, masked = redact(line)
+        line = redact_start(line, start + 2 * MAX_LINE_CHARS)
     if start and start >= len(line):
         raise ToolException(section("files", "past_column", line=number, column=start + 1))
     end, more = len(line), ""
@@ -34,7 +33,7 @@ def _portion(line: str, number: int, start: int, room: int) -> tuple[str, Portio
 
         end = start + max(1, min(MAX_LINE_CHARS, room - len(mark(len(line)))))
         more = mark(end + 1)
-    return line[start:end] + more, None if masked else Portion(number, start, end, len(line))
+    return line[start:end] + more, Portion(number, start, end, len(line))
 
 
 def as_shown(line: str) -> str:
@@ -62,11 +61,15 @@ def _page(text: str, path: str, offset: int, limit: int, column: int, prefix: st
 
     # fitting() always keeps at least one row. In a small window even that row must leave room for the next offset.
     room = ROOM.get() - len(prefix) - width - 2 - len(footer(start))
-    pages = [_portion(line, n, max(0, column - 1), room) for n, line in enumerate(wanted, start)]
+    pages, used = [], 0
+    for n, line in enumerate(wanted, start):
+        pages.append(_portion(line, n, max(0, column - 1), room))
+        if (used := used + width + 3 + len(pages[-1][0])) > ROOM.get():         # the rest has no place anyway
+            break
     shown = fitting([f"{number:>{width}}| {line}" for number, (line, _) in enumerate(pages, start)])
     end = start + len(shown) - 1
     page = prefix + "\n".join(shown) + footer(end)
-    return page, [part for _, part in pages[:len(shown)] if part is not None], total
+    return page, [part for _, part in pages[:len(shown)]], total
 
 
 def not_found(ws: Workspace, path: str) -> ToolException:
@@ -103,7 +106,7 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
             ws.encodings[file] = encoding
         prefix = f"(format: {fmt})\n" if str(fmt) else ""
         shown, portions, total = _page(text, path, offset, limit, column, prefix)
-        if seen and not fmt.stray and len(shown) <= ROOM.get() and not redact(shown)[1]:
+        if seen and len(shown) <= ROOM.get():
             seen.note_lines(file, blob_id(data), fmt.encoding, portions, total)
         return shown
 

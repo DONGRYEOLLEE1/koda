@@ -55,7 +55,7 @@ The answer was cut off at the output limit. Do not repeat the same content, go o
 Request {number} in this session, counting all requests including questions. Messages added while a request runs are part of that request.
 
 ## thinking_limit
-The server ended your reasoning at its limit. Check whether the request is complete. Continue any unfinished work using the results already in this conversation. Do not repeat actions that have succeeded.
+Your thinking was ended at its limit, so the answer you have just written may have come too early. It was not delivered. Look at the request and the results above. If work is left, go on with it, and do not repeat what has succeeded. If nothing is left, write the whole answer again. Only the last answer is read, so it must not merely say that the work is done.
 
 ## thought_too_long
 The thinking used up the output limit, so there was neither an answer nor a tool call. Decide only the next step, briefly, and call a tool or answer at once. If an answer that you were writing was cut off before this, go on writing from where it broke off.
@@ -95,13 +95,13 @@ After /undo the request "{task}" is {scope}.
 Where koda put the files it replaced or removed during this undo: {aside}
 
 ## undo_list
-This list describes earlier changes, the newest first. Nothing was restored yet. Call undo with the chosen id to restore eligible files. Each path is checked independently. Files that changed again after that request will be skipped even with everything=true. Read the result before reporting what was restored.
+This list describes earlier changes, the newest first. Nothing was restored yet. Call undo with the chosen id to restore eligible files. Each path is checked independently. Files that changed again after that request will be skipped even with everything=true. Files that the user or another session changed while it ran go back with everything=true, so name them and ask first. To take back several requests, take one after the other, the newest first. Read the result before reporting what was restored.
 
 ## undo_changed_since
 These paths no longer matched the recorded state after the earlier request, so they were left untouched: {paths}
 
 ## undo_left
-Other paths left in place: {paths}. The record does not establish why each one was skipped.
+Other paths left in place: {paths}. Their content was not recorded (secrets, very large files, what git ignores), or they could not be written. The record does not establish which of these holds for each.
 
 ## undo_aside
 Copies of the files replaced or removed during this undo: {paths}. Location: {aside}. Skipped files were not copied there.
@@ -276,7 +276,7 @@ The to-do list that you have written
 {todos}
 
 ## no_work
-What you have done so far does not support your answer. Review the request and the tool results. Carry out the missing work or check the facts, then answer from the evidence.
+What you have done so far does not support your answer, so it was not delivered. Review the request and the tool results. Carry out the missing work or check the facts, then write the whole answer again from the evidence.
 If it is work that you cannot do, write that you have not done it and why. If it is work that can only be done once the user has decided something, ask that one thing.
 
 ## after_question

@@ -527,6 +527,12 @@ class Checkpoints:
         since = {c.path: "" for c in {*changes} - {*own, *others} if not self._is(c.path, c.old, c.old_mode)}
         return Plan(own, others, kept["stays"] | since, kept.get("ran", []), frozenset(since))
 
+    def left_out(self, record: str) -> set[str]:
+        """What was there before a turn without being recorded: packages, and what git ignores. A folder ends with "/"."""
+        with suppress(OSError, ValueError, KeyError):
+            return {*self._about(self._kept(record)["before"])["left_out"]}
+        return set()
+
     def undo(self, record: str, others: bool = False) -> tuple[list[Change], dict[str, str], str]:
         """Puts the files of a turn back: (what went back, what stays, the folder where the replaced files are now).
 

@@ -422,9 +422,9 @@ def probe(base_url: str, api_key: str = "", timeout: float = 3.0) -> Probe:
             context = 0
             with suppress(ValueError, AttributeError, TypeError, OverflowError):
                 context = max(0, int(row.get("context_length") or row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx") or 0))
-            architecture = row.get("architecture")
-            text_only = isinstance(architecture, dict) and architecture.get("input_modalities") == ["text"]
-            models.append(Served(str(row["id"]), context, str(row.get("root") or row["id"]), text_only))
+            about = row.get("architecture") if isinstance(row.get("architecture"), dict) else {}
+            takes = row.get("input_modalities") or about.get("input_modalities")        # Splash says it of the model, llama.cpp of its architecture
+            models.append(Served(str(row["id"]), context, str(row.get("root") or row["id"]), takes == ["text"]))
     _probed[key] = Probe(up=True, models=tuple(models))
     return _probed[key]
 
@@ -462,11 +462,12 @@ _PATIENCE_S = 60                    # ... and all the time it may take, because 
 _BUDGET_FIELDS = "thinking_budget_tokens", "thinking_token_budget"          # the limit of a thought, as llama.cpp and as vLLM and Splash call it
 
 
-def extended_thinking(model, room: int) -> dict:
-    """A single follow-up after hitting the automatic limit. Keep half of the reply available for the answer and tool calls."""
-    current = getattr(model, "auto_thinking_budget", 0)
-    limit = min(current * 2, room // 2)
-    return {"extra_body": {**(model.extra_body or {}), **dict.fromkeys(_BUDGET_FIELDS, limit)}} if limit > current else {}
+def thinking_for(model, room: int, longer: bool = False) -> dict:
+    """Options for one reply of at most `room` tokens, half of which stay free for what it says. Only a limit that is set already changes.
+    longer: the thought before this one was ended at the limit that koda sets by itself, so this one may be twice as long."""
+    extra, usual = getattr(model, "extra_body", None) or {}, getattr(model, "auto_thinking_budget", 0)
+    limits = {name: min(2 * usual if longer and usual else extra[name], room // 2) for name in _BUDGET_FIELDS if isinstance(extra.get(name), int)}
+    return {"extra_body": {**extra, **limits}} if any(extra[name] != limit for name, limit in limits.items()) else {}
 
 
 def _room_for(settings: ModelSettings, tokens: int) -> int:

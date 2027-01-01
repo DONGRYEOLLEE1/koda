@@ -187,8 +187,7 @@ def test_an_answer_about_files_nobody_has_opened_is_sent_back(ws):
 def test_a_question_is_just_answered(ws, server):
     run = Run(ws, [says("배스천은 접속 관문이다")], **server)
     r = run()
-    verdict = "unverified" if server.get("structured") is False else None
-    assert (r["answer"], r["verdict"]) == ("배스천은 접속 관문이다", verdict) and len(run.model.requests) == 1 and not run.model.judged
+    assert (r["answer"], r["verdict"]) == ("배스천은 접속 관문이다", None) and len(run.model.requests) == 1 and not run.model.judged
 
 
 def test_words_in_front_of_a_call_are_no_answer(ws):
@@ -914,6 +913,52 @@ def test_an_agent_that_reads_the_same_again_and_again_hears_of_it(ws, edits, goe
     assert len(memos(run)) > 1 and bool(told) is goes_round
     if goes_round:
         assert " times in this request" in told[0] and ".txt, f" in told[0] and "delegate" in told[0]
+
+
+def test_a_reply_that_the_window_has_cut_gets_more_room_at_the_next_try(ws):
+    # Below the limit no room was made, so every try had a little less of it, and the turn ended with nothing.
+    for i in range(26):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+    page = ("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000})
+    reads = [calls(*(("read_file", {"path": f"f{i}.txt"}) for i in some)) for some in (range(13), range(13, 26))]
+    run = Run(ws, [*reads, calls(page, finish="length"), calls(page), says("썼다")], window=40_000, primary="local")
+    run()
+    first, second = (o["max_completion_tokens"] for o in run.model.options[2:4])
+    assert 8_000 < first < 12_000 and second > 1.5 * first and (ws / "page.html").exists() and len(run.model.requests) == 5
+
+
+@pytest.mark.parametrize("files, written", [(26, 2_000), (10, 25_000)])
+def test_room_is_not_made_for_a_reply_that_had_enough_of_it(ws, files, written):
+    # A server with a smaller limit of its own, or a window that is nearly empty: to forget the files would win nothing.
+    for i in range(files):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+    page = calls(("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000}), finish="length")
+    page.usage_metadata = {"input_tokens": 900 * files + 4300, "output_tokens": written, "total_tokens": 900 * files + 4300 + written}
+    run = Run(ws, [*(calls(*(("read_file", {"path": f"f{i}.txt"}) for i in range(n, files, 2))) for n in (0, 1)), page, says("나누어 쓰겠다")], window=40_000, primary="local")
+    run()
+    assert not cuts(run) and not memos(run)
+
+
+def test_room_is_not_made_for_a_thought_that_finds_no_end(ws):
+    for i in range(26):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+    reads = [calls(*(("read_file", {"path": f"f{i}.txt"}) for i in some)) for some in (range(13), range(13, 26))]
+    run = Run(ws, [*reads, says("", finish="length", reasoning_content="and then " * 9000), says("다 읽었다")], work=False, window=40_000, primary="local")
+    assert run()["answer"] == "다 읽었다" and not cuts(run) and not memos(run)
+
+
+def test_an_agent_that_reads_again_what_went_out_of_sight_does_not_go_round(ws):
+    for i in range(26):
+        (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
+
+    def model(messages):
+        seen = "\n".join(m.text for m in messages)
+        missing = [i for i in range(26) if f" 60| {i} abcdefgh" not in seen]
+        return calls(*(("read_file", {"path": f"f{i}.txt"}) for i in missing[:13])) if missing else calls(("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000}), finish="length")
+
+    run = Run(ws, [model], window=40_000, primary="local", max_calls=150)
+    run()
+    assert len(run.model.requests) < 15 and len(run.log.calls) < 100
 
 
 def test_the_thought_before_a_memo_does_not_take_its_room(ws):

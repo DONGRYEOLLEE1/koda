@@ -46,10 +46,13 @@ The workspace root cannot be deleted
 {path} is encoded in {encoding}, which cannot hold {letters} (nothing was written). Do without such characters, or, if the user wants it, convert the file to UTF-8 as a separate step.
 
 ## mark
-{mark} is not part of the file but koda's mark for {what}. Leave that line out of your edit.
+{mark} is not part of the file but koda's mark for {what}. Leave that line out of your edit, and change the parts around it with multi_edit or edit_file.
 
 ## not_seen
-{path} exists already, and there is no record that you have seen all of it (nothing was written).{missing} Read all lines with read_file. To continue a cut line, pass its line number as offset and the next column as column. To change only a part or preserve a masked value, use edit_file.
+{path} exists already, and there is no record that you have seen all of it (nothing was written).{missing} Read all lines with read_file. To continue a cut line, pass its line number as offset and the next column as column. To change only a part, use edit_file.
+
+## covered
+{path} holds secrets that koda does not show you, in these lines: {lines}. This call would lose them, and nothing could bring them back (nothing was written). Change the other lines with multi_edit or edit_file. If such a line itself has to go, name it in the expected_head of patch_file, as read_file shows it.
 
 ## lines_not_seen
 Lines you have not seen yet: {lines}.

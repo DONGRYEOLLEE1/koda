@@ -40,6 +40,17 @@ def count_tokens(messages) -> int:
     return total
 
 
+def thought_tokens(reply, ratio: float) -> int:
+    """Tokens of the thought in a reply. llama.cpp does not count them apart, so there they are what the rest of the reply leaves of the whole.
+    That rest is an estimate, see Context.ratio, and counts a fifth less: a thought that went up to its limit should not look shorter."""
+    usage, extra = reply.usage_metadata or {}, reply.additional_kwargs
+    counted = (usage.get("output_token_details") or {}).get("reasoning")
+    if counted is not None or not extra.get("reasoning_content"):
+        return counted or 0
+    rest = count_tokens([reply.model_copy(update={"additional_kwargs": {}})])
+    return max(0, usage.get("output_tokens", 0) - int(0.8 * ratio * rest))
+
+
 def schema_tokens(tools) -> int:
     """What the tool schemas take of every prompt. Measured, because a few MCP servers can add tens of thousands."""
     return count_tokens([HumanMessage(json.dumps([convert_to_openai_tool(t) for t in tools], ensure_ascii=False))]) if tools else 0
@@ -95,6 +106,11 @@ class Context:
                 break
         return int(estimate * self._ratio)
 
+    def measure(self, usage: dict | None) -> None:
+        """What the server has counted of the prompt just sent. It holds for a reply that was cut as well, which the log keeps without its usage."""
+        if counted := (usage or {}).get("input_tokens"):
+            self._ratio = counted / max(1, self.fixed + count_tokens(self.transcript.view()))
+
     @property
     def limit(self) -> int:
         return full_from(self.window, local=self.local)
@@ -115,8 +131,8 @@ class Context:
 
     @property
     def memo_room(self) -> int:
-        """Tokens the agent may write down before a cut."""
-        return max(_LEAST_REPLY, min(MEMO, self.space // 4, self.reply_limit() or MEMO))
+        """Tokens the agent may write down before a cut. At most half of what the reply may have, because it also thinks."""
+        return max(_LEAST_REPLY // 2, min(MEMO, self.space // 4, (self.reply_limit() or 2 * MEMO) // 2))
 
     # --- making room ---
 

@@ -22,7 +22,7 @@ How the verifier reads this evidence: [architecture.md](architecture.md#how-a-ch
 
 The main agent and sub-agents can use the available screen tools. Only a `script` on a localhost URL requires approval. A tool that cannot run reports `error` and the reason.
 
-If the selected local model advertises `architecture.input_modalities` as `["text"]` in `/models`, koda omits `analyze_image` and `parse_screen` unless you set `VISION_MODEL`. You can still render pages and use `screen_diff` to compare DOM boxes, identical images or existing screen parses. A comparison that needs a new image parse explains which setting to use. If the server omits its input types, the image tools remain available.
+If the selected local model advertises `input_modalities` as `["text"]` in `/models`, in its entry or under `architecture` there, koda omits `analyze_image` and `parse_screen` unless you set `VISION_MODEL`. You can still render pages and use `screen_diff` to compare DOM boxes, identical images or existing screen parses. `render_page` then reminds the agent that it has not seen the picture, so that the answer says so. A comparison that needs a new image parse explains which setting to use. If the server omits its input types, the image tools remain available.
 
 ### `render_page(target, viewport="1280x800", name="", full_page=False, script="")`
 

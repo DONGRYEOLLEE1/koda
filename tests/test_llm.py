@@ -80,6 +80,15 @@ def test_one_server_omitting_finish_reasons_does_not_hide_a_broken_stream_elsewh
 
 # --- the variants of a model ---
 
+@pytest.mark.parametrize("given, room, longer, limit", [
+    ({}, 32_000, True, 8192), ({}, 12_000, True, 6000), ({}, 32_000, False, None), ({}, 3000, False, 1500),
+    ({"thinking_budget": 1000}, 32_000, True, None), ({"thinking_budget": 1000}, 1500, False, 750), ({"thinking_budget": 0}, 1500, False, None), ({"primary": "cloud"}, 1500, False, None),
+])
+def test_one_reply_may_have_another_limit_for_its_thought(given, room, longer, limit):
+    model = build_model(_cfg(**given))
+    options = L.thinking_for(model, room, longer)
+    assert options == ({} if limit is None else {"extra_body": {**model.extra_body, **dict.fromkeys(LIMIT, limit)}})
+
 LIMIT = {"thinking_budget_tokens": 4096, "thinking_token_budget": 4096}
 OFF = {"reasoning_effort": "none", "temperature": 0}
 
@@ -255,14 +264,14 @@ def test_name_and_window_come_from_the_model_that_is_used(monkeypatch):
 
 
 def test_only_an_explicit_text_only_model_loses_image_calls(monkeypatch):
-    _serve(monkeypatch, {"id": "messages", "architecture": {"input_modalities": ["text"]}},
-           {"id": "images", "architecture": {"input_modalities": ["text", "image"]}},
+    _serve(monkeypatch, {"id": "messages", "architecture": {"input_modalities": ["text"]}}, {"id": "splash", "input_modalities": ["text"]},
+           {"id": "images", "architecture": {"input_modalities": ["text", "image"]}}, {"id": "splash-vl", "input_modalities": ["text", "image"]},
            {"id": "unspecified"}, {"id": "empty", "architecture": {"input_modalities": []}},
            {"id": "unexpected", "architecture": "model"}, {"id": "unknown", "architecture": {"input_modalities": "text"}})
-    for name in ("messages", "images", "unspecified", "empty", "unexpected", "unknown"):
+    for name in ("messages", "splash", "images", "splash-vl", "unspecified", "empty", "unexpected", "unknown"):
         settings, model, _ = L.match_local_server(_cfg(local_model=name))
         assert model.id == name
-        assert model.can_read_images(settings) == (name != "messages")
+        assert model.can_read_images(settings) == (name not in ("messages", "splash"))
         assert model.can_read_images(settings.model_copy(update={"vision_model": "external"}))
 
 

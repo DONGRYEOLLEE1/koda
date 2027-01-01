@@ -12,6 +12,7 @@ from langchain_core.messages import HumanMessage
 from koda.screen import store
 from koda.screen.diff import VLM_ERROR_NOTE
 from koda.screen.dom import DomBox
+from koda.screen.render import RenderResult
 from koda.screen.schema import ElementOut, ScreenParseOut
 from koda.tools import screen as screen_tools
 from koda.tools.screen import (
@@ -134,6 +135,18 @@ def test_no_new_vision_call_is_needed_for_identical_bytes_dom_or_saved_parses(ws
     assert "VLM comparison" in diff.invoke({"before": ".koda/renders/src__shots_bug.parse.json", "after": ".koda/renders/src__design.parse.json"})
     (ws.root / "design.png").write_bytes(png_bytes(1280, 800, b"edited"))
     assert "VISION_MODEL" in fails(diff, **images)
+
+
+def test_a_model_that_takes_no_images_hears_that_it_has_not_seen_the_page(ws, monkeypatch):
+    def render(ws, target, viewport, name, *more):
+        _render(ws, "page", [])
+        png = ws.root / store.RENDERS_DIR / "page.png"
+        return RenderResult("page", png, png.with_suffix(".dom.json"), png.with_suffix(".meta.json"), 1280, 800, (1280, 800))
+
+    monkeypatch.setattr(screen_tools, "render", render)
+    for model, said in ((None, True), (_FakeVision(), False)):
+        tool = next(t for t in make_screen_tools(ws, model) if t.name == "render_page")
+        assert ("You have not seen this picture" in asyncio.run(tool.ainvoke({"target": "index.html"}))) == said
 
 
 # --- parse_screen ---

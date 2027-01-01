@@ -13,6 +13,7 @@ from harness import Run, calls, fails, says
 from langchain_core.tools import ToolException
 
 from koda.seen import Seen
+from koda.session import Session
 from koda.tools import edit as editing, make_all_tools
 from koda.tools.edit import Editor
 from koda.workspace import Workspace
@@ -249,16 +250,153 @@ def test_long_column_pages_fit_a_small_tool_budget_and_can_complete_a_read(tmp_p
     assert seen.current(path)
 
 
-def test_a_credential_split_between_columns_does_not_become_visible_or_count_as_seen(tmp_path):
+def test_a_credential_split_between_columns_does_not_become_visible(tmp_path):
     from koda.credentials import MASK
 
     line = "x" * 1995 + " " + "ghp_" + "a1" * 18 + " tail"
     (tmp_path / "a.txt").write_text(line)
     tools = _tools(tmp_path)
     first = tools["read_file"].invoke({"path": "a.txt"})
+    assert "no record" in fails(tools["write_file"], path="a.txt", content="new")
     second = tools["read_file"].invoke({"path": "a.txt", "column": 2001})
     assert "ghp_" not in first and "a1" * 10 not in second and MASK[:4] in first
-    assert "no record" in fails(tools["write_file"], path="a.txt", content="new")
+    assert tools["write_file"].invoke({"path": "a.txt", "content": "new"}).startswith("Overwritten")          # it has seen all that can be seen of it
+
+
+@pytest.mark.parametrize("line, shown", [(b'export OPENAI_API_KEY="your-api-key"', 'export OPENAI_API_KEY="[REDACTED]-by-koda"'), (b"caf\xe9", "caf\ufffd")])
+def test_a_covered_line_keeps_no_file_from_being_rewritten(tmp_path, line, shown):
+    # A README with a sample key was read again and again, because the refusal asked for that, and no edit tool could take a key out of the code.
+    path = tmp_path / "README.md"
+    path.write_bytes("제목\n".encode() + line + "\n쓰는 법\n끝\n".encode())
+    tools = _tools(tmp_path)
+    tools["read_file"].invoke({"path": "README.md"})
+    assert "change the parts around it with multi_edit" in fails(tools["write_file"], path="README.md", content=f"제목\n{shown}\n")
+    patch = lambda first, last, head, new: dict(path="README.md", start_line=first, end_line=last, expected_head=head, replacement=new)
+    assert tools["patch_file"].invoke(patch(3, 4, "쓰는 법", "끝")).startswith("Patched") and path.read_bytes() == "제목\n".encode() + line + "\n끝\n".encode()
+    assert tools["patch_file"].invoke(patch(2, 2, shown, "from the environment")).startswith("Patched")
+    assert tools["write_file"].invoke({"path": "README.md", "content": "new"}).startswith("Overwritten")
+
+
+def test_a_key_in_a_file_that_is_never_recorded_goes_only_when_it_is_named(tmp_path):
+    path, key = tmp_path / ".env", "OPENAI_API_KEY=9f8e7d6c5b4a39281706"
+    path.write_text(f"PORT=1\n{key}\nDEBUG=1\n")
+    tools = _tools(tmp_path)
+    shown = tools["read_file"].invoke({"path": ".env"}).splitlines()[1].partition("| ")[2].replace("9f8e7d6c5b4a39281706", "[REDACTED]-by-koda")
+    patch = lambda first, last, head: dict(path=".env", start_line=first, end_line=last, expected_head=head, replacement="PORT=2")
+    assert ".env holds secrets that koda does not show you, in these lines: 2." in fails(tools["write_file"], path=".env", content="PORT=2\nDEBUG=1\n") == fails(tools["patch_file"], **patch(1, 3, "PORT=1"))
+    assert tools["patch_file"].invoke(patch(1, 1, "PORT=1")).startswith("Patched") and key in path.read_text()
+    assert tools["patch_file"].invoke(patch(2, 2, shown)).startswith("Patched") and path.read_text() == "PORT=2\nPORT=2\nDEBUG=1\n"
+    assert tools["write_file"].invoke({"path": ".env", "content": "PORT=3\n"}).startswith("Overwritten")
+
+
+def test_lines_that_stand_in_sight_as_they_are_need_no_record(tmp_path):
+    # Every edit made koda forget what it had shown of a long file, and lines that a command has shown never counted.
+    path = tmp_path / "long.py"
+    path.write_text("".join(f"x{n} = {n}\n" for n in range(1, 901)))
+    tools = _tools(tmp_path)
+    tools["read_file"].invoke({"path": "long.py", "offset": 500, "limit": 60})
+    for first, last in ((540, 542), (510, 512), (700, 702)):
+        assert tools["patch_file"].invoke(dict(path="long.py", start_line=first, end_line=last, expected_head=f"x{first} = {first}", replacement="a\nb\nc")).startswith("Patched")
+
+
+def test_a_read_and_an_edit_in_one_reply_leave_the_file_known(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\ny = 1\n")
+    run = Run(tmp_path, [calls(("read_file", {"path": "a.py"}), ("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"})),
+                         calls(("write_file", {"path": "a.py", "content": "z = 1\n"})), says("Done.")])
+    run()
+    assert run.texts(2)[-1].startswith("Overwritten")
+
+
+def test_an_edit_that_is_taken_back_leads_nowhere(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    there, back = ("edit_file", {"path": "a.py", "old": "x = 1", "new": "x = 2"}), ("edit_file", {"path": "a.py", "old": "x = 2", "new": "x = 1"})
+    run = Run(tmp_path, [calls(there, back, ("read_file", {"path": "a.py"})), calls(("write_file", {"path": "a.py", "content": "z = 1\n"})), says("Done.")])
+    run()         # the record of edits went in a circle
+    assert run.texts(2)[-1].startswith("Overwritten")
+
+
+def test_a_read_behind_which_the_turn_was_stopped_counts_once_the_model_has_answered(tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("x = 1\n")
+    session = Session(tmp_path)
+    with session.working(), pytest.raises(ValueError):
+        Run(tmp_path, [calls(("read_file", {"path": "a.py"})), ValueError("connection lost")], session=session)()
+    run = Run(tmp_path, [says("It is 1."), says("Yes.")], session=session, task="What is x?", work=False)
+    run()
+    run = Run(tmp_path, [calls(("write_file", {"path": "a.py", "content": "x = 2\n"})), says("Done.")], session=session, task="Make it 2")
+    run()
+    assert path.read_text() == "x = 2\n"
+
+
+def test_a_lock_folder_nobody_can_use_stops_no_edit(tmp_path, home):
+    folder = home / ".koda" / "projects" / "edit-locks"
+    folder.parent.mkdir(parents=True)
+    folder.write_text("in the way")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    assert _tools(tmp_path)["edit_file"].invoke({"path": "a.py", "old": "x = 1", "new": "x = 2"}).startswith("Edited")
+
+
+def test_a_page_of_very_long_lines_is_cut_before_it_is_searched_for_secrets(tmp_path, monkeypatch):
+    import koda.credentials as C
+    import koda.tools.filesystem as F
+
+    (tmp_path / "data.jsonl").write_text(("x" * 100_000 + "\n") * 400)
+    searched, plain = [], C.redact
+    monkeypatch.setattr(C, "redact", lambda text: searched.append(len(text)) or plain(text))
+    with monkeypatch.context() as patch:
+        patch.setattr(F, "ROOM", type("Room", (), {"get": staticmethod(lambda: 12_000)}))
+        assert "column=2001" in _tools(tmp_path)["read_file"].invoke({"path": "data.jsonl"})
+    assert len(searched) < 10 and max(searched) < 60_000
+
+
+def test_pages_of_a_long_line_lose_nothing_and_show_no_piece_of_a_key(tmp_path):
+    # Masks are shorter than what they cover, so the pages of such a line lie elsewhere than in the file.
+    words = [f"w{n}" if n % 3 else "Bearer " + f"ghp_{n:04}" + "a1B2" * 9 for n in range(600)]
+    words[301:301] = ['"token":', '"' + "a1B2a1B2." * 1500 + '"']          # only its closing quote tells that this is one
+    (tmp_path / "log.json").write_text(" ".join(words))
+    read, column, seen = _tools(tmp_path)["read_file"], 1, ""
+    while column:
+        page = read.invoke({"path": "log.json", "column": column})
+        text, _, more = page.partition("| ")[2].partition("…(long line cut")
+        seen, column = seen + text, int(more.partition("column=")[2].split()[0]) if more else 0
+    assert "a1B2a1B2" not in seen and [w for w in seen.split() if w.startswith("w")] == [w for w in words if w.startswith("w")] and seen.count("Bearer [REDACTED]-by-koda") == 200
+
+
+def test_an_edit_that_changes_nothing_leads_nowhere(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    same = ("patch_file", {"path": "a.py", "start_line": 1, "end_line": 1, "expected_head": "x = 1", "replacement": "x = 1"})
+    run = Run(tmp_path, [calls(("read_file", {"path": "a.py"}), same), calls(("write_file", {"path": "a.py", "content": "y = 1\n"})), says("Done.")])
+    run()          # koda never came back from the record of this edit
+    assert run.texts(2)[-1].startswith("Overwritten")
+
+
+def test_a_file_that_has_its_old_content_back_can_be_written(tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("x = 1\n")
+    tools = _tools(tmp_path)
+    tools["edit_file"].invoke({"path": "a.py", "old": "x = 1", "new": "x = 2"})
+    path.write_text("x = 1\n")           # by /undo or a command
+    tools["read_file"].invoke({"path": "a.py"})
+    assert tools["write_file"].invoke({"path": "a.py", "content": "y = 1\n"}).startswith("Overwritten")
+
+
+def test_a_shortened_read_does_not_pass_for_an_older_one_with_the_same_id(tmp_path):
+    # Some servers number the calls of every reply from 0.
+    (tmp_path / "small.txt").write_text("line\n" * 3)
+    (tmp_path / "big.txt").write_text("line\n" * 300)
+    step = lambda name, **args: calls((name, args)).model_copy(update={"tool_calls": [{"name": name, "args": args, "id": "call_0", "type": "tool_call"}]})
+    run = Run(tmp_path, [step("read_file", path="small.txt"), step("read_file", path="big.txt"), step("write_file", path="big.txt", content="new"), says("Done.")])
+    log, plain = run.transcript, run.agent.loop.reply
+
+    async def reply(**options):
+        new = log.unread()
+        if new and log.call_of(new[0])["args"] == {"path": "big.txt"}:        # as when much has come at once
+            log.add("short", limits={new[0].n: 20})
+        return await plain(**options)
+
+    run.agent.loop.reply = reply
+    run()
+    assert "no record" in run.texts(3)[-1] and (tmp_path / "big.txt").read_text().startswith("line")
 
 
 def test_sessions_predating_column_tracking_have_to_read_again(tmp_path):

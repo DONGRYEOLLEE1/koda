@@ -159,6 +159,7 @@ class Transcript:
         self._size = 0              # of the file, as far as this process has read or written it
         self._torn = False          # the file ends in the middle of a line, which koda was writing when it was killed
         self.writing = ""           # the reply that is on its way, as far as it stands on the screen
+        self.reads: dict = {}       # of the newest step, by call, until a reply has come to a request that showed them, see seen.pending_reads()
         self.held: dict[int, int] = {}      # limits for a single request, see Context.room_for_a_memo(). The log does not hear of them
 
     # --- writing ---

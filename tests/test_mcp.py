@@ -179,7 +179,7 @@ async def limited(request):
 
 app._mcp_server.request_handlers[types.CallToolRequest] = limited
 
-@app.tool()
+@app.tool(annotations=types.ToolAnnotations(readOnlyHint=True))
 def ping() -> str:
     return "pong"
 
@@ -237,6 +237,14 @@ def test_a_server_that_has_ended_is_named_and_the_next_call_starts_it_again(proc
         assert len(process.started()) == 4
 
     asyncio.run(asyncio.wait_for(go(), 40))
+
+
+def test_what_a_server_says_of_a_tool_comes_with_it(process):
+    async def go():
+        return (await process())[1]
+
+    tools = asyncio.run(asyncio.wait_for(go(), 40))
+    assert tools["ping"].metadata["readOnlyHint"] is True and not (tools["die"].metadata or {}).get("readOnlyHint")
 
 
 def test_a_failure_with_the_code_of_a_closed_connection_does_not_end_the_session(process):

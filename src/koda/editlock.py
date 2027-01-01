@@ -1,14 +1,13 @@
 """Coordinate the last check and replacement of a path across koda processes."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .config import KODA_HOME, store_of
-from .files import fold
+from .files import fold, locked
 
 
 @contextmanager
@@ -17,10 +16,16 @@ def writing(root: Path, file: Path):
     store = store_of(root)
     # Workspaces can overlap. Share locks in the user's own store, or use the workspace fallback.
     folder = (store if store.name == KODA_HOME else store.parent) / "edit-locks"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = folder / hashlib.sha256(os.fsencode(fold(str(file)))).hexdigest()
-    with path.open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = path.open("ab")
+    except OSError:         # somebody else's, as after one sudo koda
+        yield
+        return
+    with lock:
+        if not locked(lock, 0):         # on a disk without locks it says yes
+            raise BlockingIOError
         if not os.fstat(lock.fileno()).st_nlink:      # opened just before the previous owner unlinked it
             raise BlockingIOError
         try:

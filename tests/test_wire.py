@@ -267,27 +267,60 @@ def test_a_filtered_answer_to_a_request_for_work_is_not_sent_back(play):
     assert "내용 필터" in out["answer"] and len(server.bodies) == 1
 
 
-def reasoning_stop():
-    usage = {"prompt_tokens": 8000, "completion_tokens": 4130, "total_tokens": 12130,
-             "completion_tokens_details": {"reasoning_tokens": 4111}}
-    return [chunk({"reasoning_content": "planning"}), *text("I will check."), {**chunk(), "usage": usage, "choices": []}]
+def reasoning_stop(tokens=4130, said="I will check.", **details):
+    """details: what the server says of the thought apart from the rest, if it does."""
+    usage = {"prompt_tokens": 8000, "completion_tokens": tokens, "total_tokens": 8000 + tokens, **details}
+    return [chunk({"reasoning_content": "planning"}), *text(said), {**chunk(), "usage": usage, "choices": []}]
 
 
-def test_local_reasoning_cut_short_gets_one_followup_with_more_room(play):
+COUNTED = {"completion_tokens_details": {"reasoning_tokens": 4111}}
+
+
+@pytest.mark.parametrize("details", [COUNTED, {}])
+def test_local_reasoning_cut_short_gets_one_followup_with_more_room(play, details):
     edit = [*call("write_file", WRITE), chunk(finish="tool_calls")]
-    server, out, log = play(reasoning_stop(), edit, text("Done"))
+    server, out, log = play(reasoning_stop(**details), edit, text("Done"))
     assert out["verdict"] == "pass" and len(log.calls) == 1
     assert [b.get("thinking_budget_tokens") for b in server.bodies] == [4096, 8192, 4096]
     assert server.bodies[1]["thinking_token_budget"] == 8192
 
 
+@pytest.mark.parametrize("tokens, said, details", [
+    (4130, " ".join(map(str, range(2000))), {}), (2000, "I will check.", {}), (9000, "I will check.", {"completion_tokens_details": {"reasoning_tokens": 300}}),
+    (9000, "I will check.", {}), (9000, "I will check.", {"completion_tokens_details": {"reasoning_tokens": 8900}}),         # this server has not ended the thought
+])
+def test_only_a_thought_that_its_limit_has_ended_is_followed_up(play, tokens, said, details):
+    server, out, _ = play([*call("write_file", WRITE), chunk(finish="tool_calls")], reasoning_stop(tokens, said, **details))
+    assert len(server.bodies) == 2 and out["answer"] == said.strip()
+
+
 def test_local_reasoning_retry_is_bounded_and_respects_explicit_limits(play):
     edit = [*call("write_file", WRITE), chunk(finish="tool_calls")]
     for options in ({"thinking_budget": 4096}, {"thinking_budget": 0}, {"extra_body": {"thinking_token_budget": 4096}}, {"reasoning_effort": "none"}):
-        server, _, _ = play(edit, reasoning_stop(), **options)
+        server, _, _ = play(edit, reasoning_stop(**COUNTED), **options)
         assert len(server.bodies) == 2
-    server, _, log = play(edit, reasoning_stop(), reasoning_stop())
+    server, _, log = play(edit, reasoning_stop(**COUNTED), reasoning_stop(**COUNTED))
     assert len(server.bodies) == 3 and len(log.calls) == 1
+
+
+@pytest.mark.parametrize("free, limit", [(3512, 1500), (30_000, 4096)])
+def test_a_memo_with_little_room_is_not_all_thought(tmp_path, free, limit):
+    server = Server([text("memo")])
+    try:
+        settings = ModelSettings(_env_file=None, primary="local", local_base_url=server.url, local_model="m")
+        model = build_model(settings)
+        agent = Agent(Session(tmp_path), Workspace(tmp_path), settings, Models("m", model, model, model), Kit(Memory(tmp_path)), lambda n, a: True, lambda t: None, lambda p: None, ToolLog())
+        context = agent.loop.context
+        context.window = context.size() + free
+        wanted = context.memo_room
+        asyncio.run(agent.loop.jot(0))
+        body, = server.bodies
+        assert f"do not go over {wanted} tokens" in body["messages"][-1]["content"] and agent.loop.transcript.last("note").data["note"] == "memo"
+        room = body.get("max_tokens") or body.get("max_completion_tokens") or settings.koda_max_output_tokens
+        assert abs(body["thinking_budget_tokens"] - limit) < 400 and body["thinking_budget_tokens"] + wanted <= room + 400
+    finally:
+        server.http.shutdown()
+        server.http.server_close()
 
 
 def test_a_refused_extension_does_not_change_the_normal_budget(play):
@@ -295,7 +328,7 @@ def test_a_refused_extension_does_not_change_the_normal_budget(play):
         return "unsupported thinking_budget_tokens" if body.get("thinking_budget_tokens") == 8192 else ""
 
     edit = [*call("write_file", WRITE), chunk(finish="tool_calls")]
-    server, _, _ = play(reasoning_stop(), edit, text("Done"), refuses=refuses)
+    server, _, _ = play(reasoning_stop(**COUNTED), edit, text("Done"), refuses=refuses)
     assert len(server.refused) == 1
     assert [r.get("thinking_budget_tokens") for r in server.bodies] == [4096, None, 4096]
 

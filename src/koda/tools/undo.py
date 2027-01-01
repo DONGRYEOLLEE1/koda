@@ -79,8 +79,9 @@ class Undo:
 
     def _newest(self) -> dict | None:
         for t in reversed(self.session.turns):
-            # Each /undo goes one request further even when some files had to stay.
-            if (t.get("undo") or "answer" not in t) and not (t.get("undone") or t.get("skipped") or t.get("undo_result", {}).get("restored")):
+            # Each /undo goes one request further even when some files had to stay, but one that an undo has brought back can be taken back again.
+            partly = (t.get("undo_result") or {}).get("restored") and not t.get("again")
+            if (t.get("undo") or "answer" not in t) and not (t.get("undone") or t.get("skipped") or partly):
                 return t
         return None
 
@@ -116,7 +117,9 @@ class Undo:
         result = turn.get("undo_result") or {}
         restored, remaining = set(result.get("restored", ())), set(result.get("remaining", ()))
         if left is not None:
-            remaining = set(left)           # the current plan already excludes files that are back
+            # The current plan already excludes files that are back. A new folder that git ignores, such as __pycache__/, is no work of the request. One that it has deleted is.
+            before = Checkpoints(self.session.root).left_out(_record_of(turn))
+            remaining = {path for path, was in left.items() if was or not path.endswith("/") or path in before and not (self.session.root / path).is_dir()}
         elif not result:                    # older sessions kept only a flag and record ids
             with suppress(OSError, ValueError):
                 own, others = Checkpoints(self.session.root).files(_record_of(turn))
@@ -132,6 +135,7 @@ class Undo:
             remaining |= paths
         turn["undone"] = bool(restored) and not remaining
         turn["undo_result"] = {"restored": sorted(restored), "remaining": sorted(remaining)}
+        turn["again"] = not undone
         if took := turn.get("took_back"):
             for earlier in self.session.turns:
                 if earlier is turn:

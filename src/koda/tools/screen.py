@@ -223,6 +223,8 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
         lines += [f"Console: {m}" for m in r.console_errors[:MAX_CONSOLE_LINES]]
         if len(r.console_errors) > MAX_CONSOLE_LINES:
             lines.append(f"... and {len(r.console_errors) - MAX_CONSOLE_LINES} more")
+        if vision_model is None:
+            lines.append(section("tools/render_page", "not_seen"))
         return "\n".join(lines), Drawn(r.png.read_bytes(), r.png.stem)
 
     def _classify(rel: str) -> _Input:

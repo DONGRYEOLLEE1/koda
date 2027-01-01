@@ -31,7 +31,7 @@ A static deny list runs before the approval gate. Commands on it (`sudo`, `curl 
 
 In short: `--yolo` only changes layer 2. On macOS commands nobody is asked about can't write to your files, but any other `run_command` runs without an OS sandbox, so with `--yolo` only the deny list stands in front of it.
 
-List only read-only MCP tools in `KODA_MCP_AUTO_APPROVE`. The setting skips the approval prompt. koda still takes a workspace snapshot before the first potentially modifying call, including an automatically approved MCP call. Local snapshots cannot reverse changes on another system.
+List only read-only MCP tools in `KODA_MCP_AUTO_APPROVE`. The setting skips the approval prompt. koda still takes a workspace snapshot before the first potentially modifying call, including an automatically approved MCP call whose server does not mark the tool as read-only. Local snapshots cannot reverse changes on another system.
 
 ## What a folder brings
 

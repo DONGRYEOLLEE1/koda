@@ -115,3 +115,20 @@ def redact(text: str) -> tuple[str, int]:
         text, n = pattern.subn(lambda m: m[1] + MASK, text)
         total += n
     return text, total
+
+
+_BREAK = re.compile(r"[\s\"',;]")
+_LONGEST = 50_000       # characters in which the end of a value is looked for. Tokens of some services have several thousand
+
+
+def redact_start(line: str, most: int) -> str:
+    """redact() for a line of which only the first `most` characters are wanted: lines of a data file can have many megabytes, and to search them all takes
+    minutes. The end comes back unsearched."""
+    near = most
+    while True:
+        stop = _BREAK.search(line, near, near + _LONGEST)        # a value that is cut in two is no longer known for what it is
+        end = stop.end() if stop else min(len(line), near + _LONGEST)
+        start, _ = redact(line[:end])
+        if len(start) >= most or end == len(line):
+            return start + line[end:]
+        near = 2 * end          # a mask is shorter than what it covers

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -164,7 +165,7 @@ def test_partial_undo_keeps_the_user_edit_and_the_scope_after_reload(session):
     run = play(reopened, "Next edit", [calls(edit("x = 2", "x = 4")), says("Done")])
     summary = compose(reopened.transcript, run.agent.loop.turn.start, run.agent.loop.turn.start, run.agent._did(), "", 2000)
     for text in (note["text"], listing, summary, run.model.judged[0]):
-        assert "partially undone" in text and "restored: a.py" in text and "remaining: b.py" in text
+        assert "partially undone" in text and "taken back: a.py" in text and "remaining: b.py" in text
         assert "(undone)" not in text and "(undone by the user" not in text
 
 
@@ -397,6 +398,56 @@ def test_undo_records_its_own_write_even_if_another_edit_follows(session, monkey
     run = undoing(session, "Change x")
     assert run.log.edits == {"a.py": [(blob_id(b"x = 2\n"), blob_id(b"x = 1\n"))]}
     assert tree(session) == {"a.py": "x = 3\n"}
+
+
+def test_a_request_that_was_brought_back_is_the_next_to_go_again(session):
+    put(session, {"b.py": "y = 1\n", "c.py": "z = 1\n"})
+    play(session, "z", [calls(edit("z = 1", "z = 2", "c.py")), says("Done")])
+    play(session, "x and y", [calls(edit("x = 1", "x = 2"), edit("y = 1", "y = 2", "b.py")), says("Done")])
+    undoing(session, "x and y")
+    put(session, {"b.py": "y = 1\n# mine\n"})
+    assert back(Undo(session).run()) == (["a.py"], {"b.py": ""}) and tree(session)["a.py"] == "x = 2\n"           # the undo of the undo, as far as it goes
+    for words, went in (("x and y", ["a.py"]), ("z", ["c.py"])):
+        again = Undo(Session.load(session.root, session.id))
+        assert again.words == words and back(again.run())[0] == went
+    assert tree(session) == {"a.py": "x = 1\n", "b.py": "y = 1\n# mine\n", "c.py": "z = 1\n"}
+
+
+def test_a_cache_folder_is_no_rest_of_a_request(session):
+    put(session, {".gitignore": "__pycache__/\n"})
+    play(session, "2 로", [calls(edit("x = 1", "x = 2"), shell("mkdir __pycache__ && echo 1 > __pycache__/a.pyc")), says("했다")])
+    assert back(Undo(session).run()) == (["a.py"], {"__pycache__/": ""})
+    turn = Session.load(session.root, session.id).turns[0]
+    assert turn["undone"] and turn["undo_result"] == {"restored": ["a.py"], "remaining": []}
+
+
+def test_a_folder_the_request_has_made_and_somebody_has_deleted_is_no_rest(session):
+    subprocess.run(["git", "init", "-q", str(session.root)], check=True)
+    put(session, {".gitignore": "coverage/\n"})
+    play(session, "2 로", [calls(edit("x = 1", "x = 2"), shell("mkdir coverage && echo 1 > coverage/index.html")), says("했다")])
+    shutil.rmtree(session.root / "coverage")
+    assert back(Undo(session).run())[0] == ["a.py"] and Session.load(session.root, session.id).turns[0]["undone"]
+
+
+def test_a_folder_that_cannot_come_back_is_a_rest_of_the_request(session):
+    subprocess.run(["git", "init", "-q", str(session.root)], check=True)
+    put(session, {".gitignore": "data/\n", "data/rows.csv": "1\n"})
+    play(session, "2 로", [calls(edit("x = 1", "x = 2"), shell("rm -rf data")), says("했다")])
+    assert back(Undo(session).run()) == (["a.py"], {"data/": ""})
+    turn = Session.load(session.root, session.id).turns[0]
+    assert not turn["undone"] and turn["undo_result"] == {"restored": ["a.py"], "remaining": ["data/"]}
+
+
+def test_edits_and_undo_work_on_a_disk_without_locks(session, monkeypatch):
+    import errno
+    import fcntl
+
+    def no_locks(*args):
+        raise OSError(errno.ENOLCK, "No locks available")         # as an NFS without lockd says
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    play(session, "2 로", [calls(edit("x = 1", "x = 2")), says("했다")])
+    assert tree(session) == {"a.py": "x = 2\n"} and back(Undo(session).run()) == (["a.py"], {}) and tree(session) == {"a.py": "x = 1\n"}
 
 
 def test_partial_undo_survives_a_crash_before_the_turn_ends(session):
