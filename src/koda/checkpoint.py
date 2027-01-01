@@ -69,6 +69,10 @@ _LINK = "120000"                        # mode of a symbolic link in git's outpu
 _UNKEPT = "160000"                      # git's mode for what lies in another repository, here for a file whose content koda does not keep
 _MORE = "…"                             # in the list for the verifier: there is more than is named
 _BESIDE = re.compile(r"(?m)^(@@ -\S+ \+\S+ @@).+")         # what git writes beside the place of a change
+_PATH_ESCAPES = str.maketrans({
+    **{chr(n): f"\\{n:03o}" for n in (*range(32), 127)},
+    "\a": r"\a", "\b": r"\b", "\t": r"\t", "\n": r"\n", "\v": r"\v", "\f": r"\f", "\r": r"\r", '"': r'\"', "\\": r"\\",
+})
 _SETTINGS = [
     "-c", "core.autocrlf=false",
     "-c", "core.quotePath=false",
@@ -125,6 +129,12 @@ class Work(NamedTuple):
     changes: list[Change]
     quiet: list[Change]         # files git ignores that only commands have written: logs and caches, no work to speak of
     stays: dict[str, str]       # places no undo touches: where the thing there was before, "" when it is new or nobody knows
+
+
+def _diff_path(side: str, path: str) -> str:
+    """Even with core.quotePath=false, git C-quotes each side of a diff header that contains a quote, backslash or ASCII control character."""
+    escaped = path.translate(_PATH_ESCAPES)
+    return f'"{side}/{escaped}"' if escaped != path else f"{side}/{path}"
 
 
 def _review_diff(parts: list[str], own: set[str], primary: set[str], missing: int) -> str:
@@ -481,7 +491,7 @@ class Checkpoints:
         lines = [str(c) for c in shown[:_MAX_LISTED]]
         if len(shown) > len(lines):
             lines.append(f"{_MORE} +{len(shown) - len(lines)}")
-        heads = {f"diff --git a/{c.was or c.path} b/{c.path}": c.path for c in shown if c.kept}
+        heads = {f"diff --git {_diff_path('a', c.was or c.path)} {_diff_path('b', c.path)}": c.path for c in shown if c.kept}
         primary = {head for head, path in heads.items() if path in priority}
         parts, more = self._parts(before, after, heads)
         if more and (paths := [p for c in shown if c.kept and c.path in own for p in (c.was, c.path) if p][:2 * _MAX_LISTED]):

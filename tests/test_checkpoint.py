@@ -945,6 +945,20 @@ def test_a_file_that_only_seems_to_be_readable_stops_no_snapshot(tmp_path):
 
 # --- the diff ---
 
+def test_git_quoted_paths_keep_both_sides_of_a_caller_change(tmp_path):
+    from koda.agent.verify import _cross_file
+
+    api, old, client = 'lib "public"/api.py', r"tools\old.py", r"tools\새 이름.py"
+    caller = "from api import run\n\ndef main():\n    return run(path='x')\n"
+    _write(tmp_path, {api: "def run(path):\n    return path\n", old: caller})
+    turn = Turn(tmp_path).edit(api, "def run(name):\n    return name\n")
+    turn.besides(lambda: (tmp_path / old).rename(tmp_path / client))
+    changed, diff = turn.edit(client, caller.replace("path=", "name=")).end().evidence()
+    assert changed == [f"M {api}", f"R {old} → {client} ?"]
+    assert "-def run(path):\n" in diff and "-    return run(path='x')\n" in diff
+    assert _cross_file(diff)
+
+
 def test_the_verifier_sees_what_stands_around_a_change(tmp_path):
     lines = [f"step_{i}()\n" for i in range(40)]
     _write(tmp_path, {"a.py": "".join(lines)})
