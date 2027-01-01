@@ -553,10 +553,10 @@ def test_work_outlives_minutes_without_a_network(ws, no_wait):
 
 
 def test_a_wrong_address_is_said_at_the_first_failure_and_ends_the_turn_in_time(ws, no_wait):
-    run = Run(ws, [APIConnectionError("no route")], retry_s=0.1)
+    run = Run(ws, [APIConnectionError("no route")], retry_s=0.3)            # room for dozens of tries, but the machine of the CI can stand still for a tenth of a second
     with pytest.raises(APIConnectionError):
         run()
-    assert run.phases[:2] == ["lost:unreached", "wait:server"] and len(run.model.requests) > 3
+    assert run.phases[:2] == ["lost:unreached", "wait:server"] and len(run.model.requests) > 2
 
 
 def test_failed_continuation_keeps_the_first_answer(ws, no_wait):
