@@ -23,9 +23,10 @@ _ALL = 10**9
 class Verdict(BaseModel):
     """The reasoning comes first, so that the verdict follows from it."""
 
-    reasoning: str = Field(description=f"What the verdict rests on. One brief sentence in {screen()}")
+    reasoning: str = Field(description=f"One short sentence in {screen()} citing the decisive evidence.")
+    risk: Literal["none", "assumption", "regression"] = Field(default="none", json_schema_extra=no_default, description="none if supported or merely speculative. assumption if a realistic caller depends on an unresolved behavior. regression for a concrete conflict with the contract.")
     verdict: Literal["pass", "fail", "unverified"] = Field(description="pass when what was asked for is done, fail when you can show by evidence that it is not, unverified when neither holds")
-    missing: str = Field(default="", json_schema_extra=no_default, description="Only for fail or unverified. fail: the requirement that is not met, and the lines of the diff or the output that show it. unverified: what is not confirmed, and what to look at to confirm it. In the same language as the reasoning")
+    missing: str = Field(default="", json_schema_extra=no_default, description="Empty on pass. Otherwise state the contradiction or the decisive check still needed, briefly in the language of the reason.")
 
 
 async def judge(model, text: str, config=None) -> tuple[str, str]:
@@ -37,6 +38,9 @@ async def judge(model, text: str, config=None) -> tuple[str, str]:
     if v is None:
         return "unverified", fact("verdict_no_judge")
     missing = v.missing.strip()
+    # An explicit contradiction cannot prove success. A qualification alone does not overturn a pass.
+    if v.verdict == "pass" and v.risk == "regression":
+        return "unverified", v.reasoning
     if v.verdict == "pass" or not missing:
         return "pass" if v.verdict == "pass" else "unverified", v.reasoning
     return v.verdict, fact("verdict_missing" if v.verdict == "fail" else "verdict_unseen", reasoning=v.reasoning, missing=missing)

@@ -137,3 +137,41 @@ def test_all_that_the_judge_reads_fits_into_one_budget():
     sizes = [text_tokens(part) for part in text.split("[")[2:]]
     assert max(sizes) < 1.2 * min(sizes)                        # what is too long shares the room alike
     assert V.case_file(parts[:2], 10**6) == f"[Current request]\n버튼을 고쳐줘\n\n[Tool runs]\n{code}"
+
+
+@pytest.mark.parametrize(("risk", "expected"), [
+    ("none", "pass"),
+    ("assumption", "pass"),
+    ("regression", "unverified"),
+])
+def test_only_an_explicit_contract_break_conflicts_with_a_pass(risk, expected):
+    evidence = "An existing caller supplies the previously accepted keyword."
+    (label, reason), _ = _judged({"verdict": "pass", "reasoning": evidence, "risk": risk})
+    assert (label, reason) == (expected, evidence)
+
+
+def test_legacy_remarks_and_missing_evidence_are_not_contract_breaks():
+    result, _ = _judged({"verdict": "pass", "reasoning": "Matches the request.",
+                         "contract_gap": "No compatibility problem.", "missing": "Optional check."})
+    assert result == ("pass", "Matches the request.")
+
+
+@pytest.mark.parametrize("label", ["fail", "unverified"])
+def test_a_real_conflict_does_not_erase_the_evidence_of_a_non_pass(label):
+    (verdict, why), _ = _judged({"verdict": label, "risk": "regression", "reasoning": "The signature changed.",
+                                 "missing": "Call with the original keyword."})
+    assert verdict == label and "Call with the original keyword." in said(why)
+
+
+def test_a_contradictory_verdict_does_not_call_the_judge_twice():
+    calls = []
+
+    class Judge:
+        def with_structured_output(self, schema):
+            def report(messages):
+                calls.append(messages)
+                return schema(reasoning="Existing calls now raise TypeError.", verdict="pass", risk="regression")
+            return RunnableLambda(report)
+
+    label, reason = asyncio.run(V.judge(Judge(), "Review the public interface."))
+    assert len(calls) == 1 and label == "unverified" and "TypeError" in reason

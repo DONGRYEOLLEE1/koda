@@ -102,8 +102,9 @@ def wrong(body) -> str:
 
 
 class Server:
-    def __init__(self, replies, refuses=lambda body: ""):
+    def __init__(self, replies, refuses=lambda body: "", verdict=None):
         self.replies, self.bodies, self.asked, self.betas = list(replies), [], [], []
+        verdict = verdict or {"reasoning": "ok", "missing": "", "verdict": "pass"}
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -128,7 +129,7 @@ class Server:
                 if body.get("output_config", {}).get("format"):          # the judges
                     server.asked.append(body)
                     fields = body["output_config"]["format"]["schema"]["properties"]
-                    out = reply(("think", "j"), ("text", json.dumps({"work": True, "unseen": False} if "unseen" in fields else {"reasoning": "ok", "missing": "", "verdict": "pass"})))
+                    out = reply(("think", "j"), ("text", json.dumps({"work": True, "unseen": False} if "unseen" in fields else verdict)))
                 else:
                     server.bodies.append(body)
                     server.betas.append(self.headers.get("anthropic-beta") or "")
@@ -159,8 +160,8 @@ def play(tmp_path, monkeypatch):
     servers = []
     monkeypatch.setattr(loop, "_WAITS_S", (0, 0, 0))
 
-    def go(*replies, refuses=lambda body: "", task="고쳐줘", transcript=None, **given):
-        servers.append(server := Server(replies, refuses))
+    def go(*replies, refuses=lambda body: "", task="고쳐줘", transcript=None, verdict=None, **given):
+        servers.append(server := Server(replies, refuses, verdict))
         settings = ModelSettings(_env_file=None, **{"model": "claude-sonnet-5-6", "anthropic_base_url": server.url, "anthropic_api_key": "k", **given})
         tokens, phases = [], []
         session, quick = Session(tmp_path), build_model(settings, quick=True)
@@ -174,7 +175,8 @@ def play(tmp_path, monkeypatch):
             finally:
                 await claude.close_connections()
         turn, stop = asyncio.run(run())
-        return server, {"answer": stop.answer, "verdict": turn.verdict, "said": "".join(tokens), "phases": phases, "entries": agent.loop.transcript.entries}
+        return server, {"answer": stop.answer, "verdict": turn.verdict, "verify_detail": turn.verify_detail,
+                        "said": "".join(tokens), "phases": phases, "entries": agent.loop.transcript.entries}
 
     yield go
     for s in servers:
@@ -200,6 +202,17 @@ def test_a_turn_from_the_request_to_the_verdict(play, tmp_path):
     assert usage["input_tokens"] == 200 and usage["input_token_details"]["cache_read"] == 100 and usage["output_token_details"]["reasoning"] == 9
     judge = next(a for a in server.asked if isinstance(a, dict))
     assert judge["output_config"]["effort"] == "low" and judge["max_tokens"] >= 8192 and "cache_control" not in judge and "tools" not in judge
+
+
+@pytest.mark.parametrize("risk, expected", [("regression", "unverified"), ("assumption", "pass")])
+def test_contract_risk_is_resolved_in_one_verdict(play, risk, expected):
+    reason = "The existing caller depends on the old limit."
+    verdict = {"reasoning": reason, "risk": risk, "verdict": "pass", "missing": ""}
+    server, out = play(reply(("use", "write_file", WRITE), stop="tool_use"), reply(("text", "Done.")), verdict=verdict)
+    assert (out["verdict"], out["verify_detail"]) == (expected, reason)
+    assert len(server.bodies) == 2 and len(server.asked) == 1
+    field = server.asked[0]["output_config"]["format"]["schema"]["properties"]["risk"]
+    assert set(field["enum"]) == {"none", "assumption", "regression"} and "default" not in field
 
 
 @pytest.mark.parametrize("stop", ["max_tokens", "tool_use"])
