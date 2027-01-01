@@ -60,6 +60,12 @@ Before the first call that can change the workspace, koda takes a snapshot. This
 - the project rules, and what koda remembers. The user's rules in there hold, but a command or a setting it speaks of may have changed since, and then what has run counts,
 - what the agent has read and searched, in the room that all this leaves, the newest first. A table or a summary can only be held against its sources: without them the verifier never saw a wrong number in one.
 
+For shell commands the verifier sees the actual process exit status. A nonzero exit is a failure even when the shell tool returned normally. A command without an exit code remains inconclusive. The reviewer checks the output too, because a later command can mask an earlier failure.
+
+When new files from commands would crowd out the edits, koda gives priority to directly edited files, changes to existing files and renames. It keeps a bounded sample of the other additions and notes omissions. A short diff stays complete even when the path list is long. This affects the verifier's view only. Undo still uses the full snapshot.
+
+The verifier checks what a caller can observe, including names, return values and errors. Missing external tests alone do not establish a compatibility problem. A material gap should describe a specific alternative a caller could depend on.
+
 All of it together has 20,000 tokens, or half of a smaller window. What is short stays whole, and what is long is cut to one size: of the calls the newest keep their output, of the requests the newest their words, and of any other text the two ends stay.
 
 What a turn has changed is what differs between its two snapshots. The edit tools, those of sub-agents too, note what they found in a file and what they left there, so a file that nobody else was at is known to be the agent's work. Whatever else differs a command of the turn may have changed, or you, or another session in the same folder. koda cannot tell which, so it marks these files, for the verifier and for `/undo`. Only when a turn has run nothing but edit tools, whatever else differs is certainly not its work and is left out. Folders without files are not in the list. Credential files, files over 10 MB and whatever lies in an ignored folder are named without their content, and secrets in the diff are masked. The snapshots lie in a git store of koda's own, so the project's repository is not touched. Without git there are none, and the verifier has only the tool log.

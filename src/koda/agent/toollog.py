@@ -58,9 +58,12 @@ def _first_line(text: str) -> str:
     return short(next((line for line in text.splitlines() if line.strip()), "(no output)"))
 
 
+_EXIT = re.compile(r"exit_code=(-?\d+)(?=\s|$)")
+
+
 def _came(said: str) -> str:
     """What came of a command, for the record of a turn: its result can go on with what the model has to do next."""
-    ended = re.match(r"exit_code=-?\d+", said)
+    ended = _EXIT.match(said)
     return ended[0] if ended else fact("did_goes_on" if any(is_section(said, "command", name) for name in ("goes_on", "started")) else "did_not_finish")
 
 
@@ -69,6 +72,18 @@ def _has_shown(said: str) -> bool:
     code is mostly a complaint, as of cat about a file that is not there."""
     code, _, output = said.partition("\n")
     return code.startswith("exit_code=0") or code.startswith("exit_code=") and (output == "(no output)" or "\n" in output.strip())
+
+
+def _outcome(name: str, ok: bool, output: str) -> str:
+    """A shell tool can return normally while the command fails or is still running."""
+    if not ok:
+        return "failure"
+    if name in SHELL_TOOLS:
+        if not (ended := _EXIT.match(output)):
+            return "no exit code"
+        if ended[1] != "0":
+            return "failure"
+    return "success"
 
 
 _STOPPED = {"koda": "blocked by koda", "declined": "blocked by the user", "in_words": "the user said something else instead of approving"}      # why a call never ran
@@ -278,8 +293,9 @@ class ToolLog(BaseCallbackHandler):
     def _line(self, i: int, whole: bool = False) -> str:
         """whole: set in, so that no output can pass for another line of the list."""
         name, args, ok, said = self.calls[i]
+        outcome = _outcome(name, ok, said)
         if whole:
             args, said = indent(both_ends(_shown(args), _LONG), "    ").strip(), "\n    " + indent(said or "(no output)", "    ").strip()
         else:
             args, said = short(args), " " + _first_line(said) + " …(rest of the output left out)" * ("\n" in said)
-        return f"- #{i + 1} {name}({args}) → {'success' if ok else 'failure'}:{said}"
+        return f"- #{i + 1} {name}({args}) → {outcome}:{said}"

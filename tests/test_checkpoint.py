@@ -831,6 +831,36 @@ def test_long_list_of_changes_is_cut_for_the_verifier(tmp_path):
     assert len(changed) == 61 and changed[-1] == "… +240" and "+line of 299" in diff
 
 
+def test_a_long_path_list_does_not_shorten_a_diff_that_fits(tmp_path):
+    turn = Turn(tmp_path).edit("main.txt", "changed\n").besides({f"generated/{i}": f"row-{i}-end\n" for i in range(61)}).end()
+    changed, diff = turn.evidence()
+    assert len(changed) == 61 and changed[-1] == "… +2"
+    assert "+changed" in diff and all(f"+row-{i}-end" in diff for i in range(61))
+
+
+@pytest.mark.parametrize("n", [300, 900])
+def test_command_outputs_cannot_displace_edits_or_changes_to_existing_files(tmp_path, monkeypatch, n):
+    store = Checkpoints(tmp_path)
+    new = [checkpoint.Change(f"out/{i:04d}", "", "1") for i in range(n)]
+    source = [checkpoint.Change("src/a", "", "1", own=True), checkpoint.Change("src/b", "1", "2"), checkpoint.Change("src/c", "", "2")]
+    body = "+" + "a" * 2600 + "\n+middle of the change\n+" + "b" * 2600 + "\n"
+    chunks = [f"diff --git a/{c.path} b/{c.path}\n" + (body if c in source else "Binary files differ\n" * 8) for c in [*new, *source]]
+    monkeypatch.setattr(store, "_work", lambda *args: checkpoint.Work([*new, *source], [], {}))
+    monkeypatch.setattr(store, "_git", lambda *args, stdout: stdout.write("".join(chunks).encode()))
+    changed, diff = store.evidence("old", "new", {"src/c": [checkpoint.Edit("", "1")]})
+    assert changed[:3] == ["A src/a", "M src/b ?", "A src/c ?"] and changed[-1] == f"… +{n + 3 - 60}"
+    assert diff.count(body) == 3 and len(diff) <= checkpoint.MAX_TOTAL_CHARS
+    assert "out/0000" in diff and f"out/{n - 1:04d}" in diff and f"diffs of new files left out: {n - 8}" in diff
+
+
+def test_an_earlier_generated_file_filling_the_git_buffer_keeps_the_actual_edit(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "_MAX_DIFF_BYTES", 1024)
+    turn = Turn(tmp_path).edit("z[1]", "updated\nAPI_KEY=9f8e7d6c5b4a39281706\n").besides({"a": "x" * 4096}).end()
+    changed, diff = turn.evidence()
+    assert changed == ["A a ?", "A z[1]"]
+    assert "+updated" in diff and "9f8e7d6c5b4a" not in diff and "diffs of new files left out: 1" in diff
+
+
 def test_unreadable_files_and_sockets_do_not_stop_a_snapshot(tmp_path):
     _write(tmp_path, {"a": "1\n", "locked": "1\n"})
     (tmp_path / "locked").chmod(0)

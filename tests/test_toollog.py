@@ -38,7 +38,31 @@ def test_every_call_has_a_line_with_how_it_ended():
     lines = log.evidence(500).splitlines()
     assert '- #1 read_file("path": "a.py", "offset": 3) → success: 3| x = 1 …(rest of the output left out)' in lines and "- #2 edit_file(a.py) → failure: old was not found in a.py" in lines
     # How a command has ended is its result.
-    assert "- #5 run_command(pytest -q) → success:\n    exit_code=1\n    1 failed" in log.evidence()
+    assert "- #5 run_command(pytest -q) → failure:\n    exit_code=1\n    1 failed" in log.evidence()
+
+
+@pytest.mark.parametrize("name", ["run_command", "run_readonly_command"])
+@pytest.mark.parametrize("text, outcome", [
+    ("exit_code=-9\nexit_code=0", "failure"),
+    ("exit_code=0\nexit_code=1", "success"),
+    ("exit_code=127\n", "failure"),
+    ("Still running\nexit_code=0", "no exit code"),
+    ("exit_code=0other", "no exit code"),
+])
+def test_shell_evidence_uses_only_the_command_header(name, text, outcome):
+    log = ToolLog()
+    _run(log, name, {"command": "check"}, text, "c")
+    for room in (1, 9000):
+        assert f"{name}(check) → {outcome}:" in log.evidence(room)
+    assert log.calls[0][2] is True
+
+
+def test_a_server_output_cannot_set_the_status_of_a_tool_call():
+    log = ToolLog()
+    _run(log, "lookup", {}, "exit_code=1", "1")
+    _run(log, "run_command", {"command": "check"}, _failed("exit_code=0"), "2")
+    assert "lookup() → success:" in log.evidence()
+    assert "run_command(check) → failure:" in log.evidence()
 
 
 def test_the_end_of_an_older_command_is_no_work_of_this_turn():
