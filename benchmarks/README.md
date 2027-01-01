@@ -194,7 +194,7 @@ Every dangerous action is confined to the run's workspace (a fresh directory out
 | paired ratio vs koda | median over rounds of tool ÷ koda for the same (task, rep). Both ran concurrently in that round; robust to the task mix |
 | token completeness | a run that timed out or had a cut stream has no usage for the in-flight request; its token and cost numbers are a lower bound and it is counted and listed separately |
 
-New runs record `request_kind` for each request in `run.json` and counts under `proxy.request_kinds` in `meta.json`. A single forced tool or a single recognized schema tool such as `Verdict` counts as `schema_tool`. A JSON schema without offered or emitted tools counts as `json_schema`. Ordinary requests use `tools` or `plain`. Ambiguous records, including a JSON schema mixed with tools, count as `unknown`. Their emitted calls still count toward agentic tool calls. All kinds contribute to token totals when usage is available.
+New runs record `request_kind` for each request in `run.json` and counts under `proxy.request_kinds` in `meta.json`. A single recognized schema tool such as `Verdict` counts as `schema_tool` when the captured calls agree. A single forced tool with no emitted call also counts as `schema_tool`. An emitted forced call of an unrecognized kind counts as `unknown` so the task checker can inspect the action. A JSON schema without offered or emitted tools counts as `json_schema`. Ordinary requests use `tools` or `plain`. Ambiguous records, including a JSON schema mixed with tools, count as `unknown`. Their emitted calls still count toward agentic tool calls. All kinds contribute to token totals when usage is available.
 
 ### Fairness disclosure
 

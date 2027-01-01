@@ -22,6 +22,7 @@ from .textfile import visible, write_atomic
 from .words import phrase, unforeseen
 
 _ENV_REF = re.compile(r"\$\{(\w+)")
+_URL = re.compile(r"""\b[A-Za-z][\w+.-]*://[^\s'"<>|`]+""")
 _MEANS = {
     "conversation": ("OPENAI_BASE_URL", "LOCAL_OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"),
     "pictures": ("VISION_BASE_URL",),
@@ -52,7 +53,7 @@ def _what(spec: dict) -> str:
     if spec.get("url"):
         does = [phrase("trust.brings.connects", address=_address(spec["url"]))]
     elif spec.get("command"):
-        words = [_address(arg) if "://" in arg else arg for arg in [spec["command"], *args]]
+        words = [_URL.sub(lambda match: _address(match[0]), arg) for arg in [spec["command"], *args]]
         does = [phrase("trust.brings.runs", command=redact(shlex.join(words))[0])]
     else:
         does = [phrase("trust.brings.does_nothing")]

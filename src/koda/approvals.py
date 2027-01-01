@@ -348,18 +348,19 @@ class SessionApprover:
         self._ask = ask
         self.grants = grants if grants is not None else Grants(root)
         self._one, self._stop = threading.Lock(), threading.Event()
+        self._closed = False
 
     def __call__(self, name: str, args: dict, why: str = "") -> bool | Changed | None:
         stop = self._stop
         if self.allowed(name, args, why):
-            return True
+            return not stop.is_set()
         with self._one:     # explorers that work side by side can ask at the same moment, and then an answer could reach the wrong question
-            if stop.is_set():
+            if self._closed or stop.is_set():
                 return False
             if self.allowed(name, args, why):       # by the answer to the question before
-                return True
+                return not stop.is_set()
             answer = self._ask(name, args, self.grants.offers(name, args), stop, why)
-            if stop.is_set():
+            if self._closed or stop.is_set():
                 return False
             if isinstance(answer, Scope):
                 self.grants.add(answer)
@@ -368,7 +369,7 @@ class SessionApprover:
 
     def allowed(self, name: str, args: dict, why: str = "") -> bool:
         """For the session, so nobody is asked."""
-        return not why and self.grants.covers(name, args)
+        return not why and self.grants.covers(name, args) and not self._closed
 
     @property
     def asking(self) -> bool:
@@ -381,3 +382,8 @@ class SessionApprover:
         stop.set()
         if take_back := getattr(self._ask, "cancel", None):
             take_back()
+
+    def close(self) -> None:
+        """Retire a turn's callback. The next turn can still use the session's grants."""
+        self._closed = True
+        self.cancel()

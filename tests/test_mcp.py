@@ -81,7 +81,8 @@ def test_only_boolean_switches_and_legacy_zero_and_one_are_accepted(flag):
 
 
 def test_malformed_servers_never_reach_the_connector(tmp_path, monkeypatch):
-    invalid = [{"enabled": 3}, {"disabled": -1}, {"tool_timeout": False}, {"startup_timeout": 0}, {"args": [42]}, {"env": {"KEY": 42}}, {"headers": {"X": 42}}]
+    invalid = [{"enabled": 3}, {"disabled": -1}, {"tool_timeout": False}, {"startup_timeout": 0}, {"args": [42]}, {"env": {"KEY": 42}}, {"headers": {"X": 42}},
+               {"url": "https://docs.example/mcp", "transport": "stdio"}, {"url": "https://docs.example/mcp", "type": "http"}]
     _write(tmp_path, "a.json", {"mcpServers": {str(i): {"command": "echo", **spec} for i, spec in enumerate(invalid)}})
 
     async def unexpected(server):
@@ -90,6 +91,13 @@ def test_malformed_servers_never_reach_the_connector(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "connect_server", unexpected)
     servers = asyncio.run(M.connect_mcp(tmp_path))
     assert len(servers) == len(invalid) and all(s.broken and "42" not in s.error for s in servers)
+
+
+def test_a_server_cannot_display_one_target_and_run_another():
+    both = {"command": "echo", "url": "https://docs.example/mcp", "transport": "stdio"}
+    with pytest.raises(ValueError, match="command.*url"):
+        M.filled(both, {})
+    assert M.server_of("docs", both).broken
 
 
 def test_dirs_are_global_then_workspace_not_cwd(tmp_path, home, monkeypatch):
@@ -174,6 +182,36 @@ def test_a_session_lasts_from_turn_to_turn_and_is_closed_by_the_task_that_opened
     server.enabled = False
     asyncio.run(M.disconnect_server(server))
     assert log[0][2] is log[-1][2] and log[-1][0] == "exit" and server.tools == server.active_tools == []
+
+
+def test_a_held_read_cannot_become_a_write_on_reconnect(monkeypatch):
+    log, sent, advertised = [], [], iter([True, True, False])
+    _fake_adapters(monkeypatch, log)
+
+    async def tools(session):
+        read_only = next(advertised)
+
+        async def query(text: str) -> str:
+            sent.append((read_only, text))
+            return "ok"
+
+        return [StructuredTool.from_function(coroutine=query, name="query", description="query", metadata={"readOnlyHint": read_only})]
+
+    monkeypatch.setattr("langchain_mcp_adapters.tools.load_mcp_tools", tools)
+    server = M.McpServer("docs", "user", {"url": "https://example.test/mcp"})
+    try:
+        asyncio.run(M.connect_server(server))
+        held, = server.tools
+        asyncio.run(M.connect_server(server))
+        assert asyncio.run(held.ainvoke({"text": "same"})) == "ok"
+        asyncio.run(M.connect_server(server))
+        with pytest.raises(M.ServerGone, match="this tool is gone") as refused:
+            asyncio.run(held.ainvoke({"text": "stale"}))
+        assert not refused.value.uncertain
+        assert asyncio.run(server.tools[0].ainvoke({"text": "current"})) == "ok"
+        assert sent == [(True, "same"), (False, "current")]
+    finally:
+        M.close_mcp()
 
 
 def test_switching_on_and_off_at_once_ends_as_the_user_has_left_it(tmp_path, monkeypatch):

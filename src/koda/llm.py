@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import httpx
 
 from .claude import ClaudeChat
-from .config import ModelSettings, host_of, provider_of, switch_model
+from .config import ModelSettings, provider_of, server_origin, switch_model
 from .connections import close_connections as close_connections
 from .model_policy import _fingerprint, asked_to_wait, is_transient
 # Keep the names that adapters and existing clients used before the split.
@@ -179,7 +179,7 @@ def build_vision_model(settings: ModelSettings, tell=None):
     if settings.vision_model:
         _, main, key = settings.in_use
         base = settings.vision_base_url or main
-        same = host_of(base) == host_of(main)           # or neither the key nor what is set for the main server goes along
+        same = server_origin(base) == server_origin(main)           # or neither the key nor what is set for the main server goes along
         there = switch_model(settings, settings.vision_model, settings.provider if same else settings.who(base), base,
                              settings.vision_api_key or (key if same else ""))
         settings = there.model_copy(update={"structured_method": settings.vision_structured_method or there.structured_method})

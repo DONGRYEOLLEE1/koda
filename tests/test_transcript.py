@@ -413,3 +413,50 @@ def test_parts_of_a_reply_stand_apart():
     assert text_of([second], before="먼저", part=0) == "\n\n나중" and text_of([second], before="먼저", part=2) == "나중" and text_of([second]) == "나중"
     assert text_of([{"type": "thinking", "thinking": "고치는 중", "signature": "s", "index": 0}, second], answer=True) == "나중"
     assert text_of([{"type": "thinking", "thinking": "", "signature": "s", "index": 0}, second]) == "나중"
+
+
+@pytest.mark.parametrize("broken", ["", "{torn", '{"kind":"ai","calls":[{}],"content":""}'])
+def test_an_untrusted_result_cannot_answer_the_previous_call(tmp_path, broken):
+    from koda.transcript import answered_calls
+
+    path = tmp_path / "old.jsonl"
+    rows = [
+        '{"kind":"user","text":"question"}',
+        '{"kind":"ai","content":"","calls":[{"id":"0","name":"read_file","args":{"path":"one"}}]}',
+        *([broken] if broken else []),
+        json.dumps({"kind": "tool", "call": "0", "name": "read_file" if broken else "edit_file", "content": "other", "ok": True}),
+        '{"kind":"end"}',
+    ]
+    path.write_text("\n".join(rows) + "\n")
+    before = path.read_bytes()
+    log = Transcript.load(path)
+    assert log.damaged and not log.call_of(log.last("tool")) and not list(answered_calls(log.entries))
+    assert [m.content for m in log.view()] == ["question"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("ratio", ["bad", -1, True, 1e-320, float("inf"), 10**500])
+def test_a_bad_summary_ratio_does_not_block_the_next_request(tmp_path, ratio):
+    from koda.agent.context import Context
+
+    log = Transcript(tmp_path / "s.jsonl")
+    log.user("first")
+    log.add("record", text="summary", keep=1, ratio=ratio)
+    before = log.path.read_bytes()
+    restored = Transcript.load(log.path)
+    assert restored.damaged and restored.ratio == 1.0
+    assert restored.view()[0].content == "summary" and log.path.read_bytes() == before
+    context = Context(restored, "system", [], 8192, 512)
+    assert 0 < context.size() < context.window and context.summary_room > 0
+
+
+def test_a_summary_does_not_separate_a_result_from_its_call(tmp_path):
+    log = Transcript(tmp_path / "s.jsonl")
+    log.user("first")
+    step(log, 1)
+    log.add("record", text="partial", keep=2)
+    log.user("next")
+    recovered = Transcript.load(log.path)
+    assert recovered.damaged and recovered.start == 0
+    assert [m.type for m in recovered.view()] == ["human", "ai", "tool", "human"]
+    assert recovered.entries[-1].n == 4

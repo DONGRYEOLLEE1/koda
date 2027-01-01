@@ -62,6 +62,7 @@ koda mcp list | remove <name> | enable|disable <name> [--here]
 - Keys are referenced as `${VAR}` and resolved from `.env` and the environment. Missing variables, broken files and odd entries stand in `/mcp` with the reason, and the other servers are connected all the same.
 - Servers connect side by side, and one that fails leaves the others alone. Each keeps one session for the life of the process, so stateful servers such as Playwright keep state between calls. The call that finds a server gone is not repeated, because nobody knows how far it came; the next one starts the server again.
 - MCP calls require approval by default. To approve a read-only tool automatically, put `mcp__<server>__<tool>` in `KODA_MCP_AUTO_APPROVE`. You can use just `<tool>` if only one connected server offers it. Even with automatic approval, koda takes a snapshot before the first call that can change local files, which is any call of a tool that its server does not mark as read-only. `/undo` cannot reverse external actions such as sending a message.
+- Use either `command` or `url` in a server definition. When `__` also occurs in a name or an underscore touches the separator, copy the full name with its suffix from `/mcp` into the approval list. Check older entries after upgrading.
 
 Guide: [mcp/](mcp/README.md) (Korean).
 

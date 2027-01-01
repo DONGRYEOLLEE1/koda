@@ -1155,26 +1155,37 @@ class KodaTui(App):
         if run is not None and run.busy:
             self.notify(phrase("session.delete_not_at_work"), severity="warning")
             return
+        try:
+            expected = (run.session if run else Session(self._ws.root, msg.session_id)).revision()
+        except OSError as e:
+            self.notify(phrase("session.not_deleted", error=e), severity="error")
+            return
 
         def done(ok) -> None:
             run = self._runs.get(msg.session_id)        # the user can have had a look into it meanwhile
             if not ok or run is not None and (run.busy or run is self._active):
                 return
-            if run is not None:     # what it has running ends, and a review, which would write the file anew
-                self.run_worker(run.session.jobs.end())
-                self._runs.pop(msg.session_id, None)
-                run.runner.cancel_review()
-                run.conv.remove()
             try:
-                if Session.delete(self._ws.root, msg.session_id):
-                    self.notify(phrase("session.deleted", name=named(about)))
+                removed = Session.delete(self._ws.root, msg.session_id, expected=expected)
             except SessionBusy as e:
                 self.notify(said(e), severity="warning")
             except OSError as e:
                 self.notify(phrase("session.not_deleted", error=e), severity="error")
+            else:
+                # An unsuccessful delete must leave this window's conversation and jobs alone.
+                if run is not None:
+                    self._runs.pop(msg.session_id, None)
+                    run.runner.leave()
+                    run.runner.cancel_review()
+                    self.run_worker(run.session.jobs.end())
+                    run.conv.remove()
+                if removed:
+                    self.notify(phrase("session.deleted", name=named(about)))
             self.refresh_panel()
 
-        about = next((row for row in self._panel_rows() if row["id"] == msg.session_id), None)
+        # Another window might already have advanced the saved session beyond this window's open view.
+        rows = Session.summaries(self._ws.root) if any(expected) else self._open_rows()
+        about = next((tamed(row) for row in rows if row["id"] == msg.session_id), None)
         if about is None:
             return
         body = phrase("session.delete_asked", name=named(about), requests=phrase("session.turns", n=about["turns"]), when=ago(about["updated"]))

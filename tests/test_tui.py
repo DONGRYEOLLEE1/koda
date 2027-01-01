@@ -4267,7 +4267,9 @@ def test_same_id_in_two_workspaces_keeps_requests_approvals_and_settings_apart(t
         runner = runner_mod.TuiTurnRunner(sink, Workspace(root), session, memory, False, fake)
         runner.run_turn(label)
         assert all(m.owner is runner.owner and m.session_id == "test" for m in messages)
+        previous = runner.approver
         runner.end_turn()
+        assert not previous.allowed("edit_file", {}) and previous("edit_file", {}) is False
         assert runner.approver.allowed("edit_file", {}) is (label == "A")
         assert (root / "data").exists() is (label == "A")
         assert [t["answer"] for t in Session.load(root, "test").turns] == [label]
@@ -4276,3 +4278,67 @@ def test_same_id_in_two_workspaces_keeps_requests_approvals_and_settings_apart(t
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.map(play, ["A", "B"])
     assert a.session.path != b.session.path and a.owner is not b.owner and Path.cwd() == cwd
+
+
+def test_refused_session_deletion_preserves_its_open_view_and_jobs(tmp_path, monkeypatch):
+    from koda.tui.widgets import SessionPanel
+
+    saved = Session(tmp_path, "first")
+    saved.add_turn("question", "answer")
+    saved.save()
+    ended = []
+
+    async def end():
+        ended.append(True)
+
+    async def go():
+        app = _make_app(tmp_path, None, session=saved)
+        async with app.run_test(size=(120, 30)) as pilot:
+            opened = app._active
+            monkeypatch.setattr(saved.jobs, "end", end)
+            await app._cmd_clear("")
+            with Session.load(tmp_path, saved.id).working():
+                app.post_message(SessionPanel.Delete(saved.id))
+                await _click(pilot, "#confirm_yes")
+                await pilot.pause()
+            assert saved.path.exists()
+            assert app._runs.get(saved.id) is opened and opened.conv.is_attached
+            assert not ended
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("change", ["append", "log", "replace"])
+def test_an_old_delete_prompt_does_not_remove_new_work(tmp_path, monkeypatch, change):
+    from koda.tui.widgets import SessionPanel
+    from koda.words import phrase
+
+    old = Session(tmp_path, "s")
+    old.add_turn("original", "answer")
+    old.save()
+    app = _make_app(tmp_path, None)
+    prompts, notices = [], []
+    monkeypatch.setattr(app, "_ask", lambda run, question, done: prompts.append(done))
+    monkeypatch.setattr(app, "notify", lambda text, **kw: notices.append(text))
+    monkeypatch.setattr(app, "refresh_panel", lambda: None)
+    app._on_panel_delete(SessionPanel.Delete(old.id))
+    if change == "replace":
+        assert Session.delete(tmp_path, old.id)
+        other = Session(tmp_path, old.id)
+        other.add_turn("replacement", "answer")
+        other.save()
+    elif change == "log":
+        other = Session.load(tmp_path, old.id)
+        with other.working():
+            other.transcript.user("pending")
+    else:
+        other = Session.load(tmp_path, old.id)
+        other.add_turn("second", "answer")
+        other.save()
+    before = {path: path.read_bytes() for path in (other.path, other.transcript.path) if path.exists()}
+    prompts.pop()(True)
+    assert all(path.exists() and path.read_bytes() == original for path, original in before.items())
+    assert notices == [phrase("session.changed_not_deleted", session=old.id)]
+    app._on_panel_delete(SessionPanel.Delete(old.id))
+    prompts.pop()(True)
+    assert not other.path.exists() and not other.transcript.path.exists()

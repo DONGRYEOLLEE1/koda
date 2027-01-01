@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Container, Iterator
 from dataclasses import dataclass, field
@@ -58,6 +59,7 @@ class Entry:
     at: float = field(default_factory=time.time)
     _message: BaseMessage | None = None
     _legacy_escapes: bool = False
+    _orphan: bool = False
 
     def measured_by(self, meter: str) -> bool:
         """A count belongs to one model at one address. Earlier versions did not record which."""
@@ -137,7 +139,7 @@ def _readable(entry: Entry) -> bool:
     return True
 
 
-def _read_entry(line: bytes, position: int, bound: int) -> Entry | None:
+def _read_entry(line: bytes, position: int, bound: int, gap: bool) -> Entry | None:
     legacy = False
     try:
         data = from_json(line, cache_strings=False)
@@ -147,6 +149,9 @@ def _read_entry(line: bytes, position: int, bound: int) -> Entry | None:
         legacy = True
     if not isinstance(data, dict):
         return None
+    # A numbered replacement can retry the same position after a torn write. An unnumbered result
+    # cannot tell us whether an unreadable row contained a different reply reusing the same ids.
+    orphan = gap and "n" not in data
     n, at, kind = data.pop("n", position), data.pop("at", 0.0), data.pop("kind", None)
     if type(n) is not int or not position <= n <= bound or not isinstance(kind, str):
         return None
@@ -154,6 +159,7 @@ def _read_entry(line: bytes, position: int, bound: int) -> Entry | None:
         at = 0.0
     entry = Entry(n, kind, data, at)
     entry._legacy_escapes = legacy
+    entry._orphan = orphan and kind == "tool"
     return entry if _readable(entry) else None
 
 
@@ -239,7 +245,7 @@ def breaks_reply(e: Entry) -> bool:
 
 def _matches(call: dict, result: Entry) -> bool:
     """Older results can lack the tool's name."""
-    return not result.data.get("name") or result.data["name"] == call["name"]
+    return not result._orphan and (not result.data.get("name") or result.data["name"] == call["name"])
 
 
 def _by_id(calls: list[dict]) -> dict[str, dict]:
@@ -366,7 +372,7 @@ class Transcript:
         data = path.read_bytes()
         t._size, t._torn = len(data), bool(data) and not data.endswith(b"\n")
         lines = data.split(b"\n")
-        has_head = False
+        has_head = gap = False
         waiting = {}
         # A gap is real only when a later number proves it. A torn write can be retried with the very same number.
         # Count only the physical lines up to this one. Appending must never make an old, impossible number valid.
@@ -375,20 +381,35 @@ class Transcript:
                 continue
             position = len(t.entries)
             try:
-                entry = _read_entry(line, position, max(1, 2 * index))
+                entry = _read_entry(line, position, max(1, 2 * index), gap)
             except (ValueError, RecursionError, OverflowError):
                 if t._torn and index == len(lines) - 1:
                     break
                 entry = None
             if entry is None or entry.kind == "facts" and not has_head:
                 t.damaged = True
+                gap = True
                 continue
             if entry.kind == "head":
                 has_head = True
+            if entry.kind == SUMMARY:
+                # A damaged cutoff must not hide a call while keeping its result in the prompt.
+                kept = (t.entries[i].kind for i in range(entry.data["keep"], position))
+                if next((kind for kind in kept if kind in MESSAGES), None) == "tool":
+                    entry.kind, entry.data = "gone", {}
+                    t.damaged = True
+                # The ratio and its inverse scale counts of objects in memory.
+                ratio = entry.data.get("ratio", 1)
+                if type(ratio) not in (int, float) or not 1 / sys.maxsize <= ratio <= sys.maxsize:
+                    entry.data.pop("ratio")
+                    t.damaged = True
             if entry.kind == "tool":
-                if waiting.pop(entry.data["call"], None) is None:
+                call = waiting.pop(entry.data["call"], None)
+                if call is None or not _matches(call, entry):
+                    entry._orphan = True
                     t.damaged = True
             elif entry.kind in ("ai", "user", "end", "note"):
+                gap = False
                 if waiting:
                     t.damaged = True
                     waiting.clear()

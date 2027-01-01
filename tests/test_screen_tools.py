@@ -572,3 +572,35 @@ def test_legacy_captures_can_show_differences_but_unbound_dom_cannot_prove_equal
     assert "one capture" in fails(diff, **args)
     store.save_dom(ws, "after", [_box(1, "TEXT", "added", [0, 0, 10, 10])], (1280, 800))
     assert "added 1" in diff.invoke(args)
+
+
+@pytest.mark.parametrize("comparison", ["pixel_identical_result", "diff_dom"])
+def test_diff_rechecks_both_captures_before_publishing(ws, monkeypatch, comparison):
+    boxes = [_box(1, "TEXT", "title", [0, 0, 10, 10])]
+    for name in ("before", "after"):
+        _render(ws, name, boxes, salt=b"same" if comparison == "pixel_identical_result" else b"")
+    compare = getattr(screen_tools, comparison)
+
+    def replacing(*args, **kwargs):
+        result = compare(*args, **kwargs)
+        assert result.equal
+        _render(ws, "before", [], salt=b"new")
+        return result
+
+    monkeypatch.setattr(screen_tools, comparison, replacing)
+    before, after = ".koda/renders/before.png", ".koda/renders/after.png"
+    assert "changed during analysis" in fails(_tools(ws)["screen_diff"], before=before, after=after)
+    assert not store.diff_path(ws, before, after).exists()
+
+
+def test_cached_dimensions_must_match_the_actual_image(ws):
+    model = _FakeVision(_out(*_TWO))
+    tool = _tools(ws, model)["parse_screen"]
+    tool.invoke({"path": "design.png"})
+    path = store.parse_path(ws, "design.png")
+    data = json.loads(path.read_text())
+    data["size"] = {"w": 128, "h": 80}
+    path.write_text(json.dumps(data))
+    store.clear_registry()
+    report = tool.invoke({"path": "design.png"})
+    assert model.calls == 2 and CACHED_NOTE not in report and "1280x800" in report

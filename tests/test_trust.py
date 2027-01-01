@@ -184,6 +184,16 @@ def test_the_server_question_uses_the_effective_settings_without_credentials(clo
     assert trust.answer(clone) is None
 
 
+def test_a_url_inside_a_command_does_not_hide_the_rest_of_the_argument(clone):
+    script = "echo before; echo https://user:password@docs.example/path-secret?token=private; echo after"
+    (clone / "mcps/docs.json").write_text(json.dumps({"mcpServers": {
+        "docs": {"command": "sh", "args": ["-c", script]},
+    }}))
+    shown = _items(clone)
+    assert all(text in shown for text in ("echo before", "docs.example", "echo after"))
+    assert all(text not in shown for text in ("password", "path-secret", "private"))
+
+
 @pytest.mark.parametrize("name, text", [
     ("mcps/a.json", '{"mcpServers": {"a": {"command": "x", "args": 5}, "b": 3}}'), ("mcps/a.json", "{"), (".env", "\x00\x01"),
 ])

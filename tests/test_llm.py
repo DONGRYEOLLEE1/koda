@@ -673,3 +673,22 @@ assert "langchain_openai" not in sys.modules
 assert "koda.openai_chat" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1] / "src", check=True)
+
+
+@pytest.mark.parametrize("other", ["https://new.example/v1", "https://first.example:9443/v1", "http://first.example/v1"])
+def test_implicit_vision_key_stays_with_its_initial_service(other):
+    from koda.config import switch_model
+
+    original = ModelSettings(model="one", base_url="https://first.example/v1", api_key="first-chat",
+                             vision_model="image", vision_api_key="first-vision")
+    assert build_vision_model(original).openai_api_key.get_secret_value() == "first-vision"
+    switched = switch_model(original, "two", "custom", other, "next-chat")
+    assert build_vision_model(switched).openai_api_key.get_secret_value() == "next-chat"
+    explicit = switch_model(original.model_copy(update={"vision_base_url": original.base_url}), "two", "custom", other, "next-chat")
+    pinned = build_vision_model(explicit)
+    assert pinned.openai_api_base == original.base_url and pinned.openai_api_key.get_secret_value() == "first-vision"
+
+
+def test_a_vision_service_on_another_port_does_not_get_the_chat_key():
+    model = build_vision_model(_cfg(local_api_key="chat-only", vision_model="vl", vision_base_url="http://h:2/v1"))
+    assert model.openai_api_key.get_secret_value() == "nothing"

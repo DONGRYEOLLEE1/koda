@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from collections import Counter
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from ..facts import fact
 from ..letters import strange
 from ..connections import connections
 from ..llm import build_judge, build_model, build_vision_model, match_local_server, model_key, window_of
-from ..mcp import load_mcp_tools
+from ..mcp import load_mcp_tools, read_only_hint
 from ..memory import SCOPES, Memory
 from ..notes import ASIDE, AT_WORK, TITLE
 from ..proc import servers_in
@@ -212,8 +213,17 @@ def tools_of(session: Session, ws: Workspace, *, images: bool = True, settings: 
 
 def _opted_in(listed: frozenset[str], names: list[str]) -> set[str]:
     """The tools of servers that may run unasked. The user can leave out the server where no other one has a tool of that name."""
-    short = [name.rpartition("__")[2] for name in names if name.startswith("mcp__")]
-    return {name for name in names if name in listed or name.startswith("mcp__") and (own := name.rpartition("__")[2]) in listed and short.count(own) == 1}
+    if not listed:
+        return set()
+    full = Counter(names)
+    opted = {name for name in listed if full[name] == 1}
+    aliases = {}
+    for name in names:
+        if name.startswith("mcp__"):
+            _, _, tool = name.removeprefix("mcp__").partition("__")
+            if tool in listed and not tool.startswith("_") and "__" not in tool:
+                aliases[tool] = name if tool not in aliases else None
+    return opted | {name for name in aliases.values() if name}
 
 
 class _Ears:
@@ -284,7 +294,7 @@ class Agent:
 
         s = self.settings
         listed = _opted_in(s.mcp_auto_approve_set, [t.name for t in tools])
-        read_only = [t.name for t in tools if (t.metadata or {}).get("readOnlyHint") is True]
+        read_only = [t.name for t in tools if read_only_hint(t)]
         gate = Gate(self.approver, self.ws.root, listed, self.log, {**(self.kit.about or {}), **Editor(self.ws, seen).about}, self._takes_away,
                     on_wait, lambda why: self.on_phase(f"refused:{why}"), self._decided, read_only)
         output = Output(self.kit.store, s.context_budget_tokens, s.koda_max_tool_output)

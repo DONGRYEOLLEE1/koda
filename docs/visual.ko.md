@@ -74,8 +74,8 @@ uv sync --extra tui --extra visual
 |---|---|---|
 | `VISION_MODEL` | 비움 | 이미지 처리에 별도 모델을 쓸 때 지정한다. |
 | `VISION_BASE_URL` | 비움 | 그 모델의 엔드포인트. 비우면 주 모델의 주소를 쓴다. 주 모델처럼 주소가 provider 를 정한다. |
-| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 다른 호스트의 키는 보내지 않는다. |
-| `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 같은 호스트에서는 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |
+| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 주 모델을 다른 서버로 전환할 때 기존 비전 키를 계속 사용하려면 해당 서버의 주소를 `VISION_BASE_URL` 에 지정한다. |
+| `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 프로토콜·호스트·포트가 같으면 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |
 
 로컬 llama.cpp 서버(Qwen3.6-35B-A3B + mmproj)에서 1280x800 한 장 파싱에 약 43초가 걸렸고 요소 21개와 정확한 한국어 글자가 나왔다.
 

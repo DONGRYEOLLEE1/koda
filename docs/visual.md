@@ -72,8 +72,8 @@ Image calls use the main model with thinking off unless you set a separate visio
 |---|---|---|
 | `VISION_MODEL` | empty | Model for image calls. Set this to use a different model for images. |
 | `VISION_BASE_URL` | empty | Endpoint for that model; empty uses that of the main model. As with the main model, the address says who serves it. |
-| `VISION_API_KEY` | empty | Key for that endpoint; empty uses the one koda has for that address, such as `OPENAI_API_KEY` at OpenAI, and never the key of another host. |
-| `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` on the host of the main model, and the provider elsewhere. |
+| `VISION_API_KEY` | empty | Key for the image endpoint. If empty, koda uses the key for that address. Set `VISION_BASE_URL` explicitly to keep the vision key bound to that endpoint when switching the main model to another server. |
+| `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` at the same scheme, host and port as the main model. Elsewhere the provider sets the default. |
 
 Measured on a local llama.cpp server (Qwen3.6-35B-A3B with its mmproj): one 1280x800 parse took about 43 seconds and returned 21 elements with correct Korean text.
 

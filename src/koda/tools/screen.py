@@ -230,7 +230,9 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
             parse = ScreenParse.model_validate_json(data)
         except (ValueError, OSError):
             return None, False
+        size = store.dimensions(inp.data)
         if (parse.image != inp.rel or parse.source != inp.source or parse.image_sha256 != inp.sha
+                or size and size != (parse.size.w, parse.size.h)
                 or parse.capture_sha256 != inp.capture_sha256 or parse.focus_sha256
                 or not parse.model_key or parse.parser_key != _parser_key()
                 or vision_model is not None and parse.model_key != model_key(vision_model)):
@@ -351,12 +353,13 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
                 raise ToolException(f"The images differ in size ({pb.size.w}x{pb.size.h} vs {pa.size.w}x{pa.size.h}). Render them with the same viewport and full_page")
             result = diff_parses(pb, pa, tol or DEFAULT_TOLERANCE, source_identical=source_identical,
                                  stale_inputs=b.stale or a.stale)
-            # Either model call can outlive the file on the other side of the comparison.
-            _check_current(ws, b)
-            _check_current(ws, a)
         if result.method == "dom" and result.equal and any(not i.meta or not i.meta.dom_sha256 for i in (b, a)):
             raise ToolException(section("tools/screen_diff", "incomplete"))
-        store.save_diff(ws, result)
+        # A concurrent render may have replaced either side, even during a model-free comparison.
+        with store.publishing(ws):
+            _check_current(ws, b)
+            _check_current(ws, a)
+            store.save_diff(ws, result)
         return render_diff(result)
 
     return [render_page, screen_diff] if vision_model is None else [parse_screen, render_page, screen_diff]

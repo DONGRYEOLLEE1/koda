@@ -117,6 +117,23 @@ def test_a_tool_of_a_server_can_be_named_without_it_while_there_is_one():
     assert _opted_in(frozenset({"mcp__db__query"}), names) == {"mcp__db__query"}
 
 
+@pytest.mark.parametrize("first, second", [
+    (("docs", "archive__read"), ("docs__archive", "read")),
+    (("docs_", "read"), ("docs", "_read")),
+])
+def test_mcp_names_keep_the_boundary_between_server_and_tool(first, second):
+    from koda.mcp import name_of
+
+    names = [name_of(*first), name_of(*second)]
+    old = f"mcp__{first[0]}__{first[1]}"
+    assert len(set(names)) == 2 and all(len(n) <= 64 for n in names)
+    assert not _opted_in(frozenset({old, "read", "_read"}), names)
+    assert _opted_in(frozenset({names[0]}), names) == {names[0]}
+    assert not _opted_in(frozenset({names[0]}), [names[0], names[0]])
+    # An ambiguous label supplied directly by a client must not inherit a suffix-only grant either.
+    assert not _opted_in(frozenset({"read"}), [old])
+
+
 # --- arguments ---
 
 @pytest.mark.parametrize("name, args, wrong", [

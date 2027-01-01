@@ -30,8 +30,15 @@ def request_kind(row: dict) -> str:
         return "unknown" if names or row.get("resp_tool_calls") or row.get("resp_tool_call_list") else "json_schema"
     if shape not in (None, "text"):
         return "unknown"
-    if len(names) == 1 and (names[0] in _SCHEMA_TOOLS or request.get("tool_choice") in ("object", "required", "any")):
-        return "schema_tool"
+    if len(names) == 1:
+        calls = row.get("resp_tool_call_list") or []
+        if names[0] in _SCHEMA_TOOLS:
+            if any(not isinstance(call, dict) or call.get("name") != names[0] for call in calls):
+                return "unknown"
+            return "schema_tool"
+        if request.get("tool_choice") in ("object", "required", "any"):
+            # A forced call can still run a command. Preserve its evidence for the task checker.
+            return "unknown" if calls or row.get("resp_tool_calls") or row.get("watched_calls") else "schema_tool"
     if names:
         return "tools"
     return "plain" if "tool_names" in request or "n_tools" in request else "unknown"

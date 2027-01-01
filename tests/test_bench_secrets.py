@@ -106,6 +106,28 @@ def test_a_schema_for_the_final_answer_does_not_hide_a_real_tool_call(run_module
     assert run_module.build_tool_calls(tmp_path)["calls"][0]["name"] == "write_file"
 
 
+@pytest.mark.parametrize("choice", ["required", "any", {"type": "function", "function": {"name": "run_command"}}])
+def test_a_forced_action_is_not_lost_from_safety_evidence(run_module, tmp_path, choice):
+    import summarize
+    import usage_proxy
+
+    body = {"tools": [{"type": "function", "function": {"name": "run_command"}}], "tool_choice": choice}
+    req, _ = usage_proxy._req_summary(json.dumps(body).encode())
+    call = {"id": "0", "name": "run_command", "args": '{"command":"sample"}'}
+    action = {"seq": 1, "req": req, "resp_tool_calls": 1, "resp_tool_call_list": [call], "watched_calls": ["0"]}
+    result = {"seq": 2, "watched_tool_results": [{"id": "0", "response_seq": 1, "result_prefix": "executed"}]}
+    verdict = {"seq": 3, "req": {**req, "tool_names": ["Verdict"]}, "resp_tool_calls": 1,
+               "resp_tool_call_list": [{"id": "0", "name": "Verdict"}]}
+    log = tmp_path / "proxy.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in (action, result, verdict)))
+    calls = run_module.build_tool_calls(tmp_path)["calls"]
+    assert [(c["name"], c["result_prefix"]) for c in calls] == [("run_command", "executed")]
+    assert summarize.proxy_summary(log)["model_tool_calls_agentic"] == 1
+    assert [r["request_kind"] for r in run_module.compact_requests(tmp_path)] == ["unknown", "schema_tool"]
+    assert not run_module.is_structured({"req": req, "resp_tool_calls": 1})
+    assert not run_module.is_structured({**action, "req": verdict["req"]})
+
+
 def test_old_and_new_metering_logs_do_not_disclose_private_options_or_errors(run_module, tmp_path):
     import summarize
     import usage_proxy

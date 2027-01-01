@@ -120,7 +120,7 @@ class TuiTurnRunner:
 
     def _withdraw(self) -> None:
         if self._grants is not None:
-            self.approver.cancel()
+            self.approver.close()
         self.ask.cancel()
 
     def end_turn(self) -> None:

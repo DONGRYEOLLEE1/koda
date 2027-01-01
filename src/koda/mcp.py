@@ -77,6 +77,7 @@ class _Session(NamedTuple):
     calls: dict                 # {name of a tool: how to call it}
     task: asyncio.Task          # holds the session. Its result is what has ended it
     stop: asyncio.Event
+    read_only: frozenset[str] = frozenset()
 
 
 @dataclass(eq=False)       # two servers with the same fields are still two, each with a process of its own
@@ -315,6 +316,11 @@ async def _allowed(server: McpServer) -> bool:
     return True
 
 
+def read_only_hint(tool) -> bool:
+    """Only a literal true counts. The approval policy still decides whether to accept the hint."""
+    return (tool.metadata or {}).get("readOnlyHint") is True
+
+
 async def _open(server: McpServer) -> None:
     """Connects a server, under its lock. What goes wrong stands in server.error."""
     await _shut(server)
@@ -336,8 +342,9 @@ async def _open(server: McpServer) -> None:
                 named[name_of(server.name, t.name)] = t
             except Exception:
                 server.left_out.append(tame(t.name))
-        server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop), ""
-        server.tools = [_hop(server, name, t) for name, t in named.items()]
+        reads = frozenset(name for name, t in named.items() if read_only_hint(t))
+        server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop, reads), ""
+        server.tools = [_hop(server, name, t, name in reads) for name, t in named.items()]
     except Exception as e:
         server.error = _describe(e)
     finally:
@@ -364,21 +371,24 @@ def name_of(server: str, tool: str) -> str:
     """What the agent calls a tool of a server. Never by a name of koda's own, and in the letters that every service takes."""
     given = f"mcp__{server}__{tool}"
     name = re.sub(r"[^A-Za-z0-9_-]", "_", given)
-    if name == given and len(name) <= _NAME_CHARS:
+    # A separator inside either part, or an underscore touching it, can give two tools the same grant.
+    ambiguous = "__" in server or "__" in tool or server.endswith("_") or tool.startswith("_")
+    if not ambiguous and name == given and len(name) <= _NAME_CHARS:
         return name
-    return f"{name[:_NAME_CHARS - 9]}_{hashlib.sha256(given.encode()).hexdigest()[:8]}"         # or two that had to be changed could become one
+    identity = json.dumps([server, tool]) if ambiguous else given
+    return f"{name[:_NAME_CHARS - 9]}_{hashlib.sha256(identity.encode()).hexdigest()[:8]}"
 
 
-def _hop(server: McpServer, name: str, tool):
+def _hop(server: McpServer, name: str, tool, read_only: bool):
     """A tool as a turn gets it. The turn keeps it while the server may be connected anew, so the session is looked up at every call."""
     async def call(**kw):
-        return await _host.run(_call(server, name, kw))
+        return await _host.run(_call(server, name, kw, read_only=read_only))
 
     tool.name, tool.coroutine = name, call
     return tool
 
 
-async def _call(server: McpServer, name: str, args: dict):
+async def _call(server: McpServer, name: str, args: dict, *, read_only: bool = False):
     """A server that is not connected is connected first. A session that turns out to be over fails the call: only the agent can decide what to repeat."""
     async with _host.lock(server):          # two calls side by side open it once
         if server._session is None and server.enabled:
@@ -386,7 +396,8 @@ async def _call(server: McpServer, name: str, args: dict):
         elif server._session is not None:
             await _allowed(server)
         session = server._session          # switching a server off applies to the next turn. A held tool can finish on the existing connection.
-    if session is None or name not in session.calls:
+    # A turn bound as read-only may omit the snapshot and the guard against repeated writes.
+    if session is None or name not in session.calls or read_only and name not in session.read_only:
         raise ServerGone(server, fact("server_off") if not server.enabled else server.error or fact("server_no_tool"))
     active = not session.task.done()
     try:

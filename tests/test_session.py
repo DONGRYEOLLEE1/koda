@@ -666,3 +666,39 @@ def test_turn_holds_its_session_until_it_is_stored(tmp_path):
         a.transcript.end()
     with Session.load(tmp_path, "s").working():
         pass
+
+
+def test_invalid_session_ids_never_select_a_store_directory(tmp_path):
+    s = Session(tmp_path, "keep")
+    s.save()
+    root = store_of(tmp_path)
+    files = [root / kind / s.id / "data" for kind in ("agents", "artifacts")]
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("keep")
+    for name in ("", ".", "..", "./keep", "other/../keep", str(root / "artifacts" / s.id)):
+        assert not Session.delete(tmp_path, name)
+        assert s.path.exists() and all(p.read_text() == "keep" for p in files)
+    with pytest.raises(FileNotFoundError):
+        Session.load(tmp_path, "./keep")
+
+
+def test_a_failed_migration_write_leaves_the_original_available_for_retry(tmp_path, monkeypatch):
+    from koda.transcript import Transcript
+
+    folder = tmp_path / ".koda/sessions"
+    folder.mkdir(parents=True)
+    log = folder / "s.jsonl"
+    original = b'{"kind":"user","text":"one"}\n'
+    log.write_bytes(original)
+
+    def full(transcript):
+        transcript.path.write_bytes(b'{"kind":')
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Transcript, "keep", full)
+        assert not Session.take_over(tmp_path)
+    assert log.read_bytes() == original and not Session.list_ids(tmp_path)
+    assert Session.take_over(tmp_path)
+    assert Session.load(tmp_path, "s").transcript.asked == "one"

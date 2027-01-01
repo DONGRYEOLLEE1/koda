@@ -24,6 +24,7 @@ from .words import phrase
 
 _DAMAGED = (OSError, ValueError, AttributeError, TypeError, KeyError)       # what reading a session file can raise that is not one: [], null, half a file
 _LOCK_S = 0.1           # who only asks whether somebody is at work holds the lock for a moment, too
+_Revision = tuple[tuple[int, ...] | None, ...]
 
 
 def _in_use(lock: Path) -> bool:
@@ -36,6 +37,11 @@ def _in_use(lock: Path) -> bool:
 
 class SessionBusy(RuntimeError):
     """Another window is using the session or has removed it."""
+
+
+def _session_name(name: str) -> bool:
+    """The same id names a file under sessions and a directory under artifacts and agents."""
+    return bool(name) and name != ".." and Path(name).name == name
 
 
 @contextmanager
@@ -66,6 +72,8 @@ class Session:
     def __init__(self, ws_root: str | Path, session_id: str | None = None):
         self.root = Path(ws_root).resolve()
         self.id = session_id or uuid.uuid4().hex[:8]
+        if not _session_name(self.id):
+            raise FileNotFoundError(self.id)
         self.path = store_of(self.root) / "sessions" / f"{self.id}.json"
         self.transcript = Transcript(self.path.with_suffix(".jsonl"))
         self.jobs = Jobs()              # commands that go on in the background, for as long as koda runs
@@ -319,6 +327,8 @@ class Session:
         root, moved = Path(ws_root).resolve(), False
         old = root / ".koda" / "sessions"
         for id in {p.stem for p in old.glob("*.json*")} if store_of(root) != old.parent else ():
+            if not _session_name(id):
+                continue
             s = cls(root, id)
             if s.path.exists() or s.transcript.path.exists():
                 continue
@@ -357,8 +367,14 @@ class Session:
                 with _session_lock(self._lock, removing=True):
                     if self.path.exists() or told.path.exists():
                         return False
-                    self._write()
-                    moved = True
+                    try:
+                        self._write()
+                        moved = True
+                    finally:
+                        # Neither destination existed on entry. Even a partial copy would prevent the next attempt.
+                        if not moved:
+                            for unfinished in (self.path, told.path, self.path.with_suffix(".tmp")):
+                                unfinished.unlink(missing_ok=True)
                     for name in (path, log):
                         with suppress(OSError):         # a koda in a container has left them as root
                             name.unlink()
@@ -370,18 +386,33 @@ class Session:
 
     @staticmethod
     def _files(ws_root: str | Path) -> list[Path]:
-        return [p for p in (store_of(Path(ws_root).resolve()) / "sessions").glob("*.json*") if p.suffix in (".json", ".jsonl")]
+        return [p for p in (store_of(Path(ws_root).resolve()) / "sessions").glob("*.json*") if p.suffix in (".json", ".jsonl") and _session_name(p.stem)]
 
     @classmethod
     def files(cls, ws_root: str | Path) -> list[Path]:
         """The stored sessions of a folder."""
         return [p for p in cls._files(ws_root) if p.suffix == ".json"]
 
+    def revision(self) -> _Revision:
+        """The metadata is replaced on save, but a turn can also append to the log alone."""
+        def identity(path: Path) -> tuple[int, ...] | None:
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                return None
+            return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+        return identity(self.path), identity(self.transcript.path)
+
     @classmethod
-    def delete(cls, ws_root: str | Path, session_id: str) -> bool:
+    def delete(cls, ws_root: str | Path, session_id: str, *, expected: _Revision | None = None) -> bool:
         """Whether there was one to delete. SessionBusy: another koda is at work in it."""
+        if not _session_name(session_id):
+            return False
         s = cls(ws_root, session_id)
         with _session_lock(s._lock, removing=True):
+            if expected is not None and s.revision() != expected:
+                raise SessionBusy(phrase("session.changed_not_deleted", session=session_id))
             files = [p for p in (s.path, s.transcript.path) if p.is_file()]
             for p in files:
                 p.unlink(missing_ok=True)

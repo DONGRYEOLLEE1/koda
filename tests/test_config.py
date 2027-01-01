@@ -477,3 +477,66 @@ def test_dedicated_key_is_bound_to_the_declared_provider_address(monkeypatch):
     assert settings.in_use == ("example-one", "https://example.test/v1", "new-provider-key")
     assert Additional.names()[settings.key_field] == ("EXAMPLE_API_KEY",)
     assert switch_model(settings, "gpt-test").cloud_key == ""
+
+
+@pytest.mark.parametrize("destination", ["http://gateway.example/v1", "https://gateway.example:8443/v1"])
+def test_cloud_switch_does_not_forward_credentials_or_options_across_origins(destination):
+    original = ModelSettings(model="first", base_url="https://gateway.example/v1", api_key="private-a", extra_body={"budget": 9})
+    assert switch_model(original, "next", base_url="https://GATEWAY.example:443/other").cloud_key == "private-a"
+    changed = switch_model(original, "next", base_url=destination)
+    assert changed.cloud_key == "" and not changed.extra_body
+    assert switch_model(changed, "first", base_url=original.base_url).cloud_key == "private-a"
+    assert switch_model(original, "next", base_url=destination, api_key="private-b").cloud_key == "private-b"
+
+
+def test_provider_gateway_key_does_not_follow_another_service_on_the_same_host():
+    s = ModelSettings(model="claude-test", anthropic_api_key="private-a", anthropic_base_url="https://gw.example:444")
+    assert s.cloud_key == "private-a"
+    switched = switch_model(s, "other", "custom", "https://gw.example:8443/v1")
+    assert switched.provider == "custom" and not switched.cloud_key
+    assert switch_model(switched, "claude-test", "anthropic").cloud_key == "private-a"
+
+
+@pytest.mark.parametrize("address", ["http://", "https:///v1", "https://host:abc/v1", "https://host:65536/v1"])
+def test_server_needs_a_host_and_valid_port(address):
+    with pytest.raises(ValidationError):
+        ModelSettings(base_url=address)
+
+
+@pytest.mark.parametrize(("address", "credential", "field"), [
+    ("OPENAI_BASE_URL", "OPENAI_API_KEY", "api_key"),
+    ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "anthropic_api_key"),
+    ("LOCAL_OPENAI_BASE_URL", "LOCAL_API_KEY", "local_api_key"),
+    ("VISION_BASE_URL", "VISION_API_KEY", "vision_api_key"),
+    ("OPENAI_BASE_URL", "VISION_API_KEY", "vision_api_key"),
+])
+def test_an_address_override_cannot_move_an_inherited_key(home, tmp_path, monkeypatch, address, credential, field):
+    directory = home / ".koda"
+    directory.mkdir()
+    (directory / ".env").write_text(f"{address}=https://gateway.example:9000/v1\n{credential}=home-key\n")
+    monkeypatch.chdir(tmp_path)
+    for location, key, want in [("9000/v2", "", "home-key"), ("9001/v1", "", None), ("9001/v1", "new-key", "new-key")]:
+        (tmp_path / ".env").write_text(f"{address}=https://gateway.example:{location}\n{credential}={key}\n")
+        trust.settle(tmp_path, True)
+        s = load_model_settings()
+        assert getattr(s, field) == (want or ModelSettings.model_fields[field].default)
+
+
+def test_the_configured_cloud_key_comes_back_after_a_temporary_override(home):
+    (home / ".koda").mkdir()
+    (home / ".koda/.env").write_text("MODEL=first\nOPENAI_BASE_URL=https://a.example/v1\nOPENAI_API_KEY=first-key\n")
+    first = load_model_settings()
+    other = switch_model(first, "second", "custom", "https://b.example/v1", "second-key")
+    assert other.cloud_key == "second-key"
+    assert switch_model(other, "first", "custom", first.base_url).cloud_key == "first-key"
+
+
+def test_overriding_the_trace_host_alone_does_not_move_the_trace_keys(home, tmp_path, monkeypatch):
+    from koda.config import load_langfuse_settings
+
+    (home / ".koda").mkdir()
+    (home / ".koda/.env").write_text("LANGFUSE_HOST=https://a.example\nLANGFUSE_PUBLIC_KEY=pub\nLANGFUSE_SECRET_KEY=secret\n")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("LANGFUSE_HOST=https://b.example\n")
+    trust.settle(tmp_path, True)
+    assert not load_langfuse_settings().enabled

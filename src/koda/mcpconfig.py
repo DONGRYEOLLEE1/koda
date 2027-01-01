@@ -66,6 +66,9 @@ def _disabled(spec) -> bool:
 
 def checked_switch(spec: dict) -> bool | None:
     """Validate koda's options and return the optional switch. A timeout must fit the SDK's timedelta and not round down to zero."""
+    # A stdio client would start the command even if the trust prompt showed a URL.
+    if spec.get("command") and spec.get("url"):
+        raise ValueError(fact("server_conflicting_targets"))
     for name in ("startup_timeout", "tool_timeout"):
         if name not in spec:
             continue
