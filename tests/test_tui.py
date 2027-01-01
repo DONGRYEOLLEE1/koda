@@ -3070,8 +3070,10 @@ def test_undo_shows_the_files_and_puts_them_back(tmp_path, second):
             assert await _wait(pilot, lambda: "b.py (없앰)" in "".join(map(_static_text, app.query(".question-body"))))
             assert (tmp_path / "a.py").read_text() == "x = 2\n"          # nothing happens before the answer
             await _click(pilot, second)
-            assert await _wait(pilot, lambda: (tmp_path / "a.py").read_text() == "x = 1\n" and (tmp_path / "b.py").exists() == (second == "#confirm_no"))
-            assert await _wait(pilot, lambda: "/undo" in app._active.session.transcript.view()[-1].text)       # the agent is told as well
+            # The worker restores the files before it writes the note for the agent.
+            assert await _wait(pilot, lambda: not app._active.busy and (tmp_path / "a.py").read_text() == "x = 1\n")
+            assert (tmp_path / "b.py").exists() == (second == "#confirm_no")
+            assert "/undo" in app._active.session.transcript.view()[-1].text
     asyncio.run(go())
 
 
@@ -4147,3 +4149,196 @@ def test_a_setting_is_kept_in_a_file_that_is_no_utf8(tmp_path, home):
             assert app._keeps("KODA_THEME", "dracula")
     asyncio.run(go())
     assert (home / ".koda/.env").read_bytes().decode("cp949").splitlines() == ["# 내 설정", "MODEL=m", "KODA_THEME='dracula'"]
+
+
+def test_expired_and_missing_owners_do_not_reach_the_active_conversation(tmp_path):
+    from koda.tui.model import ApprovalRequest
+
+    async def go():
+        app = _make_app(tmp_path, None)
+        async with app.run_test() as pilot:
+            run, declined = app._active, []
+            assert app._run_of(TokenChunk("legacy")) is run
+            old = await app._mount_run(Session(tmp_path, "gone"))
+            request = ApprovalRequest("edit_file", {}, declined.append)
+            request.session_id, request.owner = old.session.id, old.runner.owner
+            del app._runs[old.session.id]
+            app.post_message(request)
+            assert await _wait(pilot, lambda: declined == [False])
+            reopened = app._new_run(Session(tmp_path, "gone"))
+            assert app._run_of(request) is None
+            old.runner.post(TokenChunk("late"))
+            await pilot.pause()
+            assert not any(r.asked or r.turn.prose_text for r in (run, reopened))
+    asyncio.run(go())
+
+
+def test_cancelling_an_approval_rejects_late_replies_while_another_session_waits(tmp_path):
+    from koda.facts import names
+    from koda.tui.model import UserQuestion
+
+    file = tmp_path / "data"
+    file.write_text("unchanged")
+    stopped, answers, callbacks = [], [], {}
+
+    async def fake(task, ws, approver, on_token, on_phase, **kw):
+        session = kw["session"]
+        session.transcript.user(task)
+        kw["tool_log"].calls.append(("read_file", "data", True, "1| unchanged"))
+        callbacks[task] = on_token, kw["inbox"]
+        if task == "A":
+            try:
+                if await in_thread(approver, "edit_file", {"path": "data", "diff": "@@ -1 +1 @@\n-unchanged\n+unexpected"}):
+                    file.write_text("unexpected")
+            except asyncio.CancelledError:
+                stopped.append(task)
+                raise
+        else:
+            await in_thread(kw["ask"], "What next?", [])
+            answers.extend(kw["inbox"]())
+        return _result(final="done")
+
+    async def go():
+        app = _make_app(tmp_path, fake)
+        async with app.run_test(size=(120, 35)) as pilot:
+            a = app._active
+            await app._start_turn(a, "A")
+            assert await _wait(pilot, lambda: a.question is not None)
+            request = a.asked[0]
+            b = await app._mount_run(Session(tmp_path))
+            await app._activate(b)
+            await app._start_turn(b, "B")
+            assert await _wait(pilot, lambda: b.question is not None)
+            for run in (a, b):
+                run.runner.post(ToolStart("0", "read_file", "data"))
+            assert await _wait(pilot, lambda: all("0" in run.turn.steps for run in (a, b)))
+            assert app._stop(a)
+            assert await _wait(pilot, lambda: not a.busy)
+            for _ in range(2):
+                request.resolve(request.offers[0])
+            callbacks["A"][0]("late words")
+            a.queue.append("new turn")
+            assert not callbacks["A"][1]() and a.runner.take() == ["new turn"]
+            await pilot.pause()
+            assert stopped == ["A"] and file.read_text() == "unchanged"
+            assert len(a.session.turns) == 1 and names(a.session.turns[0]["ended"]) == {"end_stopped"}
+            assert not a.runner.approver.grants.scopes and not a.asked and not a.turn.prose_text
+            assert isinstance(b.question.request, UserQuestion) and b.busy and not answers and not b.turn.prose_text
+            b.question.give("only B")
+            assert await _wait(pilot, lambda: not b.busy)
+            assert answers == ["What next?\n→ only B"]
+    asyncio.run(go())
+
+
+def test_same_id_in_two_workspaces_keeps_requests_approvals_and_settings_apart(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from koda.config import load_model_settings
+    from koda.tui.model import ApprovalRequest
+
+    cwd = Path.cwd()
+    both = threading.Barrier(2)
+
+    def play(label):
+        root = tmp_path / label
+        root.mkdir()
+        (root / ".env").write_text(f"PRIMARY=local\nMODEL={label}\n")
+        session, memory = Session(root, "test"), Memory(root)
+        memory.remember(f"Use folder {label}")
+        messages = []
+
+        def post(message):
+            messages.append(message)
+            if isinstance(message, ApprovalRequest):
+                message.resolve(message.offers[0] if label == "A" else False)
+            return True
+
+        async def fake(task, ws, approver, on_token, on_phase, **kw):
+            assert kw["settings"].model == task and kw["mcp_tools"] == [label]
+            assert memory.items("project") == [f"Use folder {label}"]
+            both.wait(5)
+            if await in_thread(approver, "edit_file", {"path": "data", "diff": "proposed"}):
+                (ws.root / "data").write_text(task)
+            return _result(final=task)
+
+        sink = SimpleNamespace(is_running=True, post_message=post, _mcp_tools=[label], _settings=load_model_settings(str(root / ".env")))
+        runner = runner_mod.TuiTurnRunner(sink, Workspace(root), session, memory, False, fake)
+        runner.run_turn(label)
+        assert all(m.owner is runner.owner and m.session_id == "test" for m in messages)
+        previous = runner.approver
+        runner.end_turn()
+        assert not previous.allowed("edit_file", {}) and previous("edit_file", {}) is False
+        assert runner.approver.allowed("edit_file", {}) is (label == "A")
+        assert (root / "data").exists() is (label == "A")
+        assert [t["answer"] for t in Session.load(root, "test").turns] == [label]
+        return runner
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.map(play, ["A", "B"])
+    assert a.session.path != b.session.path and a.owner is not b.owner and Path.cwd() == cwd
+
+
+def test_refused_session_deletion_preserves_its_open_view_and_jobs(tmp_path, monkeypatch):
+    from koda.tui.widgets import SessionPanel
+
+    saved = Session(tmp_path, "first")
+    saved.add_turn("question", "answer")
+    saved.save()
+    ended = []
+
+    async def end():
+        ended.append(True)
+
+    async def go():
+        app = _make_app(tmp_path, None, session=saved)
+        async with app.run_test(size=(120, 30)) as pilot:
+            opened = app._active
+            monkeypatch.setattr(saved.jobs, "end", end)
+            await app._cmd_clear("")
+            with Session.load(tmp_path, saved.id).working():
+                app.post_message(SessionPanel.Delete(saved.id))
+                await _click(pilot, "#confirm_yes")
+                await pilot.pause()
+            assert saved.path.exists()
+            assert app._runs.get(saved.id) is opened and opened.conv.is_attached
+            assert not ended
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("change", ["append", "log", "replace"])
+def test_an_old_delete_prompt_does_not_remove_new_work(tmp_path, monkeypatch, change):
+    from koda.tui.widgets import SessionPanel
+    from koda.words import phrase
+
+    old = Session(tmp_path, "s")
+    old.add_turn("original", "answer")
+    old.save()
+    app = _make_app(tmp_path, None)
+    prompts, notices = [], []
+    monkeypatch.setattr(app, "_ask", lambda run, question, done: prompts.append(done))
+    monkeypatch.setattr(app, "notify", lambda text, **kw: notices.append(text))
+    monkeypatch.setattr(app, "refresh_panel", lambda: None)
+    app._on_panel_delete(SessionPanel.Delete(old.id))
+    if change == "replace":
+        assert Session.delete(tmp_path, old.id)
+        other = Session(tmp_path, old.id)
+        other.add_turn("replacement", "answer")
+        other.save()
+    elif change == "log":
+        other = Session.load(tmp_path, old.id)
+        with other.working():
+            other.transcript.user("pending")
+    else:
+        other = Session.load(tmp_path, old.id)
+        other.add_turn("second", "answer")
+        other.save()
+    before = {path: path.read_bytes() for path in (other.path, other.transcript.path) if path.exists()}
+    prompts.pop()(True)
+    assert all(path.exists() and path.read_bytes() == original for path, original in before.items())
+    assert notices == [phrase("session.changed_not_deleted", session=old.id)]
+    app._on_panel_delete(SessionPanel.Delete(old.id))
+    prompts.pop()(True)
+    assert not other.path.exists() and not other.transcript.path.exists()

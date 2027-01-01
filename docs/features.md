@@ -22,6 +22,7 @@ koda works in the folder you start it in: you write what you want, and its agent
 - Pictures the agent renders or looks at, and those that MCP servers return, are drawn small below the step in Ghostty and kitty. A click, or `Ctrl+O` for the newest, opens one large beside the conversation: `←→` turn to the others, `Enter` opens the original in the viewer of your system, `Esc` closes it, and while you look at the newest it follows what the agent draws next. Other terminals show a line with the name, and a click opens the original. What is a picture is told by its first bytes, never by its name.
 - Sessions lie in [koda's own folder](architecture.md#what-koda-keeps), not in the workspace, and are written while the agent works. So one that was killed goes on where it stopped: `--continue` (`-c`) opens the last one, `--resume <id>` or `/resume` any other. The model writes the title after the first real turn.
 - Commands: `/help` `/status` `/context` `/model` `/mcp` `/resume` `/rename` `/clear` `/compact` `/undo` `/memory` `/remember` `/thinking` `/theme` `/lang` `/exit`.
+- Piped `koda run` output and non-interactive `koda chat` input skip model-generated session titles. The session list falls back to the first request. Existing titles, verification and session recovery still work.
 - `koda run` returns 0 for a nonempty answer with a passing verdict or no verdict, 1 for a failed verdict or empty answer, 2 for a setup or runtime error, 3 for `unverified` and 130 if you interrupt it. A filtered reply can return 3 even if the agent only read files.
 - `koda chat` also supports `/undo`, `/compact`, `/memory` and `/remember`. Both commands stream Markdown in a terminal and write completed replies to a pipe or file. Piped input to `koda chat` runs in order. An error or interruption stops the batch with 2 or 130. Otherwise a failure takes precedence over an unverified answer, then success.
 
@@ -61,6 +62,7 @@ koda mcp list | remove <name> | enable|disable <name> [--here]
 - Keys are referenced as `${VAR}` and resolved from `.env` and the environment. Missing variables, broken files and odd entries stand in `/mcp` with the reason, and the other servers are connected all the same.
 - Servers connect side by side, and one that fails leaves the others alone. Each keeps one session for the life of the process, so stateful servers such as Playwright keep state between calls. The call that finds a server gone is not repeated, because nobody knows how far it came; the next one starts the server again.
 - MCP calls require approval by default. To approve a read-only tool automatically, put `mcp__<server>__<tool>` in `KODA_MCP_AUTO_APPROVE`. You can use just `<tool>` if only one connected server offers it. Even with automatic approval, koda takes a snapshot before the first call that can change local files, which is any call of a tool that its server does not mark as read-only. `/undo` cannot reverse external actions such as sending a message.
+- Use either `command` or `url` in a server definition. When `__` also occurs in a name or an underscore touches the separator, copy the full name with its suffix from `/mcp` into the approval list. Check older entries after upgrading.
 
 Guide: [mcp/](mcp/README.md) (Korean).
 
@@ -96,6 +98,6 @@ Provider table and tuning variables: [configuration.md](configuration.md). Per-p
 ## Tracing (Langfuse)
 
 - Traces go to Langfuse, not to local files: to the address in `LANGFUSE_HOST`, when both keys are given too. There is no default address. With the keys alone, which may belong to your own app, koda traces nothing and says so. For the same reason nothing goes to LangSmith, whatever `LANGSMITH_TRACING` says.
-- One trace per turn, named after the session title, with the request and final answer as input and output. `session_id` groups a conversation in the Langfuse Sessions view.
+- One trace per turn, named after the session title or the opening words of the turn when there is no title. The request and final answer are its input and output. `session_id` groups a conversation in the Langfuse Sessions view.
 - Child observations hold tool I/O and token usage per model call.
 - Without keys, or if the auth check fails, tracing turns off quietly and never fails a turn. `docker compose up -d` starts a local stack at `http://localhost:28900`.

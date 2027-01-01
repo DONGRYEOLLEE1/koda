@@ -6,6 +6,8 @@ from typing import Literal
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
+from ..transcript import answered_calls
+
 NAME = "todo_write"
 
 
@@ -26,14 +28,14 @@ def as_list(todos: list[dict]) -> str:
 
 def last_list(entries) -> list[dict]:
     """The newest list in these entries of a conversation. One that was refused, for a slip in its JSON for example, leaves the one before in force."""
-    taken = {e.data["call"] for e in entries if e.kind == "tool" and e.data["ok"]}
-    for e in reversed(entries):
-        for call in reversed(e.data["calls"] if e.kind == "ai" else []):
-            if call["name"] == NAME and call["id"] in taken:
-                try:
-                    return [Todo.model_validate(t).model_dump() for t in call["args"].get("todos") or []]
-                except (ValueError, AttributeError):
-                    continue
+    accepted = [call["args"] for _, call, result in answered_calls(entries)
+                if call["name"] == NAME and result.data.get("ok", True) and not result.data.get("fate")]
+    for args in reversed(accepted):
+        if isinstance(args, dict) and isinstance(todos := args.get("todos"), list):
+            try:
+                return [Todo.model_validate(t).model_dump() for t in todos]
+            except ValueError:
+                continue
     return []
 
 
@@ -41,13 +43,7 @@ def make_todo_tool(told):
     """told(list): puts it on the screen."""
     @tool
     def todo_write(todos: list[Todo]) -> str:
-        """Shows a to-do list on the user's screen. Use it only for work that has several steps and so takes time, not for work that is done in two or three steps.
-        Make the list when you begin, and each time you have finished an item, send the whole list again with the new status. Only the one item you are working on is in_progress.
-        Do not call it on its own, call it in the same reply as the next tool call you are going to make. Set all items to completed before you write the last answer. Take out of the list what you have decided not to do, and give the reason in the answer.
-
-        Args:
-            todos: The whole list. It takes the place of the one before
-        """
+        """Show a list only for lengthy work beyond three steps. Send the whole list alongside the next tool call at start and after each completed step. Mark one item in_progress. Finish all before answering, removing dropped steps and explaining why."""
         items = [t.model_dump() for t in todos]
         told(items)
         return f"List updated: {in_words(items)}" if items else "List cleared."

@@ -1,7 +1,8 @@
 """A turn of a saved session, shared by `koda chat` and the TUI: what the agent is given, and what is stored afterwards."""
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from typing import TYPE_CHECKING
 
 from .agent.toollog import ToolLog
 from .checkpoint import way_back
@@ -11,22 +12,36 @@ from .session import Session
 from .textfile import both_ends
 from .words import phrase
 
+if TYPE_CHECKING:
+    from .agent.run import TaskResult
+
 
 class SessionTurn:
-    """Whoever plays a turn holds the session (Session.working) from before begin() until finish() or interrupted() has returned."""
+    """A saved request has one owner until its answer or interruption has been recorded."""
 
     def __init__(self, session: Session, task: str):
         self.session = session
         self.task = task
         self.log = ToolLog(session.root)        # still there when the turn is cancelled or fails
+        self._ended = False
+
+    @contextmanager
+    def running(self):
+        """Keep the session locked between recording the request and recording its outcome."""
+        with self.session.working():
+            yield self.begin()
 
     def begin(self) -> dict:
         """Stores that the turn has begun. What run_task needs from the session."""
         self.session.begin(self.task)
+        self._ended = False
         return {"session": self.session, "tool_log": self.log}
 
-    def finish(self, result: dict) -> bool:
-        """Stores a turn that ran to its end. False when it did nothing and said nothing."""
+    def finish(self, result: TaskResult) -> bool:
+        """Store the answer once. False when there is nothing new to store."""
+        if self._ended:
+            return False
+        self._ended = True
         s = self.session
         if result.get("title") and not s.title_manual:      # a name given with /rename during the turn stays
             s.title = result["title"]
@@ -46,6 +61,9 @@ class SessionTurn:
     def interrupted(self, why: Fact, leaving: bool = False, error: str = "") -> str:
         """Stores what a cancelled or failed turn did until then and returns it. "" when it did nothing.
         leaving: koda closes, so the request can go back to nobody. It stays begun, and the next koda offers to go on with it. error: what the person is told of it."""
+        if self._ended:
+            return ""
+        self._ended = True
         did, log = self.log.digest(), self.session.transcript
         answer = log.answer       # it stands on the screen, whatever its check would have said
         if did or answer:         # before the note, which ends the request in the log: nobody would store it after that

@@ -8,9 +8,9 @@ from datetime import datetime
 
 from langchain_core.tools import ToolException, tool
 
-from ..artifacts import redact
+from ..credentials import redact
 from ..facts import again
-from ..transcript import Transcript, text_of
+from ..transcript import Transcript, answered_calls, text_of
 from .undo import undo_mark
 
 _FINDINGS = ("job", "over", "crew", "verify", "doubt", "memo")      # notes that hold a result, or what the agent has written down
@@ -69,12 +69,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
     """sessions: gives the files of all sessions of the workspace."""
 
     def says(e) -> tuple[str, str]:
-        results = {}
-        for later in transcript.entries[e.n + 1:] if e.kind == "ai" else []:
-            if later.kind == "ai":          # some servers number the calls of every reply from 0
-                break
-            if later.kind == "tool":
-                results[later.data["call"]] = later.n
+        results = {call["id"]: result.n for _, call, result in answered_calls(transcript.entries, only=e)} if e.kind == "ai" else {}
         return _says(e, results)
 
     def here(words: list[str]) -> list[str]:
@@ -102,14 +97,7 @@ def make_recall_tool(transcript: Transcript, sessions=list, own_id: str = "") ->
 
     @tool
     def recall(query: str = "", step: int = -1, past_sessions: bool = False) -> str:
-        """Searches the earlier part of this conversation. It can also find tool results, code and error messages that you no longer see, because a summary has replaced them for length.
-        Do not look for workspace files here, use `search_text`. The files may have changed since.
-
-        Args:
-            query: The text to look for. With several words it finds the steps that have all of them. The results come with step numbers
-            step: A step number. Shows the full text of that step
-            past_sessions: When true, it looks in the requests and answers of earlier sessions in this workspace instead of this conversation
-        """
+        """Find conversation steps containing all query words, including tool results hidden by summaries. Pass a step number for full text. past_sessions searches previous requests and answers in this workspace instead. Use search_text for current files."""
         if step >= 0:
             if step >= len(transcript.entries) or not _says(transcript.entries[step])[0]:
                 raise ToolException(f"There is no step {step}. Search with query first.")

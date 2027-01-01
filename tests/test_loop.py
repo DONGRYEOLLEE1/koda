@@ -615,7 +615,7 @@ def test_no_further_work_is_asked_for_when_no_tool_may_run(ws):
 
 
 def test_window_that_is_smaller_than_believed_is_found_and_kept(ws, monkeypatch):
-    import koda.llm as L
+    import koda.model_policy as L
     monkeypatch.setattr(L, "_windows", {})
     run = Run(ws, [], window=122_000)
     refused = []
@@ -1225,7 +1225,7 @@ def test_the_result_of_a_job_is_on_record_as_that_of_its_command(ws):
     slow = ("run_command", {"command": "sleep 1.3\npython3 -m py_compile a.py nothing.py", "timeout": 1})
     run = Run(ws, [calls(EDIT, slow), calls(("job", {"action": "wait"})), says("실패했다")])
     run()
-    assert "py_compile a.py nothing.py) → success:\n    exit_code=1\n" in run.model.judged[0]
+    assert "py_compile a.py nothing.py) → failure:\n    exit_code=1\n" in run.model.judged[0]
 
 
 def test_server_that_died_at_once_is_noticed(ws, quick):

@@ -4,6 +4,8 @@
 
 셸 환경변수 → 현재 디렉터리의 `.env` → `~/.koda/.env` 순으로 읽고, 앞의 것이 이긴다. 비워 둔 값은 주지 않은 것으로 본다. 따옴표가 닫히지 않은 것처럼 읽을 수 없는 줄이 koda 의 설정이면, 그 줄을 알리고 시작하지 않는다. 폴더의 `.env` 는 거기 적힌 것을 보고 허용한 뒤에만 쓴다([safety.ko.md](safety.ko.md#폴더가-가져온-설정)). 전체 항목은 [`.env.example`](../.env.example).
 
+같은 출처에 두 이름이 있으면 현재 이름을 우선한다. 이제 신뢰한 프로젝트의 `OPENAI_MODEL_NAME` 이 홈 파일의 `MODEL` 보다 우선한다. 프로젝트에 둘 다 있으면 프로젝트의 `MODEL` 을 쓴다. 프로젝트에서 Langfuse 키를 비워 두면 홈에 키가 있어도 추적을 끈다.
+
 ## provider
 
 | provider | `MODEL` | 키 | 비고 |
@@ -14,6 +16,8 @@
 | **llama.cpp** (로컬) | 임의, `LOCAL_MODEL_NAME` 으로 | 서버가 요구하면 `LOCAL_API_KEY` | `PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1`. Qwen 의 사고를 끄는 데 필요한 것은 [providers/llama.cpp.md](providers/llama.cpp.md). |
 
 그 밖의 OpenAI 호환 서버(vLLM, 프록시)는 `MODEL`·`OPENAI_BASE_URL`·`OPENAI_API_KEY` 로 붙는다. 주소를 주면 모델 이름이 무엇이든 그곳에 묻고, 위 표에 없는 이름에는 주소가 꼭 필요하다. 키는 받은 곳으로만 보낸다. `OPENAI_API_KEY` 는 `OPENAI_BASE_URL` 의 키이고 주소가 없으면 OpenAI 의 키다. `DEEPSEEK_API_KEY` 는 DeepSeek 으로만 간다. 그런 게이트웨이 뒤의 Claude 도 같은 방법으로 붙고 extra 가 필요 없다.
+
+다른 설정 파일에서 모델이나 추적 서버의 주소만 바꾸면 이전 서버의 키는 새 주소에 적용되지 않는다. 필요한 키를 새 주소와 함께 설정한다. 모델을 전환하면 클라우드 키와 서버 전용 옵션은 프로토콜·호스트·포트가 모두 같은 주소에만 자동으로 적용된다. 로컬 모델로 직접 전환할 때는 같은 프로토콜을 사용하는 같은 루프백 호스트의 포트가 바뀌어도 `LOCAL_API_KEY` 를 유지한다. 비전 모델만 다른 포트에서 실행한다면 그 모델의 키를 따로 설정한다.
 
 `PRIMARY=local` 과 세션 중 provider 바꾸기는 [features.ko.md 의 provider](features.ko.md#provider).
 
@@ -56,8 +60,8 @@
 |---|---|---|
 | `VISION_MODEL` | 비움 | 이미지 처리에 별도 모델을 쓸 때 지정한다. |
 | `VISION_BASE_URL` | 비움 | 그 모델의 엔드포인트. 비우면 주 모델의 주소를 쓴다. 주 모델처럼 주소가 provider 를 정한다. |
-| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 다른 호스트의 키는 보내지 않는다. |
-| `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 같은 호스트에서는 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |
+| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 주 모델을 다른 서버로 전환할 때 기존 비전 키를 계속 사용하려면 해당 서버의 주소를 `VISION_BASE_URL` 에 지정한다. |
+| `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 프로토콜·호스트·포트가 같으면 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |
 
 화면 도구가 하는 일과 설치할 것: [visual.ko.md](visual.ko.md).
 

@@ -97,13 +97,25 @@ class Workspace:
         return p
 
     def list_files(self, rel: str = ".", max_depth: int | None = None) -> list[str]:
+        return self.files_at_depth(rel, max_depth)[0]
+
+    def files_at_depth(self, rel: str, max_depth: int | None) -> tuple[list[str], int, list[str]]:
+        """Files to show, the number below the cutoff and up to five examples from the same scan."""
         base = self.resolve(rel)
         if not base.exists():
-            return []
+            return [], 0, []
         if base.is_file():
-            return [str(base.relative_to(self.root))]
+            return [str(base.relative_to(self.root))], 0, []
         prefix = "" if base == self.root else str(base.relative_to(self.root)) + "/"
-        return [prefix + name for name in project_files(base, _SEARCH_S) if max_depth is None or name.count("/") <= max_depth]
+        files, count, examples = [], 0, []
+        for name in project_files(base, _SEARCH_S):
+            if max_depth is None or name.count("/") <= max_depth:
+                files.append(prefix + name)
+            else:
+                count += 1
+                if len(examples) < 5:
+                    examples.append(prefix + name)
+        return files, count, examples
 
     def suggest_similar(self, rel: str, n: int = 3) -> list[str]:
         """Files whose names come close to one that does not exist."""

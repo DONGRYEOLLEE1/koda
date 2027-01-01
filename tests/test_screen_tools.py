@@ -101,9 +101,8 @@ class _Called:
 
 
 def _render(ws, name: str, boxes: list[DomBox], source_digest: str = "src", salt: bytes = b"") -> None:
-    store.save_png(ws, name, png_bytes(1280, 800, salt or name.encode()))
-    store.save_dom(ws, name, boxes, (1280, 800))
-    store.save_meta(ws, name, store.RenderMeta(target="site/index.html", source_digest=source_digest, viewport="1280x800"))
+    meta = store.RenderMeta(target="site/index.html", source_digest=source_digest, viewport="1280x800")
+    store.save_capture(ws, name, png_bytes(1280, 800, salt or name.encode()), boxes, (1280, 800), meta)
 
 
 def _box(i: int, t: str, text: str, px: list[int]) -> DomBox:
@@ -183,7 +182,7 @@ def test_parse_screen_focus_is_appended_and_skips_the_cache(ws):
     tool.invoke({"path": "shots/bug.png"})
     tool.invoke({"path": "shots/bug.png", "focus": "가격 영역"})
     assert model.calls == 2
-    assert "This area or topic first, and with nothing of it left out: 가격 영역" in model.messages[1][0].content[0]["text"]
+    assert model.messages[1][0].content[0]["text"] == model.messages[0][0].content[0]["text"] + "\nThis area or topic first, and with nothing of it left out: 가격 영역"
 
 
 def test_parse_screen_reuses_the_cache_and_reparses_on_hash_mismatch(ws):
@@ -389,8 +388,8 @@ def test_screen_diff_size_mismatch_is_an_error_on_the_vlm_path(ws):
 
     # DOM comparison is in px, so differing sizes still proceed.
     _render(ws, "wide", [_box(1, "TEXT", "x", [0, 0, 10, 10])])
-    store.save_png(ws, "narrow", png_bytes(640, 480))
-    store.save_dom(ws, "narrow", [_box(1, "TEXT", "x", [0, 0, 10, 10])], (640, 480))
+    store.save_capture(ws, "narrow", png_bytes(640, 480), [_box(1, "TEXT", "x", [0, 0, 10, 10])], (640, 480),
+                       store.RenderMeta(target="site/index.html", viewport="640x480"))
     out = _tools(ws)["screen_diff"].invoke({"before": ".koda/renders/wide.png", "after": ".koda/renders/narrow.png"})
     assert out.startswith("Equal · DOM comparison")
 
@@ -411,6 +410,8 @@ def test_screen_diff_detects_external_modification_and_notes_stale_inputs(ws):
     assert fails(tool, before=".koda/renders/before.png", after=".koda/renders/after.png") == EXTERNALLY_MODIFIED
 
     store.clear_registry()                                 # as if a previous koda process made the files
+    assert "one capture" in fails(tool, before=".koda/renders/before.png", after=".koda/renders/after.png")
+    _render(ws, "after", [], "s2")
     out = tool.invoke({"before": ".koda/renders/before.png", "after": ".koda/renders/after.png"})
     assert out.splitlines() == [
         "Differences: 1 · DOM comparison · missing 1 · added 0 · text changed 0 · moved 0 (tolerance 2px)",
@@ -462,3 +463,144 @@ def test_screen_diff_falls_back_to_vlm_when_a_render_has_no_dom(ws):
     model = _FakeVision(_out(*_TWO))
     out = _tools(ws, model)["screen_diff"].invoke({"before": ".koda/renders/old.png", "after": ".koda/renders/new.png"})
     assert "VLM comparison" in out.splitlines()[0] and model.calls == 2
+
+
+def test_focused_detail_has_its_own_path_and_cannot_supply_a_general_parse(ws):
+    model = _FakeVision(_out(summary="all"))
+    tool = _tools(ws, model)["parse_screen"]
+    image = {"path": "design.png"}
+    first = tool.invoke(image)
+    model.result = _out(summary="one button")
+    focused = tool.invoke({**image, "focus": "one button"})
+    again = tool.invoke(image)
+    assert "Scene: all" in first and "Scene: all" in again and CACHED_NOTE in again
+    assert "Scene: one button" in focused and "one button" not in again and model.calls == 2
+    report = ws.root / focused.splitlines()[0].split("saved in ")[1]
+    assert report != store.parse_path(ws, "design.png") and store.load_parse(report).focus_sha256
+    assert not store.load_parse(store.parse_path(ws, "design.png")).focus_sha256
+
+
+def test_equal_image_bytes_do_not_conflate_sources_models_or_interpretations(ws, monkeypatch):
+    paths = ["shots/bug.png", "shots_bug.png", "shots/bug.jpg"]
+    for rel in paths[1:]:
+        (ws.root / rel).write_bytes((ws.root / paths[0]).read_bytes())
+    model = _FakeVision(_out(summary="old"))
+    tool = _tools(ws, model)["parse_screen"]
+    for rel in paths:
+        assert CACHED_NOTE not in tool.invoke({"path": rel})
+    for rel in paths:
+        assert CACHED_NOTE in tool.invoke({"path": rel})
+        assert store.load_parse(store.parse_path(ws, rel)).image == rel
+    assert model.calls == len(paths)
+
+    other = _FakeVision(_out(summary="new"), model_name="other-model")
+    other.base_url = "https://host.test/v1?key=must-not-leak"
+    tool = _tools(ws, other)["parse_screen"]
+    assert "Scene: new" in tool.invoke({"path": paths[0]})
+    assert "must-not-leak" not in store.parse_path(ws, paths[0]).read_text()
+    other.base_url = "https://second.test/v1"
+    assert CACHED_NOTE not in tool.invoke({"path": paths[0]})
+    monkeypatch.setattr(screen_tools, "_parser_key", lambda: "new-interpretation")
+    assert CACHED_NOTE not in tool.invoke({"path": paths[0]})
+    assert other.calls == 3
+
+
+@pytest.mark.parametrize("rendered", [False, True])
+def test_parse_does_not_publish_a_result_if_its_source_changed(ws, rendered):
+    if rendered:
+        _render(ws, "page", [])
+    path = ".koda/renders/page.png" if rendered else "design.png"
+
+    class UpdatingVision:
+        model_name = "test"
+
+        def with_structured_output(self, _):
+            return self
+
+        async def ainvoke(self, messages):
+            if rendered:
+                # Even a byte-identical PNG can come from a new viewport.
+                store.save_capture(ws, "page", (ws.root / path).read_bytes(), [], (1280, 800),
+                                   store.RenderMeta(target="site/index.html", viewport="1280x500", full_page=True))
+            else:
+                (ws.root / path).write_bytes(png_bytes(1, 1))
+            return _out(summary="too late")
+
+    assert "changed during analysis" in fails(_tools(ws, UpdatingVision())["parse_screen"], path=path)
+    assert not store.parse_path(ws, path).exists()
+
+
+@pytest.mark.parametrize("side", ["page.png", "page.dom.json"])
+def test_mixed_capture_is_not_equal_even_when_the_new_png_matches_the_other_side(ws, side):
+    boxes = [_box(1, "TEXT", "same", [0, 0, 10, 10])]
+    _render(ws, "before", boxes)
+    _render(ws, "page", boxes)
+    img = store.png_path(ws, "page")
+    png = store.png_path(ws, "before").read_bytes()
+    store.save_png(ws, "page", png)
+    assert all(store.registry_status(path) == "fresh" for path in [img, store.dom_path(ws, "page"), store.meta_path(ws, "page")])
+    model = _FakeVision(exc=AssertionError("must not be called"))
+    tools = _tools(ws, model)
+    args = {"before": ".koda/renders/before.png", "after": ".koda/renders/" + side}
+    assert "one capture" in fails(tools["screen_diff"], **args)
+    assert "one capture" in fails(tools["parse_screen"], path=".koda/renders/page.png")
+    store.save_dom(ws, "page", boxes, (1280, 800))
+    store.clear_registry()
+    assert "one capture" in fails(tools["screen_diff"], **args)
+    assert not list(img.parent.glob("*.diff.json")) and not model.calls
+    _render(ws, "page", [_box(1, "TEXT", "different", [0, 0, 10, 10])])
+    assert "text changed 1" in tools["screen_diff"].invoke(args)
+
+
+@pytest.mark.parametrize("missing", ["dom", "meta"])
+def test_missing_member_of_a_capture_cannot_pass_as_a_plain_image(ws, missing):
+    for name in ("before", "after"):
+        _render(ws, name, [], salt=b"same")
+    store.render_path(ws, "after", f".{missing}.json").unlink()
+    store.clear_registry()
+    assert "one capture" in fails(_tools(ws)["screen_diff"], before=".koda/renders/before.png", after=".koda/renders/after.png")
+
+
+def test_legacy_captures_can_show_differences_but_unbound_dom_cannot_prove_equality(ws):
+    for name in ("before", "after"):
+        png = store.save_png(ws, name, png_bytes(1280, 800, name.encode()))
+        store.save_dom(ws, name, [], (1280, 800))
+        store.save_meta(ws, name, store.RenderMeta(target="index.html", png_sha256=store.file_sha256(png)))
+    store.clear_registry()
+    diff = _tools(ws)["screen_diff"]
+    args = {"before": ".koda/renders/before.png", "after": ".koda/renders/after.png"}
+    assert "one capture" in fails(diff, **args)
+    store.save_dom(ws, "after", [_box(1, "TEXT", "added", [0, 0, 10, 10])], (1280, 800))
+    assert "added 1" in diff.invoke(args)
+
+
+@pytest.mark.parametrize("comparison", ["pixel_identical_result", "diff_dom"])
+def test_diff_rechecks_both_captures_before_publishing(ws, monkeypatch, comparison):
+    boxes = [_box(1, "TEXT", "title", [0, 0, 10, 10])]
+    for name in ("before", "after"):
+        _render(ws, name, boxes, salt=b"same" if comparison == "pixel_identical_result" else b"")
+    compare = getattr(screen_tools, comparison)
+
+    def replacing(*args, **kwargs):
+        result = compare(*args, **kwargs)
+        assert result.equal
+        _render(ws, "before", [], salt=b"new")
+        return result
+
+    monkeypatch.setattr(screen_tools, comparison, replacing)
+    before, after = ".koda/renders/before.png", ".koda/renders/after.png"
+    assert "changed during analysis" in fails(_tools(ws)["screen_diff"], before=before, after=after)
+    assert not store.diff_path(ws, before, after).exists()
+
+
+def test_cached_dimensions_must_match_the_actual_image(ws):
+    model = _FakeVision(_out(*_TWO))
+    tool = _tools(ws, model)["parse_screen"]
+    tool.invoke({"path": "design.png"})
+    path = store.parse_path(ws, "design.png")
+    data = json.loads(path.read_text())
+    data["size"] = {"w": 128, "h": 80}
+    path.write_text(json.dumps(data))
+    store.clear_registry()
+    report = tool.invoke({"path": "design.png"})
+    assert model.calls == 2 and CACHED_NOTE not in report and "1280x800" in report

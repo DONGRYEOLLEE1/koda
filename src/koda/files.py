@@ -1,6 +1,7 @@
 """Which files belong to a project, which were left out of that answer, and what is at a path."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -78,8 +79,8 @@ def stat_of(root: Path, path: str) -> os.stat_result | None:
         return None
 
 
-def locked(file, seconds: float) -> bool:
-    """Whether the lock on an open file is ours now, after waiting so long for it. It goes when the file is closed, also when koda is killed."""
+def locked(file, seconds: float, *, required: bool = False) -> bool:
+    """Hold the lock until close. Only non-destructive callers may opt to work on a disk without locks."""
     until = time.monotonic() + seconds
     while True:
         try:
@@ -89,7 +90,9 @@ def locked(file, seconds: float) -> bool:
             if time.monotonic() >= until:
                 return False
             time.sleep(0.02)
-        except OSError:         # a disk without locks, such as an NFS without lockd
+        except OSError as error:
+            if required or error.errno not in (errno.ENOLCK, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
             return True
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from abc import ABC, abstractmethod
 from functools import cache, partial
 from itertools import takewhile
 from typing import NamedTuple
@@ -15,7 +16,7 @@ from ..prompts import section
 from ..session import Session
 from ..textfile import tame
 from ..tools import ask, todo
-from ..transcript import FAILED, SUMMARY, Entry, text_of
+from ..transcript import FAILED, SUMMARY, Entry, answered_calls, text_of
 from ..words import phrase
 from .model import ToolStart, tamed
 from .pictures import Pictures, is_new
@@ -25,11 +26,11 @@ from .widgets import DiffBlock, doubted_line, ExploreStep, in_short, line_for, M
 STOPPED = phrase("step.cut_off")
 
 
-def finish_step(step: StepLine, run_id: str, output: str, ok: bool, diff: str = "") -> None:
+def finish_step(step: StepLine, run_id: str, output: str, ok: bool, diff: str = "", recorded: bool = False) -> None:
     if isinstance(step, ExploreStep):
         step.finish_one(run_id, output, ok)
     else:
-        step.finish(output, ok, diff)
+        step.finish(output, ok, diff, recorded)
 
 
 def cut_step(step: StepLine, run_id: str) -> None:
@@ -51,8 +52,10 @@ class Way(NamedTuple):
     lines: int                  # about so many will be drawn
 
 
-class Call:
+class Call(ABC):
     """A call, and its line only when somebody wants to see it: a session has thousands."""
+
+    recorded = False
 
     def __init__(self, id: str, name: str) -> None:
         self.id, self.name = id, name
@@ -69,7 +72,7 @@ class Call:
 
     @property
     def failures(self) -> int:
-        return int(not self.runs and went_wrong(self.output, self.ok))
+        return int(not self.runs and went_wrong(self.output, self.ok, self.name))
 
     @property
     def title(self) -> object:
@@ -79,8 +82,9 @@ class Call:
         self.line = shown
         return text
 
+    @abstractmethod
     def start(self) -> ToolStart:
-        raise NotImplementedError
+        """Describe the call without constructing its widget."""
 
     def draw(self, last: StepLine | None) -> StepLine:
         """last: the line in front of it, which this call may join."""
@@ -93,18 +97,20 @@ class Call:
         if self.cut and not self.runs:
             cut_step(self.line, self.id)
         elif not self.runs:
-            finish_step(self.line, self.id, shown(tame(self.output)), self.ok, tame(self.diff))
+            finish_step(self.line, self.id, shown(tame(self.output)), self.ok, tame(self.diff), recorded=self.recorded)
 
 
 _FAILED = FAILED, section("korean", "failed") + " "       # the second in a log of koda 0.5
 
 
 class _Past(Call):
+    recorded = True
+
     def __init__(self, number: int, name: str, args: dict, result: Entry | None) -> None:
         super().__init__(str(number), name)
         self._args = args
         if result:
-            said, ok = result.data["content"], result.data.get("ok", True)
+            said, ok = text_of(result.data["content"]), result.data.get("ok", True)
             sign = "" if ok else next(filter(said.startswith, _FAILED), "")
             self.ends(phrase("tool.error", text=said.removeprefix(sign)) if sign else said, ok, result.data.get("diff") or "")
 
@@ -174,12 +180,8 @@ def way_of(session: Session, turn: dict) -> Way:
     start = turn.get("request", -1 if "answer" in turn else session.transcript.unfinished)      # koda was killed in it, or another one is at it
     if not _begins(log, start, turn):
         return Way(turn["task"], [], 0)
-    entries, results, reply = log[start + 1:_stop(log, start)], {}, None
-    for e in entries:
-        if e.kind == "ai":
-            reply = e.n
-        elif e.kind == "tool":
-            results[reply, e.data["call"]] = e          # some servers number the calls of every reply from 0
+    entries = log[start + 1:_stop(log, start)]
+    results = {(reply.n, call["id"]): result for reply, call, result in answered_calls(entries)}
 
     files, out, calls, pictured, now, lines = ArtifactStore(session.root, session.id).dir, [], [], {}, _Stretch(log[start].at), 0
 

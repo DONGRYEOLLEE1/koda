@@ -80,6 +80,16 @@ def test_a_session_gets_its_title_once_and_every_turn_a_trace(run):
     assert run.tracer.turns == [{"name": "세션 제목", "task": "첫 질의", "session_id": "s1", "answer": "답"}, {"name": "세션 제목", "task": "둘째 질의", "session_id": "s1", "answer": "답 2"}]
 
 
+def test_a_script_does_not_spend_a_call_naming_a_session(run):
+    session = Session(run.root)
+    result = run(says("답"), task="  첫   질의", session=session, generate_title=False)
+    assert result["title"] == "" and result["final"] == "답"
+    assert run.tracer.turns[0]["name"] == "첫 질의"
+    session.title = "기존 제목"
+    assert run(says("다음"), session=session, generate_title=False)["title"] == "기존 제목"
+    assert run.titles == []
+
+
 def test_a_title_is_asked_for_until_there_is_one(run, monkeypatch):
     answers = iter(["", "로그인 수정"])
 

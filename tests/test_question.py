@@ -605,8 +605,23 @@ def test_the_second_of_two_enters_that_lead_back_to_the_prompt_answers_nothing(t
         app._active.question._since -= 60
         await pilot.press("ctrl+b")
         assert app.query_one("#sp_list").has_focus
-        await pilot.press("enter", "enter")         # on the session that is open
+        question = app._active.question
+        before = Q.time.monotonic()
+        await pilot.press("enter")         # on the session that is open
+        assert app.query_one("#prompt").has_focus and question._back >= before
+        # Pilot can spend longer than the double-key interval waiting for a busy terminal to redraw.
+        second = Key("enter", "\r")
+        second.time = question._back + 0.1
+        seen, takes = [], question.takes
+
+        def answer(text, at):
+            seen.append(at)
+            return takes(text, at)
+
+        monkeypatch.setattr(question, "takes", answer)
+        app.post_message(second)
         await pilot.pause()
+        assert seen == [second.time]
         assert app.query_one("#prompt").has_focus and record == [] and app._active.question is not None
         app._active.question._since -= 60
         await pilot.press("2", "enter")

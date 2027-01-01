@@ -272,6 +272,20 @@ def test_approver_asks_until_something_is_allowed_for_the_session(tmp_path):
     assert approver(*run("touch x")) is False       # and anything but a clear yes is a no
 
 
+@pytest.mark.parametrize("action", ["cancel", "close"])
+def test_stop_during_a_grant_lookup_cannot_authorize_the_call(tmp_path, monkeypatch, action):
+    approver = SessionApprover(lambda *args: pytest.fail("unexpected approval question"), tmp_path)
+
+    def covers(*args):
+        getattr(approver, action)()
+        return True
+
+    monkeypatch.setattr(approver.grants, "covers", covers)
+    assert approver(*run("touch x")) is False
+    monkeypatch.setattr(approver.grants, "covers", lambda *args: True)
+    assert approver(*run("touch x")) is (action == "cancel")
+
+
 def test_what_a_yes_covers_is_said_in_one_line(tmp_path):
     message = "feat: 긴 커밋 메시지\n\n" + "본문이 여러 줄이다.\n" * 30
     label = Grants(tmp_path).offers(*run(f"git commit -m '{message}'"))[0].label

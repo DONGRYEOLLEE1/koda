@@ -172,7 +172,7 @@ def test_what_else_a_file_has_stays_when_its_last_server_goes(mcp, home):
 
 
 def test_settings_are_written_whole_or_not_at_all(mcp, home, monkeypatch):
-    from koda import mcp as M
+    from koda import mcpconfig as M
 
     def full(*args, **kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -209,6 +209,12 @@ def test_a_definition_that_cannot_work_is_named_and_can_go(mcp, home, spec, why)
     code, said = mcp("list")
     assert code == 0 and why in said and "good" in said and said.count("설정 오류") == 1
     assert mcp("remove", "bad")[0] == 0 and "설정 오류" not in mcp("list")[1]
+
+
+@pytest.mark.parametrize("seconds", ["0", "-2", "inf", "nan"])
+def test_an_invalid_timeout_is_not_saved_even_when_the_probe_is_skipped(mcp, home, seconds):
+    code, text = mcp("add", "x", "--timeout", seconds, "--no-probe", "--", "echo")
+    assert code == 2 and "startup_timeout" in text and not (home / ".koda/mcps/x.json").exists()
 
 
 def test_a_snippet_of_the_wrong_shape_is_not_saved(mcp, home):

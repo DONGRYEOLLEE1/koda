@@ -17,6 +17,11 @@ import json
 from collections import Counter
 from pathlib import Path
 
+if __package__:
+    from .request_kind import is_structured as _is_structured, request_kind
+else:
+    from request_kind import is_structured as _is_structured, request_kind
+
 
 def _load_json(p: Path):
     try:
@@ -25,23 +30,12 @@ def _load_json(p: Path):
         return None
 
 
-# Structured output (a forced tool_choice with a single schema, returned as a function call) is not "tool use".
-# koda receives its router (_Route), verifier (Verdict) and memory judge (MemoryJudgement) outputs this way.
-# To apply one definition to all three tools, those calls are excluded on the wire -> model_tool_calls_agentic.
-STRUCTURED_SCHEMA_NAMES = {"_Route", "Verdict", "MemoryJudgement"}
-
 # DeepSeek list prices (USD per 1M tokens, PEAK). Off-peak = 50%. Source: https://api-docs.deepseek.com/quick_start/pricing
 # (retrieved 2026-09-30). PEAK = Mon-Fri UTC 01:00-04:00 and 06:00-10:00 (Chinese public holidays not modeled).
 PRICE_PEAK_USD_PER_M = {
     "deepseek-flash": {"cache_hit": 0.006, "cache_miss": 0.30, "output": 1.20},
     "deepseek-v4-pro": {"cache_hit": 0.044, "cache_miss": 1.32, "output": 3.96},
 }
-
-
-def _is_structured(r: dict) -> bool:
-    q = r.get("req") or {}
-    names = q.get("tool_names") or []
-    return len(names) == 1 and (q.get("tool_choice") == "object" or names[0] in STRUCTURED_SCHEMA_NAMES)
 
 
 def _is_peak(started_at: str | None) -> bool | None:
@@ -88,6 +82,7 @@ def proxy_summary(log: Path) -> dict | None:
         "http_requests": len(rows),
         "llm_requests": len(llm),
         "llm_requests_ok": len(ok),
+        "request_kinds": dict(Counter(request_kind(row) for row in llm)),
         "llm_requests_error": sum(1 for r in llm if (r.get("status") or 0) >= 400),
         # a request that got no usage block (stream cut by a timeout/kill or a client disconnect): its tokens are
         # missing from the totals -> the run's token numbers are a lower bound
@@ -114,7 +109,8 @@ def proxy_summary(log: Path) -> dict | None:
                                                                "max_tokens", "temperature", "reasoning_effort")}
                                | {"tool_names": first_main.get("tool_names")}) if first_main else None,
         "llm_latency_sum_s": round(sum(float(r.get("latency_s") or 0) for r in llm), 3),
-        "errors": [{"seq": r.get("seq"), "status": r.get("status"), "error": (r.get("error_body") or r.get("error") or "")[:300]}
+        # Earlier logs may include snippets of a request in the upstream error.
+        "errors": [{"seq": r.get("seq"), "status": r.get("status"), "error": f"HTTP {r.get('status')}"}
                    for r in llm if (r.get("status") or 0) >= 400][:10],
     }
 

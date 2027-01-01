@@ -159,6 +159,198 @@ def test_damaged_line_costs_only_itself(tmp_path):
     assert [m.content for m in Transcript.load(t.path).view()] == ["하나", "답"]
 
 
+def test_numbers_and_legacy_escapes_match_the_original_json_reader(tmp_path):
+    path = tmp_path / "s.jsonl"
+    numbers = b'[1234567890123456789012345678901234567890,-0.0,1.23456789012345678901234567,1e9999,1e-9999]'
+    nested = b'[' * 230 + b'1' + b']' * 230
+    rows = [
+        b'{"kind":"user","text":"first","at":1899361228.981,"values":' + numbers + b'}',
+        b'{"kind":"future","details":' + nested + b'}',
+        b'{"kind":"user","text":"caf\\udce9.txt","values":' + numbers + b'}',
+    ]
+    original = b"\n".join(rows) + b"\n"
+    path.write_bytes(original)
+    log = Transcript.load(path)
+    assert log.intact and len(log.entries) == 3
+    for entry, line in zip(log.entries, rows, strict=True):
+        expected = json.loads(line)
+        assert entry.at == expected.pop("at", 0.0) and entry.kind == expected.pop("kind")
+        assert entry.data == expected
+        assert json.dumps(entry.data) == json.dumps(expected)       # includes the numeric types and signed zero
+    assert log.view()[-1].content.encode("utf-8") == "first\n\ncaf\ufffd.txt".encode("utf-8")
+    assert log.entries[2].data["text"] == "caf\udce9.txt" and path.read_bytes() == original
+
+
+def test_a_partial_value_cannot_become_a_complete_record(tmp_path):
+    path = tmp_path / "s.jsonl"
+    path.write_bytes(b'{"n":0,"kind":"user","text":"first"}\n{"n":1,"kind":"user","text":"partial"')
+    log = Transcript.load(path)
+    assert not log.intact and not log.damaged and log.asked == "first" and len(log.entries) == 1
+
+
+@pytest.mark.parametrize("missing", ["", "{broken", '{"n":1,"kind":"user"}', "[]", "null"])
+def test_a_gap_does_not_move_requests_or_the_limits_on_later_steps(tmp_path, missing):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("first")
+    t.ai(AIMessage("lost"))
+    t.end()
+    t.user("second")
+    step(t, 1, "details" * 600)
+    t.add("short", limits={4: 0, 5: 128})
+    t.add("record", text="first summarized", keep=3)
+    t.ai(AIMessage("last answer"))
+    lines = t.path.read_text().split("\n")
+    lines[1:2] = [missing] if missing else []
+    t.path.write_text("\n".join(lines))
+    original = t.path.read_bytes()
+
+    back = Transcript.load(t.path)
+    assert back.damaged and back.entries[1].kind == "gone"
+    assert back.start == back.unfinished == 3 and back.asked == "second"
+    assert back.limits == {4: 0, 5: 128}
+    assert shape(back.view()) == shape(t.view())
+    assert back.requests(len(back.entries)) == t.requests(len(t.entries))
+    assert t.path.read_bytes() == original
+    back.end()
+    after = Transcript.load(t.path)
+    assert after.entries[-1].n == 9 and after.unfinished == -1
+    assert t.path.read_bytes().startswith(original)
+
+
+def test_untrusted_numbers_do_not_allocate_space_or_replace_existing_steps(tmp_path):
+    path = tmp_path / "old.jsonl"
+    rows = [
+        {"kind": "user", "text": "old"},
+        {"n": 0, "kind": "user", "text": "conflicting"},
+        {"n": -1, "kind": "user", "text": "negative"},
+        {"n": 10**80, "kind": "user", "text": "far away"},
+        {"n": 1, "kind": "ai", "content": "answer"},
+        {"n": 2, "kind": "future", "opaque": [None, "text"]},
+        {"n": 3, "kind": "end"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    back = Transcript.load(path)
+    assert back.damaged and [e.n for e in back.entries] == [0, 1, 2, 3]
+    assert [m.content for m in back.view()] == ["old", "answer"]
+    assert back.entries[2].data == {"opaque": [None, "text"]}
+    assert back.user("again").n == 4 and Transcript.load(path).asked == "again"
+
+
+@pytest.mark.parametrize("number", [3, 9])
+def test_appending_does_not_make_an_earlier_outlier_valid(tmp_path, number):
+    path = tmp_path / "s.jsonl"
+    path.write_text('{"n":0,"kind":"user","text":"first"}\n' + json.dumps({"n": number, "kind": "user", "text": "outlier"}) + "\n")
+    log = Transcript.load(path)
+    assert log.damaged and log.user("second").n == 1 and log.user("third").n == 2
+    assert [e.data["text"] for e in Transcript.load(path).entries] == ["first", "second", "third"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"kind": "user"}, {"kind": "note", "text": "missing note type"}, {"kind": "ai", "content": "", "calls": [{}]},
+    {"kind": "ai", "content": [{"type": "text", "text": {"value": "broken"}}]},
+    {"kind": "tool", "content": "missing id"}, {"kind": "short", "limits": {"evil": 0}}, {"kind": "short", "limits": {"0": -1}},
+    {"kind": "record", "text": "oops", "keep": 99}, {"kind": "snapshot"}, {"kind": "edit"}, {"kind": "agent", "call": "id"},
+])
+def test_bad_but_parseable_entries_do_not_poison_the_view(tmp_path, bad):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("ok")
+    with t.path.open("a") as stream:
+        stream.write(json.dumps({"n": 1, **bad}) + "\n")
+    back = Transcript.load(t.path)
+    assert back.damaged and back.asked == back.view()[0].content == "ok"
+    assert back.ai(AIMessage("answer")).n == 1
+    assert Transcript.load(t.path).answer == "answer"
+
+
+def test_a_broken_count_does_not_hide_a_valid_answer(tmp_path):
+    path = tmp_path / "s.jsonl"
+    rows = [
+        {"kind": "user", "text": "question"},
+        {"kind": "ai", "content": "answer", "meta": True, "usage": {"input_tokens": 1}},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    log = Transcript.load(path)
+    assert log.damaged and log.answer == log.view()[-1].content == "answer"
+    assert not log.counted and not log.view()[-1].response_metadata
+
+
+@pytest.mark.parametrize("missing", ["ai", "tool"])
+def test_legacy_logs_with_unpaired_calls_remain_usable(tmp_path, missing):
+    path = tmp_path / "s.jsonl"
+    rows = [
+        {"kind": "user", "text": "question"},
+        {"kind": "ai", "content": "", "calls": [{"id": "0", "name": "read_file", "args": {}}]},
+        {"kind": "tool", "call": "0", "name": "read_file", "content": "output", "ok": True},
+        {"kind": "end"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows if row["kind"] != missing))
+    log = Transcript.load(path)
+    assert log.damaged and [m.content for m in log.view()] == ["question"]
+
+
+def test_an_unnumbered_ambiguous_reply_still_ends_the_previous_one(tmp_path):
+    path = tmp_path / "s.jsonl"
+    call = {"id": "0", "name": "read_file", "args": {"path": "a"}}
+    rows = [
+        {"kind": "user", "text": "question"},
+        {"kind": "ai", "content": "", "calls": [call]},
+        {"kind": "ai", "content": "", "calls": [call, {**call, "args": {"path": "b"}}]},
+        {"kind": "tool", "call": "0", "name": "read_file", "content": "ambiguous", "ok": True},
+        {"kind": "ai", "content": "answer"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    log = Transcript.load(path)
+    assert log.damaged and not log.call_of(log.entries[3])
+    assert [m.content for m in log.view()] == ["question", "answer"]
+
+
+def test_a_torn_last_line_does_not_take_the_next_number(tmp_path):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("ok")
+    with t.path.open("ab") as stream:
+        stream.write(b'{"n":1,"kind":"ai","content":"\xe2')
+    before = t.path.read_bytes()
+    back = Transcript.load(t.path)
+    assert not back.damaged and t.path.read_bytes() == before
+    assert back.ai(AIMessage("answer")).n == 1
+    assert t.path.read_bytes().startswith(before + b"\n")
+    assert [m.content for m in Transcript.load(t.path).view()] == ["ok", "answer"]
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_missing_call_or_result_never_crosses_into_the_next_request(tmp_path, missing):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("first")
+    step(t, 1, "old")
+    t.end()
+    t.user("second")
+    step(t, 1, "current")
+    lines = t.path.read_text().split("\n")
+    del lines[missing]
+    t.path.write_text("\n".join(lines))
+    back = Transcript.load(t.path)
+    assert [m.type for m in back.view()] == ["human", "ai", "tool"]
+    assert back.view()[-1].content == "current"
+    assert back.entries[3 - missing].kind in ("ai", "tool")
+    back.mend()
+    assert back.entries[-1].kind == "note" and not back.open_calls()
+
+
+def test_no_late_result_is_appended_for_a_call_from_a_completed_turn(tmp_path):
+    t = Transcript(tmp_path / "s.jsonl")
+    t.user("first")
+    step(t, 1)
+    t.end()
+    t.user("second")
+    lines = t.path.read_text().split("\n")
+    del lines[2]
+    t.path.write_text("\n".join(lines))
+    back = Transcript.load(t.path)
+    assert not back.open_calls()
+    back.mend()
+    assert [e.kind for e in back.entries[4:]] == ["user", "note"]
+
+
 def test_text_with_unusual_line_ends_comes_back_whole(tmp_path):
     t = Transcript(tmp_path / "a.jsonl")
     t.user("하나")
@@ -221,3 +413,50 @@ def test_parts_of_a_reply_stand_apart():
     assert text_of([second], before="먼저", part=0) == "\n\n나중" and text_of([second], before="먼저", part=2) == "나중" and text_of([second]) == "나중"
     assert text_of([{"type": "thinking", "thinking": "고치는 중", "signature": "s", "index": 0}, second], answer=True) == "나중"
     assert text_of([{"type": "thinking", "thinking": "", "signature": "s", "index": 0}, second]) == "나중"
+
+
+@pytest.mark.parametrize("broken", ["", "{torn", '{"kind":"ai","calls":[{}],"content":""}'])
+def test_an_untrusted_result_cannot_answer_the_previous_call(tmp_path, broken):
+    from koda.transcript import answered_calls
+
+    path = tmp_path / "old.jsonl"
+    rows = [
+        '{"kind":"user","text":"question"}',
+        '{"kind":"ai","content":"","calls":[{"id":"0","name":"read_file","args":{"path":"one"}}]}',
+        *([broken] if broken else []),
+        json.dumps({"kind": "tool", "call": "0", "name": "read_file" if broken else "edit_file", "content": "other", "ok": True}),
+        '{"kind":"end"}',
+    ]
+    path.write_text("\n".join(rows) + "\n")
+    before = path.read_bytes()
+    log = Transcript.load(path)
+    assert log.damaged and not log.call_of(log.last("tool")) and not list(answered_calls(log.entries))
+    assert [m.content for m in log.view()] == ["question"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("ratio", ["bad", -1, True, 1e-320, float("inf"), 10**500])
+def test_a_bad_summary_ratio_does_not_block_the_next_request(tmp_path, ratio):
+    from koda.agent.context import Context
+
+    log = Transcript(tmp_path / "s.jsonl")
+    log.user("first")
+    log.add("record", text="summary", keep=1, ratio=ratio)
+    before = log.path.read_bytes()
+    restored = Transcript.load(log.path)
+    assert restored.damaged and restored.ratio == 1.0
+    assert restored.view()[0].content == "summary" and log.path.read_bytes() == before
+    context = Context(restored, "system", [], 8192, 512)
+    assert 0 < context.size() < context.window and context.summary_room > 0
+
+
+def test_a_summary_does_not_separate_a_result_from_its_call(tmp_path):
+    log = Transcript(tmp_path / "s.jsonl")
+    log.user("first")
+    step(log, 1)
+    log.add("record", text="partial", keep=2)
+    log.user("next")
+    recovered = Transcript.load(log.path)
+    assert recovered.damaged and recovered.start == 0
+    assert [m.type for m in recovered.view()] == ["human", "ai", "tool", "human"]
+    assert recovered.entries[-1].n == 4

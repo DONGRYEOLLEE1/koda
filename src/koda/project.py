@@ -6,7 +6,7 @@ import platform
 from dataclasses import dataclass
 from pathlib import Path
 
-from .artifacts import redact
+from .credentials import redact
 from .config import koda_home
 from .prompts import load_prompt, section
 from .textfile import as_written

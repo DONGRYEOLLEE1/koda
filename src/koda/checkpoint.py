@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from .credentials import names_secret, redact
 from .config import store_of
-from .diffs import fair_share
+from .diffs import MAX_TOTAL_CHARS, fair_share
 from .editlock import writing
 from .facts import fact, stored
 from .files import (
@@ -56,6 +56,7 @@ _PAUSE_S = 600                          # before a folder that is too large is t
 _MAX_IGNORED_BYTES = 1024 * 1024        # of a single file that git ignores, such as config.local.json
 _MAX_IGNORED = 2000                     # of them. More are data and no settings
 _MAX_LISTED = 60                        # changed files named to the verifier
+_ADDED_CHARS = 6_000                    # for incidental additions when they would crowd out the edits
 _MAX_EMPTY = 1_000                      # empty folders a snapshot remembers
 _AROUND = 10                            # lines of the diff around a change
 _MAX_DIFF_BYTES = 32 * 1024 * 1024      # read before it is cut for the verifier
@@ -124,6 +125,20 @@ class Work(NamedTuple):
     stays: dict[str, str]       # places no undo touches: where the thing there was before, "" when it is new or nobody knows
 
 
+def _review_diff(parts: list[str], primary: set[str], missing: int) -> str:
+    """A build can add hundreds of files. Sharing one budget across all of them can remove every line of the actual edit."""
+    main, added = [], []
+    for part in parts:
+        (main if part.partition("\n")[0] in primary else added).append(part)
+    if not missing and (not main or not added or sum(map(len, parts)) <= MAX_TOTAL_CHARS):
+        return fair_share(parts)
+    sample = [*added[:4], *added[-4:]] if len(added) > _MAX_LISTED else added
+    rest = fair_share(sample, _ADDED_CHARS)
+    missing += len(added) - len(sample)
+    omitted = f"\n... (diffs of new files left out: {missing})\n" if missing else ""
+    return fair_share(main, MAX_TOTAL_CHARS - len(rest) - len(omitted)) + omitted + rest
+
+
 class Plan(NamedTuple):
     """What an undo can do as things are now."""
 
@@ -174,10 +189,11 @@ class _Tools:
         """Whether each time a tool came to a file, and at the end, it was as the one before had left it. content: what it holds now."""
         calls, known = self.at(c.path), None if c.old_mode == _UNKEPT else c.old        # None: nobody knows
         for call in calls:
-            if known not in (None, call.found):
+            # A cancelled writer could still be waiting on its lock. Another window may have made the entire change.
+            if call.left is None or known not in (None, call.found):
                 return False
             known = call.left
-        return bool(calls) and known in (None, content) if c.new else self.took_away(c.path)
+        return bool(calls) and known == content if c.new else self.took_away(c.path)
 
 
 def way_back(root: Path, before: str | None, edits: dict[str, list[Edit]], ran: list[str] | None = None, after: str = "") -> dict | None:
@@ -436,21 +452,37 @@ class Checkpoints:
     def evidence(self, before: str, after: str, edits: dict[str, list[Edit]], ran: list[str] | None = None) -> tuple[list[str], str]:
         """(changed files, diff) for the verifier. ran: see way_back()."""
         if not before:          # an empty list would say that nothing was done
-            known = [Change(path, calls[0].found, calls[-1].left or "", _UNKEPT, own=True) for path, calls in edits.items()]
+            known = [Change(path, calls[0].found, calls[-1].left or "", _UNKEPT, own=True)
+                     for path, calls in edits.items() if all(call.left is not None for call in calls)]
             return [_MORE, *(readable(str(c)) for c in known)], ""
         changes = self._work(before, after, edits, ran).changes
         renamed = {c.was for c in changes}
-        lines = [str(c) for c in changes if c.new or c.path not in renamed]
-        if len(lines) > _MAX_LISTED:
-            lines = [*lines[:_MAX_LISTED], f"{_MORE} +{len(lines) - _MAX_LISTED}"]
-        heads = {f"diff --git a/{c.was or c.path} b/{c.path}" for c in changes if c.kept}
+        shown = [c for c in changes if c.new or c.path not in renamed]
+        touched = {fold(name) for name in edits}
+        priority = {c.path for c in shown if c.old or c.was or c.own or fold(c.path) in touched}
+        if len(shown) > _MAX_LISTED:
+            shown.sort(key=lambda c: c.path not in priority)
+        lines = [str(c) for c in shown[:_MAX_LISTED]]
+        if len(shown) > len(lines):
+            lines.append(f"{_MORE} +{len(shown) - len(lines)}")
+        heads = {f"diff --git a/{c.was or c.path} b/{c.path}": c.path for c in shown if c.kept}
+        primary = {head for head, path in heads.items() if path in priority}
+        args = ("diff-tree", "-r", "-p", "-M", "--no-color", "--no-ext-diff", "--ignore-submodules=none", f"-U{_AROUND}", f"{before}:files", f"{after}:files")
+        missing = 0
         with tempfile.TemporaryFile() as out:       # a turn can unpack a data set
-            self._git("diff-tree", "-r", "-p", "-M", "--no-color", "--no-ext-diff", "--ignore-submodules=none", f"-U{_AROUND}",
-                      f"{before}:files", f"{after}:files", stdout=out)
+            self._git(*args, stdout=out)
+            if out.tell() > _MAX_DIFF_BYTES and 0 < len(primary) <= _MAX_LISTED and len(primary) < len(heads):
+                # A single generated file can fill the read buffer before the first edit appears.
+                paths = [p for c in shown if c.kept and c.path in priority for p in (c.was, c.path) if p]
+                out.seek(0)
+                out.truncate()
+                self._git(*args, "--", *paths, stdout=out)
+                missing = len(heads) - len(primary)
             out.seek(0)
             text = _BESIDE.sub(r"\1", decode_lines(out.read(_MAX_DIFF_BYTES)))       # it names the function above, and not the one that was changed
         parts = [part for part in re.split(r"(?m)^(?=diff --git )", text) if part.partition("\n")[0] in heads]
-        return list(map(readable, lines)), redact(printable(fair_share(parts)))[0]
+        diff = _review_diff(parts, primary, missing)
+        return list(map(readable, lines)), redact(printable(diff))[0]
 
     # --- the way back ---
 

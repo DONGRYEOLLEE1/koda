@@ -3,11 +3,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from textual.message import Message
 
 from ..textfile import tame
 from ..words import said
+
+if TYPE_CHECKING:
+    from ..agent.run import TaskResult
+    from .app import SessionRun
 
 def tamed(value):
     """For the screen: in the words for the person, and with nothing in it that a terminal would obey."""
@@ -19,9 +24,11 @@ def tamed(value):
 
 
 class SessionMessage(Message):
-    """Belongs to one session, whose id runner.post fills in."""
+    """The worker stamps the owner. The UI resolves it once at dispatch, before any handler can draw."""
 
     session_id = ""
+    owner: object | None = None
+    run: SessionRun
 
     def __setattr__(self, name: str, value) -> None:
         super().__setattr__(name, value if name in ("args", "offers") else tamed(value))        # the question about a call shows such characters as their codes
@@ -87,7 +94,7 @@ class UndoDone(SessionMessage):
 class TurnDone(SessionMessage):
     """The turn has its answer. result is what run_task returned."""
 
-    result: dict
+    result: TaskResult
 
 
 @dataclass

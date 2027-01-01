@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 import threading
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
+from ..files import locked
+from ..textfile import write_atomic
 from ..workspace import SandboxError, Workspace
 from .dom import DomBox
 from .schema import ScreenParse, Size
@@ -141,17 +146,19 @@ def _is_render_rel(rel: PurePosixPath) -> bool:
     return len(rel.parts) == 3 and rel.parts[0].lower() == ".koda" and rel.parts[1] == "renders"
 
 
-def parse_name(image: str | Path) -> str:
-    """Parse file name for an image given by workspace-relative path.
-
-    Renders keep their stem (.koda/renders/after.png -> after.parse.json). Workspace images get
-    src__ plus the path without extension, / replaced by _ (shots/bug.png -> src__shots_bug.parse.json).
-    """
-    rel = PurePosixPath(str(image).replace("\\", "/"))
+def parse_name(image: str | Path, focus_sha256: str = "") -> str:
+    """Keep render stems and simple PNG names. Escape literal separators in workspace names."""
+    rel = PurePosixPath(image)
     if _is_render_rel(rel):
-        return f"{stem(rel.name)}{PARSE_SUFFIX}"
-    base = rel.with_suffix("") if rel.suffix else rel
-    return f"{SOURCE_PREFIX}{'_'.join(p for p in base.parts if p not in ('.', ''))}{PARSE_SUFFIX}"
+        name = stem(rel.name)
+    else:
+        base = rel.with_suffix("") if rel.suffix else rel
+        name = SOURCE_PREFIX + "_".join(p.replace("%", "%25").replace("_", "%5F").replace("~", "%7E") for p in base.parts)
+        if rel.suffix and rel.suffix != PNG_SUFFIX:
+            name += "~" + rel.suffix[1:]
+    if focus_sha256:
+        name += "~focus-" + focus_sha256[:16]
+    return name + PARSE_SUFFIX
 
 
 def _rel_for_naming(ws: Workspace, path: str | Path) -> str:
@@ -164,8 +171,8 @@ def _rel_for_naming(ws: Workspace, path: str | Path) -> str:
     return p.as_posix()
 
 
-def parse_path(ws: Workspace, image_path: str | Path) -> Path:
-    return ws.root / RENDERS_DIR / parse_name(_rel_for_naming(ws, image_path))
+def parse_path(ws: Workspace, image_path: str | Path, focus_sha256: str = "") -> Path:
+    return ws.root / RENDERS_DIR / parse_name(_rel_for_naming(ws, image_path), focus_sha256)
 
 
 def render_path(ws: Workspace, name: str, suffix: str) -> Path:
@@ -192,20 +199,18 @@ def _dump(model: BaseModel) -> str:
     return json.dumps(model.model_dump(by_alias=True), ensure_ascii=False, indent=2)
 
 
-def _write(path: Path, data: str | bytes) -> None:
+def _write(path: Path, data: str | bytes, mode: int = 0o666) -> None:
     if path.is_symlink():
         raise SandboxError(f"{path.name} is a symbolic link. It may point outside the workspace, so nothing is written there")
-    if isinstance(data, bytes):
-        path.write_bytes(data)
-    else:
-        path.write_text(data, encoding="utf-8")
+    write_atomic(path, data if isinstance(data, bytes) else data.encode("utf-8"), mode)
 
 
 def save_parse(ws: Workspace, parse: ScreenParse) -> Path:
     renders_dir(ws)
-    path = parse_path(ws, parse.image)
-    _write(path, _dump(parse))
-    register_file(path)
+    path = parse_path(ws, parse.image, parse.focus_sha256)
+    data = _dump(parse).encode("utf-8")
+    _write(path, data)
+    register_file(path, hashlib.sha256(data).hexdigest())
     return path
 
 
@@ -234,6 +239,7 @@ class DomDoc(BaseModel):
     image: str
     size: Size
     boxes: list[DomBox] = Field(default_factory=list)
+    png_sha256: str = ""
 
 
 def save_dom(ws: Workspace, name: str, boxes: list[DomBox], size: tuple[int, int]) -> Path:
@@ -262,6 +268,7 @@ class RenderMeta(BaseModel):
     viewport: str = ""
     full_page: bool = False
     png_sha256: str = ""
+    dom_sha256: str = ""
     ordinal: int = 0
     created_at: str = ""
 
@@ -276,6 +283,48 @@ def save_meta(ws: Workspace, name: str, meta: RenderMeta) -> Path:
 
 def load_meta(path: str | Path) -> RenderMeta:
     return RenderMeta.model_validate_json(Path(path).read_text(encoding="utf-8"))
+
+
+@contextmanager
+def publishing(ws: Workspace):
+    """Serialize the short commit of artifacts in a workspace. Never hold this over a model or browser call."""
+    path = renders_dir(ws) / ".publish.lock"
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as lock:
+        if not locked(lock, 1, required=True):
+            raise TimeoutError("Another render is being saved. Try again")
+        yield
+
+
+def save_capture(ws: Workspace, name: str, png: bytes, boxes: list[DomBox], size: tuple[int, int], meta: RenderMeta) -> tuple[Path, Path, Path]:
+    """Retire the previous PNG first and publish the new one last. Older readers do not check the manifest."""
+    image, dom, manifest = png_path(ws, name), dom_path(ws, name), meta_path(ws, name)
+    image_sha = hashlib.sha256(png).hexdigest()
+    doc = DomDoc(image=image.name, size=Size(w=size[0], h=size[1]), boxes=boxes, png_sha256=image_sha)
+    dom_bytes = _dump(doc).encode("utf-8")
+    meta = meta.model_copy(update={"png_sha256": image_sha, "dom_sha256": hashlib.sha256(dom_bytes).hexdigest()})
+    files = {manifest: _dump(meta).encode("utf-8"), dom: dom_bytes, image: png}
+    with publishing(ws), TemporaryDirectory(dir=image.parent, prefix=".previous-") as tmp:
+        previous, written = {}, []
+        try:
+            for path in (image, dom, manifest, render_path(ws, name, PARSE_SUFFIX)):
+                if path.is_symlink() or path.exists() and not path.is_file():
+                    raise SandboxError(f"{path.name} is not a regular file")
+                if path.exists():
+                    previous[path] = path.replace(Path(tmp) / path.name)
+            for path, data in files.items():
+                mode = previous[path].stat().st_mode & 0o777 if path in previous else 0o666
+                _write(path, data, mode)
+                written.append(path)
+        except BaseException:
+            for path in reversed(written):
+                path.unlink(missing_ok=True)
+            for path, old in reversed(previous.items()):
+                old.replace(path)
+            raise
+        register_file(manifest, hashlib.sha256(files[manifest]).hexdigest())
+        register_file(image, image_sha)
+        register_file(dom, meta.dom_sha256)
+    return image, dom, manifest
 
 
 def file_sha256(path: str | Path) -> str:
@@ -293,21 +342,21 @@ _REGISTRY_LOCK = threading.Lock()
 _ORDINAL = 0
 
 
-def register_file(path: str | Path) -> str:
-    sha = file_sha256(path)
+def register_file(path: str | Path, sha: str = "") -> str:
+    sha = sha or file_sha256(path)
     with _REGISTRY_LOCK:
         _REGISTRY[str(Path(path).resolve())] = sha
     return sha
 
 
-def registry_status(path: str | Path) -> RegistryStatus:
+def registry_status(path: str | Path, digest: str = "") -> RegistryStatus:
     """fresh: written here and unchanged. modified: written here but the bytes differ now. unknown: not written in this process."""
     with _REGISTRY_LOCK:
         sha = _REGISTRY.get(str(Path(path).resolve()))
     if sha is None:
         return "unknown"
     try:
-        return "fresh" if file_sha256(path) == sha else "modified"
+        return "fresh" if (digest or file_sha256(path)) == sha else "modified"
     except OSError:
         return "modified"
 
@@ -399,9 +448,12 @@ def _webp_size(data: bytes) -> tuple[int, int] | None:
 def image_size(path: str | Path) -> tuple[int, int] | None:
     """(width, height) from the PNG IHDR, the JPEG SOF header or the WebP chunk header. None when unreadable."""
     try:
-        data = Path(path).read_bytes()
+        return dimensions(Path(path).read_bytes())
     except OSError:
         return None
+
+
+def dimensions(data: bytes) -> tuple[int, int] | None:
     if data.startswith(_PNG_SIGNATURE):
         return png_size(data)
     if data[:2] == b"\xff\xd8":

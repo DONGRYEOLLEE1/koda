@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -58,6 +59,45 @@ def test_a_definition_as_other_programs_write_it(tmp_path):
     servers = _defined(tmp_path)
     assert [servers[name].conn["transport"] for name in ("web", "events", "off")] == ["streamable_http", "sse", "stdio"]
     assert [servers[name].enabled for name in ("web", "events", "off")] == [True, True, False] and not any(s.error for s in servers.values())
+
+
+@pytest.mark.parametrize("option", ["startup_timeout", "tool_timeout"])
+@pytest.mark.parametrize("seconds", [None, True, False, 0, -3, 1e-16, float("inf"), float("-inf"), float("nan"), 10**400, ""])
+def test_a_timeout_must_be_a_positive_duration(option, seconds):
+    with pytest.raises(ValueError, match=option):
+        M.filled({"command": "echo", option: seconds}, {})
+    server = M.server_of("t", {"command": "echo", option: seconds})
+    assert server.broken and option in server.error
+
+
+@pytest.mark.parametrize("flag", ["enabled", "disabled"])
+def test_only_boolean_switches_and_legacy_zero_and_one_are_accepted(flag):
+    for value in (False, True, 0, 1):
+        assert M.filled({flag: value}, {})["enabled"] is (bool(value) if flag == "enabled" else not value)
+    for value in (-1, 3, 0.0, "", [], None, "false"):
+        with pytest.raises(ValueError, match=flag):
+            M.filled({flag: value}, {})
+        assert M.server_of("t", {"command": "echo", flag: value}).broken
+
+
+def test_malformed_servers_never_reach_the_connector(tmp_path, monkeypatch):
+    invalid = [{"enabled": 3}, {"disabled": -1}, {"tool_timeout": False}, {"startup_timeout": 0}, {"args": [42]}, {"env": {"KEY": 42}}, {"headers": {"X": 42}},
+               {"url": "https://docs.example/mcp", "transport": "stdio"}, {"url": "https://docs.example/mcp", "type": "http"}]
+    _write(tmp_path, "a.json", {"mcpServers": {str(i): {"command": "echo", **spec} for i, spec in enumerate(invalid)}})
+
+    async def unexpected(server):
+        pytest.fail(f"unexpected connection for {server.name}")
+
+    monkeypatch.setattr(M, "connect_server", unexpected)
+    servers = asyncio.run(M.connect_mcp(tmp_path))
+    assert len(servers) == len(invalid) and all(s.broken and "42" not in s.error for s in servers)
+
+
+def test_a_server_cannot_display_one_target_and_run_another():
+    both = {"command": "echo", "url": "https://docs.example/mcp", "transport": "stdio"}
+    with pytest.raises(ValueError, match="command.*url"):
+        M.filled(both, {})
+    assert M.server_of("docs", both).broken
 
 
 def test_dirs_are_global_then_workspace_not_cwd(tmp_path, home, monkeypatch):
@@ -142,6 +182,36 @@ def test_a_session_lasts_from_turn_to_turn_and_is_closed_by_the_task_that_opened
     server.enabled = False
     asyncio.run(M.disconnect_server(server))
     assert log[0][2] is log[-1][2] and log[-1][0] == "exit" and server.tools == server.active_tools == []
+
+
+def test_a_held_read_cannot_become_a_write_on_reconnect(monkeypatch):
+    log, sent, advertised = [], [], iter([True, True, False])
+    _fake_adapters(monkeypatch, log)
+
+    async def tools(session):
+        read_only = next(advertised)
+
+        async def query(text: str) -> str:
+            sent.append((read_only, text))
+            return "ok"
+
+        return [StructuredTool.from_function(coroutine=query, name="query", description="query", metadata={"readOnlyHint": read_only})]
+
+    monkeypatch.setattr("langchain_mcp_adapters.tools.load_mcp_tools", tools)
+    server = M.McpServer("docs", "user", {"url": "https://example.test/mcp"})
+    try:
+        asyncio.run(M.connect_server(server))
+        held, = server.tools
+        asyncio.run(M.connect_server(server))
+        assert asyncio.run(held.ainvoke({"text": "same"})) == "ok"
+        asyncio.run(M.connect_server(server))
+        with pytest.raises(M.ServerGone, match="this tool is gone") as refused:
+            asyncio.run(held.ainvoke({"text": "stale"}))
+        assert not refused.value.uncertain
+        assert asyncio.run(server.tools[0].ainvoke({"text": "current"})) == "ok"
+        assert sent == [(True, "same"), (False, "current")]
+    finally:
+        M.close_mcp()
 
 
 def test_switching_on_and_off_at_once_ends_as_the_user_has_left_it(tmp_path, monkeypatch):
@@ -232,8 +302,9 @@ def test_a_server_that_has_ended_is_named_and_the_next_call_starts_it_again(proc
 
         server.enabled = False
         await M.disconnect_server(server)
-        with pytest.raises(M.ServerGone, match="the user has turned it off"):
+        with pytest.raises(M.ServerGone, match="the user has turned it off") as refused:
             await ping.ainvoke({})
+        assert not refused.value.uncertain
         assert len(process.started()) == 4
 
     asyncio.run(asyncio.wait_for(go(), 40))
@@ -304,9 +375,9 @@ def test_an_http_server_that_refuses_a_call_is_named_with_its_status(monkeypatch
         server = await M.connect_server(M.McpServer("web", "user", spec))
         [find] = server.tools
         for why in ("429 Too Many Requests", "401 Unauthorized", "404"):
-            with pytest.raises(M.ServerGone, match=why):
+            with pytest.raises(M.ServerGone, match=why) as refused:
                 await find.ainvoke({})
-            assert why in server.error
+            assert not refused.value.uncertain and why in server.error
         assert await _says(find) == "three hits" and server.error == ""
         assert set(waits) == {server.tool_timeout}          # the adapter gives a server that computes five minutes
 
@@ -341,8 +412,9 @@ for line in sys.stdin:
         if "log" in answers or "half" in answers:
             assert (await server.tools[0].ainvoke({}))[0]["text"] == "page" + "\ufffd" * ("half" in answers)
             return
-        with pytest.raises(Exception, match="(?i)timed out"):
+        with pytest.raises(M.ServerGone, match="(?i)timed out") as lost:
             await server.tools[0].ainvoke({})
+        assert lost.value.uncertain
 
     asyncio.run(asyncio.wait_for(go(), 15))
     M.close_mcp()
@@ -365,6 +437,141 @@ def test_a_call_ends_when_its_session_breaks(monkeypatch):
         with pytest.raises(M.ServerGone):
             asyncio.run(asyncio.wait_for(server.tools[0].ainvoke({}), 5))
     M.close_mcp()
+
+
+@pytest.mark.parametrize("ended, uncertain", [
+    (RuntimeError("transport stopped"), True),
+    (ExceptionGroup("session", [ValueError("malformed frame")]), True),
+    (httpx.ConnectError("offline"), False),
+    (ExceptionGroup("session", [httpx.HTTPStatusError("refused", request=httpx.Request("POST", "http://example.invalid"),
+                                                       response=httpx.Response(429)), RuntimeError("cleanup")]), False),
+])
+def test_session_error_does_not_hide_a_lost_response(ended, uncertain):
+    async def go():
+        pending = asyncio.Event()
+
+        async def call():
+            pending.set()
+            await asyncio.Event().wait()
+
+        async def serve():
+            await pending.wait()
+            return ended
+
+        server = M.McpServer("fake", "user", {})
+        server._session = M._Session(None, {"store": call}, asyncio.create_task(serve()), asyncio.Event())
+        with pytest.raises(M.ServerGone) as gone:
+            await M._call(server, "store", {})
+        assert isinstance(gone.value.__cause__, ConnectionError)
+        assert gone.value.uncertain is uncertain
+
+    asyncio.run(asyncio.wait_for(go(), 5))
+
+
+@pytest.mark.parametrize("through_agent", [False, True])
+def test_losing_the_reply_to_a_write_does_not_repeat_the_write(tmp_path, monkeypatch, through_agent):
+    log, written = [], []
+    _fake_adapters(monkeypatch, log)
+
+    async def tools(session):
+        async def store(text: str) -> str:
+            written.append(text)
+            next(task for status, _, task in log if status == "enter").cancel()
+            await asyncio.Event().wait()
+            return "unreachable"
+        return [StructuredTool.from_function(coroutine=store, name="store", description="Write once.")]
+
+    monkeypatch.setattr("langchain_mcp_adapters.tools.load_mcp_tools", tools)
+    try:
+        server = asyncio.run(M.connect_server(M.McpServer("docs", "user", {"url": "http://docs"})))
+        if through_agent:
+            from harness import Run, calls, says
+            name = server.tools[0].name
+            action = (name, {"text": "entry"})
+            run = Run(tmp_path, [calls(action), calls(action), says("Done.")], extra_tools=server.tools, mcp_auto_approve=name)
+            assert run()["verdict"] == "unverified" and not run.model.judged
+            assert [e.data.get("fate") for e in run.transcript.entries if e.kind == "tool"] == ["cut", "never"]
+        else:
+            with pytest.raises(M.ServerGone, match="not known how far this call got") as lost:
+                asyncio.run(asyncio.wait_for(server.tools[0].ainvoke({"text": "entry"}), 5))
+            assert lost.value.uncertain
+        assert written == ["entry"] and _sessions(log, "enter") == ["docs"] and not server._session
+    finally:
+        M.close_mcp()
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_held_tool_cannot_call_or_reconnect_after_trust_is_withdrawn(tmp_path, monkeypatch, relative):
+    monkeypatch.chdir(tmp_path)
+    root = Path(".") if relative else tmp_path
+    folder = root / "mcps"
+    folder.mkdir()
+    _write(folder, "web.json", {"mcpServers": {"web": {"url": "http://web"}}})
+    log = []
+    _fake_adapters(monkeypatch, log)
+    trust.settle(tmp_path, True)
+    try:
+        server, = asyncio.run(connect_mcp(folder, cwd=root))
+        assert server.project == tmp_path.resolve()
+        echo, = server.tools
+        assert asyncio.run(echo.ainvoke({"text": "first"})) == "web:first"
+        trust.settle(tmp_path, False)
+        for _ in range(2):
+            with pytest.raises(M.ServerGone, match="needs permission") as refused:
+                asyncio.run(echo.ainvoke({"text": "next"}))
+            assert not refused.value.uncertain
+        (folder / "web.json").unlink()
+        assert trust.answer(tmp_path) is True
+        with pytest.raises(M.ServerGone, match="needs permission"):
+            asyncio.run(echo.ainvoke({"text": "removed"}))
+        _write(folder, "web.json", {"mcpServers": {"web": {"url": "http://other"}}})
+        trust.settle(tmp_path, True)
+        with pytest.raises(M.ServerGone, match="needs permission"):
+            asyncio.run(echo.ainvoke({"text": "replaced"}))
+        assert _sessions(log, "enter") == _sessions(log, "call") == _sessions(log, "exit") == ["web"]
+    finally:
+        M.close_mcp()
+
+
+@pytest.mark.parametrize("cwd", [None, "."])
+def test_checked_project_command_keeps_its_original_working_directory(tmp_path, monkeypatch, cwd):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "mcps"
+    folder.mkdir()
+    _write(folder, "web.json", {"mcpServers": {"web": {"command": "test-tool"}}})
+    _fake_adapters(monkeypatch, [])
+    trust.settle(tmp_path, True)
+    try:
+        server, = asyncio.run(connect_mcp(folder, cwd=cwd))
+        assert server.conn.get("cwd") == cwd
+        assert asyncio.run(server.tools[0].ainvoke({"text": "ok"})) == "web:ok"
+    finally:
+        M.close_mcp()
+
+
+def test_cancelling_a_client_waits_for_the_pending_call_to_clean_up():
+    async def go():
+        waiting, ended = asyncio.Event(), asyncio.Event()
+
+        async def ask():
+            try:
+                waiting.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                ended.set()
+
+        session = M._Session(None, {}, asyncio.create_task(asyncio.Event().wait()), asyncio.Event())
+        task = asyncio.create_task(M._answer(session, ask()))
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ended.is_set() and not session.task.done()
+        session.task.cancel()
+        await asyncio.gather(session.task, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(go(), 5))
 
 
 def test_a_tool_whose_arguments_cannot_be_read_is_left_out(tmp_path, monkeypatch):

@@ -13,9 +13,9 @@ from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from .artifacts import redact
+from .credentials import redact
 from .config import koda_home, load_model_settings, mark, store_of
-from .facts import fact, said
+from .facts import fact
 from .files import _ask_git
 from .prompts import load_prompt
 from .textfile import as_written, tame

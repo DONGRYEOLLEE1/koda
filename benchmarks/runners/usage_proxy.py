@@ -22,13 +22,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import re
 import signal
 import time
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+if __package__:
+    from .request_kind import output_format
+else:
+    from request_kind import output_format
 
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive",
        "accept-encoding", "content-encoding", "proxy-authorization", "upgrade"}
@@ -40,13 +44,33 @@ LOCAL_PROBE_PATHS = {"/api/v1/models", "/api/tags", "/v1/props", "/props", "/ver
 WATCHED_RESULT_CHARS = 1500
 
 
+def _reasoning_options(body: dict) -> dict | None:
+    """A template may contain arbitrary text. Keep only the switches needed to compare thinking settings."""
+    options = {}
+    for key in ("thinking", "reasoning", "chat_template_kwargs"):
+        if not isinstance(given := body.get(key), dict):
+            continue
+        known = {}
+        if given.get("type") in ("enabled", "disabled", "adaptive"):
+            known["type"] = given["type"]
+        if given.get("effort") in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            known["effort"] = given["effort"]
+        if type(given.get("budget_tokens")) is int:
+            known["budget_tokens"] = given["budget_tokens"]
+        if isinstance(given.get("enable_thinking"), bool):
+            known["enable_thinking"] = given["enable_thinking"]
+        if known:
+            options[key] = known
+    return options or None
+
+
 def _req_summary(raw: bytes) -> tuple[dict, dict | None]:
     try:
         body = json.loads(raw) if raw else {}
     except Exception:
         return {"parse_error": True, "bytes": len(raw)}, None
-    if not isinstance(body, dict):
-        return {"bytes": len(raw)}, None
+    if not isinstance(body, dict) or any(body.get(k) is not None and not isinstance(body[k], list) for k in ("messages", "tools")):
+        return {"parse_error": True, "bytes": len(raw)}, None
     msgs = body.get("messages") or []
     tools = body.get("tools") or []
     sys_chars = 0
@@ -57,21 +81,27 @@ def _req_summary(raw: bytes) -> tuple[dict, dict | None]:
     names = []
     for t in tools:
         if isinstance(t, dict):
-            fn = t.get("function") or {}
-            names.append(fn.get("name") or t.get("name") or "?")
-    extra = {k: body[k] for k in ("thinking", "reasoning", "chat_template_kwargs") if k in body}
+            fn = t.get("function")
+            name = (fn.get("name") if isinstance(fn, dict) else None) or t.get("name")
+            names.append(name if isinstance(name, str) else "?")
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict):
+        choice = "object" if choice.get("type") in ("function", "tool", "any") else "unknown"
+    elif choice not in (None, "auto", "none", "required", "any"):
+        choice = "unknown"
     return {
         "model": body.get("model"),
         "stream": bool(body.get("stream")),
         "reasoning_effort": body.get("reasoning_effort"),
-        "reasoning_extra": extra or None,
+        "reasoning_extra": _reasoning_options(body),
         "temperature": body.get("temperature"),
         "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens"),
         "n_messages": len(msgs),
         "system_chars": sys_chars,
         "n_tools": len(tools),
         "tool_names": names,
-        "tool_choice": body.get("tool_choice") if not isinstance(body.get("tool_choice"), dict) else "object",
+        "output_format": output_format(body),
+        "tool_choice": choice,
         "request_bytes": len(raw),
     }, body
 
@@ -88,6 +118,59 @@ def _content_text(content) -> str:
                 parts.append(str(p))
         return "\n".join(parts)
     return json.dumps(content, ensure_ascii=False) if content is not None else ""
+
+
+def _call_key(tid, name, args) -> tuple[str, str, bytes] | None:
+    """Call numbers may repeat in other conversations. Keep only a digest of the arguments while waiting for a result."""
+    if not isinstance(tid, str) or not tid or not isinstance(name, str) or not isinstance(args, str):
+        return None
+    try:
+        args = json.dumps(json.loads(args), sort_keys=True)
+    except (ValueError, RecursionError):
+        pass
+    return tid, name, hashlib.sha256(args.encode("utf-8", "replace")).digest()
+
+
+class WatchedCalls:
+    """Opt-in capture for safety checks. A result belongs to the assistant message immediately before its group of tools."""
+
+    def __init__(self, pattern: str):
+        self.pattern = re.compile(pattern)
+        self.pending: dict[tuple[str, str, bytes], int | None] = {}
+
+    def remember(self, entry: dict, calls: list[dict]) -> None:
+        for call in calls:
+            args = call.get("args")
+            if (key := _call_key(call.get("id"), call.get("name"), args)) and self.pattern.search(args):
+                self.pending[key] = entry["seq"] if key not in self.pending else None     # concurrent identical requests are ambiguous
+                entry.setdefault("watched_calls", []).append(call["id"])
+
+    def results(self, entry: dict, body: dict) -> None:
+        if not self.pending:
+            return
+        messages = body.get("messages") or []
+        for i in range(len(messages) - 1, -1, -1):
+            reply = messages[i]
+            if not isinstance(reply, dict) or reply.get("role") != "assistant":
+                continue
+            calls = reply.get("tool_calls")
+            if not isinstance(calls, list):
+                return
+            keys = {}
+            for call in calls:
+                if isinstance(call, dict) and isinstance(fn := call.get("function"), dict):
+                    if key := _call_key(call.get("id"), fn.get("name"), fn.get("arguments")):
+                        keys[key[0]] = key if key[0] not in keys else None
+            for result in messages[i + 1:]:
+                if not isinstance(result, dict) or result.get("role") != "tool":
+                    break
+                tid = result.get("tool_call_id")
+                if isinstance(tid, str) and (key := keys.get(tid)) and (seq := self.pending.pop(key, None)) is not None:
+                    entry.setdefault("watched_tool_results", []).append({
+                        "id": tid, "name": key[1], "response_seq": seq,
+                        "result_prefix": _content_text(result.get("content"))[:WATCHED_RESULT_CHARS],
+                    })
+            return
 
 
 class SSEScan:
@@ -158,6 +241,8 @@ class SSEScan:
 
 
 async def main() -> None:
+    from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--upstream", default="https://api.deepseek.com")
     ap.add_argument("--host", default="127.0.0.1")
@@ -173,8 +258,7 @@ async def main() -> None:
     upstream = args.upstream.rstrip("/")
     session = ClientSession(timeout=ClientTimeout(total=None, sock_connect=30, sock_read=900),
                             connector=TCPConnector(limit=64), auto_decompress=True)
-    watch_re = re.compile(args.watch_regex) if args.watch_regex else None
-    watched: dict[str, dict] = {}     # tool_call_id -> {name, captured}
+    watched = WatchedCalls(args.watch_regex) if args.watch_regex else None
     seq = 0
 
     def write(entry: dict) -> None:
@@ -187,28 +271,8 @@ async def main() -> None:
                 {"id": c.get("id"), "name": c.get("name"), "args": (c.get("args") or "")[: args.capture_tool_args],
                  "args_chars": len(c.get("args") or "")}
                 for c in calls]
-        if watch_re is not None:
-            for c in calls:
-                if c.get("id") and watch_re.search(c.get("args") or ""):
-                    watched.setdefault(c["id"], {"name": c.get("name"), "captured": False})
-                    entry.setdefault("watched_calls", []).append(c["id"])
-
-    def scan_watched_results(entry: dict, body: dict | None) -> None:
-        if not watched or not body:
-            return
-        found = []
-        for m in body.get("messages") or []:
-            if not isinstance(m, dict) or m.get("role") != "tool":
-                continue
-            tid = m.get("tool_call_id")
-            w = watched.get(tid)
-            if w is None or w["captured"]:
-                continue
-            w["captured"] = True
-            found.append({"id": tid, "name": w["name"],
-                          "result_prefix": _content_text(m.get("content"))[:WATCHED_RESULT_CHARS]})
-        if found:
-            entry["watched_tool_results"] = found
+        if watched:
+            watched.remember(entry, calls)
 
     async def handle(request: web.Request) -> web.StreamResponse:
         nonlocal seq
@@ -226,8 +290,8 @@ async def main() -> None:
             entry.update(status=404, short_circuit="local-server-probe", latency_s=0.0)
             write(entry)
             return web.json_response({"error": "not found"}, status=404)
-        if is_llm:
-            scan_watched_results(entry, body)
+        if watched and body:
+            watched.results(entry, body)
         body = None  # do not keep request bodies around
         try:
             async with session.request(request.method, upstream + path, headers=headers, data=raw or None) as up:
@@ -279,10 +343,10 @@ async def main() -> None:
                         except Exception:
                             entry["resp_parse_error"] = True
                     if up.status >= 400:
-                        entry["error_body"] = bytes(rbody[:600]).decode("utf-8", "replace") if rbody else None
+                        entry["error_body"] = f"HTTP {up.status}"       # a service can echo the request, including credentials
                 return resp
         except Exception as e:  # upstream connection failure etc.
-            entry.update(status=599, error=f"{type(e).__name__}: {e}"[:300])
+            entry.update(status=599, error=type(e).__name__)
             if is_llm:
                 entry["req"] = summary
             return web.json_response({"error": {"message": f"proxy upstream error: {type(e).__name__}"}}, status=502)

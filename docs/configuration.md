@@ -4,6 +4,8 @@
 
 Settings come from shell variables, then `.env` in the current directory, then `~/.koda/.env`; the first one that sets a value wins, and an empty value sets nothing. koda does not start with a line for one of its settings that it cannot read, such as one with a quote that is not closed. The `.env` of a folder counts only after you have agreed to what it sets, see [safety.md](safety.md#what-a-folder-brings). Full list: [`.env.example`](../.env.example).
 
+Within one source, the current name wins over an older alias. For example, a trusted project's `OPENAI_MODEL_NAME` now overrides `MODEL` in the home file. If the project sets both, its `MODEL` wins. An empty Langfuse key in the project disables tracing even if a home key exists.
+
 ## Providers
 
 | Provider | `MODEL` | Key | Notes |
@@ -14,6 +16,8 @@ Settings come from shell variables, then `.env` in the current directory, then `
 | **llama.cpp** (local) | any, via `LOCAL_MODEL_NAME` | `LOCAL_API_KEY` if the server wants one | `PRIMARY=local LOCAL_OPENAI_BASE_URL=http://localhost:8080/v1`. What Qwen needs to stop thinking: [providers/llama.cpp.md](providers/llama.cpp.md) (Korean). |
 
 Any other OpenAI-compatible server (vLLM, a proxy) works with `MODEL`, `OPENAI_BASE_URL` and `OPENAI_API_KEY`. Where an address is given it says who serves the model, whatever the model is called; a name that is not in the table needs one. A key goes only to the host it was given for: `OPENAI_API_KEY` belongs to `OPENAI_BASE_URL`, or to OpenAI where that is not set, and `DEEPSEEK_API_KEY` to DeepSeek alone. Claude behind such a gateway is reached the same way and needs no extra.
+
+If a later settings file points to a different model or tracing server, supply that server’s keys with its address. Keys inherited from the earlier server do not carry over. When you switch models, cloud keys and server options follow only the same scheme, host and port. An explicit local model switch may keep `LOCAL_API_KEY` when only the port of a loopback address changes. For a separate image server on another port, set its own key.
 
 `PRIMARY=local` and switching providers mid-session: [features.md → Providers](features.md#providers).
 
@@ -56,8 +60,8 @@ Image calls use the main model with thinking off unless you set `VISION_MODEL`. 
 |---|---|---|
 | `VISION_MODEL` | empty | Model for image calls. Set this to use a different model for images. |
 | `VISION_BASE_URL` | empty | Endpoint for that model; empty uses that of the main model. As with the main model, the address says who serves it. |
-| `VISION_API_KEY` | empty | Key for that endpoint; empty uses the one koda has for that address, such as `OPENAI_API_KEY` at OpenAI, and never the key of another host. |
-| `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` on the host of the main model, and the provider elsewhere. |
+| `VISION_API_KEY` | empty | Key for the image endpoint. If empty, koda uses the key for that address. Set `VISION_BASE_URL` explicitly to keep the vision key bound to that endpoint when switching the main model to another server. |
+| `VISION_STRUCTURED_METHOD` | empty | `json_schema` or `function_calling` for the vision model alone; empty follows `STRUCTURED_METHOD` at the same scheme, host and port as the main model. Elsewhere the provider sets the default. |
 
 What the screen tools do and what they need installed: [visual.md](visual.md).
 

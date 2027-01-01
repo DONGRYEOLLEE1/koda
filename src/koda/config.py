@@ -8,8 +8,10 @@ import re
 import shutil
 import time
 import unicodedata
+from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
@@ -17,7 +19,7 @@ from urllib.parse import urlsplit
 from urllib.request import getproxies
 
 from pydantic import AliasChoices, Field, ValidationError, ValidationInfo, field_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, InitSettingsSource, NoDecode, SettingsConfigDict
 
 from .credentials import redact
 from .envfile import read_env, unread
@@ -195,9 +197,9 @@ def keep_setting(name: str, value: str) -> None:
 PROVIDER_PROFILES = {
     "openai": {"base_url": "https://api.openai.com/v1", "models": ("gpt-", "chatgpt-", "o1", "o3", "o4", "ft:"), "use_responses_api": True,
                "structured_method": "json_schema", "effort": "medium", "judge_effort": "low", "takes_temperature": False},
-    "deepseek": {"base_url": "https://api.deepseek.com", "models": ("deepseek-",)},
+    "deepseek": {"base_url": "https://api.deepseek.com", "models": ("deepseek-",), "key_field": "deepseek_api_key"},
     # Not compatible with OpenAI, see claude.py. A gateway that serves Claude in OpenAI's shape is an address of the user's own.
-    "anthropic": {"base_url": "https://api.anthropic.com", "models": ("claude-",),
+    "anthropic": {"base_url": "https://api.anthropic.com", "models": ("claude-",), "key_field": "anthropic_api_key",
                   "structured_method": "json_schema", "effort": "medium", "judge_effort": "low"},
 }
 # The same for whatever runs on the user's own machine. Not every such server can be made to call a tool, and a thought without a limit takes many minutes.
@@ -205,7 +207,41 @@ _LOCAL = {"structured_method": "json_schema", "thinking_budget": 4_096}
 
 
 def host_of(url: str) -> str:
+    """The hostname for display. Credentials use server_origin instead."""
     return urlsplit(url).hostname or ""
+
+
+def server_origin(url: str) -> str:
+    """The service that may receive a key. Paths may vary within an origin, credentials in a URL are not part of its name."""
+    if not url:
+        return ""
+    try:
+        address = urlsplit(url)
+        host, port = address.hostname, address.port
+    except ValueError:
+        raise ValueError(phrase("setting.no_address")) from None
+    if not host or any(c.isspace() for c in host) or address.scheme not in ("https", "http"):
+        raise ValueError(phrase("setting.no_address"))
+    default = 443 if address.scheme == "https" else 80
+    name = f"[{host}]" if ":" in host else host
+    return f"{address.scheme}://{name}" + (f":{port}" if port not in (None, default) else "")
+
+
+def _same_origin(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    try:
+        return server_origin(left) == server_origin(right)
+    except ValueError:          # a malformed lower layer must not defeat a valid later setting
+        return False
+
+
+def _same_local_server(old: str, new: str) -> bool:
+    """A loopback server can restart on another port. This exception applies only to an explicit local model switch."""
+    if server_origin(old) == server_origin(new):
+        return True
+    a, b = urlsplit(old), urlsplit(new)
+    return a.scheme == b.scheme and a.hostname == b.hostname and a.hostname in ("localhost", "127.0.0.1", "::1")
 
 
 def provider_of(model: str) -> str:
@@ -215,28 +251,77 @@ def provider_of(model: str) -> str:
 
 # --- settings ---
 
-class _Settings(BaseSettings):
+@dataclass(frozen=True)
+class _Setting:
+    name: str
+    value: str = field(repr=False)
+    path: str | None
+
+    def origin(self) -> str:
+        if self.path is None:
+            return phrase("setting.in_environment", name=self.name)
+        return phrase("setting.in_file", name=self.name, path=Path(self.path).resolve())
+
+
+class _Settings(BaseSettings, ABC):
     @classmethod
     def names(cls) -> dict[str, tuple[str, ...]]:
         """{field: the names under which a file can give it}. Not the name of the field itself where it has another one: the .env of an app is full of HOST, SECRET_KEY and OPENAI_MODEL."""
         out = {}
-        for field, info in cls.model_fields.items():
-            alias = info.validation_alias or info.alias or field
-            out[field] = tuple(n.upper() for n in (alias.choices if isinstance(alias, AliasChoices) else [alias]))
+        for name, info in cls.model_fields.items():
+            alias = info.validation_alias or info.alias or name
+            out[name] = tuple(n.upper() for n in (alias.choices if isinstance(alias, AliasChoices) else [alias]))
         return out
 
     @classmethod
+    def resolve(cls, env_file: str | None = None, ignore_empty: bool = True) -> dict[str, _Setting]:
+        """Source priority comes before alias priority. A project using an old name can override a home setting."""
+        names = cls.names()
+        chosen: dict[str, _Setting] = {}
+        bound: dict[str, str] = {}
+        targets: dict[str, str] = {}
+        for path in (*_env_files(env_file), None):
+            source = os.environ if path is None else read_env(path)
+            given = {key.upper(): (key, value) for key, value in source.items() if value or not ignore_empty}
+            layer = {}
+            for key, aliases in names.items():
+                if name := next((n for n in aliases if n in given), None):
+                    layer[key] = _Setting(*given[name], path)
+            if not layer:
+                continue
+            chosen.update(layer)
+            # A later file can change an address without supplying credentials for the new server.
+            targets = cls._targets({key: item.value.strip() for key, item in chosen.items()})
+            for key in layer.keys() & targets.keys():
+                bound[key] = targets[key]
+        for key, address in bound.items():
+            if not _same_origin(address, targets[key]):
+                del chosen[key]
+        return chosen
+
+    @classmethod
+    @abstractmethod
+    def _targets(cls, values: dict[str, str]) -> dict[str, str]:
+        """The address associated with each key at one layer of the settings."""
+
+    @classmethod
     def from_files(cls, env_file: str | None = None, ignore_empty: bool = True):
-        """From the settings files, the later one over the earlier, and the environment over both. Read here and not by pydantic, which gives up on a file that is no UTF-8."""
-        said: dict[str, str] = {}
-        for path in _env_files(env_file):
-            said |= {name.upper(): value for name, value in read_env(path).items() if value or not ignore_empty}        # `NAME=` sets nothing, and so does not take away what another file has set
-        given, took = {name.upper() for name, value in os.environ.items() if value or not ignore_empty}, {}
-        for field, names in cls.names().items():
-            name = next((n for n in names if n in said), None)
-            if name and given.isdisjoint(names) and (said[name] or not ignore_empty):
-                took[(info := cls.model_fields[field]).alias or (names[0] if info.validation_alias else field)] = said[name]
-        return cls(_env_file=None, **took)
+        chosen = cls.resolve(env_file, ignore_empty)
+        return cls._from_settings(chosen)
+
+    @classmethod
+    def _from_settings(cls, chosen: dict[str, _Setting]):
+        names = cls.names()
+        values = {
+            names[key][0] if cls.model_fields[key].validation_alias else key: item.value
+            for key, item in chosen.items()
+        }
+        return cls._validate_values(values)
+
+    @classmethod
+    def _validate_values(cls, values: dict):
+        # BaseSettings otherwise reads the process again, including unrelated variables such as API_KEY.
+        return cls(_build_sources=((InitSettingsSource(cls, values),), values))
 
 
 class ModelSettings(_Settings):
@@ -324,6 +409,30 @@ class ModelSettings(_Settings):
     # Tools of MCP servers that run without a question, by name and with commas. None that writes or that can be sent to an address: nobody would see it.
     mcp_auto_approve: str = Field(default="", alias="KODA_MCP_AUTO_APPROVE")
 
+    @classmethod
+    def _targets(cls, values: dict[str, str]) -> dict[str, str]:
+        local = values.get("local_base_url") or cls.model_fields["local_base_url"].default
+        provider = provider_of(values.get("model") or cls.model_fields["model"].default)
+        addresses = {name: row["base_url"] for name, row in PROVIDER_PROFILES.items()}
+        if gateway := values.get("anthropic_base_url"):
+            addresses["anthropic"] = gateway
+        cloud = values.get("base_url")
+        main = local if values.get("primary") == "local" else cloud or addresses.get(provider, "")
+        return {
+            "api_key": cloud or addresses["openai"],
+            "local_api_key": local,
+            "vision_api_key": values.get("vision_base_url") or main,
+            **{row["key_field"]: addresses[name] for name, row in PROVIDER_PROFILES.items() if "key_field" in row},
+        }
+
+    @classmethod
+    def load(cls, env_file: str | None = None) -> ModelSettings:
+        chosen = cls.resolve(env_file)
+        try:
+            return cls._from_settings(chosen)
+        except ValidationError as e:
+            raise WrongSettings(_wrong(e, chosen)) from None
+
     @property
     def mcp_auto_approve_set(self) -> frozenset[str]:
         return frozenset(x.strip() for x in self.mcp_auto_approve.split(",") if x.strip())
@@ -348,10 +457,7 @@ class ModelSettings(_Settings):
     def _must_be_http(cls, v: str) -> str:
         if v and not v.startswith(("http://", "https://")):
             raise ValueError(phrase("setting.not_http"))
-        try:
-            host_of(v)
-        except ValueError:          # said here, of this one field. Later the error would show all settings, with the keys
-            raise ValueError(phrase("setting.no_address")) from None
+        server_origin(v)
         return v
 
     @field_validator("base_url")
@@ -365,7 +471,11 @@ class ModelSettings(_Settings):
     def model_post_init(self, __context) -> None:
         """Fills in what the user has left open: the address by the name of the model, the rest by what koda knows of the provider there."""
         self._as_before()
-        self.api_key_host = self.api_key_host or host_of(self.base_url or self.address_of("openai"))
+        if not self.api_key_host:
+            self.api_key_host = server_origin(self.base_url or self.address_of("openai"))
+        elif "://" not in self.api_key_host:
+            # A hostname saved by an older koda denotes the default HTTPS service.
+            self.api_key_host = server_origin("https://" + self.api_key_host)
         self.base_url = self.base_url or self.address_of(provider_of(self.model))
         self.structured_method = self.structured_method or self.row.get("structured_method", "function_calling")
         if self.use_responses_api is None:
@@ -392,8 +502,8 @@ class ModelSettings(_Settings):
 
     def who(self, url: str) -> str:
         """Who is at an address: a row of PROVIDER_PROFILES or custom."""
-        hosts = {host_of(row["base_url"]): name for name, row in PROVIDER_PROFILES.items()} | {host_of(self.address_of("anthropic")): "anthropic"}
-        return hosts.get(host_of(url), "custom")
+        hosts = {server_origin(row["base_url"]): name for name, row in PROVIDER_PROFILES.items()} | {server_origin(self.address_of("anthropic")): "anthropic"}
+        return hosts.get(server_origin(url), "custom")
 
     @property
     def cloud(self) -> str:
@@ -430,14 +540,14 @@ class ModelSettings(_Settings):
     @property
     def key_field(self) -> str:
         """The setting that has the key for base_url."""
-        own = {host_of(self.address_of(name)): f"{name}_api_key" for name in ("deepseek", "anthropic")}
-        return own.get(host_of(self.base_url), "api_key")
+        own = {server_origin(self.address_of(name)): row["key_field"] for name, row in PROVIDER_PROFILES.items() if "key_field" in row}
+        return own.get(server_origin(self.base_url), "api_key")
 
     @property
     def cloud_key(self) -> str:
         """The key for base_url, "" when none of the user's was issued for it. The key of one company never goes to another."""
         own = "" if self.key_field == "api_key" else getattr(self, self.key_field)
-        return own or (self.api_key if self.api_key_host == host_of(self.base_url) else "")
+        return own or (self.api_key if self.api_key_host == server_origin(self.base_url) else "")
 
     @field_validator("reasoning_effort")
     @classmethod
@@ -474,20 +584,27 @@ def switch_model(settings: ModelSettings, model: str, provider: str = "", base_u
     values = settings.model_dump()
     if target == "local":
         address = base_url or settings.local_base_url
-        key = settings.local_api_key if host_of(address) == host_of(settings.local_base_url) else "nothing"
+        key = settings.local_api_key if _same_local_server(settings.local_base_url, address) else "nothing"
         values.update(primary="local", local_model=model, local_base_url=address, local_api_key=api_key or key)
     else:
         address = base_url or (settings.base_url if target == settings.cloud else settings.address_of(target))
         if not address:
             raise ValueError(phrase("setting.custom_needs_address"))
         values.update(primary="cloud", model=model, base_url=address)
-    if target != here or host_of(address) != host_of(settings.in_use[1]):
-        first = load_model_settings()           # it can lead back to the server for which the files have them
-        same = first.primary == values["primary"] and host_of(first.in_use[1]) == host_of(address)
-        values.update({name: getattr(first, name) if same else ModelSettings.model_fields[name].default for name in _OF_ONE_SERVER})
-    new = ModelSettings(_env_file=None, **values)  # type: ignore[call-arg]
+    destination = server_origin(address)
+    moved = destination != server_origin(settings.in_use[1])
+    if target != here or moved:
+        first = type(settings).load()           # it can lead back to the server for which the files have them
+        same = first.primary == values["primary"] and server_origin(first.in_use[1]) == destination
+        values.update({name: getattr(first, name) if same else type(settings).model_fields[name].default for name in _OF_ONE_SERVER})
+        if same and target != "local" and first.api_key_host == destination and settings.api_key_host != destination:
+            values.update(api_key=first.api_key, api_key_host=destination)
+        if moved and not settings.vision_base_url:
+            # Images follow the main model. A separate vision key stays with its original endpoint.
+            values["vision_api_key"] = first.vision_api_key if same and not first.vision_base_url else ""
+    new = type(settings)._validate_values(values)
     if api_key and target != "local":
-        new = new.model_copy(update={new.key_field: api_key} | ({"api_key_host": host_of(address)} if new.key_field == "api_key" else {}))
+        new = new.model_copy(update={new.key_field: api_key} | ({"api_key_host": destination} if new.key_field == "api_key" else {}))
     if wrong := unsendable(new):
         raise ValueError(wrong)
     return new
@@ -498,10 +615,7 @@ class WrongSettings(ValueError):
 
 
 def load_model_settings(env_file: str | None = None) -> ModelSettings:
-    try:
-        return ModelSettings.from_files(env_file)
-    except ValidationError as e:
-        raise WrongSettings(_wrong(e)) from None
+    return ModelSettings.load(env_file)
 
 
 def unread_settings() -> Iterator[tuple[Path, int]]:
@@ -530,6 +644,10 @@ class LangfuseSettings(_Settings):
     public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
     secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY", repr=False)
 
+    @classmethod
+    def _targets(cls, values: dict[str, str]) -> dict[str, str]:
+        return dict.fromkeys(("public_key", "secret_key"), values.get("host", ""))
+
     @property
     def enabled(self) -> bool:
         return bool(self.host and self.public_key and self.secret_key)
@@ -541,11 +659,8 @@ def load_langfuse_settings(env_file: str | None = None) -> LangfuseSettings:
 
 def origin(name: str) -> str:
     """Where a setting has its value from, for the user who has to change it. "" for one nobody has given. name: of the field or of the variable."""
-    names = ModelSettings.names().get(name) or (name.upper(),)
-    if name := next((n for n in names for given in os.environ if given.upper() == n and os.environ[given]), ""):
-        return phrase("setting.in_environment", name=name)
-    found = ((path, n) for path in reversed(_env_files()) for n, value in read_env(path).items() if n.upper() in names and value)
-    return next((phrase("setting.in_file", path=Path(path).resolve(), name=n) for path, n in found), "")
+    key = next((k for k, names in ModelSettings.names().items() if name.upper() in names), name)
+    return item.origin() if (item := ModelSettings.resolve().get(key)) else ""
 
 
 def unsendable(settings: ModelSettings) -> str:
@@ -572,7 +687,7 @@ def reasons(e: ValidationError) -> str:
     return "; ".join(wrong["msg"].removeprefix("Value error, ") for wrong in e.errors())
 
 
-def _wrong(e: ValidationError) -> str:
+def _wrong(e: ValidationError, chosen: dict[str, _Setting]) -> str:
     """Each wrong setting with the place it was read in. No key is shown."""
     lines = []
     for wrong in e.errors():
@@ -581,6 +696,6 @@ def _wrong(e: ValidationError) -> str:
         shown = field and ModelSettings.model_fields[field].repr
         # Of no single one the value would be all settings, with the keys.
         lines.append(phrase("setting.wrong", name=names[0], value=redact(str(wrong["input"]))[0] if shown else "…", why=why) if at else phrase("setting.wrong_together", why=why))
-        if where := origin(names[0]):
-            lines.append("  " + phrase("setting.read_in", place=where))
+        if source := chosen.get(field):
+            lines.append("  " + phrase("setting.read_in", place=source.origin()))
     return "\n".join(lines)

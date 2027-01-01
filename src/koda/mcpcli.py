@@ -5,7 +5,6 @@ import argparse
 import asyncio
 import json
 import shlex
-import sys
 from contextlib import suppress
 
 from .cli import _err, _say
@@ -80,8 +79,9 @@ def _spec_from_args(args) -> tuple[str, dict]:
         if not (key and given):
             raise ValueError(phrase("mcp.wrong.not_a_variable", variable=e))
         spec["env"] = {**(spec.get("env") or {}), key.strip(): value}
-    if args.timeout:
+    if args.timeout is not None:
         spec["startup_timeout"] = args.timeout
+    filled(spec, {})          # --no-probe still has to produce a usable definition
     return name, spec
 
 

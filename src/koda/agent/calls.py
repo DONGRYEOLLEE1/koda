@@ -21,7 +21,9 @@ from ..credentials import MASK, redact
 from ..denygate import check_command
 from ..diffs import shortened
 from ..facts import fact, joined, said
+from ..mcp import ServerGone
 from ..notes import AGREED, CALL
+from ..proc import exit_code
 from ..prompts import note_text
 from ..textfile import both_ends, printable
 from ..threads import in_thread
@@ -32,7 +34,7 @@ from ..tools.filesystem import CUT_MARKS
 from ..tools.sandbox import can_seal
 from ..transcript import _sendable
 from ..words import phrase
-from .toollog import short
+from .toollog import McpWrite, ToolLog, short
 
 
 def tool_error(call: dict, text: str, fate: str = "never") -> ToolMessage:
@@ -54,8 +56,8 @@ class Gate:
         self._approver, self._about, self._takes_away = approver, about or {}, takes_away
         self.root, self._log = root, log
         self._auto = getattr(approver, "auto", False)                   # --yolo: nobody is there to be asked
-        self._mcp_auto = frozenset(mcp_auto_approve) - OWN_TOOLS       # read-only tools of MCP servers the user has opted in
-        self._only_read = self._mcp_auto & frozenset(only_read)
+        self.mcp_auto = frozenset(name for name in mcp_auto_approve if name.startswith("mcp__")) - OWN_TOOLS
+        self._only_read = self.mcp_auto & frozenset(only_read)
         self._on_wait, self._on_refused, self.on_changed = on_wait, on_refused, on_changed
         self._told: set[str] = set()                                    # files the agent has been warned about
         self._in_words = False      # the user has answered to a call of this reply with something else than yes or no
@@ -86,7 +88,14 @@ class Gate:
         return self._refuse(call, note_text("needs_a_person", reason=reason)) if tier and self._auto else None
 
     def asks(self, call: dict) -> bool:
-        return call["name"] not in self._mcp_auto and self.may_change(call)
+        return call["name"] not in self.mcp_auto and self.may_change(call)
+
+    def mcp_write(self, call: dict) -> McpWrite | None:
+        if not call["name"].startswith("mcp__") or not self.may_change(call):
+            return None
+        if self._log is None:
+            self._log = ToolLog(self.root)
+        return self._log.mcp_write(call)
 
     def may_change(self, call: dict) -> bool:
         """Even a preapproved server can change the workspace. Permission cannot recover its previous contents. When the server as well says that a tool
@@ -273,7 +282,6 @@ class Output:
 
 # --- how a command is run here ---
 
-_EXIT = re.compile(r"exit_code=(\d+)")      # how the result of a command begins
 _ADDED = 60         # characters that a command may need more to go well. Behind more than that stands other work
 
 
@@ -292,15 +300,15 @@ class Ways:
 
     def __init__(self, root=None):
         self._root = root
-        self._failed: dict[str, str] = {}       # commands that have failed since the last edit, with their exit codes
+        self._failed: dict[str, int] = {}       # commands that have failed since the last edit, with their exit codes
 
     def noted(self, call: dict, result: ToolMessage) -> ToolMessage:
         if call["name"] in EDIT_TOOLS and result.status != "error":
             self._failed.clear()            # what goes well now may do so because of it
-        elif call["name"] == "run_command" and (ended := _EXIT.match(result.content)):
+        elif call["name"] == "run_command" and result.status != "error" and (code := exit_code(call["name"], result.content)) is not None:
             command = re.split(r" (?:2>&1|\|)", " ".join(command_text(call["args"]).split()))[0]         # what only reads its output is no part of it
-            if ended[1] != "0":
-                self._failed[command] = ended[1]
+            if code:
+                self._failed[command] = code
             elif failed := next((f for f in self._failed if _adds_to(f, command)), ""):
                 code = self._failed.pop(failed)
                 if not is_read_only(failed, self._root):
@@ -336,6 +344,18 @@ def _in_vain(tool, why: str):
     def fails(**args):
         raise ToolException(why)
     return tool.model_copy(update={"func": fails, "coroutine": None})
+
+
+def _watch_write(tool, write: McpWrite):
+    """Observe the transport error before LangChain turns it into text. Never change another turn's shared tool."""
+    def failed(error):
+        if isinstance(error, ServerGone) and error.uncertain:
+            write.uncertain = True
+            return f"{error}\n{fact('mcp_uncertain', tools=tool.name)}"
+        handler = tool.handle_tool_error
+        return handler(error) if callable(handler) else handler if isinstance(handler, str) else str(error)
+
+    return tool.model_copy(update={"handle_tool_error": failed})
 
 
 class Calls:
@@ -400,6 +420,17 @@ class Calls:
             return tool_error(call, note_text("no_such_tool", tool=call["name"], tools=", ".join(self.tools)))
         if wrong := _wrong(tool, call["args"]):     # before a person is asked about a call that cannot run
             return tool_error(call, wrong)
+        if write := self.gate.mcp_write(call):
+            async with write.lock:
+                if write.uncertain:
+                    return self.gate._refuse(call, fact("mcp_uncertain", tools=tool.name))
+                result = await self._invoke(call, _watch_write(tool, write))
+                if write.uncertain:
+                    result.additional_kwargs["fate"] = "cut"
+                return result
+        return await self._invoke(call, tool)
+
+    async def _invoke(self, call: dict, tool) -> ToolMessage:
         try:
             if refused := await self.gate.refusal(call):
                 return refused

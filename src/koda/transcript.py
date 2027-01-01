@@ -7,14 +7,19 @@ such entries the view only grows at its end, which is what a server's prompt cac
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import sys
 import time
-from collections.abc import Container
+from collections.abc import Container, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages.ai import UsageMetadata
+from pydantic import TypeAdapter, ValidationError
+from pydantic_core import from_json
 
 from .notes import note, note_kind
 from .prompts import note_text
@@ -41,6 +46,7 @@ SUMMARY = "record"          # the kind of the entry that holds a summary of the 
 ENDS = 1_000                # characters that stay of a long text once it is out of sight: of an old result, or of an old request in a summary
 _HALF = re.compile("[\ud800-\udfff]")
 FAILED = "Error: "           # in front of a result whose call has failed, for the model: only Claude's API has a field for it
+_USAGE = TypeAdapter(UsageMetadata)
 
 
 @dataclass
@@ -52,6 +58,8 @@ class Entry:
     data: dict
     at: float = field(default_factory=time.time)
     _message: BaseMessage | None = None
+    _legacy_escapes: bool = False
+    _orphan: bool = False
 
     def measured_by(self, meter: str) -> bool:
         """A count belongs to one model at one address. Earlier versions did not record which."""
@@ -61,18 +69,98 @@ class Entry:
     def message(self) -> BaseMessage:
         """The message this entry stands for. The same whether the entry was just made or read back from disk, or the prompt cache would miss after a resume."""
         if self._message is None:
-            d = self.data
+            # A legacy escaped surrogate can be retained on disk but cannot go into a UTF-8 model request.
+            d = _sendable(self.data) if self._legacy_escapes else self.data
             if self.kind == "user":
                 self._message = HumanMessage(d["text"])
             elif self.kind == "note":
                 self._message = note(d["note"], d["text"])
             elif self.kind == "ai":
                 extra = {"reasoning_content": d["thinking"]} if d.get("thinking") else {}
-                self._message = AIMessage(d.get("content") or "", tool_calls=[{**c, "type": "tool_call"} for c in d.get("calls") or []],
+                calls = [{"id": c["id"], "name": c["name"], "args": c["args"], "type": "tool_call"} for c in d.get("calls") or []]
+                self._message = AIMessage(d.get("content") or "", tool_calls=calls,
                                           additional_kwargs=extra, usage_metadata=d.get("usage"), response_metadata=d.get("meta") or {})
             else:
                 self._message = ToolMessage(d["content"], tool_call_id=d["call"], name=d.get("name"), status="success" if d.get("ok", True) else "error")
         return self._message
+
+
+def _content(value) -> bool:
+    return isinstance(value, str) or isinstance(value, list) and all(isinstance(block, (str, dict)) and isinstance(_words(block), str) for block in value)
+
+
+def _clean_metadata(data: dict) -> bool:
+    """A broken token count should cost the count alone. Return whether any metadata was lost."""
+    changed = False
+    if data.get("meta") is not None and not isinstance(data["meta"], dict):
+        data["meta"], changed = {}, True
+    if data.get("usage") is not None:
+        try:
+            _USAGE.validate_python(data["usage"], strict=True)
+        except ValidationError:
+            data["usage"], changed = None, True
+    return changed
+
+
+def _readable(entry: Entry) -> bool:
+    """Check the fields readers index directly. Leave unfamiliar kinds and optional fields alone."""
+    d = entry.data
+    match entry.kind:
+        case "user":
+            return isinstance(d.get("text"), str)
+        case "note":
+            return isinstance(d.get("text"), str) and isinstance(d.get("note"), str)
+        case "ai":
+            calls = d.setdefault("calls", [])
+            if not _content(d.get("content")) or not isinstance(calls, list):
+                return False
+            for c in calls:
+                if not (isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("id"), str) and isinstance(c.get("args"), dict)):
+                    return False
+            return True
+        case "tool":
+            return (_content(d.get("content")) and isinstance(d.get("call"), str)
+                    and isinstance(d.setdefault("name", None), str | None) and isinstance(d.setdefault("ok", False), bool))
+        case "short":
+            limits = d.get("limits")
+            return isinstance(limits, dict) and all(k.isdecimal() and int(k) < entry.n and type(v) is int and v >= 0 for k, v in limits.items())
+        case "record":
+            return isinstance(d.get("text"), str) and type(d.get("keep")) is int and 0 <= d["keep"] <= entry.n
+        case "change":
+            return isinstance(d.get("call"), str) and isinstance(d.get("args"), dict)
+        case "head":
+            return isinstance(d.get("system"), str)
+        case "snapshot":
+            return isinstance(d.get("checkpoint"), str)
+        case "edit":
+            return isinstance(d.get("path"), str) and isinstance(d.get("found"), str) and isinstance(d.get("left", False), str | None)
+        case "agent":
+            return isinstance(d.get("id"), str) and ("call" not in d or isinstance(d["call"], str) and isinstance(d.get("title"), str))
+    return True
+
+
+def _read_entry(line: bytes, position: int, bound: int, gap: bool) -> Entry | None:
+    legacy = False
+    try:
+        data = from_json(line, cache_strings=False)
+    except ValueError:
+        # Existing logs may contain escaped lone surrogates or deeper nesting than the fast reader accepts.
+        data = json.loads(line.decode("utf-8"))
+        legacy = True
+    if not isinstance(data, dict):
+        return None
+    # A numbered replacement can retry the same position after a torn write. An unnumbered result
+    # cannot tell us whether an unreadable row contained a different reply reusing the same ids.
+    orphan = gap and "n" not in data
+    n, at, kind = data.pop("n", position), data.pop("at", 0.0), data.pop("kind", None)
+    if type(n) is not int or not position <= n <= bound or not isinstance(kind, str):
+        return None
+    if type(at) not in (int, float) or not math.isfinite(at):
+        at = 0.0
+    entry = Entry(n, kind, data, at)
+    entry._legacy_escapes = legacy
+    entry._orphan = orphan and kind == "tool"
+    return entry if _readable(entry) else None
 
 
 def _words(block) -> str:
@@ -150,6 +238,54 @@ def shown(e: Entry, limits: dict[int, int]) -> BaseMessage:
     return e.message.model_copy(update={"additional_kwargs": {k: v for k, v in e.message.additional_kwargs.items() if k != "reasoning_content"}})
 
 
+def breaks_reply(e: Entry) -> bool:
+    """A result cannot cross a new reply, a turn boundary or a gap in the log."""
+    return e.kind in ("ai", "user", "end", "gone") or e.kind == "note" and e.data["note"] == "stopped"
+
+
+def _matches(call: dict, result: Entry) -> bool:
+    """Older results can lack the tool's name."""
+    return not result._orphan and (not result.data.get("name") or result.data["name"] == call["name"])
+
+
+def _by_id(calls: list[dict]) -> dict[str, dict]:
+    """A duplicate inside a single reply leaves its results ambiguous. Live replies already have distinct ids."""
+    indexed = {c["id"]: c for c in calls}
+    return indexed if len(indexed) == len(calls) else {}
+
+
+def answered_calls(entries: list[Entry], *, only: Entry | None = None) -> Iterator[tuple[Entry, dict, Entry]]:
+    """Yield (reply, call, result) in result order. Servers can restart their numbering at each reply. For one reply, pass the full log and its entry."""
+    reply, pending = None, {}
+    for n in range(only.n if only else 0, len(entries)):
+        e = entries[n]
+        if breaks_reply(e):
+            if only and e is not only:
+                break
+            reply = e if e.kind == "ai" else None
+            pending = _by_id(reply.data["calls"]) if reply else {}
+        elif e.kind == "tool" and reply and (call := pending.pop(e.data["call"], None)):
+            if _matches(call, e):
+                yield reply, call, e
+
+
+def _paired(entries: list[Entry]) -> list[Entry]:
+    """A server rejects an orphan result or a call missing its result. Keep the original evidence in the log."""
+    results: dict[int, list[int]] = {}
+    for reply, _, result in answered_calls(entries):
+        results.setdefault(reply.n, []).append(result.n)
+    keep = set()
+    for e in entries:
+        if e.kind == "ai" and e.data["calls"]:
+            ids = results.get(e.n, ())
+            if len(ids) == len(e.data["calls"]):
+                keep.add(e.n)
+                keep.update(ids)
+        elif e.kind in ("ai", "user", "note"):
+            keep.add(e.n)
+    return [e for e in entries if e.n in keep]
+
+
 class Transcript:
     """path None: a conversation that is not kept, such as a sub-agent's."""
 
@@ -158,6 +294,7 @@ class Transcript:
         self.entries: list[Entry] = []
         self._size = 0              # of the file, as far as this process has read or written it
         self._torn = False          # the file ends in the middle of a line, which koda was writing when it was killed
+        self.damaged = False        # the user should check the recovered history before continuing
         self.writing = ""           # the reply that is on its way, as far as it stands on the screen
         self.reads: dict = {}       # of the newest step, by call, until a reply has come to a request that showed them, see seen.pending_reads()
         self.held: dict[int, int] = {}      # limits for a single request, see Context.room_for_a_memo(). The log does not hear of them
@@ -198,6 +335,11 @@ class Transcript:
         """Whether another koda has written to the file."""
         return self.path is not None and self.path.is_file() and self.path.stat().st_size != self._size
 
+    @property
+    def intact(self) -> bool:
+        """Whether a copy can safely take the original file's place."""
+        return not self.damaged and not self._torn
+
     def user(self, text: str) -> Entry:
         return self.add("user", text=text, **({"decided": True} if isinstance(text, Decided) else {}))
 
@@ -228,14 +370,60 @@ class Transcript:
         """A log from disk. Nothing is written, because another koda may be at work in this session: see mend()."""
         t = cls(path)
         data = path.read_bytes()
-        text, t._size = data.decode("utf-8", "replace"), len(data)
-        for line in text.split("\n"):       # splitlines() would also end a line at U+2028, which JSON leaves as it is
-            try:
-                d = json.loads(line)
-                t.entries.append(Entry(len(t.entries), d.pop("kind"), {k: v for k, v in d.items() if k not in ("n", "at")}, d.get("at") or 0.0))
-            except (ValueError, KeyError, AttributeError):
+        t._size, t._torn = len(data), bool(data) and not data.endswith(b"\n")
+        lines = data.split(b"\n")
+        has_head = gap = False
+        waiting = {}
+        # A gap is real only when a later number proves it. A torn write can be retried with the very same number.
+        # Count only the physical lines up to this one. Appending must never make an old, impossible number valid.
+        for index, line in enumerate(lines):
+            if not line:
                 continue
-        t._torn = bool(text) and not text.endswith("\n")
+            position = len(t.entries)
+            try:
+                entry = _read_entry(line, position, max(1, 2 * index), gap)
+            except (ValueError, RecursionError, OverflowError):
+                if t._torn and index == len(lines) - 1:
+                    break
+                entry = None
+            if entry is None or entry.kind == "facts" and not has_head:
+                t.damaged = True
+                gap = True
+                continue
+            if entry.kind == "head":
+                has_head = True
+            if entry.kind == SUMMARY:
+                # A damaged cutoff must not hide a call while keeping its result in the prompt.
+                kept = (t.entries[i].kind for i in range(entry.data["keep"], position))
+                if next((kind for kind in kept if kind in MESSAGES), None) == "tool":
+                    entry.kind, entry.data = "gone", {}
+                    t.damaged = True
+                # The ratio and its inverse scale counts of objects in memory.
+                ratio = entry.data.get("ratio", 1)
+                if type(ratio) not in (int, float) or not 1 / sys.maxsize <= ratio <= sys.maxsize:
+                    entry.data.pop("ratio")
+                    t.damaged = True
+            if entry.kind == "tool":
+                call = waiting.pop(entry.data["call"], None)
+                if call is None or not _matches(call, entry):
+                    entry._orphan = True
+                    t.damaged = True
+            elif entry.kind in ("ai", "user", "end", "note"):
+                gap = False
+                if waiting:
+                    t.damaged = True
+                    waiting.clear()
+                if entry.kind == "ai":
+                    t.damaged |= _clean_metadata(entry.data)
+                    waiting = _by_id(entry.data["calls"])
+                    if entry.data["calls"] and not waiting:
+                        # Even an unnumbered log needs this boundary. No result can belong to the earlier reply.
+                        t.damaged = True
+                        entry.kind, entry.data = "gone", {}
+            if entry.n > position:
+                t.damaged = True
+                t.entries.extend(Entry(n, "gone", {}, 0.0) for n in range(position, entry.n))
+            t.entries.append(entry)
         return t
 
     def end(self) -> None:
@@ -322,17 +510,29 @@ class Transcript:
             self.tool(ToolMessage(text, tool_call_id=call["id"], name=call["name"], status="error", additional_kwargs=more))
 
     def open_calls(self) -> list[dict]:
-        """Calls of the last reply without a result."""
-        last = next((e for e in reversed(self.entries) if e.kind == "ai"), None)
-        if last is None:
+        """Only this turn can still need a cut result, even when a missing entry was its original result."""
+        last = next((e for e in reversed(self.entries) if e.kind != "gone" and breaks_reply(e)), None)
+        if last is None or last.kind != "ai":
             return []
         done = {e.data["call"] for e in self.entries[last.n + 1:] if e.kind == "tool"}
-        return [c for c in last.data.get("calls") or [] if c["id"] not in done]
+        return [call for key, call in _by_id(last.data["calls"]).items() if key not in done]
 
     def call_of(self, result: Entry) -> dict:
-        """The call a result has come from. Of the reply before it, because some servers number the calls of every reply from 0."""
-        reply = next((e for e in reversed(self.entries[:result.n]) if e.kind == "ai"), None)
-        return next((c for c in reply.data["calls"] if c["id"] == result.data["call"]), {}) if reply else {}
+        """Look back only as far as the reply that can own this result."""
+        key = result.data["call"]
+        for n in range(result.n - 1, -1, -1):
+            reply = self.entries[n]
+            if reply.kind == "tool":
+                if reply.data["call"] == key:          # the first result took this call
+                    break
+            elif breaks_reply(reply):
+                if reply.kind == "ai":
+                    calls = reply.data["calls"]
+                    call = calls[0] if len(calls) == 1 else _by_id(calls).get(key)
+                    if call and call["id"] == key and _matches(call, result):
+                        return call
+                break
+        return {}
 
     def unread(self) -> list[Entry]:
         """The results of the newest step, while the agent has not answered to them."""
@@ -382,7 +582,8 @@ class Transcript:
 
     def steps(self) -> list[Entry]:
         """The messages the model still sees."""
-        return [e for e in self.entries[self.start:] if e.kind in MESSAGES]
+        entries = self.entries[self.start:]
+        return _paired(entries) if self.damaged else [e for e in entries if e.kind in MESSAGES]
 
     def view(self, *more: HumanMessage) -> list[BaseMessage]:
         """The messages of the next request, without the system message. more: stands at the end of this one request and is not kept."""

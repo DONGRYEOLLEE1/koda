@@ -9,12 +9,14 @@ from pydantic import BaseModel, Field
 from rich.cells import cell_len
 
 from ..config import load_model_settings
-from ..llm import astructured, build_model, close_connections, match_local_server, no_default
+from ..connections import connections
+from ..llm import astructured, build_model, match_local_server, no_default
 from ..letters import foreign, strange
 from ..memory import Memory, WouldLose, quoted
 from ..prompts import load_prompt, note_text
 from ..session import Session
 from ..textfile import both_ends, tame
+from ..tracing import private_trace
 from ..transcript import text_of
 
 _TITLE_CELLS = 60       # that a title has at most. A Korean or Chinese letter takes two
@@ -35,6 +37,11 @@ def _fast_model(settings):
 async def make_title(task: str, answer: str = "", settings=None, model=None) -> str:
     """A title for the session, made of a request and its answer. "" when there is too little to go by or the call fails: then the list shows the first words of the request.
     A small model slips into another language, or thinks aloud. Told of it, it mends that."""
+    with private_trace():
+        return await _title(task, answer, settings, model)
+
+
+async def _title(task, answer, settings, model) -> str:
     try:
         talk, model = [SystemMessage(load_prompt("session_title")), HumanMessage(f"[request]\n{task[:4000]}\n\n[answer]\n{answer[:500]}")], model or _fast_model(settings)
         for _ in range(2):
@@ -71,30 +78,46 @@ def _kept(memory: Memory, text: str, f: _Found) -> bool:
         return memory.remember(text, f.scope)
 
 
+def _review_tail(turns: list[dict]) -> tuple[str, list[str]]:
+    """The exact suffix sent to the reviewer and the user words visible in it, before any turn can change."""
+    lines, evidence, left = [], [], _REVIEW
+    for turn in reversed(turns):
+        task, answer = turn["task"], ""
+        if turn.get("verdict") not in ("fail", "unverified"):
+            answer = f"\n[koda] {both_ends(turn.get('answer') or '', _ANSWER)}"
+        line = f"{_USER} {task}{answer}"
+        lines.append(line[max(0, len(line) - left):])
+        visible = left - len(answer)
+        if visible > 0:
+            evidence.append(task[-visible:])
+        left -= len(line) + 1       # the newline between turns
+        if left < 0:
+            break
+    return "\n".join(reversed(lines)), evidence
+
+
 async def review_session(session: Session, memory: Memory, settings=None) -> list[tuple[str, str]]:
     """What the turns since the last review said that later sessions should know: [(scope, text)] as saved.
     An entry whose proof does not stand in the user's own words is skipped, because a wrong memory misleads every session after it."""
-    turns, lines = session.turns[session.reviewed:], []
+    end = len(session.turns)
+    turns = session.turns[session.reviewed:end]
     if not turns:
         return []
-    for t in turns:
-        lines.append(f"{_USER} {t['task']}")
-        if t.get("verdict") not in ("fail", "unverified"):
-            lines.append(f"[koda] {both_ends(t.get('answer') or '', _ANSWER)}")
-    text = f"[Already remembered]\n{memory.read() or '(none)'}\n\n" + "\n".join(lines)[-_REVIEW:]
-    try:
-        review = await astructured(_fast_model(settings), _Review, [SystemMessage(load_prompt("memory_review")), HumanMessage(text)])
-    finally:
-        await close_connections()
+    tail, evidence = _review_tail(turns)
+    text = f"[Already remembered]\n{memory.read() or '(none)'}\n\n{tail}"
+    async with connections():
+        with private_trace():
+            review = await astructured(_fast_model(settings), _Review, [SystemMessage(load_prompt("memory_review")), HumanMessage(text)])
     if review is None:
         return []
-    session.reviewed = len(session.turns)
-    said, saved = "\n".join(t["task"] for t in turns), []
+    # The model saw only the tail up to this point. New turns still need their own review.
+    session.reviewed = max(session.reviewed, end)
+    saved = []
     for f in review.found:
         proof = f.evidence[label.end() if (label := _LABEL.match(f.evidence)) else 0:].replace(_USER, "").strip()
         text = proof if foreign(f.text, proof) else f.text      # a later session would slip into that language
         try:
-            if quoted(proof, said) and _kept(memory, text, f):
+            if any(quoted(proof, words) for words in evidence) and _kept(memory, text, f):
                 saved.append((f.scope, text))
         except ValueError:          # a full memory, a secret, or nothing that this could replace
             continue

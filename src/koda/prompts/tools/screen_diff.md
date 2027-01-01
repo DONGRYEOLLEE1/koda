@@ -3,3 +3,9 @@ Compares two renders by their DOM boxes. Pass different PNG paths from render_pa
 
 ## needs_vision
 This comparison needs a new image parse. The current model accepts only text. Compare two renders with DOM data or two saved parses, or tell the user that a model with image input needs to be set with VISION_MODEL.
+
+## incomplete
+The screenshot, DOM and metadata cannot be verified as one capture. Render the page again under a new name before comparing.
+
+## changed
+The image or capture changed during analysis. Check the current file and try again.

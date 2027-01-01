@@ -457,14 +457,16 @@ def open_session(ws: Workspace, session_id: str | None, go_on: bool = False) -> 
         _err(phrase("session.unreadable", session=session_id, why=unforeseen(e)))
         return None
     _err(phrase("session.goes_on", session=session.id, n=len(session.turns)))
+    if session.transcript.damaged:
+        _err(phrase("session.damaged", session=session.id))
     return session
 
 
 def _run_turn(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: str, **mcp) -> tuple[dict | None, bool, bool | None]:
     """(result, whether the user has stopped it, whether it was saved). No result when the turn broke off, None for saved when there was nothing to save."""
     try:
-        with turn.session.working():        # until it is stored. In between another window would take it for one that was cut off
-            return _play(turn, ws, approver, ask, failed, **mcp)
+        with turn.running() as started:
+            return _play(turn, ws, approver, ask, failed, **mcp, **started)
     except SessionBusy as e:        # nothing of this turn has happened, and the record belongs to the koda that is at work
         _err(f"\n{said(e)}")
     except OSError as e:
@@ -493,7 +495,7 @@ def _play(turn: SessionTurn, ws: Workspace, approver, ask: TerminalAsk, failed: 
         with MarkdownStreamRenderer() if _use_rich_renderer() else PlainRenderer() as renderer:
             ask.renderer, on_phase = renderer, _Quiet(renderer.on_phase, approver)
             result = asyncio.run(_run_with_heartbeat(
-                run_task(turn.task, ws, approver, renderer.on_token, on_phase, extra_callbacks=[_Replies(renderer)], **mcp, **turn.begin()),
+                run_task(turn.task, ws, approver, renderer.on_token, on_phase, extra_callbacks=[_Replies(renderer)], **mcp),
                 on_phase, approver,
             ))
             with _undisturbed():
@@ -546,7 +548,7 @@ def _cmd_run(args) -> int:
     settings = load_model_settings()
     result, stopped, _ = _run_turn(
         SessionTurn(session, printable(args.task)), ws, approver, ask, "run",
-        mcps_dir=None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), settings=settings,
+        mcps_dir=None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), settings=settings, generate_title=sys.stdout.isatty(),
     )
     if result is None:
         if session.turns:
@@ -777,7 +779,7 @@ def _cmd_chat(args) -> int:
             _err(_CHAT_COMMANDS if name == "/help" else f"{phrase('chat.unknown_command', command=name)}\n{_CHAT_COMMANDS}")
             continue
 
-        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "turn", mcp_tools=mcp_tools, settings=settings)
+        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "turn", mcp_tools=mcp_tools, settings=settings, generate_title=interactive)
         if saved is not None:
             unsaved = not saved         # what a turn could not write goes with the next that can
         if stopped and ask.typed:       # as the terminal itself forgets on Ctrl+C what was typed ahead

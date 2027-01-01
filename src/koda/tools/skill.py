@@ -16,11 +16,7 @@ def make_skill_tools(skills: list[Skill]) -> list:
 
     @tool
     def skill(name: str) -> str:
-        """Loads the full instructions of a skill that is relevant. Call it only when you judge that there is a skill that has to do with the current request.
-
-        Args:
-            name: The name of the skill to load
-        """
+        """Load a named skill's full instructions only when relevant to this request."""
         s = by_name.get(name)
         if s is None:
             raise ToolException(f"There is no skill '{name}'. Skills you can use:\n{names_list}")

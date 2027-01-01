@@ -367,3 +367,63 @@ def test_cli_exit_matches_stored_turn_for_read_only_and_incomplete_work(tmp_path
     assert stored["verdict"] == verdict
     if verdict:
         assert f"verdict: {verdict}" in proc.stdout
+
+
+def test_parallel_streams_own_their_connection_and_provider_key(monkeypatch):
+    import httpx
+    from koda.config import switch_model
+    from koda.connections import clients, connections
+    from koda.llm import remember_window, window_of
+
+    a = ModelSettings(model="same", base_url="https://one.example/v1", api_key="first-key", extra_body={"flag": 1})
+    b = switch_model(a, "same", "custom", "https://two.example/v1", "second-key")
+    observed, opened = {}, {}
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, gate):
+            self.gate = gate
+
+        async def __aiter__(self):
+            yield f'data: {json.dumps(chunk({"content": "first"}))}\n\n'.encode()
+            await self.gate.wait()
+            for part in text("last"):
+                yield f'data: {json.dumps(part)}\n\n'.encode()
+            yield b'data: [DONE]\n\n'
+
+    async def turn(settings, ready, gate):
+        async def answer(request):
+            body = json.loads(request.content)
+            observed[request.url.host] = (request.headers["authorization"], body.get("flag"))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream(gate))
+
+        async with connections():
+            client = clients().http = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            opened[settings.base_url] = client
+            model = build_model(settings)
+            if settings is a:
+                remember_window(model, 8192)
+            parts = []
+            async for piece in model.astream("hello"):
+                parts.append(piece.content)
+                ready.set()
+            assert not client.is_closed
+            return "".join(parts)
+
+    async def scenario():
+        first, second, gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        one = asyncio.create_task(turn(a, first, gate))
+        two = asyncio.create_task(turn(b, second, gate))
+        async with asyncio.timeout(8):
+            await asyncio.gather(first.wait(), second.wait())
+            one.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await one
+            assert opened[a.base_url].is_closed and not opened[b.base_url].is_closed
+            assert window_of(a, "same") == 8192 and window_of(b, "same") == b.context_budget_tokens
+            gate.set()
+            assert await two == "firstlast"
+        assert opened[b.base_url].is_closed
+
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+    asyncio.run(scenario())
+    assert observed == {"one.example": ("Bearer first-key", 1), "two.example": ("Bearer second-key", None)}

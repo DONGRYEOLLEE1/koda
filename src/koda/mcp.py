@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import errno
 import hashlib
 import json
 import os
 import re
-import shlex
-import shutil
 import socket
 import ssl
 import threading
@@ -24,16 +21,31 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
 from . import trust
-from .artifacts import redact
-from .config import _env_files, in_the_way, koda_home, read_env, store_of
+from .credentials import redact
+from .config import in_the_way, store_of
 from .facts import Fact, fact, in_words
+from .mcpconfig import (
+    ENV_REF,
+    checked_switch,
+    config_path as config_path,
+    definitions_in,
+    env_values,
+    filled as filled,
+    find_config as find_config,
+    mcp_dirs as mcp_dirs,
+    merged,
+    read_servers as read_servers,
+    remove_config as remove_config,
+    set_enabled as set_enabled,
+    user_dir,
+    write_config as write_config,
+)
 from .proc import before_a_signal
 from .prompts import load_prompt
-from .textfile import tame, write_atomic
+from .textfile import tame
 from .transcript import _sendable
 from .words import phrase
 
-_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _ADDRESS = re.compile(r"((?<!\w)\w[\w+.-]*://)(?:[^\s/@'\"]*@)?([^\s/?#'\"]+)[^\s'\"]*")
 _HEADER = re.compile(r"\bb'[^']*'|\bb\"[^\"]*\"")         # as httpx repeats one that it refuses
 _LOG_BYTES = 4 * 1024 * 1024        # of the stderr of the servers. A longer log begins anew when the next one starts
@@ -58,207 +70,6 @@ def log_size(path: Path) -> int:
         return 0
 
 
-def _env_values(project: bool = True) -> dict:
-    """What ${NAME} stands for: the .env files, and the environment on top of them. project: with that of the folder, which has no say in the user's own servers."""
-    values: dict = {}
-    for f in _env_files():
-        if project or f != ".env":
-            values.update({name: value for name, value in read_env(f).items() if value})
-    return values | os.environ
-
-
-def _expand(spec, values: dict):
-    """A variable that is not set stays as it is, so that it can be named."""
-    if isinstance(spec, str):
-        return _ENV_REF.sub(lambda m: values.get(m[1], m[0]), spec)
-    if isinstance(spec, dict):
-        return {k: _expand(v, values) for k, v in spec.items()}
-    if isinstance(spec, list):
-        return [_expand(v, values) for v in spec]
-    return spec
-
-
-_HTTP = {"http", "streamable-http", "streamable_http"}      # the names programs have for one way to a server
-# What a value has to be, and an example. Another kind would only come out when the server is started, in the words of a library.
-_KINDS = {
-    "command": (str, '"…"'), "args": (list, '["…"]'), "env": (dict, '{"…": "…"}'), "cwd": (str, '"…"'), "url": (str, '"…"'), "headers": (dict, '{"…": "…"}'),
-    "type": (str, '"…"'), "transport": (str, '"…"'), "enabled": (int, "true"), "disabled": (int, "true"), "startup_timeout": ((int, float), "30"), "tool_timeout": ((int, float), "30"),
-}
-
-
-def filled(spec, values: dict | None = None) -> dict:
-    """A definition with its variables, the transport its address or command stands for, and `npx -y pkg` in one line taken apart.
-    Other programs say `type` for the transport and `disabled` for what koda calls enabled."""
-    if not isinstance(spec, dict):
-        raise ValueError(fact("server_no_object"))
-    spec = {k: v for k, v in _expand(spec, _env_values() if values is None else values).items() if v is not None}
-    for name, (kind, example) in _KINDS.items():
-        if name in spec and not isinstance(spec[name], kind):
-            if spec[name]:
-                raise ValueError(fact("server_bad_value", name=name, example=example))
-            del spec[name]          # `"env": []` or `"args": ""`, where a program had nothing to write
-    if (url := spec.get("url")) and "://" not in url and not url.startswith("${"):
-        raise ValueError(fact("server_bad_value", name="url", example='"https://…"'))
-    kind = spec.pop("type", "") or ("http" if "url" in spec else "stdio" if "command" in spec else "")
-    if kind := spec.get("transport", kind):
-        spec["transport"] = "streamable_http" if kind in _HTTP else kind
-    if "disabled" in spec:
-        off = spec.pop("disabled")
-        spec.setdefault("enabled", not off)
-    if spec.get("transport") == "stdio" and (command := spec.get("command")) and not spec.get("args"):
-        spec["command"], *spec["args"] = [command] if shutil.which(command) else shlex.split(command) or [""]            # which is there: a program with a blank in its path
-    return spec
-
-
-def merged(old: dict, new: dict) -> dict:
-    """A definition on top of an older one of the same server. A new address must not get the headers and keys of the old one."""
-    return new if new.get("url") or new.get("command") else {**old, **new}
-
-
-def _user_dir() -> Path | None:
-    return home / "mcps" if (home := koda_home()) else None
-
-
-def mcp_dirs(workspace: str | Path, mcps_dir: str | None = None) -> list[Path]:
-    """The folders with definitions: the user's own, then that of the project, which is read last and wins."""
-    # Not resolved itself: where it stands decides who has to agree to it, and it can be a link.
-    project = Path(mcps_dir).resolve() if mcps_dir else Path(workspace).resolve() / "mcps"
-    user = _user_dir()
-    return [user, project] if user and user.resolve() != project.resolve() else [project]
-
-
-def _data(path: Path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))         # some editors on Windows put a mark in front
-
-
-def _files(folder: Path) -> list[Path]:
-    """Those with definitions. The later ones win."""
-    return sorted(folder / name for name in os.listdir(folder) if name.endswith(".json"))
-
-
-def read_servers(path: Path) -> dict:
-    """{name: definition} as the file has them. ValueError with the reason when it has none."""
-    if not path.is_file():
-        raise ValueError(fact("server_no_file"))         # whoever opens a pipe waits without end
-    data = _data(path)
-    servers = data.get("mcpServers") if isinstance(data, dict) else None
-    if servers is None:
-        raise ValueError(fact("server_no_servers"))
-    if not isinstance(servers, dict):
-        raise ValueError(fact("server_wrong_shape"))
-    return servers
-
-
-def definitions_in(folder: Path, values: dict | None = None) -> tuple[dict[str, dict], dict[str, str]]:
-    """({server: definition}, {file or server that cannot be used: why}). values: what ${NAME} stands for."""
-    if values is None:          # and not when it is empty: _env_values() asks trust.py, and that asks here
-        values = _env_values()
-    found: dict[str, dict] = {}
-    try:
-        files = _files(folder)
-    except OSError as e:
-        other = isinstance(e, NotADirectoryError) and folder.name == "mcps" and folder != _user_dir()         # a program of the project, as `go build` leaves one
-        return {}, {} if other or isinstance(e, FileNotFoundError) else {folder.name: in_words(e)}
-    wrong = {f.name: fact("server_only_json") for f in folder.glob("*.y*ml")}         # koda 0.2 read them too. This goes with 0.4
-    for f in files:
-        try:
-            servers = read_servers(f)
-        except Exception as e:
-            wrong[f.name] = in_words(e) if isinstance(e, OSError) else fact("server_bad_file", why=e)
-            continue
-        for name, spec in servers.items():
-            if tame(name) != name:
-                wrong[tame(name)] = fact("server_bad_name", file=f.name)
-                continue
-            wrong.pop(name, None)
-            try:
-                found[name] = merged(found.get(name, {}), filled(spec, values))
-            except ValueError as e:         # also a command with a quote that is not closed
-                if isinstance(spec, dict) and (spec.get("disabled") or not spec.get("enabled", True)):          # nobody has to hear of one that is not used
-                    found[name] = {**found.get(name, {}), "enabled": False}
-                else:
-                    wrong[name] = fact("server_bad_entry", file=f.name, why=e)
-    return found, wrong
-
-
-def _defines(folder: Path, name: str) -> Path | None:
-    """The file of a folder whose definition of a server counts."""
-    with suppress(OSError):
-        for f in reversed(_files(folder)):
-            with suppress(OSError, ValueError):
-                if name in read_servers(f):
-                    return f
-    return None
-
-
-def config_path(name: str, scope: str = "user", workspace: str | Path = ".", mcps_dir: str | None = None) -> Path:
-    """The file for a server: the one that has it already, or a new one. A name such as io.github.acme/tickets must not lead into a folder below, where nobody looks."""
-    dirs = mcp_dirs(workspace, mcps_dir)
-    folder = dirs[0] if scope == "user" and len(dirs) > 1 else dirs[-1]
-    return _defines(folder, name) or folder / f"{re.sub(r'[^\w.@-]+', '-', name)}.json"
-
-
-def find_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
-    """The file that defines a server, that of the project first."""
-    return next(filter(None, (_defines(folder, name) for folder in reversed(mcp_dirs(workspace, mcps_dir)))), None)
-
-
-def _save(path: Path, data: dict) -> None:
-    """Writes a file with definitions, or takes it away when nothing is left in it. Whole or not at all, because other servers stand in it too."""
-    with trust.by_the_user(path.parent.parent):
-        if data.keys() == {"mcpServers"} and not data["mcpServers"]:
-            path.unlink()
-            return
-        text = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")         # a path with a byte that is no UTF-8, as JSON writes it
-        if old := path.is_file():
-            path.open("r+b").close()        # one that the user has closed is not replaced either
-        try:
-            write_atomic(path.resolve(), text, mode=0o600)
-        except OSError as e:
-            if not old or e.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS):
-                raise
-            path.write_bytes(text)      # its folder is closed, or it is mounted by itself into a container
-        with suppress(OSError):         # it can belong to somebody else
-            path.chmod(0o600)       # headers and variables with keys
-
-
-def _to_change(path: Path) -> tuple[dict, dict]:
-    """(what stands in a file, its servers). ValueError when it cannot be read, or the others would be gone."""
-    data = _data(path) if path.is_file() else {}
-    servers = data.get("mcpServers") or {} if isinstance(data, dict) else None
-    if not isinstance(servers, dict):
-        raise ValueError(fact("server_wrong_shape"))
-    return data, servers
-
-
-def write_config(path: Path, name: str, spec: dict) -> Path:
-    """Puts a server beside those that the file has."""
-    data, servers = _to_change(path)
-    _save(path, {**data, "mcpServers": {**servers, name: spec}})
-    return path
-
-
-def set_enabled(path: Path, name: str, on: bool) -> Path:
-    """Switches a server on or off for good. Where its definition stands in another file, this one gets no more than the switch. ValueError when what stands there is no definition."""
-    spec = _to_change(path)[1].get(name, {})
-    if not isinstance(spec, dict):
-        raise ValueError(fact("server_no_object"))
-    return write_config(path, name, {**{k: v for k, v in spec.items() if k != "disabled"}, "enabled": on})
-
-
-def remove_config(name: str, workspace: str | Path = ".", mcps_dir: str | None = None) -> Path | None:
-    """Takes a server out of the folder that defines it. None when none does."""
-    path = find_config(name, workspace, mcps_dir)
-    if path is None:
-        return None
-    data = _data(path)
-    was = data["mcpServers"].pop(name)
-    _save(path, data)
-    if isinstance(was, dict) and was.keys() <= {"enabled"} or _defines(path.parent, name):       # this file has only switched it off here, or one beside it has the server too
-        return remove_config(name, workspace, mcps_dir) or path
-    return path
-
-
 class _Session(NamedTuple):
     """What there is while a server is connected."""
 
@@ -266,6 +77,7 @@ class _Session(NamedTuple):
     calls: dict                 # {name of a tool: how to call it}
     task: asyncio.Task          # holds the session. Its result is what has ended it
     stop: asyncio.Event
+    read_only: frozenset[str] = frozenset()
 
 
 @dataclass(eq=False)       # two servers with the same fields are still two, each with a process of its own
@@ -281,7 +93,17 @@ class McpServer:
     broken: bool = False                # the definition cannot be used, so there is nothing to connect to
     enabled: bool = True                # as the settings have it, until /mcp switches it for this session
     log: Path | None = None             # for the stderr of its program. None: the one that all servers of its folder share
+    project: Path | None = None         # only when a project contributes settings that require trust
+    _cwd: str | Path | None = field(default=None, repr=False)
     _session: _Session | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.broken:
+            try:
+                if checked_switch(self.spec) is False:
+                    self.enabled = False
+            except ValueError as e:
+                self.broken, self.error = True, e.args[0]
 
     @property
     def conn(self) -> dict:
@@ -317,29 +139,36 @@ def server_of(name: str, spec: dict, cwd: str | Path | None = None, scope: str =
     """cwd: where a stdio server runs that does not say, so that its files get into the workspace."""
     if cwd and spec.get("transport") == "stdio":
         spec = {"cwd": str(cwd), **spec}
-    missing, enabled = sorted(set(_ENV_REF.findall(json.dumps(spec, ensure_ascii=False)))), spec.get("enabled", True)
+    missing, enabled = sorted(set(ENV_REF.findall(json.dumps(spec, ensure_ascii=False)))), spec.get("enabled", True)
     error = fact("server_no_variables", names=", ".join(missing)) if missing else fact("server_no_target") if enabled and not (spec.get("url") or spec.get("command")) else ""
     return McpServer(name, scope, spec, error=error, broken=bool(error), enabled=enabled)
 
 
 def mcp_servers(dirs, cwd: str | Path | None = None) -> list[McpServer]:
     """The servers that the folders define, each folder on top of those before it."""
-    user = _user_dir()
+    user = user_dir()
+    projects: dict[str, Path] = {}
     found: dict[str, tuple[str, dict, str]] = {}        # name: (scope, definition, why it cannot be used)
     for folder in map(Path, [dirs] if isinstance(dirs, (str, Path)) else dirs):
         scope = "user" if user and folder.resolve() == user.resolve() else "project"
-        definitions, wrong = definitions_in(folder, _env_values(project=scope == "project"))
-        if scope == "project" and folder.name == "mcps" and (cwd is None or folder.parent == Path(cwd).resolve()) and not trust.answer(folder.parent):
+        definitions, wrong = definitions_in(folder, env_values(project=scope == "project"))
+        if scope == "project" and folder.name == "mcps" and (cwd is None or folder.parent.resolve() == Path(cwd).resolve()):
             # Starting a server runs whatever its definition names, and it can have come with the repository. Not one the user has named with --mcps-dir.
             asked = [name for name, spec in definitions.items() if spec != {"enabled": False}]
-            wrong |= dict.fromkeys(asked, fact("server_not_allowed"))
+            projects.update(dict.fromkeys(asked, folder.parent.resolve()))
+            if asked and not trust.answer(folder.parent):
+                wrong |= dict.fromkeys(asked, fact("server_not_allowed"))
         for name, spec in definitions.items():
             whose, old, why = found.get(name, (scope, {}, ""))
             own = spec.get("url") or spec.get("command")
             found[name] = scope if own else whose, merged(old, spec), "" if own else why
         found |= {name: (scope, {}, why) for name, why in wrong.items()}        # also in the place of the user's own: which of the two is meant nobody knows
-    return [McpServer(name, scope, spec, error=why, broken=True) if why else server_of(name, spec, cwd, scope)
-            for name, (scope, spec, why) in found.items()]
+    servers = []
+    for name, (scope, spec, why) in found.items():
+        server = McpServer(name, scope, spec, error=why, broken=True) if why else server_of(name, spec, cwd, scope)
+        server.project, server._cwd = projects.get(name), cwd
+        servers.append(server)
+    return servers
 
 
 class _Host:
@@ -390,7 +219,8 @@ _host = _Host()
 class ServerGone(ToolException):
     """There is no session behind a tool any more."""
 
-    def __init__(self, server: McpServer, why: str):
+    def __init__(self, server: McpServer, why: str, *, uncertain: bool = False):
+        self.uncertain = uncertain         # a request may have taken effect before its answer was lost
         super().__init__(load_prompt("server_gone").format(name=server.name, why=why))
 
 
@@ -416,8 +246,8 @@ def last_words(spec: dict, path: Path) -> list[str]:
             text = f.read().decode("utf-8", "replace")
     except OSError:
         return []
-    values = _env_values()
-    for name in _ENV_REF.findall(json.dumps(spec)):
+    values = env_values()
+    for name in ENV_REF.findall(json.dumps(spec)):
         if len(values.get(name, "")) > 7:           # a shorter one is no key, and other words can have it in them
             text = text.replace(values[name], f"${{{name}}}")
     lines = [line[:9 * _WIDE] for line in text.splitlines() if line.strip()][-_LAST:]            # looking for addresses in all of a long one takes seconds
@@ -467,9 +297,35 @@ async def _serve(server: McpServer, opened: asyncio.Future, stop: asyncio.Event)
         return e if isinstance(e, Exception) else None
 
 
+def _still_trusted(server: McpServer) -> bool:
+    """An empty folder needs no approval. That does not authorize a tool whose original definition was removed or replaced."""
+    if server.project is None:
+        return True
+    for current in mcp_servers(mcp_dirs(server.project), server._cwd):
+        if current.name == server.name:
+            return not current.broken and current.project == server.project and current.conn == server.conn
+    return False
+
+
+async def _allowed(server: McpServer) -> bool:
+    """A running turn may hold a tool from before the user withdrew trust."""
+    if server.project and not await asyncio.to_thread(_still_trusted, server):
+        server.error = fact("server_not_allowed")
+        await _shut(server)
+        return False
+    return True
+
+
+def read_only_hint(tool) -> bool:
+    """Only a literal true counts. The approval policy still decides whether to accept the hint."""
+    return (tool.metadata or {}).get("readOnlyHint") is True
+
+
 async def _open(server: McpServer) -> None:
     """Connects a server, under its lock. What goes wrong stands in server.error."""
     await _shut(server)
+    if not await _allowed(server):
+        return
     opened, stop = asyncio.get_running_loop().create_future(), asyncio.Event()
     task = asyncio.create_task(_serve(server, opened, stop))
     _host.tasks[task] = opened, stop
@@ -486,8 +342,9 @@ async def _open(server: McpServer) -> None:
                 named[name_of(server.name, t.name)] = t
             except Exception:
                 server.left_out.append(tame(t.name))
-        server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop), ""
-        server.tools = [_hop(server, name, t) for name, t in named.items()]
+        reads = frozenset(name for name, t in named.items() if read_only_hint(t))
+        server._session, server.error = _Session(client, {name: t.coroutine for name, t in named.items()}, task, stop, reads), ""
+        server.tools = [_hop(server, name, t, name in reads) for name, t in named.items()]
     except Exception as e:
         server.error = _describe(e)
     finally:
@@ -514,40 +371,77 @@ def name_of(server: str, tool: str) -> str:
     """What the agent calls a tool of a server. Never by a name of koda's own, and in the letters that every service takes."""
     given = f"mcp__{server}__{tool}"
     name = re.sub(r"[^A-Za-z0-9_-]", "_", given)
-    if name == given and len(name) <= _NAME_CHARS:
+    # A separator inside either part, or an underscore touching it, can give two tools the same grant.
+    ambiguous = "__" in server or "__" in tool or server.endswith("_") or tool.startswith("_")
+    if not ambiguous and name == given and len(name) <= _NAME_CHARS:
         return name
-    return f"{name[:_NAME_CHARS - 9]}_{hashlib.sha256(given.encode()).hexdigest()[:8]}"         # or two that had to be changed could become one
+    identity = json.dumps([server, tool]) if ambiguous else given
+    return f"{name[:_NAME_CHARS - 9]}_{hashlib.sha256(identity.encode()).hexdigest()[:8]}"
 
 
-def _hop(server: McpServer, name: str, tool):
+def _hop(server: McpServer, name: str, tool, read_only: bool):
     """A tool as a turn gets it. The turn keeps it while the server may be connected anew, so the session is looked up at every call."""
     async def call(**kw):
-        return await _host.run(_call(server, name, kw))
+        return await _host.run(_call(server, name, kw, read_only=read_only))
 
     tool.name, tool.coroutine = name, call
     return tool
 
 
-async def _call(server: McpServer, name: str, args: dict):
+async def _call(server: McpServer, name: str, args: dict, *, read_only: bool = False):
     """A server that is not connected is connected first. A session that turns out to be over fails the call: only the agent can decide what to repeat."""
     async with _host.lock(server):          # two calls side by side open it once
         if server._session is None and server.enabled:
             await _open(server)
-        session = server._session
-    if session is None or name not in session.calls:
+        elif server._session is not None:
+            await _allowed(server)
+        session = server._session          # switching a server off applies to the next turn. A held tool can finish on the existing connection.
+    # A turn bound as read-only may omit the snapshot and the guard against repeated writes.
+    if session is None or name not in session.calls or read_only and name not in session.read_only:
         raise ServerGone(server, fact("server_off") if not server.enabled else server.error or fact("server_no_tool"))
+    active = not session.task.done()
     try:
         return await _answer(session, session.calls[name](**args))
     except Exception as e:
-        if not await _has_ended(server, session, e):
+        ended = await _has_ended(server, session, e)
+        if not ended:
+            if active and _lost_response(e):
+                raise ServerGone(server, _describe(e), uncertain=True) from e
             raise
         async with _host.lock(server):
             if first := server._session is session:
                 await _shut(server)
-            why = _describe(session.task.done() and session.task.result() or e)
+            error = session.task.done() and not session.task.cancelled() and session.task.result() or e
+            why = _describe(error)
             if first:
                 server.error = why
-        raise ServerGone(server, why) from e
+        lost = _lost_response(error, ended=True)
+        if lost is None and error is not e:       # a generic failure during shutdown says nothing about a pending call
+            lost = _lost_response(e, ended=True)
+        raise ServerGone(server, why, uncertain=active and lost is True) from e
+
+
+def _lost_response(error: BaseException, *, ended: bool = False) -> bool | None:
+    """True for a lost reply, False for a refusal or failed connection, None for an unrelated error."""
+    from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+    from mcp import McpError
+    from mcp.types import CONNECTION_CLOSED
+
+    if isinstance(error, BaseExceptionGroup):
+        known = [_lost_response(exc, ended=ended) for exc in error.exceptions]
+        return any(known) if any(value is not None for value in known) else None
+    if isinstance(error, McpError):
+        # The SDK wraps its read timeout in an MCP error. The same numeric code can also be a reply from the server.
+        return (error.error.code == CONNECTION_CLOSED and ended or
+                error.error.code == httpx.codes.REQUEST_TIMEOUT and isinstance(error.__context__, TimeoutError))
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (httpx.codes.BAD_GATEWAY, httpx.codes.GATEWAY_TIMEOUT)
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, ConnectionRefusedError, socket.gaierror)):
+        return False
+    if type(error) is ConnectionError or isinstance(error, (TimeoutError, ConnectionResetError, BrokenPipeError, BrokenResourceError, ClosedResourceError,
+                                                            EndOfStream, httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError)):
+        return True
+    return None
 
 
 async def _answer(session: _Session, request):
@@ -559,7 +453,9 @@ async def _answer(session: _Session, request):
             return asked.result()
         raise ConnectionError(fact("server_ended"))
     finally:
-        asked.cancel()
+        if not asked.done():
+            asked.cancel()
+            await asyncio.gather(asked, return_exceptions=True)
 
 
 async def _has_ended(server: McpServer, session: _Session, e: Exception) -> bool:
@@ -648,9 +544,10 @@ async def connect_mcp(dirs, cwd: str | Path | None = None, before=(), in_use: bo
         have, servers = {s.name: s for s in before}, []
         for new in mcp_servers(dirs, cwd):
             old = have.get(new.name)
-            servers.append(old if old and not new.broken and old.spec == new.spec else new)
+            same = old and not (old.broken or new.broken) and old.project == new.project and old.spec == new.spec
+            servers.append(old if same else new)
         gone = [] if in_use else [s for s in before if s not in servers or not s.enabled]
-        absent = [s for s in servers if s.enabled and s._session is None]       # one that is switched off stays out of the prompt too
+        absent = [s for s in servers if s.enabled and not s.broken and s._session is None]       # one that is switched off stays out of the prompt too
         await asyncio.gather(*(_close(s, force=True) for s in gone), *map(connect_server, absent))
         return servers
 

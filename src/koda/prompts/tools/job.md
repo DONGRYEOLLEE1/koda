@@ -1,6 +1,1 @@
-Handles commands that run in the background (jobs).
-
-Args:
-    action: list (the list of jobs), read (the output so far), wait (waits until it ends, then gives the exit code and the output), stop (stops it)
-    id: The job number that run_command has given. It can be left out when there is only one job
-    seconds: The longest time that wait waits (in seconds, up to {longest}). When there is nothing else to do, do not repeat sleep, use wait
+List background jobs, read output so far, stop a job or wait for its exit code and output. Use the id from run_command unless there is only one job. Prefer wait (up to {longest} seconds) to polling with sleep.

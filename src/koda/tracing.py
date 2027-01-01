@@ -2,18 +2,67 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
+from threading import Lock
 
 import langsmith
 from langchain_core.callbacks import manager
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables.config import var_child_runnable_config
+from langchain_core.tracers.context import _configure_hooks, tracing_v2_callback_var
 
-from .artifacts import redact
+from .credentials import redact
 from .config import load_langfuse_settings
 
-# LangChain sends whole conversations to LangSmith wherever LANGSMITH_TRACING is set, and there it is meant for an app that the user writes.
-langsmith.configure(enabled=False)
-# And with LANGCHAIN_TRACING, the name of this variable in older versions, it refuses every request.
-manager.env_var_is_set = lambda name: False
+# LangChain checks two retired variables, registered callback switches and debug mode outside its tracing context.
+_private: ContextVar[bool] = ContextVar("koda_private", default=False)
+_legacy = ("LANGCHAIN_TRACING", "LANGCHAIN_HANDLER")
+_lock = Lock()
+_users = 0
+_original = manager.env_var_is_set
+_debug = manager.get_debug
+
+
+def _host_flag(name: str) -> bool:
+    if _private.get() and (name in _legacy or any(hook[-1] == name for hook in _configure_hooks)):
+        return False
+    return _original(name)
+
+
+def _host_debug() -> bool:
+    return not _private.get() and _debug()
+
+
+@contextmanager
+def _ignore_host_flags():
+    """The host can enable debugging or register a callback after this turn has begun."""
+    global _users, _original, _debug
+    with _lock:
+        if not _users:
+            _original, _debug = manager.env_var_is_set, manager.get_debug
+            manager.env_var_is_set, manager.get_debug = _host_flag, _host_debug
+        _users += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _users -= 1
+            if not _users:
+                if manager.env_var_is_set is _host_flag:
+                    manager.env_var_is_set = _original
+                if manager.get_debug is _host_debug:
+                    manager.get_debug = _debug
+
+
+@contextmanager
+def private_trace():
+    """Keep an embedding application's traces and credentials out of a koda request."""
+    with ExitStack() as restore:
+        restore.callback(_private.reset, _private.set(True))
+        for variable in (var_child_runnable_config, tracing_v2_callback_var, *(hook[0] for hook in _configure_hooks)):
+            restore.callback(variable.reset, variable.set(None))
+        with langsmith.tracing_context(enabled=False, parent=False), _ignore_host_flags():
+            yield
 
 
 def _masked(data, **_):

@@ -30,6 +30,7 @@ from koda.tools.screen import make_screen_tools
 from koda.workspace import Workspace
 
 pytest.importorskip("playwright.sync_api")
+pytestmark = pytest.mark.usefixtures("playwright_browsers")
 render_module = importlib.import_module("koda.screen.render")
 
 _INDEX = """<!doctype html><html><head><meta charset="utf-8"><style>
@@ -279,7 +280,8 @@ def test_render_page_tool_output_format(site):
     assert lines[2].startswith("DOM elements: ") and lines[2].endswith(" · .koda/renders/tool.dom.json")
     assert lines[3].startswith("Blocked addresses: https://example.com/x.css, https://example.com/x.png, file://")
     assert lines[4] == "Console: boom" and lines[5].endswith("late")
-    assert len(lines) == 6
+    from koda.prompts import section
+    assert lines[6:] == [section("tools/render_page", "not_seen")]
 
     capped = invoke(tool, target="site/tall.html", full_page=True, viewport="600x400")
     assert capped.splitlines()[0].startswith(f"Rendered · .koda/renders/site_tall.png · 600x{MAX_FULL_PAGE_HEIGHT} · console errors: 0 · outside requests blocked: 0 · DOM elements: ")
@@ -448,3 +450,58 @@ def test_documents_served_without_an_html_content_type_still_render_as_html(site
     assert any(line.startswith("Warning: the server sends the document as content-type text/plain") for line in out.splitlines())
     out = invoke(tool, target=f"http://127.0.0.1:{served}/served.html", name="served")
     assert not any(line.startswith("Warning:") for line in out.splitlines())
+
+
+def test_independent_clicks_and_replay(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from langchain_core.tools import ToolException
+
+    from koda.config import ModelSettings
+    from koda.llm import Served
+    from koda.prompts import section
+    from koda.tools.screen import _classify
+
+    ws = Workspace(tmp_path)
+    (tmp_path / "index.html").write_text('<button id="count" onclick="if (innerWidth > 600) this.textContent++">0</button>')
+    local = Served("small", text_only=True)
+    vision = Mock(model_name="vision")
+    observations = []
+    for setting in ("", "vision"):
+        settings = ModelSettings(_env_file=None, primary="local", vision_model=setting)
+        tools = {t.name: t for t in make_screen_tools(ws, vision if local.can_read_images(settings) else None)}
+        assert ("parse_screen" in tools) == bool(setting)
+        for width, clicks, expected in ((800, 2, 2), (800, 1, 1), (800, 1, 1), (400, 1, 0)):
+            name = f"count-{len(observations)}"
+            viewport = f"{width}x600"
+            script = "const b=document.querySelector('button'), old=b.textContent;" + "b.click();" * clicks + "return old+' to '+b.textContent"
+            out = invoke(tools["render_page"], target="index.html", viewport=viewport, name=name, script=script)
+            assert out.splitlines()[1] == f"Script result: 0 to {expected}"
+            assert out.count(section("tools/render_page", "not_seen")) == (0 if setting else 1)
+            observations.append((viewport, name, clicks))
+    assert not vision.mock_calls
+
+    # The observer in this test has only the recorded artifacts and the requirement of one increment per click.
+    forbidden = Mock(side_effect=AssertionError("replay attempted an action"))
+    for method in ("koda.tools.screen.render", "koda.agent.calls.Gate._agreed", "koda.mcp._call", "socket.socket.connect"):
+        monkeypatch.setattr(method, forbidden)
+
+    def replay():
+        outcomes = []
+        for viewport, name, clicks in observations:
+            try:
+                record = _classify(ws, f".koda/renders/{name}.png")
+            except ToolException:
+                outcome = "unverified"
+            else:
+                assert record.meta.viewport == viewport
+                value = next(box.text for box in record.dom_doc.boxes if box.type == "BUTTON")
+                outcome = "pass" if value == str(clicks) else "fail"
+            outcomes.append((viewport, outcome))
+        return outcomes
+
+    expected = ([("800x600", "pass")] * 3 + [("400x600", "fail")]) * 2
+    assert replay() == expected
+    store.save_png(ws, "count-0", store.png_path(ws, "count-3").read_bytes())
+    assert replay() == [("800x600", "unverified"), *expected[1:]]
+    assert not forbidden.mock_calls and not vision.mock_calls

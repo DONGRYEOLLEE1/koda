@@ -59,6 +59,14 @@ def cli(monkeypatch, tmp_path):
     return go
 
 
+@pytest.mark.parametrize("terminal", [True, False])
+def test_session_titles_follow_the_interactive_stream(cli, monkeypatch, terminal):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: terminal)
+    assert cli(["run", "요청"], [_result()], terminal=not terminal) == 0
+    assert cli(["chat"], [_result()], stdin="요청\n", terminal=not terminal) == 0
+    assert [kw["generate_title"] for _, kw in cli.given] == [terminal, not terminal]
+
+
 @pytest.mark.parametrize("verdict, code", [("pass", 0), (None, 0), ("fail", 1), ("unverified", 3)])
 def test_run_tells_scripts_how_it_ended(cli, verdict, code):
     assert cli(["run", "해줘"], [_result(verdict=verdict)]) == code

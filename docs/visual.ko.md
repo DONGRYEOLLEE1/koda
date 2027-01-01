@@ -29,7 +29,7 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 - `target` 은 워크스페이스 안 HTML 파일(`file://` 로 연다)이거나 `http://localhost`, `http://127.0.0.1` 로 시작하는 URL 이다. 그 밖은 거부한다.
 - headless chromium(없으면 macOS 의 WebKit), device scale factor 1, 애니메이션 비활성, 커서 숨김, `Math.random` 고정, 시계는 그날 정오에서 시작해 페이지의 프레임과 타이머만큼만 간다. 그래서 같은 소스를 같은 날 두 번 렌더하면 바이트까지 같다. `script` 를 주면 진짜 시계가 흐른다. `viewport` 는 `WxH` 로 각 변 200~2000, 면적 2.4MP 이하다. `full_page=True` 면 문서 전체를 4000px 높이까지 찍는다. 5MB 를 넘는 PNG 는 지우고 오류를 낸다.
 - 네트워크: 대상이 파일이면 워크스페이스 아래 `file:` 요청(`.koda/` 는 `.koda/renders/` 만)과 `data:` URL 만 통과하고, localhost URL 이면 WebSocket 까지 같은 origin 만 통과하며 리다이렉트도 같은 규칙으로 본다. koda 가 이 세션에서 띄운 다른 서버와, 누가 띄웠든 프로젝트 폴더 안에서 도는 서버에는 페이지가 요청할 수 있어 프런트엔드와 백엔드를 함께 볼 수 있다. 파일로 연 페이지는 `script` 를 주지 않을 때만 그렇다. 나머지는 모두 끊고 차단 건수로 센다. 다만 이 컴퓨터의 주소인데 듣는 서버가 없으면 차단이 아니라 페이지의 오류로 알린다. 팝업은 닫고, worker 도 그 밖으로는 나가지 못한다.
-- 산출물: `<name>.png`, `<name>.dom.json`(보이는 DOM 박스의 타입·글자·픽셀 bbox), `<name>.meta.json`. `name` 을 비우면 대상 경로에서 `/` 를 `_` 로 바꾼 값(`site_index`)이고 URL 은 `host_port` 와 경로다(`localhost_3000_app`). 같은 이름으로 다시 렌더하면 파일을 덮어쓰고 이전 파싱을 지운다.
+- 산출물: `<name>.png`, `<name>.dom.json`(보이는 DOM 박스의 타입·글자·픽셀 bbox), `<name>.meta.json`. `name` 을 비우면 대상 경로에서 `/` 를 `_` 로 바꾼 값(`site_index`)이고 URL 은 `host_port` 와 경로다(`localhost_3000_app`). 같은 이름으로 다시 렌더하면 파일을 덮어쓰고 이전 일반 분석을 지운다. 메타데이터에는 PNG 와 DOM 의 SHA-256 해시를 함께 기록한다. 저장 중 오류가 나면 이전 캡처를 복구한다. PNG 크기 제한을 넘겨도 이전 캡처는 보존한다.
 - `script` 는 찍기 전에 페이지 안에서 실행하는 JavaScript 다. 에이전트가 버튼을 누르고 글자를 넣고 `return` 한 값을 받으므로, 앱을 보기만 하지 않고 써 본다. `await` 를 쓸 수 있고 10초까지 돌며, `confirm` 에는 확인을 누른 것으로 답하고, 뜬 대화 상자와 입력란 안내의 글도 알려 준다. 로그인 뒤의 화면처럼 보인 페이지가 청한 주소와 다르면 그 주소를 알려 준다. 서버가 저장하라고 보내는 파일의 주소도 알려 준다. 렌더마다 저장소는 비어 있다. localhost URL 에서 실행하면 그 서버의 데이터가 바뀔 수 있어 승인을 받는다.
 - 첫 줄은 `Rendered · .koda/renders/<name>.png · 1280x800 · console errors: N · outside requests blocked: M · DOM elements: K`(콘솔 에러, 막은 외부 요청, DOM 요소의 수), 그 뒤 파일 URL, DOM 파일 경로, 콘솔 에러 최대 10줄이다.
 
@@ -37,18 +37,21 @@ verifier 가 이 증거를 읽는 방식: [architecture.ko.md](architecture.ko.m
 
 - `path` 는 워크스페이스 안 이미지(`png`, `jpg`, `jpeg`, `webp`, 5MB 이하)이거나 `.koda/renders/` 의 렌더다.
 - 비전 모델은 장면 요약과 최대 80개 요소를 16종 타입(`BUTTON`, `LINK`, `TEXT`, `HEADING`, `INPUT`, `CHECKBOX`, `RADIO`, `SWITCH`, `DROPDOWN`, `IMAGE`, `ICON`, `CARD`, `LIST_ITEM`, `NAV`, `DIALOG`, `OTHER`)으로 내고, 글자는 보이는 그대로, bbox 는 0~1000 정규화 좌표다. id 매기기, 박스 자르기, 이슈 계산(잎 요소끼리의 `overlap`, `out_of_bounds`)은 코드가 한다. 모델에게 이슈를 묻지 않는다.
-- 결과는 `.koda/renders/<name>.parse.json` 에 저장되고 같은 바이트의 이미지를 다시 파싱하면 재사용한다. `focus` 를 주면 그 영역이나 주제를 빠짐없이 적게 하고 캐시를 건너뛴다.
+- 일반 분석은 `.koda/renders/<name>.parse.json` 에 저장한다. 원본 경로와 바이트, 렌더 메타데이터, 분석 버전, 비전 모델이 모두 같을 때 재사용한다. 텍스트 전용 세션에서도 저장된 일반 분석끼리 비교할 수 있다. `focus` 를 주면 해당 영역이나 주제를 새로 분석하고 `<name>~focus-<hash>.parse.json` 에 따로 저장한다. 분석 중 원본이 바뀌면 응답을 폐기한다.
 - 첫 줄은 `Elements: N · issues: M · size WxH · saved in .koda/renders/<name>.parse.json`(요소와 이슈의 수, 크기, 저장한 곳), 그 뒤 장면, 요소마다 한 줄(`e1 HEADING "오늘의 추천" [40,120,420,180]`), 이슈 목록이다.
 
 ### `screen_diff(before, after, tolerance=0)`
 
 - 입력은 렌더 PNG, 워크스페이스 이미지, `.parse.json` 경로다.
+- 렌더는 비교 전에 한 번에 저장한 자료인지 확인한다. 파일 해시가 일치하지 않거나 필요한 파일이 없으면 새 이름으로 다시 렌더한다. DOM 해시가 없는 이전 캡처도 차이를 확인할 수 있지만, DOM 만으로 동일 판정을 내리지 않는다. 이전 분석은 JSON 경로를 직접 지정해 열 수 있다.
 - PNG 바이트가 같으면 바로 `Equal · pixels identical` 로 끝난다. 둘 다 DOM 박스가 있는 렌더면 픽셀 단위로 비교한다(`DOM comparison`, 기본 허용 2px). 하나라도 워크스페이스 이미지면 둘 다 비전 모델로 파싱해 정규화 좌표에서 비교한다(`VLM comparison`, 기본 허용 30). 이때 두 이미지 크기가 같아야 한다.
 - DOM 비교는 타입과 글자로 먼저 짝짓고 남은 것은 거리로 짝짓는다. VLM 비교는 정규화한 글자만으로 먼저 짝짓고 남은 것은 거리로 짝지으며, 짝의 타입이 다르면 `type_changed` 로, 글자 없는 컨테이너가 한쪽에만 있으면 `container_diff` 로 따로 센다. 둘 다 `equal` 에는 들어가지 않는다. 둘째 줄에 그 수와, 이동과 type 변경에는 비전 모델의 오차가 섞인다는 말이 적힌다(`Note: type changed t · container differences c · …`). 결과는 `missing`, `added`, `text_changed`, `moved` 목록이고, 넷이 모두 비어야 `equal` 이다. 첫 줄이 결론이다: `Equal · DOM comparison · elements matched N/N · moved 0 · text changed 0 (tolerance 2px)`(동등) 또는 `Differences: K · VLM comparison · missing a · added b · text changed c · moved d (tolerance 30)`(차이 K건: 누락, 추가, 글자 변경, 이동).
 - 워크스페이스가 바뀌지 않은 두 렌더에는 `source identical (not evidence for a refactoring)` 표시가 붙는다(소스가 그대로라 리팩토링의 증거가 되지 않는다는 뜻이다). koda 밖에서 바뀐 `.koda/renders/` 파일은 거부하고, 이전 실행이 남긴 파일은 참고 표시와 함께 받는다.
 - `.koda/renders/<before>__<after>.diff.json` 에 저장된다.
 
 ## 파일
+
+워크스페이스 이미지 경로에서 `/` 는 `_` 로, 파일명 속 `_` 는 `%5F` 로 바꾼다. PNG 외의 형식에는 `src__shots_bug~jpg.parse.json` 처럼 확장자도 표시한다. 도구가 출력하는 경로를 사용한다.
 
 모두 `<workspace>/.koda/renders/` 아래다: `<name>.png`, `<name>.dom.json`, `<name>.meta.json`, `<name>.parse.json`(워크스페이스 이미지는 `src__<경로>.parse.json`), `<before>__<after>.diff.json`. koda 가 그 옆에 `.gitignore` 를 두어 git 에는 보이지 않는다. `.koda` 는 verifier 가 보는 워크스페이스 diff 에서 빠지고, `read_file` 로는 이 파일들을 열 수 없다. 에이전트는 도구가 돌려준 경로를 다음 도구에 그대로 넘긴다.
 
@@ -71,8 +74,8 @@ uv sync --extra tui --extra visual
 |---|---|---|
 | `VISION_MODEL` | 비움 | 이미지 처리에 별도 모델을 쓸 때 지정한다. |
 | `VISION_BASE_URL` | 비움 | 그 모델의 엔드포인트. 비우면 주 모델의 주소를 쓴다. 주 모델처럼 주소가 provider 를 정한다. |
-| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 다른 호스트의 키는 보내지 않는다. |
-| `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 같은 호스트에서는 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |
+| `VISION_API_KEY` | 비움 | 그 엔드포인트의 키. 비우면 그 주소의 키로 준 것을 쓴다(OpenAI 라면 `OPENAI_API_KEY`). 주 모델을 다른 서버로 전환할 때 기존 비전 키를 계속 사용하려면 해당 서버의 주소를 `VISION_BASE_URL` 에 지정한다. |
+| `VISION_STRUCTURED_METHOD` | 비움 | 비전 모델만의 방식(`json_schema`, `function_calling`). 비우면 주 모델과 프로토콜·호스트·포트가 같으면 `STRUCTURED_METHOD` 를, 그 밖에는 그곳 provider 에 맞는 것을 따른다. |
 
 로컬 llama.cpp 서버(Qwen3.6-35B-A3B + mmproj)에서 1280x800 한 장 파싱에 약 43초가 걸렸고 요소 21개와 정확한 한국어 글자가 나왔다.
 

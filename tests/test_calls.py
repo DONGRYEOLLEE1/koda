@@ -105,15 +105,33 @@ def test_what_is_left_out_of_a_script_that_the_person_has_changed_is_said_in_the
 
 
 def test_opted_in_tools_of_servers_run_unasked_but_no_own_tool_does():
-    gate = Gate(no, mcp_auto_approve={"mcp__docs__query", "run_command"})
+    gate = Gate(no, mcp_auto_approve={"mcp__docs__query", "run_command", "future_tool"})
     assert not refused(gate, call("mcp__docs__query", q="x"))
     assert refused(gate, call("mcp__exa__other", q="x")) and refused(gate, call("run_command", command="touch x"))
+    assert refused(gate, call("future_tool"))
 
 
 def test_a_tool_of_a_server_can_be_named_without_it_while_there_is_one():
     names = ["read_file", "mcp__docs__query", "mcp__db__query", "mcp__exa__web_search"]
     assert _opted_in(frozenset({"query", "web_search", "read_file"}), names) == {"mcp__exa__web_search", "read_file"}          # of two, nobody knows which was meant
     assert _opted_in(frozenset({"mcp__db__query"}), names) == {"mcp__db__query"}
+
+
+@pytest.mark.parametrize("first, second", [
+    (("docs", "archive__read"), ("docs__archive", "read")),
+    (("docs_", "read"), ("docs", "_read")),
+])
+def test_mcp_names_keep_the_boundary_between_server_and_tool(first, second):
+    from koda.mcp import name_of
+
+    names = [name_of(*first), name_of(*second)]
+    old = f"mcp__{first[0]}__{first[1]}"
+    assert len(set(names)) == 2 and all(len(n) <= 64 for n in names)
+    assert not _opted_in(frozenset({old, "read", "_read"}), names)
+    assert _opted_in(frozenset({names[0]}), names) == {names[0]}
+    assert not _opted_in(frozenset({names[0]}), [names[0], names[0]])
+    # An ambiguous label supplied directly by a client must not inherit a suffix-only grant either.
+    assert not _opted_in(frozenset({"read"}), [old])
 
 
 # --- arguments ---
@@ -243,6 +261,7 @@ def _told(root, *steps, name="run_command") -> str:
 
 
 @pytest.mark.parametrize("steps, failed", [
+    ([("pytest", -9), ("pytest -x", 0)], "pytest"),
     ([("./dev test", 7), ("cat dev", 0), ("./dev unlock && PROFILE=ci ./dev test 2>&1 | tail -5", 0)], "./dev test"),
     ([("mix test 2>&1 | tail -20", 1), ("MIX_ENV=prueba mix test", 0)], "mix test"),
     ([("gradle  check", 1), ("gradle check --offline", 0)], "gradle check"),

@@ -551,3 +551,20 @@ def test_edit_across_mixed_line_ends(make_workspace):
     (ws.root / "m.txt").write_bytes(b"one\r\ntwo\r\nthree\nfour\r\n")
     assert _editors(ws)["edit_file"].invoke({"path": "m.txt", "old": "one\ntwo", "new": "1\n2"}).startswith("Edited")
     assert (ws.root / "m.txt").read_bytes() == b"1\r\n2\r\nthree\nfour\r\n"
+
+
+def test_listing_counts_deeper_files_in_one_scan(make_workspace, monkeypatch):
+    from koda import workspace
+
+    ws = make_workspace({"src/inner/x": "a"})
+    visits = []
+
+    def listing(base, timeout):
+        visits.append(base)
+        return [f"inner/{i}.txt" for i in range(10)]
+
+    monkeypatch.setattr(workspace, "project_files", listing)
+    look = make_filesystem_tools(ws)[2]
+    out = look.invoke({"path": "src", "max_depth": 0})
+    assert "Files further down: 10." in out and "src/inner/4.txt" in out and "5.txt" not in out
+    assert visits == [ws.root / "src"]

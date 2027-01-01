@@ -5,7 +5,7 @@ import os
 from langchain_core.tools import ToolException, tool
 
 from ..artifacts import ROOM, fitting
-from ..credentials import redact, redact_start
+from ..credentials import redact_start
 from ..files import blob_id
 from ..prompts import section
 from ..seen import Portion
@@ -82,13 +82,7 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
 
     @tool
     def read_file(path: str, offset: int = 1, limit: int = _LINES, encoding: str = "", column: int = 1) -> str:
-        """Reads a text file with line numbers. path is relative to the workspace root, or `/tmp/…`.
-
-        Of a large file take only the range you need, with offset (the first line, counted from 1) and limit (the number of lines). When it is cut, the end tells you the total number of lines and the offset to read on from.
-        To continue a long line, give its line number as offset and the next column (counted from 1) as column. This reads just that line.
-        The encoding of a file that is not UTF-8 is a guess. If the characters make no sense, read the file again with encoding set to the right one (for example gb18030).
-        Later edits are written in that encoding as well.
-        """
+        """Read numbered text by workspace-relative path or absolute path in the system temp directory. Set offset (1-based line) and limit (line count) for a range. Follow the continuation hint. A column above 1 reads only that line from that position. Set encoding if detection fails. Edits keep it."""
         try:
             file = find_file(ws, path)
             if file.exists() and not file.is_file() and not file.is_dir():      # nothing may ever come out of it
@@ -112,12 +106,7 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
 
     @tool
     def search_text(query: str, path: str = ".", max_hits: int = 80, glob: str | None = None) -> str:
-        """Searches the workspace letter for letter or by a regular expression ('or' is |) and returns 'file:line:content'.
-
-        path is a directory or a single file. If query is all in lower case, case is ignored. What .gitignore names is left out.
-        Of the hits beyond max_hits only the number is given.
-        glob can narrow down the files that are searched (for example '*.py', '*.{ts,tsx}', 'src/**/*.ts').
-        """
+        """Search a file or directory for text or regex (| for OR), ignoring case for lowercase queries. Respects .gitignore and optional glob (e.g. src/**/*.ts). Returns file:line:content and counts excess hits."""
         cap = max(1, max_hits)
         try:
             hits, whole, said = ws.search_text(query, path, glob=glob)
@@ -139,18 +128,14 @@ def make_filesystem_tools(ws: Workspace, seen=None) -> list:
 
     @tool
     def list_files(path: str = ".", max_depth: int = 3, max_entries: int = 200) -> str:
-        """Returns the list of files of a directory in the workspace (leaves out what .gitignore names, and .git/.venv/.koda and the like).
-
-        max_depth: how many levels of subdirectories at most. Beyond max_entries the list is cut, and it says so.
-        """
+        """List workspace files by directory and depth, skipping ignored paths, .git, .venv and .koda. Reports truncation."""
         try:
-            files = ws.list_files(path, max_depth=max_depth)
+            files, deeper, examples = ws.files_at_depth(path, max_depth)
         except TimeoutError as e:
             raise ToolException(str(e)) from e
         if not files:
-            deeper = ws.list_files(path)
             if deeper:
-                return f"(no files within depth {max_depth}. Files further down: {len(deeper)}. For example: {', '.join(deeper[:5])})"
+                return f"(no files within depth {max_depth}. Files further down: {deeper}. For example: {', '.join(examples)})"
             try:
                 os.scandir(ws.resolve(path)).close()
             except PermissionError as e:        # as macOS keeps a terminal out of ~/Documents until its user has agreed
