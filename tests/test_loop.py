@@ -915,16 +915,17 @@ def test_an_agent_that_reads_the_same_again_and_again_hears_of_it(ws, edits, goe
         assert " times in this request" in told[0] and ".txt, f" in told[0] and "delegate" in told[0]
 
 
-def test_a_reply_that_the_window_has_cut_gets_more_room_at_the_next_try(ws):
-    # Below the limit no room was made, so every try had a little less of it, and the turn ended with nothing.
+def test_replies_that_the_window_cuts_get_more_room_after_the_second(ws):
+    # Below the limit no room was made, so every try had a little less of it, and the turn ended with nothing. After the first the agent still has what it has read.
     for i in range(26):
         (ws / f"f{i}.txt").write_text(f"{i} abcdefgh ijkl mnop qrst\n" * 400)
     page = ("write_file", {"path": "page.html", "content": "<p>x</p>" * 1000})
     reads = [calls(*(("read_file", {"path": f"f{i}.txt"}) for i in some)) for some in (range(13), range(13, 26))]
-    run = Run(ws, [*reads, calls(page, finish="length"), calls(page), says("썼다")], window=40_000, primary="local")
+    run = Run(ws, [*reads, calls(page, finish="length"), calls(page, finish="length"), calls(page), says("썼다")], window=40_000, primary="local")
     run()
-    first, second = (o["max_completion_tokens"] for o in run.model.options[2:4])
-    assert 8_000 < first < 12_000 and second > 1.5 * first and (ws / "page.html").exists() and len(run.model.requests) == 5
+    first, second, third = (o["max_completion_tokens"] for o in run.model.options[2:5])
+    assert 8_000 < second < first < 12_000 and third > 1.5 * first and (ws / "page.html").exists() and len(run.model.requests) == 6
+    assert ["its beginning was shortened" in "\n".join(run.texts(n)) for n in (3, 4)] == [False, True]
 
 
 @pytest.mark.parametrize("files, written", [(26, 2_000), (10, 25_000)])

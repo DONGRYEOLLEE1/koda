@@ -215,7 +215,7 @@ class Loop:
             stuck = self._bad > _BAD_IN_A_ROW
             if got.note and not stuck:
                 self.transcript.note("cut", got.note)
-            if not stuck and got.keep and self._cut_short(reply):          # a thought without an end would go as far in a larger room
+            if not stuck and self._cut_short(reply):
                 self._cleared = len(self.transcript.entries)
                 await self.make_room()
             if got.calls:
@@ -226,10 +226,11 @@ class Loop:
                 return Stop(self.transcript.answer_since(since).strip("\n"), finish, reasoning_tokens=thought_tokens(reply, self.context.ratio))
 
     def _cut_short(self, reply) -> bool:
-        """Whether a reply has ended for want of room in the window, and not at a limit of the model's own, and a cut of the conversation would give the next one
-        much more. Only once until something is written: whoever has to read again what went out of sight would go round."""
+        """Whether replies keep ending for want of room in the window, and not at a limit of the model's own, and a cut of the conversation would give the next
+        one much more. After the first one the model hears that it has to write in smaller parts, and for that it needs what it has read in sight. Only once until
+        something is written: whoever has to read again what went out of sight would go round."""
         written, context = (reply.usage_metadata or {}).get("output_tokens") or self._room, self.context
-        if not was_cut(reply) or not self._room or written < 0.9 * self._room or context.size() < context.limit - context.space // 2:
+        if self._bad < 2 or not was_cut(reply) or not self._room or written < 0.9 * self._room or context.size() < context.limit - context.space // 2:
             return False
         since = self.transcript.entries[self._cleared:] if self._cleared else None
         return since is None or any(e.kind == "tool" and e.data["ok"] and e.data["name"] in EDIT_TOOLS for e in since)

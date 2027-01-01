@@ -375,9 +375,10 @@ class Agent:
     async def _only_looked(self) -> bool:
         """Whether the snapshot was taken only for tools of servers that may run unasked, such as a search, and no file is different. Such a turn has only
         looked, and it is no step of /undo."""
-        log = self.log
-        quiet = all(name in self._listed or name in SAFE_TOOLS - SHELL_TOOLS for name, *_ in log.calls)
-        if not log.calls or not quiet or log.refused or any(ran.partition("(")[0] not in self._listed for ran in log.ran):          # a page at a server of the user's can have been used, too
+        log, used = self.log, {name for name, *_ in self.log.calls}
+        if not used & self._listed or used - self._listed - SAFE_TOOLS - SHELL_TOOLS or log.refused:
+            return False
+        if any(ran.partition("(")[0] not in self._listed for ran in log.ran):       # a command that does more than read, or a page that was used at a server
             return False
         with suppress(Exception):           # _verified() says what is wrong
             return not (await asyncio.to_thread(self._evidence, log.checkpoint))[0]
@@ -391,13 +392,11 @@ class Agent:
             log.checkpoint = None           # the next call that can change something takes another
         if stop.empty or log.checkpoint is not None or log.refused or log.has_looked and not self.settings.koda_verify:
             return ""
-        known = {}
         if log.has_looked:      # the answer stands on the screen, and the person should see why they still wait
             self.on_phase("verify")
-        else:                   # what the agent knows without a tool, because it stands in its prompt
-            known = {"earlier": self._earlier, "rules": self.kit.project.rules, "noted": self.kit.memory.read()}
         grounds = await lacks_grounds(
-            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen=self._earlier_tools(), current=lambda room: log.evidence(room, include_reads=True), **known)
+            self.models.quick, self._aside, asked=self.asked(), before=self._answer_before(), answer=stop.answer, seen=self._earlier_tools(), current=lambda room: log.evidence(room, include_reads=True),
+            earlier=self._earlier, rules=self.kit.project.rules, noted=self.kit.memory.read())
         if grounds is None:     # a busy server, or one that gives no answer in a set form. That says nothing about this answer, and a greeting needs no proof
             if "no_work" in turn.objections:        # but the one before it was found wanting
                 turn.verdict, turn.verify_detail = "unverified", fact("verdict_no_judge")

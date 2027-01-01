@@ -2576,9 +2576,10 @@ def test_edit_diff_is_shown_in_conversation_not_folded(tmp_path):
             assert await _wait(pilot, lambda: _conv_types(app) == ["DiffBlock", "ProcessGroup"])
             # 턴이 끝나 과정이 접혀도 diff 는 그대로 보인다
             app.post_message(ToolEnd("r2", "내용", ok=True, name="read_file"))
-            for w in app._active.turn.widgets:
-                if isinstance(w, ProcessGroup):
-                    w.summarize()
+            groups = lambda: [w for w in app._active.turn.widgets if isinstance(w, ProcessGroup)]
+            assert await _wait(pilot, groups)           # it stands in the conversation a moment before it belongs to the turn
+            for w in groups():
+                w.summarize()
             await pilot.pause()
             assert all(g.collapsed for g in app.query(ProcessGroup))
             assert block.display and block.is_attached

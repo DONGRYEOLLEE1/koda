@@ -101,7 +101,7 @@ This list describes earlier changes, the newest first. Nothing was restored yet.
 These paths no longer matched the recorded state after the earlier request, so they were left untouched: {paths}
 
 ## undo_left
-Other paths left in place: {paths}. Their content was not recorded (secrets, very large files, what git ignores), or they could not be written. The record does not establish which of these holds for each.
+Other paths left in place: {paths}. Their content was not recorded (secrets, very large files, what git ignores), or they are older than the request (unpacked, moved or copied here, so this may be the only copy), or they could not be written. The record does not establish which of these holds for each.
 
 ## undo_aside
 Copies of the files replaced or removed during this undo: {paths}. Location: {aside}. Skipped files were not copied there.

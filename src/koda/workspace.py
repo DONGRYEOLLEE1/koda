@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 from langchain_core.tools import ToolException
 
+from .credentials import redact, redact_start
 from .files import IGNORE_DIRS, _ask_git, project_files
 
 _SEARCH_S = 20              # nobody can stop a search, so it stops by itself
@@ -33,8 +34,9 @@ class Found(NamedTuple):
 
 
 def _around(line: bytes, at: int) -> str:
-    """The line, or the part of a very long one that holds the match."""
-    text, at = line.decode("utf-8", "replace"), len(line[:at].decode("utf-8", "replace"))
+    """The line, or the part of a very long one that holds the match. Masked before it is cut and before its path stands in front, or a key would not be known for one."""
+    text, before = line.decode("utf-8", "replace"), line[:at].decode("utf-8", "replace")
+    text, at = redact_start(text, len(before) + 2 * _HIT_CHARS), len(redact(before)[0])
     start = max(0, min(at - _HIT_CHARS // 3, len(text) - _HIT_CHARS))
     end = start + _HIT_CHARS
     return ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")

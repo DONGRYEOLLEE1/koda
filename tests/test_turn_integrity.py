@@ -62,9 +62,13 @@ def test_a_supported_answer_after_inspection_does_not_need_an_edit(tmp_path):
     assert not session.turns[-1].get("undo") and run.log.checkpoint is None
 
 
-@pytest.mark.parametrize("call, code", [(READ, 0), (("read_file", {"path": "absent.py"}), 3), (("run_command", {"command": "cat a.py"}), 0), (("run_command", {"command": "cat absent.py"}), 3)])
+SHELL = lambda command: ("run_command", {"command": command})
+
+
+@pytest.mark.parametrize("call, code", [(READ, 0), (("read_file", {"path": "absent.py"}), 3), (SHELL("cat a.py"), 0), (SHELL("cat absent.py"), 3), (SHELL("diff a.py b.py"), 0), (SHELL("grep y a.py"), 0)])
 def test_an_answer_that_comes_from_reading_stands_though_the_judge_cannot_see_all_of_it(tmp_path, call, code):
-    (tmp_path / "a.py").write_text("x=3")
+    (tmp_path / "a.py").write_text("x=3\n")
+    (tmp_path / "b.py").write_text("x=4\n")
     run, session, ended = saved(tmp_path, [calls(call), says("x is 3.")], task="What is x?", work=False, unseen=True)
     assert ended == code and len(run.model.requests) == (2 if code == 0 else 3) and session.turns[-1]["verdict"] == (None if code == 0 else "unverified")
 
@@ -94,9 +98,24 @@ def test_what_the_agent_knows_without_a_tool_reaches_the_check(tmp_path):
     first, session, _ = saved(tmp_path, [says("Noted.")], task="The staging server is 10.0.0.7.", work=False)
     Run(tmp_path, [says("A different answer.")], session=session, task="Another question", work=False)()
     session.transcript.end()
-    run = Run(tmp_path, [says("pnpm, and 10.0.0.7.")], session=session, task="Which package manager and which server?", work=False)
+    for steps in ([says("pnpm, and 10.0.0.7.")], [calls(("list_files", {})), says("pnpm, and 10.0.0.7.")]):          # a rule can also say what the agent has to leave for now
+        run = Run(tmp_path, steps, session=session, task="Which package manager and which server?", work=False)
+        run()
+        session.transcript.end()
+        assert all(known in run.model.asked[0] for known in ("The package manager is pnpm.", "The staging server is 10.0.0.7."))
+
+
+def test_long_rules_do_not_push_out_what_was_read_before(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("Keep every line short and plain.\n" * 200)
+    reads = [("read_file", {"path": f"src/a_folder_with_a_long_name/another_folder/module_{i}.py"}) for i in range(130)]
+    for _, args in reads:
+        (path := tmp_path / args["path"]).parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x=3")
+    _, session, _ = saved(tmp_path, [*(calls(*reads[n:n + 13]) for n in range(0, 130, 13)), says("Read.")], task="Look at all modules.", work=False)
+    session.transcript.end()
+    run = Run(tmp_path, [says("x is 3 in module_40.")], session=session, task="What is x in module_40?", work=False)
     run()
-    assert all(known in run.model.asked[0] for known in ("The package manager is pnpm.", "The staging server is 10.0.0.7."))
+    assert all(f"module_{i}.py" in run.model.asked[0] for i in range(130)) and "Keep every line short" in run.model.asked[0]
 
 
 def test_the_judge_gets_a_file_the_request_names_though_an_earlier_one_has_read_it(tmp_path):
@@ -178,7 +197,8 @@ LISTED = {"extra_tools": [mcp__web__find], "mcp_auto_approve": mcp__web__find.na
 
 
 def test_a_listed_search_after_which_nothing_is_different_has_only_looked(tmp_path):
-    run, session, code = saved(tmp_path, [calls(FIND), says("This.")], task="What is new?", work=False, **LISTED)
+    (tmp_path / "a.py").write_text("x=1")
+    run, session, code = saved(tmp_path, [calls(FIND, SHELL("cat a.py")), says("This.")], task="What is new?", work=False, **LISTED)
     assert any(e.kind == "snapshot" for e in run.transcript.entries) and code == 0 and not run.model.judged
     assert session.turns[-1]["verdict"] is None and Undo(session).turn is None
 

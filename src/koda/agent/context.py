@@ -42,13 +42,14 @@ def count_tokens(messages) -> int:
 
 def thought_tokens(reply, ratio: float) -> int:
     """Tokens of the thought in a reply. llama.cpp does not count them apart, so there they are what the rest of the reply leaves of the whole.
-    That rest is an estimate, see Context.ratio, and counts a fifth less: a thought that went up to its limit should not look shorter."""
+    That rest is an estimate, see Context.ratio, and counts a fifth less: a thought that went up to its limit should not look shorter. Behind a long answer
+    that says too little, and such an answer has not come too early either, so 0 stands for its thought."""
     usage, extra = reply.usage_metadata or {}, reply.additional_kwargs
     counted = (usage.get("output_token_details") or {}).get("reasoning")
     if counted is not None or not extra.get("reasoning_content"):
         return counted or 0
     rest = count_tokens([reply.model_copy(update={"additional_kwargs": {}})])
-    return max(0, usage.get("output_tokens", 0) - int(0.8 * ratio * rest))
+    return 0 if rest > 1000 else max(0, usage.get("output_tokens", 0) - int(0.8 * ratio * rest))
 
 
 def schema_tokens(tools) -> int:

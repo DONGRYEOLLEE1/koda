@@ -285,8 +285,27 @@ def test_a_key_in_a_file_that_is_never_recorded_goes_only_when_it_is_named(tmp_p
     patch = lambda first, last, head: dict(path=".env", start_line=first, end_line=last, expected_head=head, replacement="PORT=2")
     assert ".env holds secrets that koda does not show you, in these lines: 2." in fails(tools["write_file"], path=".env", content="PORT=2\nDEBUG=1\n") == fails(tools["patch_file"], **patch(1, 3, "PORT=1"))
     assert tools["patch_file"].invoke(patch(1, 1, "PORT=1")).startswith("Patched") and key in path.read_text()
-    assert tools["patch_file"].invoke(patch(2, 2, shown)).startswith("Patched") and path.read_text() == "PORT=2\nPORT=2\nDEBUG=1\n"
+    copied = patch(1, 3, f"PORT=2\n{shown}\nDEBUG=1")           # the lines as they stand, to change those around the key
+    assert "in these lines: 2." in fails(tools["patch_file"], **copied) and "patch_file" in fails(tools["multi_edit"], path=".env", edits=[{"old": shown, "new": "KEY=1"}])
+    assert tools["write_file"].invoke({"path": ".env", "content": f"PORT=2\n{key}\nDEBUG=1\nNEW=1\n"}).startswith("Overwritten")          # nothing of it goes
+    assert tools["patch_file"].invoke(patch(2, 2, shown)).startswith("Patched") and path.read_text() == "PORT=2\nPORT=2\nDEBUG=1\nNEW=1\n"
     assert tools["write_file"].invoke({"path": ".env", "content": "PORT=3\n"}).startswith("Overwritten")
+
+
+def test_a_key_of_several_lines_goes_by_the_line_at_which_it_is_shown(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("PORT=1\n-----BEGIN PRIVATE KEY-----\n" + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIB\n" * 6 + "-----END PRIVATE KEY-----\nDEBUG=1\n")
+    tools = _tools(tmp_path)
+    tools["read_file"].invoke({"path": ".env"})
+    assert "in these lines: 2." in fails(tools["write_file"], path=".env", content="PORT=2\n")           # and not the lines behind it, which would show the key
+    assert tools["patch_file"].invoke(dict(path=".env", start_line=2, end_line=9, expected_head="-----BEGIN PRIVATE KEY-----", replacement="KEY_FILE=key.pem")).startswith("Patched")
+    assert path.read_text() == "PORT=1\nKEY_FILE=key.pem\nDEBUG=1\n"
+
+
+def test_a_head_that_does_not_fit_is_answered_without_the_secret(tmp_path):
+    (tmp_path / ".env").write_text("PORT=1\nDB_PASSWORD=correct-horse-battery\n")
+    told = fails(_tools(tmp_path)["patch_file"], path=".env", start_line=2, end_line=2, expected_head="DB_PASSWORD=x", replacement="DB_PASSWORD=y")
+    assert "actual: DB_PASSWORD=" in told and "horse" not in told
 
 
 def test_lines_that_stand_in_sight_as_they_are_need_no_record(tmp_path):

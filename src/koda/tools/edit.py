@@ -83,10 +83,12 @@ def _same_but_line_ends(text: str, old: str) -> str:
     return found[0] if len(found) == 1 else ""
 
 
-def _covered(text: str) -> list[int]:
-    """The lines with a value that koda masks."""
-    told = {*redact(text)[0].splitlines()}
-    return [n for n, line in enumerate(text.splitlines(), 1) if line not in told]
+def _covered(text: str) -> dict[int, str]:
+    """The lines with a value that koda masks, by the number at which read_file shows the mask: of a private key of several lines that is the first."""
+    lines = text.splitlines()
+    shown = redact("\n".join(f"{n}| {line}" for n, line in enumerate(lines, 1)))[0].splitlines()
+    numbers = [int(line.partition("|")[0]) for line in shown]
+    return {n: "\n".join(lines[n - 1:next_ - 1]) for n, next_, line in zip(numbers, [*numbers[1:], len(lines) + 1], shown) if MASK in line}
 
 
 def _without_places(diff: str) -> str:
@@ -172,18 +174,24 @@ class Editor:
             if p != plan.file or (blob_id(p.read_bytes()) if p.is_file() else "") != plan.base:
                 raise ToolException(section("files", "changed_since", path=plan.path))
             known = self._seen and (plan.whole or self._seen.current(p, plan.base))
-            large, found = len(plan.data) > LARGE_BYTES, content_id(p)
+            found = content_id(p) if plan.base and p.stat().st_size > LARGE_BYTES else plan.base
             write_atomic(p, plan.data)
-            written = Written(plan.diff, p, found if large else plan.base, content_id(p) if large else blob_id(plan.data))
+            written = Written(plan.diff, p, found, content_id(p) if len(plan.data) > LARGE_BYTES else blob_id(plan.data))
             if known:
                 self._seen.note(p, blob_id(plan.data))
             elif self._seen:
                 self._seen.became(p, plan.base, blob_id(plan.data))
         return plan.said, written
 
-    def _keeps_secrets(self, p: Path, path: str, text: str, first: int = 1, last: int = 10**9) -> None:
-        """Of a .env and the like no content is ever recorded, so /undo could not bring back a key that goes unseen with the lines around it."""
-        if self._seen and names_secret(str(p.relative_to(self._ws.root) if p.is_relative_to(self._ws.root) else p)) and (lines := [n for n in _covered(text) if first <= n <= last]):
+    def _keeps_secrets(self, p: Path, path: str, text: str, after: str, first: int = 1, last: int = 10**9, named: int = 0) -> None:
+        """Of a .env and the like no content is ever recorded, so /undo could not bring back a key that goes unseen with the lines around it.
+        after: what takes the place of the lines from first to last. named: how many of them the call has given. That counts where it begins at the key or takes
+        lines out: whoever replaces others may only have copied it."""
+        if not self._seen or not names_secret(str(p.relative_to(self._ws.root) if p.is_relative_to(self._ws.root) else p)):
+            return
+        covered = _covered(text)
+        first += named if not after or first in covered else 0
+        if lines := [n for n, secret in covered.items() if first <= n <= last and secret not in after]:
             raise ToolException(section("files", "covered", path=path, lines=", ".join(map(str, lines[:20]))))
 
     def write_file(self, path: str, content: str) -> Plan:
@@ -200,7 +208,7 @@ class Editor:
                 before, fmt = decode(data, self._ws.encodings.get(p, ""))
             except NotTextError:
                 pass
-        self._keeps_secrets(p, path, before)
+        self._keeps_secrets(p, path, before, content)
         said = f"{'Overwritten' if base else 'Created'}: {path} ({len(content)} chars, {len(content.splitlines())} lines)"
         return self._plan(p, base, path, said, before, content, fmt, whole=True)
 
@@ -232,6 +240,7 @@ class Editor:
                 raise ToolException(section("files", "edits_shape", i=i))
             c = work.count(e["old"])
             if c != 1:
+                _refuse_marks(work, e["old"])
                 raise ToolException(section("files", "edits_matches", i=i, total=c) if c else section("files", "edits_no_match", i=i))
             work = work.replace(e["old"], e["new"], 1)
         return self._plan(p, base, path, f"Edited: {path}, edits: {len(edits)}", text, work, fmt)
@@ -255,7 +264,7 @@ class Editor:
         if start_line <= total and not fits(start_line):        # behind the last line nothing can be overwritten
             now = [at for at in range(1, total + 1) if fits(at)]
             advice = section("files", "patch_moved", line=now[0]) if len(now) == 1 else section("files", "patch_look_again")
-            raise ToolException(section("files", "patch_anchor", path=path, start=start_line, wanted=expected_head.rstrip("\n"), really=as_shown(lines[start_line - 1]), advice=advice))
+            raise ToolException(section("files", "patch_anchor", path=path, start=start_line, wanted=expected_head.rstrip("\n"), really=redact(as_shown(lines[start_line - 1]))[0], advice=advice))
         if self._seen and AGREED.get() is None:
             # Of a line that read_file cuts, a prefix tells the place but not all that would go.
             for i, number in enumerate(range(start_line, end_line + 1)):
@@ -263,7 +272,7 @@ class Editor:
                     continue
                 missing = section("files", "lines_not_seen", lines=number)
                 raise ToolException(section("files", "not_seen", path=path, missing=" " + missing))
-        self._keeps_secrets(p, path, text, start_line + len(head), end_line)         # a line that is named is meant to go
+        self._keeps_secrets(p, path, text, replacement, start_line, end_line, named=len(head))
         return self._plan(p, base, path, f"Patched: {path}, lines {start_line}-{end_line}", text, _apply_patch(text, start_line, end_line, replacement), fmt)
 
     @property

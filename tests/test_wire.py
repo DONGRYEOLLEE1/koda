@@ -286,7 +286,7 @@ def test_local_reasoning_cut_short_gets_one_followup_with_more_room(play, detail
 
 
 @pytest.mark.parametrize("tokens, said, details", [
-    (4130, " ".join(map(str, range(2000))), {}), (2000, "I will check.", {}), (9000, "I will check.", {"completion_tokens_details": {"reasoning_tokens": 300}}),
+    (4130, " ".join(map(str, range(2000))), {}), (11_000, " ".join(f"line {i} adds {i * 7919 % 10007}" for i in range(900)), {}), (2000, "I will check.", {}), (9000, "I will check.", {"completion_tokens_details": {"reasoning_tokens": 300}}),
     (9000, "I will check.", {}), (9000, "I will check.", {"completion_tokens_details": {"reasoning_tokens": 8900}}),         # this server has not ended the thought
 ])
 def test_only_a_thought_that_its_limit_has_ended_is_followed_up(play, tokens, said, details):

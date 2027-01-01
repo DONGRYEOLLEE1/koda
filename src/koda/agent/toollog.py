@@ -64,6 +64,13 @@ def _came(said: str) -> str:
     return ended[0] if ended else fact("did_goes_on" if any(is_section(said, "command", name) for name in ("goes_on", "started")) else "did_not_finish")
 
 
+def _has_shown(said: str) -> bool:
+    """Whether a command has shown something. A diff that finds a difference and a search that finds nothing end with 1 too, but a single line behind such a
+    code is mostly a complaint, as of cat about a file that is not there."""
+    code, _, output = said.partition("\n")
+    return code.startswith("exit_code=0") or code.startswith("exit_code=") and (output == "(no output)" or "\n" in output.strip())
+
+
 _STOPPED = {"koda": "blocked by koda", "declined": "blocked by the user", "in_words": "the user said something else instead of approving"}      # why a call never ran
 
 
@@ -198,8 +205,8 @@ class ToolLog(BaseCallbackHandler):
 
     @property
     def has_looked(self) -> bool:
-        """Whether a tool has come back with something of the workspace in this turn. A command that failed has shown nothing for certain."""
-        return any(ok and name not in TALK_TOOLS and (name not in SHELL_TOOLS or said.startswith("exit_code=0")) for name, _, ok, said in self.calls)
+        """Whether a tool has come back with something of the workspace in this turn."""
+        return any(ok and name not in TALK_TOOLS and (name not in SHELL_TOOLS or _has_shown(said)) for name, _, ok, said in self.calls)
 
     @property
     def edits_all_failed(self) -> bool:
