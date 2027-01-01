@@ -66,6 +66,7 @@ What a turn has changed is what differs between its two snapshots. The edit tool
 
 The verdict is `pass`, `fail` or `unverified`:
 
+- `pass` means the evidence available to the verifier supports completion. It compares the requested behavior with the change and checks what the recorded commands actually exercised after the edit. A passing example alone says nothing about tests the verifier could not see.
 - A `fail` has to name the unmet requirement and the evidence for it. It goes back to the agent once, and the agent may also show that the objection is wrong. In the TUI the first answer stays, with a line below it that says what was missing. After a person has declined a call of the turn it is not sent back.
 - `unverified` means koda could not confirm the result. It keeps the answer and any changes. With a nonempty answer, `koda run` returns 3.
 - A supported answer after inspection, including an explanation that the requested state already holds, needs no verdict. If the agent still claims missing work after a second chance, the result is `fail`. A claim that still lacks factual support or a reported obstacle gives `unverified`. When this check cannot run, because the server is busy or gives no answer in a set form, the answer stands without a verdict, unless the check before it has found work missing. If a call was refused and no tool has run, the result is also `unverified`. If others have run, the verifier judges by what they have shown.

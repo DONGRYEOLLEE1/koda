@@ -546,7 +546,7 @@ def _cmd_run(args) -> int:
     settings = load_model_settings()
     result, stopped, _ = _run_turn(
         SessionTurn(session, printable(args.task)), ws, approver, ask, "run",
-        mcps_dir=None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), settings=settings,
+        mcps_dir=None if args.no_mcp else mcp_dirs(ws.root, args.mcps_dir), settings=settings, generate_title=sys.stdout.isatty(),
     )
     if result is None:
         if session.turns:
@@ -777,7 +777,7 @@ def _cmd_chat(args) -> int:
             _err(_CHAT_COMMANDS if name == "/help" else f"{phrase('chat.unknown_command', command=name)}\n{_CHAT_COMMANDS}")
             continue
 
-        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "turn", mcp_tools=mcp_tools, settings=settings)
+        result, stopped, saved = _run_turn(SessionTurn(session, line), ws, approver, ask, "turn", mcp_tools=mcp_tools, settings=settings, generate_title=interactive)
         if saved is not None:
             unsaved = not saved         # what a turn could not write goes with the next that can
         if stopped and ask.typed:       # as the terminal itself forgets on Ctrl+C what was typed ahead

@@ -556,10 +556,11 @@ async def _agent(session: Session, ws: Workspace, approver, on_token, on_phase, 
 
 
 async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, *, session: Session | None = None, settings=None, mcps_dir=None,
-                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list, ask=None) -> dict:
+                   mcp_tools: list | None = None, extra_callbacks=(), tool_log: ToolLog | None = None, inbox=list, ask=None, generate_title: bool = True) -> dict:
     """One request in a session. mcp_tools: loaded once per session, so that the tool list, which stands at the front of every prompt, stays the same.
     mcps_dir: folders to load them from when they are not given. tool_log: the caller's own, so that what a cancelled or failed turn did is still known.
-    inbox: what the user has sent since the last look. ask: shows the user a question of the agent, see tools/ask.py."""
+    inbox: what the user has sent since the last look. ask: shows the user a question of the agent, see tools/ask.py.
+    generate_title: scripts can leave untitled sessions to the session list's first-request fallback."""
     on_phase = on_phase or (lambda p: None)
     settings = settings or load_model_settings()
     session = session or Session(ws.root)
@@ -574,11 +575,12 @@ async def run_task(task: str, ws: Workspace, approver, on_token, on_phase=None, 
             agent = await _agent(session, ws, approver, on_token, on_phase, settings, mcps_dir, mcp_tools, callbacks, log, inbox, ask)
             title = session.title
             turn, stop = await agent.run(task)
-            try:
-                title = title or await make_title(task, stop.answer, settings, agent.models.quick)
-            except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
-                asyncio.current_task().uncancel()
-                stopped = True
+            if generate_title and not title:
+                try:
+                    title = await make_title(task, stop.answer, settings, agent.models.quick)
+                except asyncio.CancelledError:      # the answer is there, so stopping now only stops the work on its title
+                    asyncio.current_task().uncancel()
+                    stopped = True
             span.done(stop.answer, name=title or first_words)
     finally:
         await close_connections()

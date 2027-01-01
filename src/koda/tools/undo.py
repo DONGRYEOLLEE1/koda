@@ -265,15 +265,6 @@ class UndoTool:
     def tools(self) -> list:
         @tool(response_format="content_and_artifact")
         def undo(request: str = "", everything: bool = False) -> tuple[str, tuple[Fact, ...]]:
-            """Use it when the user asks for the changes of an earlier request to be undone ("undo what you just did", "it was better before", "no, bring it back").
-            Use this and do not repair things by hand from memory. Called without arguments, it shows the list of earlier requests that have changed files.
-            With a request id, each file is checked separately. A file edited since that request is skipped automatically, even with everything=true. Use this tool when the user wants those later edits preserved.
-            By default it restores the agent's edits. Set everything=true to also restore eligible changes made by commands when the user asks for the whole request.
-            Only use a manual edit if the user wants part of a change within a file.
-
-            Args:
-                request: The id of the request to undo. Leave it empty until you have seen the list
-                everything: Also undoes files that were not changed by the edit tools alone
-            """
+            """Undo earlier work on request. Call without arguments to list changes, then pass the request id. Restores agent edits, skipping later-edited files even with everything=true. Set everything only to include command changes for a whole-request undo. Edit manually only to undo part of a file."""
             return self.run(request, everything)
         return [undo]

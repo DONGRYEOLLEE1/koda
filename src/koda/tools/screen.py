@@ -164,11 +164,7 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
 
     @tool
     async def parse_screen(path: str, focus: str = "") -> str:
-        """Parses an image in the workspace (png, jpg, jpeg, webp) or a render PNG in .koda/renders/ with a vision model, and returns
-        the list of UI elements (type, visible text, bbox normalized to 0 to 1000) and the issues of overlap and bounds that code has computed.
-        The result is saved in .koda/renders/<name>.parse.json, and that path or the path of the image can be passed to screen_diff.
-        When the same image is parsed again, the saved result is reused. With focus, that area or topic comes first and nothing of it is left out.
-        When it is a capture of a broken screen, find the source by the text of the elements that have an issue, and after the change parse the new render to see whether that issue is gone."""
+        """Extract UI types, text and boxes (0 to 1000), overlaps and bounds issues from workspace PNG/JPEG/WebP or a render. Reuses .koda/renders/<name>.parse.json unless focus requests fresh detail. Pass image or JSON to screen_diff. Locate source by affected text and recheck after editing."""
         store.next_ordinal()
         try:
             image = store.resolve_image(ws, path)
@@ -184,13 +180,11 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
 
     @tool(response_format="content_and_artifact")
     async def render_page(target: str, viewport: str = DEFAULT_VIEWPORT, name: str = "", full_page: bool = False, script: str = "") -> tuple[str, Drawn]:
-        """Renders an HTML file in the workspace (opened as file://) or a URL at http://localhost or http://127.0.0.1 without a window,
-        saves .koda/renders/<name>.png and the DOM boxes (<name>.dom.json), and reports the console errors that came up while it ran. The user's browser
-        is not used. Outside networks such as a CDN and files outside the workspace are blocked. Of servers at other ports only those get through that you have started or that run in the working folder (when script is given for a page that is opened as a file, they are blocked too. Then serve the page from a server as well). Pass the PNG path in the first line to screen_diff.
-        viewport is WxH (200 to 2000 each), full_page is the whole document (up to a height of 4000px). When name is empty, it is made from the path of the target, and the same name overwrites the render before.
-        script is JavaScript that runs in the page before the picture is taken. Use it to press buttons and type text and see whether it really works. Do not build a fake DOM, check with this.
-        await can be used (up to 10 seconds), and the value that you return comes back. Example: `document.querySelector('#title').value = 'milk'; document.querySelector('#add').click(); return document.querySelector('#list').innerText`
-        For every render the storage (localStorage) is empty, and confirm counts as answered with OK. With script the real clock runs. Without it the clock always starts at noon today, so that two renders can be compared."""
+        """Render workspace HTML or http://localhost or http://127.0.0.1 headlessly. Outside files and networks are blocked. Other ports must be started by you or run in the workspace. Scripted file URLs block all servers, so serve such pages locally.
+
+        Saves .koda/renders/<name>.png and .dom.json, replacing names (default from target). Returns console errors and PNG path for screen_diff. viewport WxH, 200 to 2000 each. full_page caps height at 4000px.
+
+        Use script to test real controls before capture. Never fake the DOM. JavaScript can await up to 10s and return a value. Each render starts with empty localStorage and accepts confirm. Time starts at noon unless scripted, then runs live."""
         running: list = []
         try:
             r = await in_thread(lambda: render(ws, target, viewport, name, full_page, script, running, ports))
@@ -288,12 +282,9 @@ def make_screen_tools(ws: Workspace, vision_model, ports=set) -> list:
 
     @tool(description=section("tools/screen_diff", "without_images") if vision_model is None else None)
     async def screen_diff(before: str, after: str, tolerance: int = 0) -> str:
-        """Compares two screens. The inputs are paths of a render PNG (.koda/renders/<name>.png), of an image in the workspace or of a .parse.json in .koda/renders/.
-        When the pixels are the same, they are equal at once. When both are renders, they are compared in px by their DOM boxes (tolerance is in px, 0 means 2px).
-        When at least one is an image of the workspace, they are compared by vision parses (tolerance is the distance of the centers in coordinates of 0 to 1000, 0 means 30).
-        The first line is the conclusion, and the result is saved in .koda/renders/<before>__<after>.diff.json.
-        For a change that must leave the screen as it is, before has to be a render taken before the change. To compare with a design, use a render whose viewport is the size of the design (without full_page).
-        In a comparison by vision parses, moves and type changes include errors of the coordinates, so look first at what is missing and at changed text."""
+        """Compare render PNGs, workspace images or saved .parse.json files. Identical pixels match. Render pairs use DOM boxes (tolerance 0 means 2px). Otherwise compare vision centers (0 to 1000, default 30). Prioritize missing elements and text over noisy moves and type changes.
+
+        Capture before edits and save separate names. Match design viewport without full_page. Returns verdict first and saves .koda/renders/<before>__<after>.diff.json."""
         store.next_ordinal()
         b, a = _classify(before), _classify(after)
         if b.rel == a.rel:

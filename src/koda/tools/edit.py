@@ -296,46 +296,27 @@ def make_editor_tools(ws: Workspace, seen=None) -> list:
 
     @tool(response_format="content_and_artifact")
     def write_file(path: str, content: str) -> tuple[str, Written]:
-        """Creates a file, or overwrites the whole of it with content (atomic). path is relative to the root. Temporary files for a check are written to `/tmp/…`.
-
-        The encoding and the line endings of an existing file are kept. To change only a part, use edit_file.
-        """
+        """Atomically create or overwrite a whole file (workspace-relative path), preserving encoding and line endings. Before overwriting a nonempty file, read the entire current version with read_file. Use an absolute mktemp path for temporary files. For partial edits use edit_file."""
         return editor.make(editor.write_file(path, content))
 
     @tool(response_format="content_and_artifact")
     def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> tuple[str, Written]:
-        """Replaces old with new in a file (changes a part of it, atomic).
-
-        By default old has to appear **exactly once** in the file. With replace_all=True every match is replaced.
-        When it fails, it names close candidates or the place of each match, so try again with that information.
-        """
+        """Atomically replace one exact, unique match of old, or all with replace_all=true. On failure use the reported matches or candidates to retry."""
         return editor.make(editor.edit_file(path, old, new, replace_all))
 
     @tool(response_format="content_and_artifact")
     def multi_edit(path: str, edits: list) -> tuple[str, Written]:
-        """Applies several edits to one file in one call (atomic, written only if all of them succeed).
-
-        edits: [{"old": ..., "new": ...}, ...]. They are applied in order, and each old has to match exactly once
-        in the text as it is at that point. If any one fails, **all are rolled back** (nothing is applied in part).
-        """
+        """Apply [{"old": "...", "new": "..."}, ...] in order to one file. Each old must match exactly once at that step or nothing is written."""
         return editor.make(editor.multi_edit(path, edits))
 
     @tool(response_format="content_and_artifact")
     def patch_file(path: str, start_line: int, end_line: int, replacement: str, expected_head: str) -> tuple[str, Written]:
-        """Replaces the range of lines [start_line, end_line] of a file with replacement (counted from 1, end included, atomic).
-
-        Use the line numbers just as read_file has put them. When an earlier edit changes the number of lines, the numbers below it shift.
-        - Delete: replacement="" (removes the range).
-        - Insert: start_line = end_line + 1 (goes in behind end, in front of the next line). At the end of the file start=total lines+1, end=total lines.
-          In an empty file start=1, end=0.
-        - expected_head: the line that is at start_line now (for an insert the line that will be pushed down from there, at the end of the file "").
-          If the line in the file is different, nothing is changed and the actual line is given back.
-        """
+        """Atomically replace current read_file lines start_line through end_line (1-based, inclusive). Delete with replacement="". Insert with start_line=end_line+1 (end_line=0 at top or line count to append). expected_head must match the current line at start_line, even for insert ("" past EOF). Mismatch returns that line without writing."""
         return editor.make(editor.patch_file(path, start_line, end_line, replacement, expected_head))
 
     @tool(response_format="content_and_artifact")
     def delete_path(path: str) -> tuple[str, Written]:
-        """Deletes a file or a directory. Of a link only the link is deleted. The workspace root, .git and .koda cannot be deleted."""
+        """Delete a file, directory tree or link itself. Workspace root, .git and .koda are protected."""
         named = ws.place(path)
         # Only the folder it lies in is resolved. Resolving the name itself would delete what a link points to and leave the link.
         p = editor.target(path) if named.name in ("", "..") or named == ws.root else editor.guarded(ws.resolve(str(named.parent)) / named.name, path)

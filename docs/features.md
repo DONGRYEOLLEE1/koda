@@ -22,6 +22,7 @@ koda works in the folder you start it in: you write what you want, and its agent
 - Pictures the agent renders or looks at, and those that MCP servers return, are drawn small below the step in Ghostty and kitty. A click, or `Ctrl+O` for the newest, opens one large beside the conversation: `←→` turn to the others, `Enter` opens the original in the viewer of your system, `Esc` closes it, and while you look at the newest it follows what the agent draws next. Other terminals show a line with the name, and a click opens the original. What is a picture is told by its first bytes, never by its name.
 - Sessions lie in [koda's own folder](architecture.md#what-koda-keeps), not in the workspace, and are written while the agent works. So one that was killed goes on where it stopped: `--continue` (`-c`) opens the last one, `--resume <id>` or `/resume` any other. The model writes the title after the first real turn.
 - Commands: `/help` `/status` `/context` `/model` `/mcp` `/resume` `/rename` `/clear` `/compact` `/undo` `/memory` `/remember` `/thinking` `/theme` `/lang` `/exit`.
+- Piped `koda run` output and non-interactive `koda chat` input skip model-generated session titles. The session list falls back to the first request. Existing titles, verification and session recovery still work.
 - `koda run` returns 0 for a nonempty answer with a passing verdict or no verdict, 1 for a failed verdict or empty answer, 2 for a setup or runtime error, 3 for `unverified` and 130 if you interrupt it. A filtered reply can return 3 even if the agent only read files.
 - `koda chat` also supports `/undo`, `/compact`, `/memory` and `/remember`. Both commands stream Markdown in a terminal and write completed replies to a pipe or file. Piped input to `koda chat` runs in order. An error or interruption stops the batch with 2 or 130. Otherwise a failure takes precedence over an unverified answer, then success.
 
@@ -96,6 +97,6 @@ Provider table and tuning variables: [configuration.md](configuration.md). Per-p
 ## Tracing (Langfuse)
 
 - Traces go to Langfuse, not to local files: to the address in `LANGFUSE_HOST`, when both keys are given too. There is no default address. With the keys alone, which may belong to your own app, koda traces nothing and says so. For the same reason nothing goes to LangSmith, whatever `LANGSMITH_TRACING` says.
-- One trace per turn, named after the session title, with the request and final answer as input and output. `session_id` groups a conversation in the Langfuse Sessions view.
+- One trace per turn, named after the session title or the opening words of the turn when there is no title. The request and final answer are its input and output. `session_id` groups a conversation in the Langfuse Sessions view.
 - Child observations hold tool I/O and token usage per model call.
 - Without keys, or if the auth check fails, tracing turns off quietly and never fails a turn. `docker compose up -d` starts a local stack at `http://localhost:28900`.

@@ -45,8 +45,7 @@ def find_picture(ws: Workspace, path: str) -> Path:
 def make_vision_tools(ws: Workspace, model) -> list:
     @tool(response_format="content_and_artifact")
     async def analyze_image(path: str, question: str = "") -> tuple[str, Drawn]:
-        """Looks at an image and answers a question about it in words. It can see images in the workspace, images in `/tmp/…`, and screens that render_page has made (.koda/renders/<name>.png).
-        Use it for what only a look can tell, such as colors, shapes, mood, photos and charts. For the text, the position and the overlap of elements on a screen, parse_screen is more exact."""
+        """Answer a visual question about a workspace image, temporary file or render. Prefer parse_screen for UI text, position and overlap."""
         try:
             found = find_picture(ws, path)
             data = found.read_bytes()
