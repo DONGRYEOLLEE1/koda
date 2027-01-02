@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from typing import Literal
+from typing import Annotated, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
@@ -20,23 +20,39 @@ _GLANCE = 4000      # ... and in each half of the short question after an answer
 _ALL = 10**9
 
 
+_Decision = Annotated[Literal["pass", "fail", "unverified"], Field(description="pass when what was asked for is done, fail when you can show by evidence that it is not, unverified when neither holds")]
+
+
 class Verdict(BaseModel):
     """The reasoning comes first, so that the verdict follows from it."""
 
     reasoning: str = Field(description=f"What the verdict rests on. One brief sentence in {screen()}")
-    verdict: Literal["pass", "fail", "unverified"] = Field(description="pass when what was asked for is done, fail when you can show by evidence that it is not, unverified when neither holds")
+    verdict: _Decision
     missing: str = Field(default="", json_schema_extra=no_default, description="Only for fail or unverified. fail: the requirement that is not met, and the lines of the diff or the output that show it. unverified: what is not confirmed, and what to look at to confirm it. In the same language as the reasoning")
 
 
-async def judge(model, text: str, config=None) -> tuple[str, str]:
+class CallerVerdict(BaseModel, title="Verdict"):
+    """The reasoning comes first, so that the verdict follows from it."""
+
+    reasoning: str = Field(description=f"One short sentence in {screen()} citing the decisive evidence.")
+    risk: Literal["none", "assumption", "regression"] = Field(default="none", json_schema_extra=no_default, description="none if supported or merely speculative. assumption if a realistic caller depends on an unresolved behavior. regression for a concrete conflict with the contract.")
+    verdict: _Decision
+    missing: str = Field(default="", json_schema_extra=no_default, description="Empty on pass. Otherwise state the contradiction or the decisive check still needed, briefly in the language of the reason.")
+
+
+async def judge(model, text: str, config=None, *, cross_file: bool = False) -> tuple[str, str]:
     """(verdict, reason). A judge that could not run has found no fault, and a fail has to name what is missing."""
+    schema, prompt = (CallerVerdict, "verifier_callers") if cross_file else (Verdict, "verifier")
     try:
-        v = await structured(model, Verdict, [SystemMessage(load_prompt("verifier").format(language=screen())), HumanMessage(text)], config)
+        v = await structured(model, schema, [SystemMessage(load_prompt(prompt).format(language=screen())), HumanMessage(text)], config)
     except Exception as e:
         return "unverified", fact("verdict_not_judged", why=explain(e).splitlines()[0])
     if v is None:
         return "unverified", fact("verdict_no_judge")
     missing = v.missing.strip()
+    # An explicit contradiction cannot prove success. A qualification alone does not overturn a pass.
+    if isinstance(v, CallerVerdict) and v.verdict == "pass" and v.risk == "regression":
+        return "unverified", v.reasoning
     if v.verdict == "pass" or not missing:
         return "pass" if v.verdict == "pass" else "unverified", v.reasoning
     return v.verdict, fact("verdict_missing" if v.verdict == "fail" else "verdict_unseen", reasoning=v.reasoning, missing=missing)
@@ -55,13 +71,37 @@ def _fitting(way: Callable[[int], str], text: str, most: int) -> str:
     return text
 
 
-def case_file(parts: list[tuple[str, Part]], room: int) -> str:
+def _fit_parts(parts: list[tuple[str, Part]], room: int) -> list[tuple[str, str]]:
     """The parts that say something, within so many tokens in all. One that is too long becomes shorter in its own way, a plain text by its middle."""
     ways = [(title, part if callable(part) else partial(both_ends, part)) for title, part in parts]
     whole = [(title, way, text, text_tokens(text)) for title, way in ways if (text := way(_ALL))]
     most = share([tokens for *_, tokens in whole], room)
-    cut = [(title, _fitting(way, text, most)) for title, way, text, _ in whole]
+    return [(title, _fitting(way, text, most)) for title, way, text, _ in whole]
+
+
+def _render(cut: list[tuple[str, str]]) -> str:
     return "\n\n".join(f"[{title}]\n{text}" for title, text in cut if text)
+
+
+def case_file(parts: list[tuple[str, Part]], room: int) -> str:
+    return _render(_fit_parts(parts, room))
+
+
+def _cross_file(diff: str) -> bool:
+    """Review callers when the judge can compare old behavior on both sides of a possible contract change."""
+    files = set()
+    header = ""
+    in_hunk = False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            header, in_hunk = line, False
+        elif line.startswith("@@ -"):
+            in_hunk = True
+        elif header and in_hunk and line.startswith("-") and line[1:].strip():
+            files.add(header)
+            if len(files) > 1:
+                return True
+    return False
 
 
 async def verify(model, window: int, config=None, *, asked: list[str], answer: str, calls: Part, changed: list[str], diff: Part,
@@ -83,10 +123,13 @@ async def verify(model, window: int, config=None, *, asked: list[str], answer: s
         ("Project rules", rules),
         ("Memory. The next session knows this as well", noted or "(none)"),
     ]
-    text = case_file(parts, room := min(_MOST, window // 2))
+    room = min(_MOST, window // 2)
+    fitted = _fit_parts(parts, room)
+    text = _render(fitted)
+    cross_file = any(_cross_file(body) for title, body in fitted if title == "diff")
     # Last, and only in what the others leave: no diff becomes shorter for a page that was read.
     read = case_file([("What was read. Output of which only the first line is shown above, as much of it as there is room for", looked)], room - text_tokens(text))
-    return await judge(model, "\n\n".join(filter(None, [text, read])), config)
+    return await judge(model, "\n\n".join(filter(None, [text, read])), config, cross_file=cross_file)
 
 
 class Grounds(BaseModel):
